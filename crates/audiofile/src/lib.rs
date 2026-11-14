@@ -163,18 +163,15 @@ pub fn encode_mp3(audio: &AudioBuffer, kbps: u32) -> Result<Vec<u8>, String> {
 /// Encodes audio as an Ogg Vorbis stream. The reference libvorbis encoder, built from its C
 /// sources by `vorbis_rs`. Not on the web, which has no C compiler for that build.
 #[cfg(not(target_arch = "wasm32"))]
-pub mod ogg;
-
-/// The bitrates an Ogg Vorbis export is asked for, in kbit/s.
-#[cfg(not(target_arch = "wasm32"))]
-pub use ogg::OGG_BITRATES;
+pub use craft_audio::OGG_BITRATES;
 
 /// Encodes audio as an Ogg Vorbis stream at about `kbps` (variable, as Vorbis is): stereo, or
 /// mono for a mono buffer. A bitrate the encoder has no setup for at that rate and channel
 /// count falls back to a quality that suits it. `Err` says why there is nothing.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn encode_ogg(audio: &AudioBuffer, kbps: u32) -> Result<Vec<u8>, String> {
-    ogg::encode_ogg(audio, kbps)
+    let craft_buf = CraftAudioBuffer { sample_rate: audio.sample_rate, channels: audio.channels.clone() };
+    craft_audio::encode_ogg(&craft_buf, kbps).map_err(|e| e.to_string())
 }
 
 /// On the web: exporting Ogg Vorbis files is not supported (no C compiler for libvorbis).
