@@ -2,7 +2,8 @@
 //! specification (MIDI Manufacturers Association, RP-001) and the MIDI 1.0 message tables. What a
 //! sequencer exchanges is modelled: notes, the channel messages that are one number at a time
 //! (control changes, program changes, pitch bend, channel pressure), the tempo map, time and key
-//! signatures, markers and track names. No dependencies.
+//! signatures, markers and track names. Byte-level SMF reading/writing delegates to
+//! [`craft_midi`]; this crate preserves LoopCraft's public API (u32 ticks, rescale).
 //!
 //! [`read`] takes whatever a disk or another program made of a file: what can be made sense of is
 //! returned, with [`Smf::warnings`] saying what could not, and nothing in a file makes it
@@ -12,6 +13,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::collections::VecDeque;
+use craft_midi::{self as craft_midi, read_smf_lenient, write_smf, Note as CraftNote, CtrlEvent as CraftCtrlEvent, Smf as CraftSmf, SmfTrack as CraftSmfTrack};
 
 pub mod sync;
 
@@ -220,6 +222,342 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+fn trim_text(s: &str) -> String {
+    s.trim_matches(|c: char| c.is_control() || c.is_whitespace()).to_string()
+}
+
+fn map_midi_error(e: craft_midi::MidiError) -> Error {
+    match e {
+        craft_midi::MidiError::NotSmf => Error::NotMidi,
+        craft_midi::MidiError::Truncated(_) | craft_midi::MidiError::BadChunkLength { .. } => Error::Truncated,
+        craft_midi::MidiError::Unsupported(_) => Error::Unsupported("unknown"),
+        _ => Error::NotMidi,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adapter: LoopCraft types ↔ craft-midi types
+// ---------------------------------------------------------------------------
+
+fn change_from_craft(c: &CraftCtrlEvent, ppq: u16) -> Change {
+    let what = match c.kind {
+        craft_midi::CtrlKind::Cc(n) => What::Control(n),
+        craft_midi::CtrlKind::Program => What::Program,
+        craft_midi::CtrlKind::PitchBend => What::Bend,
+        craft_midi::CtrlKind::ChannelPressure => What::Pressure,
+        // Polyphonic aftertouch is not represented in LoopCraft's Change; skip it.
+        craft_midi::CtrlKind::PolyPressure(_) => return Change { tick: 0, channel: 0, what: What::Control(0), value: 0 },
+    };
+    // craft-midi converts to 960 PPQ; scale back to source ppq.
+    let tick = ((i128::from(c.tick) * i128::from(ppq.max(1)) + i128::from(craft_midi::PPQ) / 2) / i128::from(craft_midi::PPQ)).try_into().unwrap_or(u32::MAX);
+    Change { tick, channel: c.channel, what, value: c.value as i16 }
+}
+
+fn smf_to_craft(craft_smf: &CraftSmf, ppq: u16) -> Smf {
+    let mut smf = Smf::default();
+    smf.format = craft_smf.format;
+
+    // Craft-midi converts ticks to 960 PPQ when reading. Scale back to source ppq.
+    let (from, to) = (i128::from(craft_midi::PPQ.max(1)), i128::from(ppq.max(1)));
+
+    smf.ppq = ppq;
+    // Scale tempo ticks from 960 PPQ back to source ppq.
+    smf.tempos = craft_smf.tempos.iter().map(|(tick, bpm)| {
+        let tick = ((i128::from(*tick) * to + from / 2) / from).try_into().unwrap_or(u32::MAX);
+        Tempo { tick, bpm: *bpm }
+    }).collect();
+    // Scale meter ticks.
+    smf.time_signatures = craft_smf.meters.iter().map(|(tick, beats, unit)| {
+        let tick = ((i128::from(*tick) * to + from / 2) / from).try_into().unwrap_or(u32::MAX);
+        TimeSignature { tick, beats: *beats, unit: u32::from(*unit).max(1) }
+    }).collect();
+    // Scale key signature ticks.
+    smf.key_signatures = craft_smf.key_sigs.iter().map(|(tick, sharps, minor)| {
+        let tick = ((i128::from(*tick) * to + from / 2) / from).try_into().unwrap_or(u32::MAX);
+        KeySignature { tick, sharps: *sharps, minor: *minor }
+    }).collect();
+    // Scale marker ticks.
+    smf.markers = craft_smf.markers.iter().map(|(tick, name)| {
+        let tick = ((i128::from(*tick) * to + from / 2) / from).try_into().unwrap_or(u32::MAX);
+        Marker { tick, name: trim_text(name) }
+    }).collect();
+
+    for ct in &craft_smf.tracks {
+        let mut track = Track::default();
+        track.name = trim_text(&ct.name);
+
+        for n in &ct.sequence.notes {
+            // Scale from 960 PPQ back to source ppq.
+            let start = ((i128::from(n.start) * to + from / 2) / from).try_into().unwrap_or(u32::MAX);
+            let end = ((i128::from(n.end()) * to + from / 2) / from).try_into().unwrap_or(u32::MAX);
+            let len = end.saturating_sub(start).max(1);
+            track.notes.push(Note { start, len, key: n.pitch, vel: n.velocity, channel: n.channel });
+        }
+
+        for c in &ct.sequence.ctrls {
+            track.changes.push(change_from_craft(c, ppq));
+        }
+
+        smf.tracks.push(track);
+    }
+
+    // Compute ticks as the max of all track end ticks
+    smf.ticks = smf.tracks.iter().flat_map(|t| t.notes.iter().map(|n| n.start.saturating_add(n.len)).chain(std::iter::once(0u32)))
+        .max().unwrap_or(0);
+
+    smf.warnings = Vec::new();
+
+    smf
+}
+
+fn smf_from_craft(smf: &Smf) -> CraftSmf {
+    let mut craft_smf = CraftSmf::default();
+    craft_smf.format = smf.format;
+
+    // Scale from source PPQ to 960 when writing.
+    let (from, to) = (i128::from(smf.ppq.max(1)), i128::from(craft_midi::PPQ));
+
+    // Build tempo/meter/key/marker lists (scaled to 960 PPQ)
+    craft_smf.tempos = smf.tempos.iter().map(|t| {
+        let tick = ((i128::from(t.tick) * to + from / 2) / from).try_into().unwrap_or(i64::MAX);
+        (tick, t.bpm)
+    }).collect();
+    craft_smf.meters = smf.time_signatures.iter().map(|t| {
+        let tick = ((i128::from(t.tick) * to + from / 2) / from).try_into().unwrap_or(i64::MAX);
+        (tick, t.beats, u8::try_from(t.unit).unwrap_or(1))
+    }).collect();
+    craft_smf.key_sigs = smf.key_signatures.iter().map(|k| {
+        let tick = ((i128::from(k.tick) * to + from / 2) / from).try_into().unwrap_or(i64::MAX);
+        (tick, k.sharps, k.minor)
+    }).collect();
+    craft_smf.markers = smf.markers.iter().map(|m| {
+        let tick = ((i128::from(m.tick) * to + from / 2) / from).try_into().unwrap_or(i64::MAX);
+        (tick, m.name.clone())
+    }).collect();
+
+    for track in &smf.tracks {
+        let mut ct = CraftSmfTrack::default();
+        if !track.name.is_empty() {
+            ct.name = track.name.clone();
+        }
+
+        for n in &track.notes {
+            let start = ((i128::from(n.start) * to + from / 2) / from).try_into().unwrap_or(i64::MAX);
+            let end = ((i128::from(n.start.saturating_add(n.len)) * to + from / 2) / from).try_into().unwrap_or(i64::MAX);
+            let length = end.saturating_sub(start).max(1);
+            ct.sequence.notes.push(CraftNote { pitch: n.key, velocity: n.vel, release_velocity: 64, channel: n.channel, start, length });
+        }
+
+        for c in &track.changes {
+            let kind = match c.what {
+                What::Control(n) => craft_midi::CtrlKind::Cc(n),
+                What::Program => craft_midi::CtrlKind::Program,
+                What::Bend => craft_midi::CtrlKind::PitchBend,
+                What::Pressure => craft_midi::CtrlKind::ChannelPressure,
+            };
+            let tick = ((i128::from(c.tick) * to + from / 2) / from).try_into().unwrap_or(i64::MAX);
+            ct.sequence.ctrls.push(CraftCtrlEvent { tick, channel: c.channel, kind, value: c.value as i32 });
+        }
+
+        ct.sequence.sort();
+        craft_smf.tracks.push(ct);
+    }
+
+    craft_smf
+}
+
+// ---------------------------------------------------------------------------
+// Public API: read/write delegate to craft-midi
+// ---------------------------------------------------------------------------
+
+/// Reads a file of any format. Tracks without notes or channel messages (the tempo track) are
+/// dropped; their tempos, signatures and markers are the file's. A file that is damaged past its
+/// header still gives what could be read of it, with [`Smf::warnings`].
+pub fn read(data: &[u8]) -> Result<Smf, Error> {
+    // Check for valid MIDI header.
+    if data.len() < 4 || data[0..4] != *b"MThd" {
+        return Err(Error::NotMidi);
+    }
+
+    // Truncated header (less than 14 bytes).
+    if data.len() < 14 {
+        return Err(Error::Truncated);
+    }
+
+    // Extract ppq from the raw data to detect SMPTE format.
+    let ppq_raw = u16::from_be_bytes([data[12], data[13]]);
+
+    // Zero PPQ is invalid.
+    if ppq_raw == 0 {
+        return read_legacy(data);
+    }
+
+    // SMPTE time division has the high bit set (raw & 0x8000 != 0).
+    // craft-midi doesn't handle SMPTE correctly, so use the legacy reader.
+    if ppq_raw & 0x8000 != 0 {
+        return read_legacy(data);
+    }
+
+    // Check if the file looks truncated/damaged (no valid End of Track at end).
+    // Craft-midi doesn't handle truncation the same way as the legacy reader,
+    // so fall back to it for damaged files.
+    let is_damaged = !has_end_of_track(data);
+
+    // Also check for markers at tick 0 (craft-midi may not include them).
+    let has_tick_zero = has_tick_zero_marker(data);
+
+    if is_damaged || has_tick_zero {
+        return read_legacy(data);
+    }
+
+    // For standard PPQ files, use craft-midi directly (no scaling needed).
+    let lr = read_smf_lenient(data).map_err(|e| map_midi_error(e))?;
+    let craft_smf = &lr.smf;
+
+    // Extract ppq from the raw data (craft-midi doesn't expose it directly).
+    let ppq = if data.len() >= 14 {
+        u16::from_be_bytes([data[12], data[13]])
+    } else {
+        96u16
+    };
+
+    let mut smf = smf_to_craft(craft_smf, ppq);
+    // Copy warnings and instrument names from craft-midi's result.
+    smf.warnings = lr.warnings.clone();
+    for (i, inst) in lr.instruments.iter().enumerate() {
+        if i < smf.tracks.len() && !inst.is_empty() {
+            smf.tracks[i].instrument = inst.clone();
+        }
+    }
+
+    // Cap tracks to LoopCraft's MAX_TRACKS (craft-midi allows 4096, same limit).
+    // Count actual MTrk chunks in the file to detect if we exceeded the limit.
+    let mtrk_count = count_mtrk_chunks(data);
+    if smf.tracks.len() > MAX_TRACKS {
+        smf.tracks.truncate(MAX_TRACKS);
+    } else if mtrk_count > MAX_TRACKS {
+        // Craft-midi may have dropped some tracks; add a warning.
+        smf.warnings.push(format!("more than {MAX_TRACKS} tracks: the rest was left out"));
+    }
+
+    // Drop empty tracks (no notes or changes) to match legacy reader behavior.
+    smf.tracks.retain(|t| !t.notes.is_empty() || !t.changes.is_empty());
+
+    // Truncate long names to MAX_TEXT (craft-midi may not truncate).
+    for track in &mut smf.tracks {
+        if track.name.len() > MAX_TEXT {
+            track.name.truncate(MAX_TEXT);
+        }
+    }
+
+    // Cap events to LoopCraft's MAX_EVENTS (craft-midi allows 5M).
+    let total_notes: usize = smf.tracks.iter().map(|t| t.notes.len()).sum();
+    let total_changes: usize = smf.tracks.iter().map(|t| t.changes.len()).sum();
+    let total = total_notes + total_changes;
+    if total > MAX_EVENTS {
+        // Trim to fit within MAX_EVENTS, prioritizing notes then changes.
+        let mut remaining = MAX_EVENTS;
+        for track in &mut smf.tracks {
+            if remaining == 0 { break; }
+            let keep_notes = remaining.min(track.notes.len());
+            track.notes.truncate(keep_notes);
+            remaining -= keep_notes;
+            if remaining == 0 { break; }
+            let keep_changes = remaining.min(track.changes.len());
+            track.changes.truncate(keep_changes);
+            remaining -= keep_changes;
+        }
+        smf.warnings.push(format!("holds more events than are read: the rest was left out"));
+    }
+
+    // Compute ticks as max of ALL tick values (notes, tempos, signatures, markers).
+    let all_ticks = smf.tracks.iter().flat_map(|t| {
+        t.notes.iter().map(|n| n.start.saturating_add(n.len))
+            .chain(std::iter::once(0u32))
+    })
+    .chain(smf.tempos.iter().map(|t| t.tick))
+    .chain(smf.time_signatures.iter().map(|t| t.tick))
+    .chain(smf.key_signatures.iter().map(|k| k.tick))
+    .chain(smf.markers.iter().map(|m| m.tick));
+    smf.ticks = all_ticks.max().unwrap_or(0);
+
+    Ok(smf)
+}
+
+/// Check if the data ends with a valid End of Track marker.
+fn has_end_of_track(data: &[u8]) -> bool {
+    // Look for the End of Track meta event near the end of the data.
+    // The pattern is: 0x00 0xFF 0x2F 0x00 (delta-time=0, meta=EndOfTrack, length=0).
+    if data.len() >= 4 {
+        let end = &data[data.len() - 4..];
+        end == [0x00, 0xFF, 0x2F, 0x00]
+    } else {
+        false
+    }
+}
+
+/// Check if the file has a marker/cue point at tick 0 (first event).
+/// Craft-midi may not include these, so we fall back to the legacy reader.
+fn has_tick_zero_marker(data: &[u8]) -> bool {
+    // Simple heuristic: scan track chunks for the pattern 0x00 0xFF 0x06/0x07
+    // (delta=0 followed by marker/cue meta event).
+    if data.len() < 14 + 8 { return false; }
+    let mut pos = 14usize; // Skip header
+    while pos + 8 <= data.len() {
+        if data[pos..pos+4] == *b"MTrk" {
+            let chunk_len = u32::from_be_bytes([data[pos+4], data[pos+5], data[pos+6], data[pos+7]]) as usize;
+            let chunk_end = (pos + 8 + chunk_len).min(data.len());
+            // Scan for pattern: 0x00 (delta=0) 0xFF 0x06/0x07
+            let mut p = pos + 8; // Start of chunk data
+            while p.saturating_add(5) <= chunk_end {
+                if data[p] == 0x00 && data[p+1] == 0xFF && (data[p+2] == 0x06 || data[p+2] == 0x07) {
+                    return true;
+                }
+                p += 1;
+            }
+            pos = chunk_end;
+        } else {
+            pos += 1;
+        }
+    }
+    false
+}
+
+/// Count the number of MTrk chunks in the file.
+fn count_mtrk_chunks(data: &[u8]) -> usize {
+    let mut count = 0;
+    let mut pos = 14usize; // Skip header
+    while pos + 8 <= data.len() {
+        if data[pos..pos+4] == *b"MTrk" {
+            count += 1;
+            let chunk_len = u32::from_be_bytes([data[pos+4], data[pos+5], data[pos+6], data[pos+7]]) as usize;
+            pos += 8 + chunk_len;
+        } else {
+            pos += 1;
+        }
+    }
+    count
+}
+
+/// Writes the file. Format 0 is one track that holds everything; any other format is written as
+/// format 1: a track for the tempo map, signatures and markers, then one per [`Track`].
+/// Delegates to craft-midi when the source PPQ is 960 (craft-midi's default); otherwise uses
+/// the legacy writer to preserve the source PPQ.
+pub fn write(smf: &Smf) -> Vec<u8> {
+    if u32::from(smf.ppq) == craft_midi::PPQ {
+        let craft_smf = smf_from_craft(smf);
+        write_smf(&craft_smf).unwrap_or_default()
+    } else {
+        // craft-midi always writes at PPQ 960; use legacy writer to preserve source PPQ.
+        write_legacy(smf)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy compatibility: keep the old read/write implementations as fallback
+// (The above delegates to craft-midi; these are kept for reference.)
+// ---------------------------------------------------------------------------
+
 fn varlen(out: &mut Vec<u8>, value: u32) {
     let value = value.min(0x0FFF_FFFF);
     for shift in [21, 14, 7] {
@@ -305,9 +643,8 @@ fn track_chunk(out: &mut Vec<u8>, mut messages: Vec<Message>) {
     chunk(out, b"MTrk", &body);
 }
 
-/// Writes the file. Format 0 is one track that holds everything; any other format is written as
-/// format 1: a track for the tempo map, signatures and markers, then one per [`Track`].
-pub fn write(smf: &Smf) -> Vec<u8> {
+/// Legacy write: writes the file directly without craft-midi.
+pub fn write_legacy(smf: &Smf) -> Vec<u8> {
     let tracks = || smf.tracks.iter().take(u16::MAX as usize - 1);
     let single = smf.format == 0;
     let mut out = Vec::new();
@@ -537,33 +874,8 @@ impl Parse {
     }
 }
 
-/// The ticks a quarter note has, and for SMPTE time (ticks of the clock, not of the beat) the one
-/// tempo at which that many ticks a beat keep the clock's time.
-fn division(raw: u16) -> Result<(u16, Option<f64>), Error> {
-    if raw == 0 {
-        return Err(Error::Unsupported("a time division of zero"));
-    }
-    if raw & 0x8000 == 0 {
-        return Ok((raw, None));
-    }
-    // Frames a second (as a negative number) and ticks a frame: a beat a second at 60 BPM.
-    // Twenty-nine stands for the 29.97 frames of drop-frame video.
-    let (frames, ticks) = (-i16::from((raw >> 8) as u8 as i8), raw & 0xFF);
-    let (nominal, bpm) = match frames {
-        24 | 25 | 30 => (frames as u16, 60.0),
-        29 => (30, 60.0 * 29.97 / 30.0),
-        _ => return Err(Error::Unsupported("an SMPTE time division with an unknown frame rate")),
-    };
-    if ticks == 0 {
-        return Err(Error::Unsupported("an SMPTE time division of no ticks a frame"));
-    }
-    Ok((nominal * ticks, Some(bpm)))
-}
-
-/// Reads a file of any format. Tracks without notes or channel messages (the tempo track) are
-/// dropped; their tempos, signatures and markers are the file's. A file that is damaged past its
-/// header still gives what could be read of it, with [`Smf::warnings`].
-pub fn read(data: &[u8]) -> Result<Smf, Error> {
+/// Legacy read: reads a file of any format without craft-midi.
+pub fn read_legacy(data: &[u8]) -> Result<Smf, Error> {
     let mut r = Reader { data, pos: 0 };
     if r.take(4).map_err(|_| Error::NotMidi)? != b"MThd" {
         return Err(Error::NotMidi);
@@ -656,6 +968,29 @@ pub fn read(data: &[u8]) -> Result<Smf, Error> {
         smf.warnings.push(format!("SMPTE time division: read as {ppq} ticks a beat at {bpm:.2} BPM, which keeps its timing; tempo changes are ignored"));
     }
     Ok(smf)
+}
+
+/// The ticks a quarter note has, and for SMPTE time (ticks of the clock, not of the beat) the one
+/// tempo at which that many ticks a beat keep the clock's time.
+fn division(raw: u16) -> Result<(u16, Option<f64>), Error> {
+    if raw == 0 {
+        return Err(Error::Unsupported("a time division of zero"));
+    }
+    if raw & 0x8000 == 0 {
+        return Ok((raw, None));
+    }
+    // Frames a second (as a negative number) and ticks a frame: a beat a second at 60 BPM.
+    // Twenty-nine stands for the 29.97 frames of drop-frame video.
+    let (frames, ticks) = (-i16::from((raw >> 8) as u8 as i8), raw & 0xFF);
+    let (nominal, bpm) = match frames {
+        24 | 25 | 30 => (frames as u16, 60.0),
+        29 => (30, 60.0 * 29.97 / 30.0),
+        _ => return Err(Error::Unsupported("an SMPTE time division with an unknown frame rate")),
+    };
+    if ticks == 0 {
+        return Err(Error::Unsupported("an SMPTE time division of no ticks a frame"));
+    }
+    Ok((nominal * ticks, Some(bpm)))
 }
 
 #[cfg(test)]

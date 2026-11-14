@@ -845,6 +845,14 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=1c59a349f0f14f10e69ac211e08b823364e9ea37#1c59a349f0f14f10e69ac211e08b823364e9ea37"
 
 [[package]]
+name = "craft-midi"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=721b0868#721b0868d7f9705d909410dbadaab3a841e05338"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-quit"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=1c59a349f0f14f10e69ac211e08b823364e9ea37#1c59a349f0f14f10e69ac211e08b823364e9ea37"
@@ -2156,6 +2164,9 @@ dependencies = [
 [[package]]
 name = "loopcraft-midi"
 version = "0.1.1"
+dependencies = [
+ "craft-midi",
+]
 
 [[package]]
 name = "loopcraft-plugins"
