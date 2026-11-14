@@ -1,6 +1,6 @@
 [package]
 name = "loopcraft-audiofile"
-description = "LoopCraft audio file I/O: decode WAV/AIFF/FLAC/MP3/Ogg/AAC/M4A/ALAC/CAF/MKV/WebM, encode WAV/FLAC (via craft-libs), MP3/Ogg Vorbis (hand-written fallback)"
+description = "LoopCraft audio file I/O: decode WAV/AIFF/FLAC/MP3/Ogg/AAC/M4A/ALAC/CAF/MKV/WebM, encode WAV/FLAC/MP3 (via craft-libs), Ogg Vorbis (hand-written fallback)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,8 +11,8 @@ workspace = true
 
 [dependencies]
 loopcraft-dsp = { workspace = true }
-# Encoding delegates to craft-libs (WAV, AIFF, FLAC); MP3 and Ogg Vorbis encoding
-# remain hand-written (craft-audio does not cover them).
+# Encoding delegates to craft-libs (WAV, AIFF, FLAC, MP3); Ogg Vorbis encoding
+# remains hand-written (craft-audio does not cover it).
 craft-audio = { workspace = true }
 # SoundFont 2 parsing delegates to craft-sf2.
 craft-sf2 = { workspace = true }

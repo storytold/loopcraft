@@ -30,7 +30,7 @@ craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "1c
 craft-midi = { git = "https://github.com/storytold/craft-libs", rev = "721b0868" }
 craft-quit = { git = "https://github.com/storytold/craft-libs", rev = "1c59a349f0f14f10e69ac211e08b823364e9ea37", features = ["egui"] }
 craft-window = { git = "https://github.com/storytold/craft-libs", rev = "1c59a349f0f14f10e69ac211e08b823364e9ea37", features = ["egui"] }
-craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "948b5c23c12dc8c87c8b1828892b1462113dd5a7", features = ["decode", "pcm-encode", "flac-encode"] }
+craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "948b5c23c12dc8c87c8b1828892b1462113dd5a7", features = ["decode", "pcm-encode", "flac-encode", "mp3-encode"] }
 craft-sf2 = { git = "https://github.com/storytold/craft-libs", rev = "948b5c23c12dc8c87c8b1828892b1462113dd5a7" }
 craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "948b5c23c12dc8c87c8b1828892b1462113dd5a7" }
 

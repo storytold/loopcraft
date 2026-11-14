@@ -1,10 +1,10 @@
 //! Audio file I/O. Decoding (WAV, AIFF, FLAC, MP3, Ogg Vorbis, AAC/M4A, ALAC, CAF, MKV/WebM audio)
 //! goes through [`craft_audio`]; WAV encoding (from the RIFF/WAVE specification), FLAC encoding
-//! ([`encode_flac`]) from RFC 9639, MP3 encoding ([`encode_mp3`]) from the description of
-//! MPEG-1 Layer III in ISO/IEC 11172-3, and the stored-only ZIP container ([`zip::write`]) from
-//! the PKWARE application note. Ogg Vorbis encoding ([`encode_ogg`]) is the reference libvorbis's,
-//! on the desktop only. SoundFont 2 files are read by [`parse_sf2`], from their specification.
-//! Works on bytes, so it builds for the web too (except `encode_ogg`, which needs a C compiler).
+//! ([`encode_flac`]) from RFC 9639, MP3 encoding ([`encode_mp3`]) from ISO/IEC 11172-3, and the
+//! stored-only ZIP container ([`zip::write`]) from the PKWARE application note. Ogg Vorbis encoding
+//! ([`encode_ogg`]) is the reference libvorbis's, on the desktop only. SoundFont 2 files are read
+//! by [`parse_sf2`], from their specification. Works on bytes, so it builds for the web too (except
+//! `encode_ogg`, which needs a C compiler).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use craft_audio::{AudioBuffer as CraftAudioBuffer, AudioError as CraftAudioError};
@@ -143,15 +143,16 @@ pub fn encode_flac(buf: &AudioBuffer, bits: u64) -> Vec<u8> {
     craft_audio::encode(&craft_buf, &opts).unwrap_or_default()
 }
 
-/// Encodes audio as MP3. This is a hand-written encoder (from ISO/IEC 11172-3): constant bitrate
-/// only, long blocks only (no window switching), plain left/right stereo, no scalefactors and no
-/// bit reservoir. At low rates it sounds rougher than an encoder that shapes its noise.
+/// Encodes audio as MP3 at approximately `kbps`. Returns an error if the sample rate is not one
+/// of 44100, 48000, or 32000.
 pub mod mp3;
 
 /// The bitrates of MPEG-1 Layer III in kbit/s, in the order of the frame header's code (from 1).
 pub use mp3::MP3_BITRATES;
 /// The sample rates [`encode_mp3`] takes, in the order of the frame header's code.
 pub use mp3::MP3_RATES;
+/// How many samples a decoder's output lags what was encoded.
+pub use mp3::MP3_DELAY;
 
 /// Encodes audio as MP3 at approximately `kbps`. Returns an error if the sample rate is not one
 /// of 44100, 48000, or 32000.
