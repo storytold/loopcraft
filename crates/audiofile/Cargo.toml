@@ -16,6 +16,8 @@ loopcraft-dsp = { workspace = true }
 craft-audio = { workspace = true }
 # SoundFont 2 parsing delegates to craft-sf2.
 craft-sf2 = { workspace = true }
+# ZIP container delegates to craft-zip.
+craft-zip = { workspace = true }
 # Error handling for the public API.
 thiserror = "2"
 

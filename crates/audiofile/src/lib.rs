@@ -1,7 +1,7 @@
 //! Audio file I/O. Decoding (WAV, AIFF, FLAC, MP3, Ogg Vorbis, AAC/M4A, ALAC, CAF, MKV/WebM audio)
 //! goes through [`craft_audio`]; WAV encoding (from the RIFF/WAVE specification), FLAC encoding
 //! ([`encode_flac`]) from RFC 9639, MP3 encoding ([`encode_mp3`]) from ISO/IEC 11172-3, and the
-//! stored-only ZIP container ([`zip::write`]) from the PKWARE application note. Ogg Vorbis encoding
+//! stored-only ZIP container ([`zip::write`]) from craft-zip. Ogg Vorbis encoding
 //! ([`encode_ogg`]) is the reference libvorbis's, on the desktop only. SoundFont 2 files are read
 //! by [`parse_sf2`], from their specification. Works on bytes, so it builds for the web too (except
 //! `encode_ogg`, which needs a C compiler).
@@ -233,10 +233,10 @@ pub fn parse_sf2(bytes: &[u8]) -> Result<loopcraft_dsp::SoundFont, Error> {
     })
 }
 
-/// A minimal ZIP container reader/writer, written from the PKWARE application note (APPNOTE.TXT).
-/// The reader treats every byte as hostile: offsets and sizes are checked against the file,
-/// checksums are verified, and an entry whose name could leave the folder it is unpacked into
-/// (`..`, an absolute path, a drive letter, a backslash) makes the whole archive an error.
+/// A minimal ZIP container reader/writer, delegated to [`craft_zip`]. The reader treats every byte
+/// as hostile: offsets and sizes are checked against the file, checksums are verified, and an entry
+/// whose name could leave the folder it is unpacked into (`..`, an absolute path, a drive letter,
+/// a backslash) makes the whole archive an error.
 pub mod zip;
 
 /// Reads a single entry from a ZIP archive by name. Returns the entry's data, or an error if not found.
@@ -245,7 +245,7 @@ pub fn zip_read_entry(archive: &[u8], name: &str) -> Result<Vec<u8>, Error> {
     entries
         .into_iter()
         .find(|(n, _)| n == name)
-        .map(|(_, data)| data.to_vec())
+        .map(|(_, data)| data)
         .ok_or_else(|| Error::Zip(format!("entry '{}' not found", name)))
 }
 
@@ -347,7 +347,7 @@ mod tests {
         let archive = zip::write(entries).unwrap();
         assert!(!archive.is_empty());
 
-        let names: Vec<String> = zip::entry_names(&archive).unwrap().collect();
+        let names: Vec<String> = zip::entry_names(&archive).unwrap();
         assert_eq!(names, vec!["hello.txt"]);
 
         let data = zip_read_entry(&archive, "hello.txt").unwrap();

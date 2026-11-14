@@ -379,8 +379,8 @@ fn open_zip(s: &mut Session, p: &Value) -> Result<Value> {
     // The reader rejects archives with entry names that are not plain relative paths.
     let entries = zip::read(&bytes).map_err(|e| io(&e))?;
     let json =
-        entries.iter().find(|(name, _)| name == PROJECT_ENTRY).ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?.1;
-    let mut project: Project = serde_json::from_slice(json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
+        entries.iter().find(|(name, _)| name == PROJECT_ENTRY).ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?.1.clone();
+    let mut project: Project = serde_json::from_slice(&json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
     let stem = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("package");
     let folder = Path::new(path).with_file_name(format!("{stem}_unpacked"));
     let mut unpacked = 0;
@@ -465,7 +465,7 @@ mod tests {
         let entries = zip::read(&bytes).unwrap();
         let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["project.loopproj", "samples/tone.wav", "samples/2_tone.wav", "samples/memory_ only_.wav"]);
-        let packaged: Project = serde_json::from_slice(entries[0].1).unwrap();
+        let packaged: Project = serde_json::from_slice(&entries[0].1).unwrap();
         let paths = |p: &Project| p.channels.iter().map(|c| c.plugin.sample.clone()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
         assert_eq!(paths(&packaged), ["samples/tone.wav", "samples/2_tone.wav", "samples/tone.wav", "samples/memory_ only_.wav"]);
 
