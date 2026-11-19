@@ -26,14 +26,10 @@ impl MidiNote {
     /// One complete message as a port delivers it (status byte first). Anything but a note on or
     /// off, and anything cut short or out of range, is `None`.
     pub fn parse(message: &[u8]) -> Option<MidiNote> {
-        let (&status, &key, &vel) = (message.first()?, message.get(1)?, message.get(2)?);
-        if key > 127 || vel > 127 {
-            return None;
-        }
-        match status & 0xF0 {
+        match craft_midi::live::ChannelMessage::parse(message)? {
             // A note on at velocity 0 is how many keyboards say note off.
-            0x90 => Some(MidiNote { channel: status & 0x0F, key, vel }),
-            0x80 => Some(MidiNote { channel: status & 0x0F, key, vel: 0 }),
+            craft_midi::live::ChannelMessage::NoteOn { channel, key, velocity } => Some(MidiNote { channel, key, vel: velocity }),
+            craft_midi::live::ChannelMessage::NoteOff { channel, key, .. } => Some(MidiNote { channel, key, vel: 0 }),
             _ => None,
         }
     }
@@ -54,17 +50,13 @@ impl MidiControl {
     /// As [`MidiNote::parse`], for a control change or a pitch bend. Controllers 120..=127 are
     /// channel mode messages (all notes off and the like), not controls.
     pub fn parse(message: &[u8]) -> Option<MidiControl> {
-        let (&status, &a, &b) = (message.first()?, message.get(1)?, message.get(2)?);
-        if a > 127 || b > 127 {
-            return None;
+        match craft_midi::live::ChannelMessage::parse(message)? {
+            craft_midi::live::ChannelMessage::ControlChange { channel, controller, value } if controller < 120 => {
+                Some(MidiControl { channel, cc: controller, value: f32::from(value) / 127.0 })
+            }
+            craft_midi::live::ChannelMessage::PitchBend { channel, value } => Some(MidiControl { channel, cc: PITCH_BEND, value: f32::from(value) / 16383.0 }),
+            _ => None,
         }
-        let (cc, value) = match status & 0xF0 {
-            0xB0 if a < 120 => (a, f32::from(b) / 127.0),
-            // Fourteen bits, the low seven first.
-            0xE0 => (PITCH_BEND, f32::from(u16::from(b) << 7 | u16::from(a)) / 16383.0),
-            _ => return None,
-        };
-        Some(MidiControl { channel: status & 0x0F, cc, value })
     }
 
     /// The pitch wheel's place, -1 (down) to 1 (up), with its middle (8192) at 0; `None` for any
@@ -117,13 +109,15 @@ impl MidiEvent {
 
 /// Poly pressure (status, key, pressure) or channel pressure (status, pressure).
 fn pressure(message: &[u8]) -> Option<MidiEvent> {
-    let (&status, &a) = (message.first()?, message.get(1)?);
-    let (key, value) = match status & 0xF0 {
-        0xA0 => (Some(a), *message.get(2)?),
-        0xD0 => (None, a),
-        _ => return None,
-    };
-    (a <= 127 && value <= 127).then(|| MidiEvent::Pressure { channel: status & 0x0F, key, value: f32::from(value) / 127.0 })
+    match craft_midi::live::ChannelMessage::parse(message)? {
+        craft_midi::live::ChannelMessage::PolyPressure { channel, key, pressure } => {
+            Some(MidiEvent::Pressure { channel, key: Some(key), value: f32::from(pressure) / 127.0 })
+        }
+        craft_midi::live::ChannelMessage::ChannelPressure { channel, pressure } => {
+            Some(MidiEvent::Pressure { channel, key: None, value: f32::from(pressure) / 127.0 })
+        }
+        _ => None,
+    }
 }
 
 /// The system's MIDI input ports, supplied by hosts that have them.

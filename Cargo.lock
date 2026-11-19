@@ -872,7 +872,7 @@ dependencies = [
 [[package]]
 name = "craft-midi"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=0fb022f4f1d3172d3b6d7ad99c8e354de0789b99#0fb022f4f1d3172d3b6d7ad99c8e354de0789b99"
+source = "git+https://github.com/storytold/craft-libs?rev=48c57b5fafa170eb9c77c1d9fef0be0f09876f1f#48c57b5fafa170eb9c77c1d9fef0be0f09876f1f"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -2254,6 +2254,7 @@ name = "loopcraft-ui-egui"
 version = "0.1.1"
 dependencies = [
  "craft-fonts-build",
+ "craft-midi",
  "craft-quit",
  "craft-update",
  "craft-window",

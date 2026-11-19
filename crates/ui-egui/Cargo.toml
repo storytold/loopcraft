@@ -15,6 +15,7 @@ loopcraft-project = { workspace = true }
 # The one place a channel's notes become what it plays: the rack's lights follow it.
 loopcraft-audio = { workspace = true }
 loopcraft-engine = { workspace = true }
+craft-midi = { workspace = true }
 loopcraft-midi = { workspace = true }
 egui = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
