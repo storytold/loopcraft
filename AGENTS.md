@@ -125,6 +125,12 @@ See `CLAUDE.md`: pure Rust, dependency layering (`cargo xtask layers`), everythi
 everything is agent-drivable, the UI crate is swappable, and the quality gates (`cargo xtask ci`) before
 every commit.
 
+The parity report's `Headless` column ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)) is computed by
+`cargo xtask parity`: an action is `yes` only when its id is an engine command (what `loopcraft-cli` and the MCP
+server load), never because a `LINKS` entry or the UI makes it live. Other actions take their `no`/`partial` value and
+`reach:` (`window`, `os`, `engine-gap`) from `HEADLESS` in `crates/engine/src/catalog.rs`, or read `unknown`. When a
+command lands, delete its mark; a test fails on a stale one.
+
 ## See also
 
 - [ROADMAP.md](ROADMAP.md): where LoopCraft stands, the honest parity estimate and what comes next
