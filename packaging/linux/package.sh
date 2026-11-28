@@ -41,8 +41,12 @@ BASENAME="loopcraft-$VERSION-linux-$ARCH"
 
 echo "==> LoopCraft $VERSION for Linux $ARCH ($FORMATS)"
 
+# The man-and-completions example writes loopcraft-cli's man pages and shell completions below. It
+# is built in its own cargo run: built with the binaries, its dev-dependencies' features would be
+# unified into them.
 if [ "$SKIP_BUILD" = 0 ]; then
   (cd "$ROOT" && cargo build --release --locked -p loopcraft -p loopcraft-cli)
+  (cd "$ROOT" && cargo build --release --locked -p loopcraft-cli --example man-and-completions)
 fi
 BIN="$CARGO_TARGET_DIR/release"
 WORK="$CARGO_TARGET_DIR/linux-package"
@@ -53,6 +57,20 @@ rm -rf "$WORK"
 install -Dm755 "$BIN/loopcraft" "$STAGE/usr/bin/loopcraft"
 install -Dm755 "$BIN/loopcraft-cli" "$STAGE/usr/bin/loopcraft-cli"
 strip "$STAGE/usr/bin/loopcraft" "$STAGE/usr/bin/loopcraft-cli" 2>/dev/null || true
+# loopcraft-cli's man pages and shell completions, from its clap definition, written by the example
+# built above (a --skip-build run needs it built too). zsh reads site-functions on Fedora and
+# openSUSE; the deb also links the completion into Debian's vendor-completions (nfpm.yaml).
+CLI_DOCS="$BIN/examples/man-and-completions"
+if [ ! -x "$CLI_DOCS" ]; then
+  echo "error: $CLI_DOCS is not built (cargo build --release -p loopcraft-cli --example man-and-completions)" >&2
+  exit 1
+else
+  "$CLI_DOCS" "$WORK/cli-docs"
+  install -Dm644 -t "$STAGE/usr/share/man/man1" "$WORK"/cli-docs/*.1
+  install -Dm644 "$WORK/cli-docs/loopcraft-cli.bash" "$STAGE/usr/share/bash-completion/completions/loopcraft-cli"
+  install -Dm644 "$WORK/cli-docs/_loopcraft-cli" "$STAGE/usr/share/zsh/site-functions/_loopcraft-cli"
+  install -Dm644 "$WORK/cli-docs/loopcraft-cli.fish" "$STAGE/usr/share/fish/vendor_completions.d/loopcraft-cli.fish"
+fi
 install -Dm644 "$HERE/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 install -Dm644 "$HERE/$APP_ID.mime.xml" "$STAGE/usr/share/mime/packages/$APP_ID.xml"
 mkdir -p "$STAGE/usr/share/metainfo"
