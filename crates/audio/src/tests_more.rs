@@ -389,7 +389,7 @@ fn cents_off(x: &[f32], want: f32) -> f32 {
 
 /// The loudest peak of a tone over its quietest, in dB, each taken over 20 ms.
 fn ripple_db(x: &[f32]) -> f32 {
-    let peaks = || x.chunks_exact(882).map(|part| part.iter().fold(0.0f32, |m, s| m.max(s.abs())));
+    let peaks = || x.as_chunks::<882>().0.iter().map(|part| part.iter().fold(0.0f32, |m, s| m.max(s.abs())));
     20.0 * (peaks().fold(0.0, f32::max) / peaks().fold(f32::MAX, f32::min)).log10()
 }
 

@@ -401,7 +401,7 @@ impl Callback {
                 renderer.took(clock() - started, frames);
                 drop(renderer);
                 if std::mem::take(&mut self.missed) {
-                    for (i, frame) in out.chunks_exact_mut(2).take(FADE).enumerate() {
+                    for (i, frame) in out.as_chunks_mut::<2>().0.iter_mut().take(FADE).enumerate() {
                         frame.iter_mut().for_each(|s| *s *= ramp(i));
                     }
                 }
@@ -410,14 +410,14 @@ impl Callback {
                 self.contended = self.contended.saturating_add(1);
                 self.missed = true;
                 // A straight line down from the last frame played: no step to click on.
-                for (i, frame) in out.chunks_exact_mut(2).enumerate() {
+                for (i, frame) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     for (s, last) in frame.iter_mut().zip(self.last) {
                         *s = last * (1.0 - ramp(i + 1));
                     }
                 }
             }
         }
-        if let Some(frame) = out.chunks_exact(2).last() {
+        if let Some(frame) = out.as_chunks::<2>().0.iter().last() {
             self.last = [frame[0], frame[1]].map(|s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 });
         }
     }

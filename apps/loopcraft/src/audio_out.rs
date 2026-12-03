@@ -81,7 +81,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 // Never waits: while the interface holds the renderer, the block is a fade to silence.
                 let started = std::time::Instant::now();
                 callback.fill(&renderer, &mut stereo, || started.elapsed().as_secs_f64());
-                for (frame, s) in out.chunks_mut(channels).zip(stereo.chunks_exact(2)) {
+                for (frame, s) in out.chunks_mut(channels).zip(stereo.as_chunks::<2>().0) {
                     for (c, o) in frame.iter_mut().enumerate() {
                         let v = match (channels, c) {
                             (1, _) => (s[0] + s[1]) * 0.5,

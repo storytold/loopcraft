@@ -32,6 +32,7 @@ jobs:
       dry-run: ${{ github.event_name == 'schedule' }}
       app-name: loopcraft
       app-title: LoopCraft
+      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       macos-runner: macos-15
       version: ${{ inputs.version }}
     secrets:

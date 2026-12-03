@@ -79,7 +79,7 @@ fn played(r: &mut Renderer, block: usize, frames: usize) -> AudioBuffer {
     let mut buf = vec![0.0f32; block * 2];
     for _ in 0..frames / block {
         r.render(&mut buf);
-        for f in buf.chunks_exact(2) {
+        for f in buf.as_chunks::<2>().0 {
             out.channels[0].push(f[0]);
             out.channels[1].push(f[1]);
         }
@@ -240,7 +240,7 @@ fn a_callback_that_cannot_have_the_renderer_fades_instead_of_waiting_or_clicking
                 clock += 0.001;
                 clock
             });
-            out.extend(buf.chunks_exact(2).map(|f| f[0]));
+            out.extend(buf.as_chunks::<2>().0.iter().map(|f| f[0]));
         };
         // Free for a tenth of a second, then held by someone else for three blocks (never waited
         // for), then free again.

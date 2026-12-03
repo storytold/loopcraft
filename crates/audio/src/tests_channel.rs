@@ -422,7 +422,7 @@ fn a_random_arpeggio_renders_the_same_every_time() {
     r.looping = false;
     r.play();
     let mut block = [0.0f32; 2048];
-    for chunk in offline.channels[0].chunks_exact(1024).take(40) {
+    for chunk in offline.channels[0].as_chunks::<1024>().0.iter().take(40) {
         r.render(&mut block);
         assert!(chunk.iter().zip(block.iter().step_by(2)).all(|(a, b)| a == b));
     }

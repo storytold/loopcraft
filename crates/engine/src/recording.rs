@@ -241,8 +241,8 @@ impl TakeFile {
         while left > 0 {
             let Some(part) = chunk.get_mut(..left.min(1 << 16)) else { break };
             file.read_exact(part).map_err(io)?;
-            for bytes in part.chunks_exact(4) {
-                let sample = <[u8; 4]>::try_from(bytes).map(f32::from_le_bytes).unwrap_or(0.0);
+            for bytes in part.as_chunks::<4>().0 {
+                let sample = f32::from_le_bytes(*bytes);
                 if let Some(channel) = audio.channels.get_mut(n % channels) {
                     channel.push(sample);
                 }

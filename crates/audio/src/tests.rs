@@ -506,7 +506,7 @@ fn a_loop_region_wraps_the_playhead_and_retriggers_its_start() {
     for _ in 0..90 {
         r.render(&mut block);
         assert!(r.playing && r.pos_ticks() < 768.5, "the playhead stays inside the loop: {}", r.pos_ticks());
-        left.extend(block.chunks_exact(2).map(|f| f[0]));
+        left.extend(block.as_chunks::<2>().0.iter().map(|f| f[0]));
     }
     let energy = |secs: f64| left[(secs * 44100.0) as usize..((secs + 0.05) * 44100.0) as usize].iter().map(|s| s * s).sum::<f32>();
     assert_eq!(energy(0.5), 0.0, "bar 1 is empty");
@@ -853,7 +853,7 @@ fn vibrato_bends_the_pitch_and_not_the_level() {
     // A hundred cents either way of 1 kHz.
     let bend = 1000.0 * (2f32.powf(100.0 / 1200.0) - 1.0);
     assert!((low - (1000.0 - bend)).abs() < 8.0 && (high - (1000.0 + bend)).abs() < 8.0, "{low}..{high}");
-    for window in out[4410..].chunks_exact(2205) {
+    for window in out[4410..].as_chunks::<2205>().0 {
         assert!((rms(window) / (0.5 * std::f32::consts::FRAC_1_SQRT_2) - 1.0).abs() < 0.03, "{}", rms(window));
     }
 }

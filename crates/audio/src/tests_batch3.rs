@@ -603,7 +603,7 @@ fn granular_reads_where_its_position_says_and_is_the_same_cloud_for_the_same_not
         let mut heard = Vec::new();
         for _ in 0..80000 / frames {
             live.render(&mut block);
-            heard.extend(block.chunks_exact(2).map(|f| f[0]));
+            heard.extend(block.as_chunks::<2>().0.iter().map(|f| f[0]));
         }
         heard
     };

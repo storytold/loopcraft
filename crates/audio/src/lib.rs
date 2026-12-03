@@ -1352,7 +1352,7 @@ impl Renderer {
         self.scope.extend(l.iter().zip(r.iter()).step_by((frames / SCOPE).max(1)).take(SCOPE).map(|(a, b)| (a + b) * 0.5));
         // The last word on what reaches the output: inside full scale, and silence for what is no number.
         let safe = |sample: &f32| if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
-        for ((o, l), r) in out.chunks_exact_mut(2).zip(l.iter()).zip(r.iter()) {
+        for ((o, l), r) in out.as_chunks_mut::<2>().0.iter_mut().zip(l.iter()).zip(r.iter()) {
             (o[0], o[1]) = (safe(l), safe(r));
         }
         unstaged

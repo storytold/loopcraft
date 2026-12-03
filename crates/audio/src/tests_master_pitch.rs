@@ -65,7 +65,7 @@ fn play(r: &mut Renderer, blocks: usize, mut between: impl FnMut(&mut Renderer, 
     for block in 0..blocks {
         between(r, block);
         r.render(&mut buf);
-        out.extend(buf.chunks_exact(2).map(|f| f[0]));
+        out.extend(buf.as_chunks::<2>().0.iter().map(|f| f[0]));
     }
     out
 }

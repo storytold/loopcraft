@@ -73,7 +73,7 @@ fn played(mut r: Renderer) -> AudioBuffer {
     let (mut out, mut block) = (AudioBuffer { sample_rate: SR, channels: vec![Vec::new()] }, [0.0f32; 2048]);
     while r.playing {
         r.render(&mut block);
-        out.channels[0].extend(block.chunks_exact(2).map(|f| f[0]));
+        out.channels[0].extend(block.as_chunks::<2>().0.iter().map(|f| f[0]));
     }
     out
 }

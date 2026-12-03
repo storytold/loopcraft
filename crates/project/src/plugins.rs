@@ -1464,7 +1464,7 @@ impl Plugin {
     /// [`Plugin::files`], to point them somewhere else.
     pub fn files_mut(&mut self) -> impl Iterator<Item = &mut String> {
         let (one, pads) = (self.kind.takes_sample(), self.kind == PluginKind::DrumPads);
-        Some(&mut self.sample).filter(|_| one).into_iter().chain(self.samples.iter_mut().filter(move |_| pads)).filter(|path| !path.is_empty())
+        one.then_some(&mut self.sample).into_iter().chain(self.samples.iter_mut().filter(move |_| pads)).filter(|path| !path.is_empty())
     }
 
     /// Every parameter back to its default; the files it plays stay.

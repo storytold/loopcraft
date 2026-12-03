@@ -187,7 +187,7 @@ impl Offline {
         self.r.render(block);
         let cut = self.late.min(block.len() / 2);
         self.late -= cut;
-        for f in block.chunks_exact(2).skip(cut) {
+        for f in block.as_chunks::<2>().0.iter().skip(cut) {
             for (c, s) in self.out.channels.iter_mut().zip(f) {
                 c.push(*s);
             }
