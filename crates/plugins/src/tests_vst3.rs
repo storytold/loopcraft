@@ -138,7 +138,8 @@ impl IAudioProcessorTrait for Stand {
                         break;
                     }
                     let mut held = self.held.borrow_mut();
-                    if u32::from(e.r#type) == Event_::EventTypes_::kNoteOnEvent {
+                    #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
+                    if u32::from(e.r#type) == Event_::EventTypes_::kNoteOnEvent as u32 {
                         held.retain(|(k, _)| *k != e.__field0.noteOn.pitch);
                         held.push((e.__field0.noteOn.pitch, e.__field0.noteOn.velocity));
                     } else {

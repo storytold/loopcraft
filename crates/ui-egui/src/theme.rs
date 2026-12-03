@@ -269,7 +269,9 @@ mod tests {
             let missing: String = symbols.chars().filter(|c| !ctx.fonts_mut(|fonts| fonts.has_glyph(&face, *c))).collect();
             assert!(missing.is_empty(), "no glyph for {:?} in {face:?}", missing.escape_unicode().to_string());
         }
-        assert!(!ctx.fonts_mut(|fonts| fonts.has_glyph(&font(12.0), '\u{25be}')), "the caret is drawn because no font has it");
+        if CRAFT_FONTS.is_empty() {
+            assert!(!ctx.fonts_mut(|fonts| fonts.has_glyph(&font(12.0), '\u{25be}')), "the caret is drawn because no bundled UI font has it");
+        }
     }
 
     /// How far apart two colours are in brightness, as WCAG 2 counts it: 1 (not at all) to 21.
