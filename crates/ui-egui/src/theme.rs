@@ -189,10 +189,54 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
     let proportional = fonts.families.entry(egui::FontFamily::Proportional).or_default();
     proportional.extend(CRAFT_FONTS.iter().map(EmbeddedFace::name));
+    #[cfg(not(target_arch = "wasm32"))]
+    if !CRAFT_FONTS.iter().any(|face| face.name().to_ascii_lowercase().contains("hebrew"))
+        && let Some((name, data)) = system_hebrew_font()
+    {
+        fonts.font_data.insert(name.clone(), std::sync::Arc::new(data));
+        proportional.push(name);
+    }
     let fallback = proportional.clone();
     proportional.insert(0, "label".into());
     fonts.families.insert(egui::FontFamily::Name("display".into()), std::iter::once("display".to_string()).chain(fallback).collect());
     ctx.set_fonts(fonts);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn system_hebrew_font() -> Option<(String, egui::FontData)> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for env_key in ["XDG_DATA_HOME", "HOME", "LOCALAPPDATA", "USERPROFILE"] {
+        if let Ok(base) = std::env::var(env_key) {
+            let root = std::path::PathBuf::from(base);
+            for rel in [".local/share/fonts", "Library/Fonts", "fonts", "Microsoft/Windows/Fonts"] {
+                let dir = root.join(rel);
+                for file in ["NotoSansHebrew[wdth,wght].ttf", "NotoSansHebrew-Regular.ttf"] {
+                    candidates.push(dir.join(file));
+                }
+            }
+        }
+    }
+    for static_path in [
+        "/System/Library/Fonts/Supplemental/Arial Hebrew.ttf",
+        "/System/Library/Fonts/SFHebrew.ttf",
+        "/Library/Fonts/Arial Hebrew.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSansHebrew-Regular.ttf",
+        "/usr/local/share/fonts/NotoSansHebrew-Regular.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+    ] {
+        candidates.push(std::path::PathBuf::from(static_path));
+    }
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path)
+            && !bytes.is_empty()
+        {
+            return Some(("hebrew_fallback".to_string(), egui::FontData::from_owned(bytes)));
+        }
+    }
+    None
 }
 
 /// Applies the active theme to egui's own widgets (menus, windows, scroll bars).

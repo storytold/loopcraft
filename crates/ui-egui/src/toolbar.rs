@@ -69,7 +69,12 @@ pub fn colour(load: f32) -> Color32 {
 
 /// A master pitch as it reads: `+35 cents`, `-700 cents`, `0 cents`.
 fn cents(cents: f32) -> String {
-    if cents == 0.0 { "0 cents".into() } else { format!("{cents:+.0} cents") }
+    if cents == 0.0 {
+        crate::i18n::tl!("0 cents").into()
+    } else {
+        let value = format!("{cents:+.0}");
+        crate::i18n::fmt("{cents} cents", &[("cents", &value)])
+    }
 }
 
 impl LoopcraftApp {
@@ -79,7 +84,10 @@ impl LoopcraftApp {
         const ID: &str = "transport.masterPitch";
         let pitch = self.session.project.master_pitch;
         let reading = cents(pitch);
-        let hint = format!("Master pitch: {reading}. Drag to tune every instrument (audio clips keep theirs), double-click to reset");
+        let hint = crate::i18n::fmt(
+            "Master pitch: {reading}. Drag to tune every instrument (audio clips keep theirs), double-click to reset",
+            &[("reading", &reading)],
+        );
         let knob = Rect::from_center_size(slot.center(), vec2(30.0, 30.0));
         widgets::ticks(ui.painter(), knob.center(), 17.5, 20);
         if let Some(to) = widgets::knob(self, ui, ID, knob, (pitch / MASTER_PITCH + 1.0) / 2.0, 0.5, &hint) {
@@ -96,36 +104,72 @@ impl LoopcraftApp {
         self.load_meter.sample(now, load.average);
         let used = load.average.clamp(0.0, 1.0);
         let fps = (1.0 / dt.max(1e-3)).round();
-        let memory = self.load_meter.memory.map_or_else(|| "\u{2014} MB".to_string(), |mb| format!("{mb:.0} MB"));
+        let memory = self.load_meter.memory.map_or_else(
+            || crate::i18n::tl!("\u{2014} MB").to_string(),
+            |mb| {
+                let value = format!("{mb:.0}");
+                crate::i18n::fmt("{mb} MB", &[("mb", &value)])
+            },
+        );
         let dropouts = load.dropouts();
-        let hint = "Engine load: the share of its time the audio thread takes and its last 15 seconds, the memory the app holds, the dropouts heard. Click for the voices and the frame rate";
+        let hint = crate::i18n::tl!(
+            "Engine load: the share of its time the audio thread takes and its last 15 seconds, the memory the app holds, the dropouts heard. Click for the voices and the frame rate"
+        );
         let resp = widgets::hit(self, ui, "monitor.load", well, Sense::click(), hint);
         widgets::sunken(p, well, 5.0, widgets::mix(t::INSET_DARK(), t::HAIRLINE(), 0.25 * widgets::hover(p, &resp)));
+        let used_pct = format!("{:.0}", used * 100.0);
+        let dropouts_str = dropouts.to_string();
+        let voices_str = voices.to_string();
+        let rate_str = rate.to_string();
+        let fps_str = fps.to_string();
         widgets::access(self, ui, resp.id, |node| {
-            node.set_value(format!("Load {:.0}%, memory {memory}, dropouts {dropouts}, voices {voices}, {rate} Hz, {fps} fps", used * 100.0));
+            node.set_value(crate::i18n::fmt(
+                "Load {used}%, memory {memory}, dropouts {dropouts}, voices {voices}, {rate} Hz, {fps} fps",
+                &[("used", &used_pct), ("memory", &memory), ("dropouts", &dropouts_str), ("voices", &voices_str), ("rate", &rate_str), ("fps", &fps_str)],
+            ));
         });
         if resp.clicked() {
             self.load_meter.details = !self.load_meter.details;
         }
 
+        let rtl = crate::i18n::is_rtl();
         // The load, filling a slot from the bottom.
-        let bar = Rect::from_min_max(well.left_top() + vec2(7.0, 6.0), pos2(well.left() + 10.0, well.bottom() - 6.0));
+        let bar = if rtl {
+            Rect::from_min_max(pos2(well.right() - 10.0, well.top() + 6.0), pos2(well.right() - 7.0, well.bottom() - 6.0))
+        } else {
+            Rect::from_min_max(well.left_top() + vec2(7.0, 6.0), pos2(well.left() + 10.0, well.bottom() - 6.0))
+        };
         p.rect_filled(bar, 1.0, t::TOOLBAR_LINE());
         if used > 0.0 {
             p.rect_filled(bar.with_min_y(bar.bottom() - (bar.height() * used).max(1.0)), 1.0, colour(used));
         }
-        let (left, right, top, bottom) = (well.left() + 17.0, well.right() - 8.0, well.top() + 4.0, well.bottom() - 4.0);
-        let small = |text: String, at: egui::Pos2, align: Align2, color: Color32| p.text(at, align, text, t::font(11.0), color);
-        if self.load_meter.details {
-            small(format!("{voices} voices"), pos2(left, top), Align2::LEFT_TOP, t::TEXT());
-            small(format!("{rate} Hz"), pos2(left, bottom), Align2::LEFT_BOTTOM, t::TEXT_DIM());
-            small(format!("{fps} fps"), pos2(right, top), Align2::RIGHT_TOP, t::TEXT());
+        let (left, right, top, bottom) = if rtl {
+            (well.left() + 8.0, well.right() - 17.0, well.top() + 4.0, well.bottom() - 4.0)
         } else {
-            p.text(pos2(left, top - 2.0), Align2::LEFT_TOP, format!("{:.0}%", used * 100.0), t::display(15.0), t::TEXT());
-            small(memory, pos2(left, bottom), Align2::LEFT_BOTTOM, t::TEXT_DIM());
+            (well.left() + 17.0, well.right() - 8.0, well.top() + 4.0, well.bottom() - 4.0)
+        };
+        let (start_x, end_x, start_top, start_bottom, end_top, end_bottom) = if rtl {
+            (right, left, Align2::RIGHT_TOP, Align2::RIGHT_BOTTOM, Align2::LEFT_TOP, Align2::LEFT_BOTTOM)
+        } else {
+            (left, right, Align2::LEFT_TOP, Align2::LEFT_BOTTOM, Align2::RIGHT_TOP, Align2::RIGHT_BOTTOM)
+        };
+        let small = |text: String, at: egui::Pos2, align: Align2, color: Color32| {
+            p.text(at, align, crate::i18n::display(&text).as_ref(), t::font(11.0), color);
+        };
+        if self.load_meter.details {
+            small(crate::i18n::trn(voices as u64, "{n} voice", "{n} voices"), pos2(start_x, top), start_top, t::TEXT());
+            small(crate::i18n::fmt("{rate} Hz", &[("rate", &rate_str)]), pos2(start_x, bottom), start_bottom, t::TEXT_DIM());
+            small(crate::i18n::fmt("{fps} fps", &[("fps", &fps_str)]), pos2(end_x, top), end_top, t::TEXT());
+        } else {
+            p.text(pos2(start_x, top - 2.0), start_top, format!("{used_pct}%"), t::display(15.0), t::TEXT());
+            small(memory, pos2(start_x, bottom), start_bottom, t::TEXT_DIM());
             if graph {
                 // Newest on the right; the line under it is where an idle engine reads.
-                let area = Rect::from_min_size(pos2(right - 2.0 * READINGS as f32, top), vec2(2.0 * READINGS as f32, GRAPH_H));
+                let area = if rtl {
+                    Rect::from_min_size(pos2(end_x, top), vec2(2.0 * READINGS as f32, GRAPH_H))
+                } else {
+                    Rect::from_min_size(pos2(end_x - 2.0 * READINGS as f32, top), vec2(2.0 * READINGS as f32, GRAPH_H))
+                };
                 p.rect_filled(area.with_min_y(area.bottom() - 1.0), 0.0, t::TOOLBAR_LINE());
                 let n = self.load_meter.readings.len();
                 for (k, (height, color)) in self.load_meter.columns().enumerate().filter(|(_, (height, _))| *height > 0.0) {
@@ -135,7 +179,7 @@ impl LoopcraftApp {
             }
         }
         if dropouts > 0 {
-            small(format!("{dropouts} dropout{}", if dropouts == 1 { "" } else { "s" }), pos2(right, bottom), Align2::RIGHT_BOTTOM, t::RECORD());
+            small(crate::i18n::trn(dropouts as u64, "{n} dropout", "{n} dropouts"), pos2(end_x, bottom), end_bottom, t::RECORD());
         }
     }
 }

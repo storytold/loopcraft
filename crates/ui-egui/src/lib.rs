@@ -21,6 +21,7 @@ mod control;
 mod controllers;
 mod export;
 mod focus;
+pub mod i18n;
 mod jobs;
 mod markerlane;
 pub mod midi;
@@ -249,10 +250,10 @@ impl Panel {
 
     fn title(self) -> &'static str {
         match self {
-            Panel::Playlist => "Playlist",
-            Panel::PianoRoll => "Piano roll",
-            Panel::Rack => "Channel rack",
-            Panel::Mixer => "Mixer",
+            Panel::Playlist => i18n::tl!("Playlist"),
+            Panel::PianoRoll => i18n::tl!("Piano roll"),
+            Panel::Rack => i18n::tl!("Channel rack"),
+            Panel::Mixer => i18n::tl!("Mixer"),
         }
     }
 
@@ -349,13 +350,15 @@ impl Dock {
     }
 }
 
-/// The toolbar's layout cursor: slots flow left to right, in groups with a rule between them.
+/// The toolbar's layout cursor: slots flow left to right (or right to left in RTL), in groups
+/// with a rule between them.
 struct Row {
     x: f32,
     top: f32,
     height: f32,
     /// Where the row ends: a group that would run past it is left out whole.
-    right: f32,
+    limit: f32,
+    rtl: bool,
     /// The open group: its reserved background shape, where it started, and where its width is kept.
     open: Option<(egui::layers::ShapeIdx, f32, egui::Id)>,
     /// Groups that have given way to a window too narrow for the whole row.
@@ -363,15 +366,22 @@ struct Row {
 }
 
 impl Row {
-    fn new(x: f32, top: f32, height: f32, right: f32, away: Vec<&'static str>) -> Row {
-        Row { x, top, height, right, open: None, away }
+    fn new(x: f32, top: f32, height: f32, limit: f32, rtl: bool, away: Vec<&'static str>) -> Row {
+        Row { x, top, height, limit, rtl, open: None, away }
     }
 
     fn slot(&mut self, w: f32, gap: f32) -> Rect {
-        self.x += gap;
-        let r = Rect::from_min_size(pos2(self.x, self.top), vec2(w, self.height));
-        self.x += w + 3.0;
-        r
+        if self.rtl {
+            self.x -= gap;
+            let r = Rect::from_min_size(pos2(self.x - w, self.top), vec2(w, self.height));
+            self.x -= w + 3.0;
+            r
+        } else {
+            self.x += gap;
+            let r = Rect::from_min_size(pos2(self.x, self.top), vec2(w, self.height));
+            self.x += w + 3.0;
+            r
+        }
     }
 
     /// A toolbar key's place: 30 by 33, centred on the row, 33 from the next.
@@ -381,10 +391,15 @@ impl Row {
 
     fn close(&mut self, p: &egui::Painter) {
         if let Some((idx, start, width)) = self.open.take() {
-            let edge = Rect::from_min_size(pos2(self.x + 1.0, self.top + 2.0), vec2(2.0, self.height - 4.0));
+            let (edge_x, measured) = if self.rtl { (self.x - 3.0, start - self.x) } else { (self.x + 1.0, self.x - start) };
+            let edge = Rect::from_min_size(pos2(edge_x, self.top + 2.0), vec2(2.0, self.height - 4.0));
             p.set(idx, egui::Shape::rect_filled(edge, 0.0, t::TOOLBAR_LINE()));
-            p.ctx().data_mut(|d| d.insert_temp(width, self.x - start));
-            self.x += 2.0;
+            p.ctx().data_mut(|d| d.insert_temp(width, measured));
+            if self.rtl {
+                self.x -= 2.0;
+            } else {
+                self.x += 2.0;
+            }
         }
     }
 
@@ -415,10 +430,15 @@ impl Row {
     fn group(&mut self, p: &egui::Painter, id: &'static str) -> bool {
         self.close(p);
         let width = egui::Id::new(("toolbar.width", id));
-        let fits = self.x + 7.0 + p.ctx().data(|d| d.get_temp::<f32>(width)).unwrap_or(0.0) <= self.right;
+        let stored = p.ctx().data(|d| d.get_temp::<f32>(width)).unwrap_or(0.0);
+        let fits = if self.rtl { self.x - 7.0 - stored >= self.limit } else { self.x + 7.0 + stored <= self.limit };
         let shown = fits && prefs::toolbar_shown(id) && !self.away.contains(&id);
         if shown {
-            self.x += 7.0;
+            if self.rtl {
+                self.x -= 7.0;
+            } else {
+                self.x += 7.0;
+            }
             self.open = Some((p.add(egui::Shape::Noop), self.x, width));
         }
         shown
@@ -978,23 +998,23 @@ impl LoopcraftApp {
         }
         if id == "options.project" {
             let title = self.session.project.title.clone();
-            self.ask("Project title", &title, "options.project", json!({}));
+            self.ask(i18n::tl!("Project title"), &title, "options.project", json!({}));
             return;
         }
         if id == "pattern.timeSignature" {
             let project = &self.session.project;
             let signature = format!("{}/{}", project.beats_per_bar, project.beat_unit);
-            self.ask("Time signature", &signature, "pattern.timeSignature", json!({}));
+            self.ask(i18n::tl!("Time signature"), &signature, "pattern.timeSignature", json!({}));
             return;
         }
         if id == "file.saveAsTemplate" {
-            self.ask("Template name", "", "file.saveAsTemplate", json!({}));
+            self.ask(i18n::tl!("Template name"), "", "file.saveAsTemplate", json!({}));
             return;
         }
         if id == "pattern.set" {
             let pattern = self.session.pattern;
             let name = self.session.project.patterns.get(pattern).map_or(String::new(), |p| p.name.clone());
-            self.ask("Rename pattern", &name, "pattern.set", json!({"pattern": pattern}));
+            self.ask(i18n::tl!("Rename pattern"), &name, "pattern.set", json!({"pattern": pattern}));
             return;
         }
         // Rendering asks how first: the export dialog picks the path once the options are set.
@@ -1042,9 +1062,10 @@ impl LoopcraftApp {
             "edit.cut" => self.piano.selected.clear(),
             "tools.lastTweaked" => {
                 let label = result.as_ref().and_then(|tweak| tweak["label"].as_str());
-                self.notice = label.map_or("Nothing has been tweaked yet".into(), |l| {
-                    format!("Last tweaked: {l} (right-click a control to automate it or link a controller)")
-                });
+                self.notice = label.map_or_else(
+                    || i18n::tl!("Nothing has been tweaked yet").into(),
+                    |l| i18n::fmt("Last tweaked: {label} (right-click a control to automate it or link a controller)", &[("label", l)]),
+                );
             }
             "edit.paste" | "note.duplicate" => {
                 if let Some(result) = result.as_ref().filter(|r| r["indexes"].is_array()) {
@@ -1076,7 +1097,8 @@ impl LoopcraftApp {
         let Some(mut prompt) = self.prompt.take() else { return };
         self.focus.dialog(egui::Id::new("prompt"));
         let mut done = None;
-        egui::Window::new(prompt.title.clone()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -60.0]).show(ctx, |ui| {
+        let title = i18n::display(&prompt.title).into_owned();
+        egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -60.0]).show(ctx, |ui| {
             ui.add_space(6.0);
             let mut shown = egui::TextEdit::singleline(&mut prompt.text).desired_width(260.0).margin(egui::vec2(8.0, 6.0)).show(ui);
             let edit = shown.response;
@@ -1094,9 +1116,9 @@ impl LoopcraftApp {
             let (enter, escape) = ui.input_mut(|i| [egui::Key::Enter, egui::Key::Escape].map(|key| i.consume_key(egui::Modifiers::NONE, key)).into());
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
-                let ok = ui.button("   OK   ");
+                let ok = i18n::button(ui, i18n::tl!("OK"));
                 self.register("prompt.ok", ok.rect);
-                let cancel = ui.button(" Cancel ");
+                let cancel = i18n::button(ui, i18n::tl!("Cancel"));
                 self.register("prompt.cancel", cancel.rect);
                 if ok.clicked() || enter {
                     done = Some(true);
@@ -1127,43 +1149,71 @@ impl LoopcraftApp {
         let Some(confirm) = self.confirm.take() else { return };
         self.focus.dialog(egui::Id::new("confirm"));
         let (title, text, buttons): (&str, String, &[&str]) = match &confirm {
-            Confirm::Unsaved(..) => ("Unsaved changes", "This project has changes that are not saved.".into(), &["Save", "Don't save", "Cancel"]),
-            Confirm::Replace(params) => {
-                ("Replace preset?", format!("You already have a preset called \"{}\".", params["name"].as_str().unwrap_or_default()), &["Replace", "Cancel"])
-            }
-            Confirm::Jobs(..) => ("Still rendering", "A render is still running in the background.".into(), &["Wait", "Cancel job", "Keep working"]),
-            Confirm::Recover => {
-                ("Recover your work?", "LoopCraft did not close cleanly last time. The work that was not saved has been kept.".into(), &["Recover", "Discard"])
-            }
+            Confirm::Unsaved(..) => (
+                i18n::tl!("Unsaved changes"),
+                i18n::tl!("This project has changes that are not saved.").into(),
+                &[i18n::tl!("Save"), i18n::tl!("Don't save"), i18n::tl!("Cancel")],
+            ),
+            Confirm::Replace(params) => (
+                i18n::tl!("Replace preset?"),
+                i18n::fmt("You already have a preset called \"{name}\".", &[("name", params["name"].as_str().unwrap_or_default())]),
+                &[i18n::tl!("Replace"), i18n::tl!("Cancel")],
+            ),
+            Confirm::Jobs(..) => (
+                i18n::tl!("Still rendering"),
+                i18n::tl!("A render is still running in the background.").into(),
+                &[i18n::tl!("Wait"), i18n::tl!("Cancel job"), i18n::tl!("Keep working")],
+            ),
+            Confirm::Recover => (
+                i18n::tl!("Recover your work?"),
+                i18n::tl!("LoopCraft did not close cleanly last time. The work that was not saved has been kept.").into(),
+                &[i18n::tl!("Recover"), i18n::tl!("Discard")],
+            ),
         };
         let mut picked = None;
-        egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0]).show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
+        egui::Window::new(i18n::display(title).as_ref()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -40.0]).show(
+            ctx,
+            |ui| {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    i18n::label(ui, &text);
+                    ui.add_space(10.0);
+                });
                 ui.add_space(10.0);
-                ui.label(text);
-                ui.add_space(10.0);
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                for (i, label) in buttons.iter().enumerate() {
-                    let button = ui.button(format!("  {label}  "));
-                    // The padding is for the eye: a screen reader hears the word.
-                    widgets::access(self, ui, button.id, |node| node.set_label(*label));
-                    self.register(&format!("confirm.{}", label.to_lowercase().replace([' ', '\''], "")), button.rect);
-                    if button.clicked() {
-                        picked = Some(i);
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    for (i, label) in buttons.iter().enumerate() {
+                        let padded = format!("  {}  ", i18n::display(label));
+                        let button = ui.add(egui::Button::new(padded));
+                        // The padding is for the eye: a screen reader hears the word.
+                        widgets::access(self, ui, button.id, |node| node.set_label(*label));
+                        let reg_id = match i {
+                            _ if *label == i18n::t("Save") => "save",
+                            _ if *label == i18n::t("Don't save") => "dontsave",
+                            _ if *label == i18n::t("Cancel") => "cancel",
+                            _ if *label == i18n::t("Replace") => "replace",
+                            _ if *label == i18n::t("Wait") => "wait",
+                            _ if *label == i18n::t("Cancel job") => "canceljob",
+                            _ if *label == i18n::t("Keep working") => "keepworking",
+                            _ if *label == i18n::t("Recover") => "recover",
+                            _ if *label == i18n::t("Discard") => "discard",
+                            _ => "",
+                        };
+                        self.register(&format!("confirm.{reg_id}"), button.rect);
+                        if button.clicked() {
+                            picked = Some(i);
+                        }
                     }
-                }
-            });
-            ui.add_space(8.0);
-        });
+                });
+                ui.add_space(8.0);
+            },
+        );
         let pressed = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         if picked.is_none() && pressed(egui::Key::Enter) {
             picked = Some(0);
         } else if picked.is_none() && pressed(egui::Key::Escape) {
-            picked = buttons.iter().position(|label| matches!(*label, "Cancel" | "Keep working"));
+            picked = buttons.iter().position(|label| *label == i18n::t("Cancel") || *label == i18n::t("Keep working"));
         }
         match (confirm, picked) {
             (confirm, None) => self.confirm = Some(confirm),
@@ -1218,40 +1268,48 @@ impl LoopcraftApp {
             return;
         }
         let id = egui::Id::new("about");
-        egui::Window::new("About LoopCraft").id(id).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(
-            ctx,
-            |ui| {
+        egui::Window::new(i18n::display(i18n::tl!("About LoopCraft")).as_ref())
+            .id(id)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
                     ui.label(egui::RichText::new("LoopCraft").font(t::display(26.0)).color(t::ACCENT()));
-                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    i18n::label(ui, &i18n::fmt("Version {version}", &[("version", env!("CARGO_PKG_VERSION"))]));
                     ui.add_space(6.0);
-                    ui.label("Beats, patterns and songs. Free and open source,");
-                    ui.label("written from scratch in Rust by the ArtCraft team and community.");
+                    i18n::label(ui, i18n::tl!("Beats, patterns and songs. Free and open source,"));
+                    i18n::label(ui, i18n::tl!("written from scratch in Rust by the ArtCraft team and community."));
                     ui.add_space(8.0);
                     for (id, label, url) in LINKS {
-                        let link = ui.link(*label);
+                        let translated = i18n::t(label);
+                        let link = ui.link(i18n::display(translated).as_ref());
                         self.register(&format!("about.{id}"), link.rect);
                         if link.clicked() {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(*url));
                         }
                     }
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new("MIT OR Apache-2.0. The lettering is Roboto Condensed (SIL OFL 1.1).").color(t::TEXT_DIM()).small());
+                    ui.label(
+                        egui::RichText::new(i18n::display(i18n::tl!("MIT OR Apache-2.0. The lettering is Roboto Condensed (SIL OFL 1.1).")).as_ref())
+                            .color(t::TEXT_DIM())
+                            .small(),
+                    );
                     ui.add_space(8.0);
                     // What a bug report needs: the version, the system, the audio engine and the size of the project.
                     let (button, _) = ui.allocate_exact_size(vec2(150.0, 24.0), Sense::hover());
-                    let hint = "Copies the version, the system and the state of the audio engine, for a bug report";
-                    if widgets::text_button(self, ui, "about.diagnostics", button, "Copy diagnostics", false, hint)
+                    let hint = i18n::tl!("Copies the version, the system and the state of the audio engine, for a bug report");
+                    if widgets::text_button(self, ui, "about.diagnostics", button, i18n::tl!("Copy diagnostics"), false, hint)
                         && let Some(report) = self.exec("help.diagnostics", json!({}))
                     {
                         ui.ctx().copy_text(serde_json::to_string_pretty(&report).unwrap_or_default());
-                        self.notice = "Diagnostics copied".into();
+                        self.notice = i18n::tl!("Diagnostics copied").into();
                     }
                 });
                 ui.add_space(8.0);
-            },
-        );
+            });
         self.session.view.about = open && !self.escaped(ctx, id);
     }
 
@@ -1311,7 +1369,7 @@ impl LoopcraftApp {
             return;
         }
         ctx.set_cursor_icon(if drop.is_some() { egui::CursorIcon::Copy } else { egui::CursorIcon::NoDrop });
-        let galley = p.layout_no_wrap(drag.label.clone(), t::font(12.0), t::TEXT());
+        let galley = p.layout_no_wrap(i18n::display(&drag.label).into_owned(), t::font(12.0), t::TEXT());
         let tag = Rect::from_min_size(pos + vec2(14.0, 12.0), galley.size() + vec2(14.0, 8.0));
         p.rect_filled(tag, 3.0, t::WINDOW_TITLE());
         p.rect_stroke(tag, 3.0, t::line(if drop.is_some() { t::ACCENT() } else { t::BORDER() }), egui::StrokeKind::Inside);
@@ -1552,6 +1610,9 @@ impl LoopcraftApp {
         if !self.styled || wanted != theme::current() {
             if !self.styled {
                 theme::install_fonts(ctx);
+                if self.settings.persistent() {
+                    settings::sync_language(&self.session.prefs());
+                }
             }
             theme::set(wanted);
             theme::install(ctx);
@@ -1597,6 +1658,7 @@ impl LoopcraftApp {
     fn menu_command(&mut self, ui: &mut egui::Ui, c: &'static loopcraft_engine::Command, label: &str) -> bool {
         let session = &self.session;
         let checked = session.checked(c.id).or_else(|| session.controllers.checked(c.id)).or_else(|| loopcraft_engine::workspace::checked(c.id));
+        let label = i18n::t(label);
         let tweaked = session.controllers.last_tweaked.as_ref().filter(|_| c.id == "tools.lastTweaked").map(|tweak| format!("{label}: {}", tweak.label));
         let (shortcut, mark) = (prefs::shortcut_of(c.id), checked.map_or(widgets::Mark::None, widgets::Mark::Tick));
         let row = widgets::MenuRow::new(tweaked.as_deref().unwrap_or(label)).shortcut(&shortcut).mark(mark);
@@ -1609,16 +1671,19 @@ impl LoopcraftApp {
     /// chosen, and whether that opens a project.
     fn recent_menu(&mut self, ui: &mut egui::Ui) -> Option<(Value, bool)> {
         let mut chosen = None;
-        let entry = widgets::sub_menu(ui, "Recent", |ui| {
+        let recent_label = i18n::tl!("Recent");
+        let entry = widgets::sub_menu(ui, recent_label, |ui| {
             let recent = prefs::recent_projects();
+            let missing_label = i18n::tl!("no longer there");
             for (n, path) in recent.iter().enumerate() {
                 let (file, there) = (std::path::Path::new(path), std::path::Path::new(path).is_file());
                 let name = file.file_name().map_or(path.as_str().into(), |name| name.to_string_lossy());
                 let folder = file.parent().map_or_else(Default::default, |folder| folder.to_string_lossy());
                 let mut label = egui::text::LayoutJob::default();
                 let lettering = |color| egui::TextFormat { font_id: t::font(13.0), color, ..Default::default() };
-                label.append(&name, 0.0, lettering(if there { t::TEXT() } else { t::TEXT_DIM() }));
-                label.append(if there { folder.as_ref() } else { "no longer there" }, 12.0, lettering(t::TEXT_DIM()));
+                label.append(&i18n::display(&name), 0.0, lettering(if there { t::TEXT() } else { t::TEXT_DIM() }));
+                let note = if there { folder.as_ref() } else { missing_label };
+                label.append(&i18n::display(note), 12.0, lettering(t::TEXT_DIM()));
                 if widgets::menu_entry(self, ui, "menu.file.recent", &n.to_string(), &name, widgets::MenuRow::new(label), true) {
                     chosen = Some((json!({"index": n}), there));
                 }
@@ -1626,12 +1691,12 @@ impl LoopcraftApp {
             if !recent.is_empty() {
                 ui.separator();
             }
-            let clear = if recent.is_empty() { "No recent projects" } else { "Clear list" };
+            let clear = if recent.is_empty() { i18n::tl!("No recent projects") } else { i18n::tl!("Clear list") };
             if widgets::menu_item(self, ui, "menu.file.recent", "clear", clear, !recent.is_empty()) {
                 chosen = Some((json!({"clear": true}), false));
             }
         });
-        widgets::submenu(self, ui, "menu.file.sub.recent", "Recent", &entry);
+        widgets::submenu(self, ui, "menu.file.sub.recent", recent_label, &entry);
         chosen
     }
 
@@ -1642,75 +1707,81 @@ impl LoopcraftApp {
         let mut chosen: Option<&'static str> = None;
         let mut add_kind: Option<PluginKind> = None;
         let mut recent = None;
+        let rtl = i18n::is_rtl();
         egui::MenuBar::new().ui(ui, |ui| {
-            for (top, id) in MENUS {
-                let bar = ui.menu_button(egui::RichText::new(top).font(t::font(t::BODY)), |ui| {
-                    let mut subs: Vec<&str> = Vec::new();
-                    for c in COMMANDS.iter() {
-                        let Some(rest) = c.menu.strip_prefix(top).and_then(|r| r.strip_prefix('/')) else { continue };
-                        match rest.split_once('/') {
-                            None => {
-                                if self.menu_command(ui, c, rest) {
-                                    chosen = Some(c.id);
+            let layout = if rtl { egui::Layout::right_to_left(egui::Align::Center) } else { *ui.layout() };
+            ui.with_layout(layout, |ui| {
+                for (top, id) in MENUS {
+                    let top_label = i18n::t(top);
+                    let bar = ui.menu_button(egui::RichText::new(i18n::display(top_label).as_ref()).font(t::font(t::BODY)), |ui| {
+                        let mut subs: Vec<&str> = Vec::new();
+                        for c in COMMANDS.iter() {
+                            let Some(rest) = c.menu.strip_prefix(top).and_then(|r| r.strip_prefix('/')) else { continue };
+                            match rest.split_once('/') {
+                                None => {
+                                    if self.menu_command(ui, c, rest) {
+                                        chosen = Some(c.id);
+                                    }
+                                    // What was open before sits right under Open.
+                                    if c.id == "file.open" {
+                                        recent = self.recent_menu(ui).or(recent.take());
+                                    }
                                 }
-                                // What was open before sits right under Open.
-                                if c.id == "file.open" {
-                                    recent = self.recent_menu(ui).or(recent.take());
-                                }
-                            }
-                            Some((sub, _)) if !subs.contains(&sub) => {
-                                subs.push(sub);
-                                let entry = widgets::sub_menu(ui, sub, |ui| {
-                                    for c in COMMANDS.iter() {
-                                        if let Some(leaf) = c
-                                            .menu
-                                            .strip_prefix(top)
-                                            .and_then(|r| r.strip_prefix('/'))
-                                            .and_then(|r| r.strip_prefix(sub))
-                                            .and_then(|r| r.strip_prefix('/'))
-                                            && self.menu_command(ui, c, leaf)
-                                        {
-                                            chosen = Some(c.id);
+                                Some((sub, _)) if !subs.contains(&sub) => {
+                                    subs.push(sub);
+                                    let sub_label = i18n::t(sub);
+                                    let entry = widgets::sub_menu(ui, sub_label, |ui| {
+                                        for c in COMMANDS.iter() {
+                                            if let Some(leaf) = c
+                                                .menu
+                                                .strip_prefix(top)
+                                                .and_then(|r| r.strip_prefix('/'))
+                                                .and_then(|r| r.strip_prefix(sub))
+                                                .and_then(|r| r.strip_prefix('/'))
+                                                && self.menu_command(ui, c, leaf)
+                                            {
+                                                chosen = Some(c.id);
+                                            }
                                         }
-                                    }
-                                    if (top, sub) == ("Tools", "Scripts") {
-                                        scripts::menu(self, ui);
-                                    }
-                                });
-                                widgets::submenu(self, ui, &format!("{id}.sub.{}", widgets::menu_id(sub)), sub, &entry);
-                            }
-                            Some(_) => {}
-                        }
-                    }
-                    if top == "Add" {
-                        // The picker is in the View menu too: one command, two places.
-                        if let Some(c) = COMMANDS.iter().find(|c| c.id == "view.pluginPicker")
-                            && self.menu_command(ui, c, c.label)
-                        {
-                            chosen = Some(c.id);
-                        }
-                        for kind in loopcraft_engine::workspace::visible_kinds().into_iter().filter(|k| k.is_generator()) {
-                            if widgets::menu_item(self, ui, id, kind.id(), &workspace::kind_label(kind), true) {
-                                add_kind = Some(kind);
+                                        if (top, sub) == ("Tools", "Scripts") {
+                                            scripts::menu(self, ui);
+                                        }
+                                    });
+                                    widgets::submenu(self, ui, &format!("{id}.sub.{}", widgets::menu_id(sub)), sub_label, &entry);
+                                }
+                                Some(_) => {}
                             }
                         }
-                    }
-                    if top == "Help" {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        if widgets::menu_item(self, ui, "menu", "help.checkForUpdates", "Check for Updates…", true) {
-                            self.updates.check(ui.ctx());
-                            ui.close();
-                        }
-                        for (link, label, url) in LINKS {
-                            if widgets::menu_item(self, ui, "menu", link, label, true) {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(*url));
+                        if top == "Add" {
+                            // The picker is in the View menu too: one command, two places.
+                            if let Some(c) = COMMANDS.iter().find(|c| c.id == "view.pluginPicker")
+                                && self.menu_command(ui, c, c.label)
+                            {
+                                chosen = Some(c.id);
+                            }
+                            for kind in loopcraft_engine::workspace::visible_kinds().into_iter().filter(|k| k.is_generator()) {
+                                if widgets::menu_item(self, ui, id, kind.id(), &workspace::kind_label(kind), true) {
+                                    add_kind = Some(kind);
+                                }
                             }
                         }
-                    }
-                });
-                self.register(id, bar.response.rect);
-                self.focus.entry(&bar.response, top, focus::Menu::Bar);
-            }
+                        if top == "Help" {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if widgets::menu_item(self, ui, "menu", "help.checkForUpdates", i18n::tl!("Check for Updates…"), true) {
+                                self.updates.check(ui.ctx());
+                                ui.close();
+                            }
+                            for (link, label, url) in LINKS {
+                                if widgets::menu_item(self, ui, "menu", link, i18n::t(label), true) {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(*url));
+                                }
+                            }
+                        }
+                    });
+                    self.register(id, bar.response.rect);
+                    self.focus.entry(&bar.response, top_label, focus::Menu::Bar);
+                }
+            });
         });
         if let Some(id) = chosen {
             self.invoke(id);
@@ -1727,18 +1798,26 @@ impl LoopcraftApp {
         }
     }
 
-    /// Minimize, maximize and close at the right end of the bar (custom chrome only). Returns the
-    /// x where they begin, so the bar's own controls stop short of them.
-    fn window_buttons(&mut self, ui: &egui::Ui, bar: Rect) -> f32 {
+    /// Minimize, maximize and close at the end of the bar (custom chrome only). Returns the usable
+    /// `(left, right)` x range so the bar's own controls stop short of them.
+    fn window_buttons(&mut self, ui: &egui::Ui, bar: Rect, rtl: bool) -> (f32, f32) {
         if !self.chrome {
-            return bar.right();
+            return (bar.left(), bar.right());
         }
         const W: f32 = 42.0;
         let p = ui.painter().clone();
         let ctx = ui.ctx().clone();
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        for (i, (id, hint)) in [("window.minimize", "Minimize"), ("window.maximize", "Maximize / restore"), ("window.close", "Close")].into_iter().enumerate() {
-            let r = Rect::from_min_max(pos2(bar.right() - W * (3 - i) as f32, bar.top()), pos2(bar.right() - W * (2 - i) as f32, bar.top() + 28.0));
+        for (i, (id, hint)) in
+            [("window.minimize", i18n::tl!("Minimize")), ("window.maximize", i18n::tl!("Maximize / restore")), ("window.close", i18n::tl!("Close"))]
+                .into_iter()
+                .enumerate()
+        {
+            let r = if rtl {
+                Rect::from_min_max(pos2(bar.left() + W * (2 - i) as f32, bar.top()), pos2(bar.left() + W * (3 - i) as f32, bar.top() + 28.0))
+            } else {
+                Rect::from_min_max(pos2(bar.right() - W * (3 - i) as f32, bar.top()), pos2(bar.right() - W * (2 - i) as f32, bar.top() + 28.0))
+            };
             let resp = widgets::hit(self, ui, id, r, Sense::click(), hint);
             let close = i == 2;
             if resp.hovered() {
@@ -1771,7 +1850,7 @@ impl LoopcraftApp {
                 }
             }
         }
-        bar.right() - W * 3.0
+        if rtl { (bar.left() + W * 3.0, bar.right()) } else { (bar.left(), bar.right() - W * 3.0) }
     }
 
     /// With custom chrome the window has no system frame: its edges resize it.
@@ -1802,15 +1881,37 @@ impl LoopcraftApp {
     /// that names the project.
     fn project_panel(&mut self, ui: &egui::Ui, p: &egui::Painter, panel: Rect) {
         widgets::sunken(p, panel, 5.0, t::INSET());
-        let file = self.session.path.as_deref().and_then(|path| std::path::Path::new(path).file_name()).and_then(|f| f.to_str()).unwrap_or("untitled");
+        let rtl = i18n::is_rtl();
+        let file = self
+            .session
+            .path
+            .as_deref()
+            .and_then(|path| std::path::Path::new(path).file_name())
+            .and_then(|f| f.to_str())
+            .unwrap_or_else(|| i18n::tl!("untitled"));
         let title = &self.session.project.title;
-        let text = Rect::from_min_max(panel.min + vec2(8.0, 0.0), pos2(panel.right() - 30.0, panel.bottom()));
+        let text = if rtl {
+            Rect::from_min_max(pos2(panel.left() + 30.0, panel.top()), panel.max - vec2(8.0, 0.0))
+        } else {
+            Rect::from_min_max(panel.min + vec2(8.0, 0.0), pos2(panel.right() - 30.0, panel.bottom()))
+        };
         let clip = p.with_clip_rect(text);
         let dirty = if self.session.dirty { " •" } else { "" };
-        clip.text(text.left_top() + vec2(0.0, 2.0), Align2::LEFT_TOP, format!("[{file}]{dirty}"), t::font(13.0), t::TEXT_DIM());
-        clip.text(text.left_bottom() - vec2(0.0, 2.0), Align2::LEFT_BOTTOM, if title.is_empty() { "New project" } else { title }, t::font(14.0), t::TEXT());
-        let key = Rect::from_center_size(pos2(panel.right() - 15.0, panel.center().y), egui::Vec2::splat(widgets::MIN_HIT + 2.0));
-        if widgets::bare_button(self, ui, "options.project", key, Icon::Settings, false, t::TEXT_DIM(), "Project settings: name the project").clicked() {
+        let file_label = i18n::display(&format!("[{file}]{dirty}")).into_owned();
+        let title_label = if title.is_empty() { i18n::tl!("New project") } else { title.as_str() };
+        let title_shown = i18n::display(title_label).into_owned();
+        if rtl {
+            clip.text(text.right_top() + vec2(0.0, 2.0), Align2::RIGHT_TOP, file_label, t::font(13.0), t::TEXT_DIM());
+            clip.text(text.right_bottom() - vec2(0.0, 2.0), Align2::RIGHT_BOTTOM, title_shown, t::font(14.0), t::TEXT());
+        } else {
+            clip.text(text.left_top() + vec2(0.0, 2.0), Align2::LEFT_TOP, file_label, t::font(13.0), t::TEXT_DIM());
+            clip.text(text.left_bottom() - vec2(0.0, 2.0), Align2::LEFT_BOTTOM, title_shown, t::font(14.0), t::TEXT());
+        }
+        let key_x = if rtl { panel.left() + 15.0 } else { panel.right() - 15.0 };
+        let key = Rect::from_center_size(pos2(key_x, panel.center().y), egui::Vec2::splat(widgets::MIN_HIT + 2.0));
+        if widgets::bare_button(self, ui, "options.project", key, Icon::Settings, false, t::TEXT_DIM(), i18n::tl!("Project settings: name the project"))
+            .clicked()
+        {
             self.invoke("options.project");
         }
     }
@@ -1822,8 +1923,8 @@ impl LoopcraftApp {
         let inner = well.shrink2(vec2(8.0, 0.0));
         let lead = match self.lead {
             LeadIn::None => "",
-            LeadIn::Count => "Counting in: recording starts after one bar",
-            LeadIn::Input => "Waiting for input: the first note or sound starts recording",
+            LeadIn::Count => i18n::tl!("Counting in: recording starts after one bar"),
+            LeadIn::Input => i18n::tl!("Waiting for input: the first note or sound starts recording"),
         };
         let (text, color) = if !self.status.is_empty() {
             (self.status.clone(), t::RECORD())
@@ -1865,10 +1966,12 @@ impl LoopcraftApp {
         }
         let project = self.session.project.clone();
         let on = |app: &LoopcraftApp, id: &str| app.session.checked(id) == Some(true);
-        // The window's own buttons keep the right end of the upper row.
-        let (y1, y2, right) = (rect.top() + 3.0, rect.top() + 45.0, rect.right() - 4.0);
-        let right_one = self.window_buttons(ui, rect) - 4.0;
-        let panel = Rect::from_min_size(pos2(rect.left() + 4.0, y1 + 1.0), vec2(304.0, 36.0));
+        let rtl = i18n::is_rtl();
+        // The window's own buttons keep the trailing end of the upper row.
+        let (y1, y2, left_edge, right_edge) = (rect.top() + 3.0, rect.top() + 45.0, rect.left() + 4.0, rect.right() - 4.0);
+        let (btn_left, btn_right) = self.window_buttons(ui, rect, rtl);
+        let (left_one, right_one) = (btn_left.max(left_edge), btn_right.min(right_edge));
+        let panel = Rect::from_min_size(pos2(if rtl { right_one - 304.0 } else { left_one }, y1 + 1.0), vec2(304.0, 36.0));
         self.project_panel(ui, &p, panel);
 
         // Row one: the groups by about what each takes, and the order they give way in when the
@@ -1884,41 +1987,54 @@ impl LoopcraftApp {
             ("actions", 195.0),
         ];
         let order = ["monitor.graph", "monitor", "actions", "history", "metronome", "position"];
-        let away = Row::away(&ROW_ONE, &order, right_one - panel.right());
-        let mut row = Row::new(panel.right() + 2.0, y1, 38.0, right_one, away);
+        let room_one = if rtl { panel.left() - left_one } else { right_one - panel.right() };
+        let away = Row::away(&ROW_ONE, &order, room_one);
+        let mut row =
+            if rtl { Row::new(panel.left() - 2.0, y1, 38.0, left_one, true, away) } else { Row::new(panel.right() + 2.0, y1, 38.0, right_one, false, away) };
         if row.group(&p, "transport") {
             // PAT over SONG, play and stop in one capsule; record beside it.
             let capsule = row.slot(100.0, 0.0).shrink2(vec2(0.0, 1.0));
             widgets::sunken(&p, capsule, 5.0, t::INSET());
-            let mode = Rect::from_min_size(capsule.min, vec2(35.0, capsule.height()));
-            let play = Rect::from_min_max(pos2(mode.right(), capsule.top()), pos2(mode.right() + 31.0, capsule.bottom()));
-            for x in [mode.right(), play.right()] {
+            let (mode, play, stop, sep_xs) = if rtl {
+                let mode = Rect::from_min_size(pos2(capsule.right() - 35.0, capsule.top()), vec2(35.0, capsule.height()));
+                let play = Rect::from_min_max(pos2(mode.left() - 31.0, capsule.top()), pos2(mode.left(), capsule.bottom()));
+                let stop = Rect::from_min_max(capsule.min, pos2(play.left(), capsule.bottom())).shrink(3.0);
+                (mode, play, stop, [mode.left(), play.left()])
+            } else {
+                let mode = Rect::from_min_size(capsule.min, vec2(35.0, capsule.height()));
+                let play = Rect::from_min_max(pos2(mode.right(), capsule.top()), pos2(mode.right() + 31.0, capsule.bottom()));
+                let stop = Rect::from_min_max(pos2(play.right(), capsule.top()), capsule.max).shrink(3.0);
+                (mode, play, stop, [mode.right(), play.right()])
+            };
+            for x in sep_xs {
                 p.line_segment([pos2(x, capsule.top() + 7.0), pos2(x, capsule.bottom() - 7.0)], t::line(t::TOOLBAR_LINE()));
             }
-            let resp = widgets::hit(self, ui, "transport.mode", mode, Sense::click(), "Pattern / song mode (L)");
+            let resp = widgets::hit(self, ui, "transport.mode", mode, Sense::click(), i18n::tl!("Pattern / song mode (L)"));
             let song = self.session.song_mode;
-            for (i, (text, lit)) in [("PAT", !song), ("SONG", song)].into_iter().enumerate() {
+            for (i, (text, lit)) in [(i18n::tl!("PAT"), !song), (i18n::tl!("SONG"), song)].into_iter().enumerate() {
                 let half = Rect::from_min_size(pos2(mode.left() + 3.0, mode.top() + 3.0 + 15.0 * i as f32), vec2(mode.width() - 6.0, 14.0));
                 if lit {
                     widgets::lit(&p, half, 2.0, 0.0);
                 }
-                p.text(half.center(), Align2::CENTER_CENTER, text, t::font(10.5), if lit { t::TEXT_DARK() } else { t::TEXT_DIM() });
+                p.text(half.center(), Align2::CENTER_CENTER, i18n::display(text).as_ref(), t::font(10.5), if lit { t::TEXT_DARK() } else { t::TEXT_DIM() });
             }
-            widgets::access(self, ui, resp.id, |node| node.set_value(if song { "Song" } else { "Pattern" }));
+            let mode_name = if song { i18n::tl!("Song") } else { i18n::tl!("Pattern") };
+            widgets::access(self, ui, resp.id, |node| node.set_value(mode_name));
             if resp.clicked() {
                 self.exec("transport.mode", json!({}));
             }
             let playing = self.transport.playing;
-            let hint = widgets::shortcut_hint("Play", "transport.play");
+            let hint = widgets::shortcut_hint(i18n::tl!("Play"), "transport.play");
             if widgets::bare_button(self, ui, "transport.play", play.shrink(3.0), Icon::Play, playing, t::TEXT(), &hint).clicked() {
                 self.exec("transport.play", json!({}));
             }
-            let stop = Rect::from_min_max(pos2(play.right(), capsule.top()), capsule.max).shrink(3.0);
-            if widgets::bare_button(self, ui, "transport.stop", stop, Icon::Stop, false, t::TEXT(), "Stop").clicked() {
+            if widgets::bare_button(self, ui, "transport.stop", stop, Icon::Stop, false, t::TEXT(), i18n::tl!("Stop")).clicked() {
                 self.exec("transport.stop", json!({}));
             }
             let recording = self.recording;
-            let hint = "Record: typing-keyboard and MIDI notes go into the playing pattern; with Options > Record audio input, the input is recorded into the playlist in song mode";
+            let hint = i18n::tl!(
+                "Record: typing-keyboard and MIDI notes go into the playing pattern; with Options > Record audio input, the input is recorded into the playlist in song mode"
+            );
             let record = row.slot(27.0, 0.0).shrink2(vec2(0.0, 5.0));
             if widgets::bare_button(self, ui, "transport.record", record, Icon::Record, recording, t::RECORD(), hint).clicked() {
                 self.exec("transport.record", json!({}));
@@ -1926,8 +2042,14 @@ impl LoopcraftApp {
         }
         if row.group(&p, "tempo") {
             let tempo = row.slot(tempo_width(&ctx), 0.0).shrink2(vec2(0.0, 2.0));
-            let resp =
-                widgets::hit(self, ui, "transport.tempo", tempo, Sense::click_and_drag(), "Tempo: drag up or down, right-click to tap it in or automate it");
+            let resp = widgets::hit(
+                self,
+                ui,
+                "transport.tempo",
+                tempo,
+                Sense::click_and_drag(),
+                i18n::tl!("Tempo: drag up or down, right-click to tap it in or automate it"),
+            );
             widgets::sunken(&p, tempo, 5.0, t::INSET_DARK());
             // Whole beats large, the thousandths small, and a mark that it turns up and down.
             let (whole, fraction) = tempo_lettering(&ctx, project.tempo);
@@ -1942,7 +2064,7 @@ impl LoopcraftApp {
             }
             let tools = || {
                 let [automate, link] = mixer::target_items(json!({"type": "tempo"}));
-                [("Tap tempo", "view.tempoTapper", json!({})), automate, link]
+                [(i18n::tl!("Tap tempo"), "view.tempoTapper", json!({})), automate, link]
             };
             match mixer::menu(self, &resp, "transport.tempo", tools) {
                 // The tap is timed by `invoke`.
@@ -1960,12 +2082,12 @@ impl LoopcraftApp {
         }
         if row.group(&p, "metronome") {
             for (id, glyph, label) in [
-                ("options.metronome", Icon::Metronome, "Metronome"),
-                ("options.startOnInput", Icon::Hourglass, "Start on input: recording waits for the first note or sound"),
-                ("options.precount", Icon::Stopwatch, "Recording precount: a bar is counted in before recording"),
-                ("options.blendNotes", Icon::Blend, "Blend recorded notes: a new take adds to the notes already there"),
-                ("options.loopRecord", Icon::Loop, "Loop record: the pattern keeps looping while recording"),
-                ("transport.panic", Icon::Panic, "Stop sound"),
+                ("options.metronome", Icon::Metronome, i18n::tl!("Metronome")),
+                ("options.startOnInput", Icon::Hourglass, i18n::tl!("Start on input: recording waits for the first note or sound")),
+                ("options.precount", Icon::Stopwatch, i18n::tl!("Recording precount: a bar is counted in before recording")),
+                ("options.blendNotes", Icon::Blend, i18n::tl!("Blend recorded notes: a new take adds to the notes already there")),
+                ("options.loopRecord", Icon::Loop, i18n::tl!("Loop record: the pattern keeps looping while recording")),
+                ("transport.panic", Icon::Panic, i18n::tl!("Stop sound")),
             ] {
                 let lit = on(self, id);
                 if widgets::icon_button(self, ui, id, row.key(), glyph, lit, t::KNOB_MARK(), &widgets::shortcut_hint(label, id)).clicked() {
@@ -1979,7 +2101,15 @@ impl LoopcraftApp {
             let metre = if self.session.song_mode { *bars.at(tick) } else { bars.base };
             let time = format!("{}:{:02}:{:02}", metre.bar_of(tick) + 1, metre.offset(tick) / STEP + 1, metre.offset(tick) % STEP);
             let clock = row.slot(128.0, 0.0).shrink2(vec2(0.0, 1.0));
-            widgets::readout(self, ui, "transport.position", clock, "Position", &time, "Position: where the playhead is, as bar, step and tick");
+            widgets::readout(
+                self,
+                ui,
+                "transport.position",
+                clock,
+                i18n::tl!("Position"),
+                &time,
+                i18n::tl!("Position: where the playhead is, as bar, step and tick"),
+            );
             widgets::sunken(&p, clock, 5.0, t::INSET_DARK());
             let digits = t::ACCENT();
             p.with_clip_rect(clock).text(clock.right_center() + vec2(-9.0, 3.0), Align2::RIGHT_CENTER, &time, t::font(28.0), digits);
@@ -1992,7 +2122,7 @@ impl LoopcraftApp {
         }
         if row.group(&p, "history") {
             for (id, glyph, enabled, label) in
-                [("edit.undo", Icon::Undo, self.session.can_undo(), "Undo"), ("edit.redo", Icon::Redo, self.session.can_redo(), "Redo")]
+                [("edit.undo", Icon::Undo, self.session.can_undo(), i18n::tl!("Undo")), ("edit.redo", Icon::Redo, self.session.can_redo(), i18n::tl!("Redo"))]
             {
                 let color = if enabled { t::KNOB_MARK() } else { t::TEXT_DIM().gamma_multiply(0.5) };
                 if widgets::icon_button(self, ui, id, row.key(), glyph, false, color, &widgets::shortcut_hint(label, id)).clicked() {
@@ -2002,12 +2132,12 @@ impl LoopcraftApp {
         }
         if row.group(&p, "actions") {
             for (id, glyph, label) in [
-                ("edit.cut", Icon::Cut, "Cut the selected notes"),
-                ("options.recordAudio", Icon::Mic, "Record audio input: recording takes the audio input into the playlist"),
-                ("help.index", Icon::Help, "Help: the manual"),
-                ("file.save", Icon::Save, "Save the project"),
-                ("file.export", Icon::Export, "Export the song as a WAV file"),
-                ("options.files", Icon::Info, "Project info and file settings"),
+                ("edit.cut", Icon::Cut, i18n::tl!("Cut the selected notes")),
+                ("options.recordAudio", Icon::Mic, i18n::tl!("Record audio input: recording takes the audio input into the playlist")),
+                ("help.index", Icon::Help, i18n::tl!("Help: the manual")),
+                ("file.save", Icon::Save, i18n::tl!("Save the project")),
+                ("file.export", Icon::Export, i18n::tl!("Export the song as a WAV file")),
+                ("options.files", Icon::Info, i18n::tl!("Project info and file settings")),
             ] {
                 let lit = on(self, id);
                 if widgets::icon_button(self, ui, id, row.key(), glyph, lit, t::KNOB_MARK(), &widgets::shortcut_hint(label, id)).clicked() {
@@ -2022,8 +2152,8 @@ impl LoopcraftApp {
 
         // Row two: the menus, on a panel of their own as wide as their names.
         let face = t::font(t::BODY);
-        let names: f32 = MENUS.iter().map(|menu| p.layout_no_wrap(menu.0.to_string(), face.clone(), t::TEXT()).size().x + 7.0).sum();
-        let menus = Rect::from_min_size(pos2(rect.left() + 4.0, y2 + 1.0), vec2(names + 8.0, 32.0));
+        let names: f32 = MENUS.iter().map(|menu| p.layout_no_wrap(i18n::display(i18n::t(menu.0)).into_owned(), face.clone(), t::TEXT()).size().x + 7.0).sum();
+        let menus = Rect::from_min_size(pos2(if rtl { right_edge - (names + 8.0) } else { left_edge }, y2 + 1.0), vec2(names + 8.0, 32.0));
         widgets::raised(&p, menus, 5.0, t::WINDOW_TITLE(), false);
         let mut menu_ui = ui.new_child(egui::UiBuilder::new().max_rect(menus.shrink2(vec2(4.0, 4.0))));
         menu_ui.spacing_mut().button_padding.x = 3.0;
@@ -2031,11 +2161,13 @@ impl LoopcraftApp {
         self.menus(&mut menu_ui);
         const ROW_TWO: [(&str, f32); 7] =
             [("volume", 30.0), ("volume.pitch", 39.0), ("seek", 190.0), ("modes", 63.0), ("snap", 92.0), ("patterns", 170.0), ("windows", 195.0)];
-        let away = Row::away(&ROW_TWO, &["seek", "modes", "volume.pitch", "volume"], right - menus.right() - 120.0);
-        let mut row = Row::new(menus.right() + 2.0, y2, 33.0, right, away);
+        let room_two = if rtl { menus.left() - left_edge - 120.0 } else { right_edge - menus.right() - 120.0 };
+        let away = Row::away(&ROW_TWO, &["seek", "modes", "volume.pitch", "volume"], room_two);
+        let mut row =
+            if rtl { Row::new(menus.left() - 2.0, y2, 33.0, left_edge, true, away) } else { Row::new(menus.right() + 2.0, y2, 33.0, right_edge, false, away) };
         if row.group(&p, "volume") {
             let level = mixer::gain_to_fader(project.mixer.first().map_or(1.0, |m| m.volume));
-            if let Some(to) = widgets::knob(self, ui, "master.volume", row.slot(30.0, 0.0), level, 0.8, "Master volume") {
+            if let Some(to) = widgets::knob(self, ui, "master.volume", row.slot(30.0, 0.0), level, 0.8, i18n::tl!("Master volume")) {
                 let key = self.drag_key("master.volume");
                 self.exec("mixer.set", json!({"insert": 0, "volume": mixer::fader_to_gain(to), "drag": key}));
             }
@@ -2048,7 +2180,7 @@ impl LoopcraftApp {
             let well = row.slot(190.0, 0.0);
             let len = if self.session.song_mode { project.song_len() } else { project.pattern_len(self.session.pattern) }.max(1) as f32;
             let at = (self.transport.tick as f32 / len).clamp(0.0, 1.0);
-            let resp = widgets::hit(self, ui, "transport.seek", well, Sense::click_and_drag(), "Song position: drag or click to move the playhead");
+            let resp = widgets::hit(self, ui, "transport.seek", well, Sense::click_and_drag(), i18n::tl!("Song position: drag or click to move the playhead"));
             let track = Rect::from_center_size(well.center(), vec2(well.width() - 12.0, 2.0));
             p.rect_filled(track, 1.0, t::TOOLBAR_LINE());
             p.rect_filled(track.with_max_x(track.left() + track.width() * at), 1.0, t::ACCENT().gamma_multiply(0.6));
@@ -2065,8 +2197,8 @@ impl LoopcraftApp {
         }
         if row.group(&p, "modes") {
             for (id, glyph, label) in [
-                ("options.typingKeyboard", Icon::Keyboard, "Typing keyboard to piano"),
-                ("options.stepEdit", Icon::StepEdit, "Step edit: notes played while recording is armed go in at the cursor, which steps on"),
+                ("options.typingKeyboard", Icon::Keyboard, i18n::tl!("Typing keyboard to piano")),
+                ("options.stepEdit", Icon::StepEdit, i18n::tl!("Step edit: notes played while recording is armed go in at the cursor, which steps on")),
             ] {
                 let lit = on(self, id);
                 if widgets::icon_button(self, ui, id, row.key(), glyph, lit, t::KNOB_MARK(), &widgets::shortcut_hint(label, id)).clicked() {
@@ -2077,37 +2209,47 @@ impl LoopcraftApp {
         if row.group(&p, "snap") {
             let magnet = row.slot(18.0, 0.0);
             let snap_rect = Rect::from_min_size(pos2(row.slot(68.0, 0.0).left(), y2 + 5.5), vec2(68.0, 22.0));
-            let resp = widgets::hit(self, ui, "snap", magnet.union(snap_rect), Sense::click(), "Snap: what edits align to. Click for the next setting");
+            let resp =
+                widgets::hit(self, ui, "snap", magnet.union(snap_rect), Sense::click(), i18n::tl!("Snap: what edits align to. Click for the next setting"));
             let near = widgets::hover(&p, &resp);
             widgets::icon(&p, Icon::Magnet, Rect::from_center_size(magnet.center(), egui::Vec2::splat(15.0)), widgets::mix(t::TEXT_DIM(), t::TEXT(), near));
             widgets::sunken(&p, snap_rect, 3.0, t::INSET());
             let snap = self.session.view.snap;
-            widgets::label(&p, snap_rect.shrink2(vec2(7.0, 0.0)), snap.label(), 13.0, t::TEXT());
-            widgets::caret(&p, snap_rect.right_center() - vec2(9.0, 0.0), widgets::mix(t::TEXT_DIM(), t::ACCENT(), near));
-            widgets::access(self, ui, resp.id, |node| node.set_value(snap.label()));
+            let snap_label = i18n::t(snap.label());
+            widgets::label(&p, snap_rect.shrink2(vec2(7.0, 0.0)), snap_label, 13.0, t::TEXT());
+            let caret_pos = if rtl { snap_rect.left_center() + vec2(9.0, 0.0) } else { snap_rect.right_center() - vec2(9.0, 0.0) };
+            widgets::caret(&p, caret_pos, widgets::mix(t::TEXT_DIM(), t::ACCENT(), near));
+            widgets::access(self, ui, resp.id, |node| node.set_value(snap_label));
             if resp.clicked() {
                 self.session.view.snap = snap.next();
             }
         }
         if row.group(&p, "patterns") {
-            if widgets::bare_button(self, ui, "pattern.prev", row.slot(14.0, 0.0), Icon::Left, false, t::TEXT_DIM(), "Previous pattern").clicked() {
+            let (prev_icon, next_icon) = if rtl { (Icon::Right, Icon::Left) } else { (Icon::Left, Icon::Right) };
+            if widgets::bare_button(self, ui, "pattern.prev", row.slot(14.0, 0.0), prev_icon, false, t::TEXT_DIM(), i18n::tl!("Previous pattern")).clicked() {
                 self.exec("pattern.select", json!({"delta": -1}));
             }
             let name = row.slot(104.0, 0.0).shrink2(vec2(0.0, 1.0));
-            let hint = "Pattern selector: click to pick. In the list, drag a pattern to another place, right-click it for more";
+            let hint = i18n::tl!("Pattern selector: click to pick. In the list, drag a pattern to another place, right-click it for more");
             let resp = widgets::hit(self, ui, "pattern.picker", name, Sense::click(), hint);
             widgets::sunken(&p, name, 5.0, widgets::mix(t::INSET_DARK(), t::HAIRLINE(), 0.25 * widgets::hover(&p, &resp)));
             let label = project.patterns.get(self.session.pattern).map_or("", |pat| pat.name.as_str());
-            p.with_clip_rect(name.shrink2(vec2(6.0, 0.0))).text(name.right_center() - vec2(9.0, 0.0), Align2::RIGHT_CENTER, label, t::display(21.0), t::TEXT());
+            p.with_clip_rect(name.shrink2(vec2(6.0, 0.0))).text(
+                name.right_center() - vec2(9.0, 0.0),
+                Align2::RIGHT_CENTER,
+                i18n::display(label).as_ref(),
+                t::display(21.0),
+                t::TEXT(),
+            );
             widgets::access(self, ui, resp.id, |node| {
                 node.set_role(egui::accesskit::Role::ComboBox);
                 node.set_value(label);
             });
             patterns::picker(self, &resp);
-            if widgets::bare_button(self, ui, "pattern.next", row.slot(14.0, 0.0), Icon::Right, false, t::TEXT_DIM(), "Next pattern").clicked() {
+            if widgets::bare_button(self, ui, "pattern.next", row.slot(14.0, 0.0), next_icon, false, t::TEXT_DIM(), i18n::tl!("Next pattern")).clicked() {
                 self.exec("pattern.select", json!({"delta": 1}));
             }
-            let hint = widgets::shortcut_hint("New pattern", "pattern.add");
+            let hint = widgets::shortcut_hint(i18n::tl!("New pattern"), "pattern.add");
             if widgets::bare_button(self, ui, "pattern.add", row.slot(20.0, 0.0), Icon::Plus, false, t::TEXT(), &hint).clicked() {
                 self.exec("pattern.add", json!({}));
             }
@@ -2115,12 +2257,12 @@ impl LoopcraftApp {
         if row.group(&p, "windows") {
             let v = self.session.view.clone();
             for (id, glyph, open, label) in [
-                ("view.playlist", Icon::Playlist, v.playlist, "View playlist"),
-                ("view.pianoRoll", Icon::PianoRoll, v.piano_roll, "View piano roll"),
-                ("view.channelRack", Icon::Rack, v.channel_rack, "View channel rack"),
-                ("view.mixer", Icon::Mixer, v.mixer, "View mixer"),
-                ("view.browser", Icon::Browser, v.browser, "View browser"),
-                ("view.pluginPicker", Icon::Plug, v.tools.picker.is_some(), "Plugin picker"),
+                ("view.playlist", Icon::Playlist, v.playlist, i18n::tl!("View playlist")),
+                ("view.pianoRoll", Icon::PianoRoll, v.piano_roll, i18n::tl!("View piano roll")),
+                ("view.channelRack", Icon::Rack, v.channel_rack, i18n::tl!("View channel rack")),
+                ("view.mixer", Icon::Mixer, v.mixer, i18n::tl!("View mixer")),
+                ("view.browser", Icon::Browser, v.browser, i18n::tl!("View browser")),
+                ("view.pluginPicker", Icon::Plug, v.tools.picker.is_some(), i18n::tl!("Plugin picker")),
             ] {
                 // An open window lights its key's glyph, not the key: there are often several.
                 let glyph_color = if open { t::ACCENT() } else { t::KNOB_MARK() };
@@ -2132,7 +2274,11 @@ impl LoopcraftApp {
             }
         }
         row.close(&p);
-        let well = Rect::from_min_max(pos2(row.x + 7.0, y2 + 1.0), pos2(right, y2 + 33.0));
+        let well = if rtl {
+            Rect::from_min_max(pos2(left_edge, y2 + 1.0), pos2(row.x - 7.0, y2 + 33.0))
+        } else {
+            Rect::from_min_max(pos2(row.x + 7.0, y2 + 1.0), pos2(right_edge, y2 + 33.0))
+        };
         if well.width() > 60.0 {
             self.hint_bar(&p, well);
         }
@@ -2236,15 +2382,21 @@ impl LoopcraftApp {
         self.focus.panel();
         // Ctrl+F6 lands on the tab that is shown, not on the first of them nor on the tools before it.
         let entered = self.focus.take_entry();
+        let rtl = i18n::is_rtl();
         let header = Rect::from_min_size(rect.min, vec2(rect.width(), active.header_h()));
         let p = ui.painter().with_clip_rect(header);
         p.rect_filled(header, egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, t::WINDOW_TITLE());
         p.line_segment([header.left_bottom() - vec2(0.0, 0.5), header.right_bottom() - vec2(0.0, 0.5)], t::line(t::BORDER()));
-        // The tools go between the left end and the window keys, leaving the title room for the
+        // The tools go between the title end and the window keys, leaving the title room for the
         // names of the tabs.
-        let names: f32 = tabs.iter().map(|tab| p.layout_no_wrap(tab.title().to_string(), t::display(t::TITLE), t::TEXT()).size().x + 18.0).sum();
+        let names: f32 =
+            tabs.iter().map(|tab| p.layout_no_wrap(i18n::display(tab.title()).into_owned(), t::display(t::TITLE), t::TEXT()).size().x + 18.0).sum();
         let keys = if self.session.view.layout == Layout::Windows { 66.0 } else { 46.0 };
-        self.dock.bar = Rect::from_min_max(header.min + vec2(6.0, 0.0), pos2(header.right() - keys, header.bottom()));
+        self.dock.bar = if rtl {
+            Rect::from_min_max(pos2(header.left() + keys, header.top()), header.max - vec2(6.0, 0.0))
+        } else {
+            Rect::from_min_max(header.min + vec2(6.0, 0.0), pos2(header.right() - keys, header.bottom()))
+        };
         self.dock.title_min = names;
         // The title is laid out first, where the tools left it room the frame before: to the
         // keyboard the tab comes first, then the window keys, the tools and the body.
@@ -2271,32 +2423,49 @@ impl LoopcraftApp {
     /// whether the title was double-clicked.
     fn panel_title(&mut self, ui: &egui::Ui, header: Rect, tabs: &[Panel], active: Panel, entered: bool) -> bool {
         let mut flip = false;
+        let rtl = i18n::is_rtl();
         let room = self.dock.title.intersect(header);
         let p = ui.painter().with_clip_rect(room);
-        let mut x = room.left() + 8.0;
+        let mut x = if rtl { room.right() - 8.0 } else { room.left() + 8.0 };
         // The one in front first, with its trail; the others after it.
         for &tab in std::iter::once(&active).chain(tabs.iter().filter(|tab| **tab != active)) {
             let front = tab == active;
             let parts = if front { self.crumbs(tab) } else { vec![tab.title().to_string()] };
             let start = x;
             for part in &parts {
-                let galley = p.layout_no_wrap(part.clone(), t::display(t::TITLE), if front { t::TEXT() } else { t::TEXT_DIM() });
+                let galley = p.layout_no_wrap(i18n::display(part).into_owned(), t::display(t::TITLE), if front { t::TEXT() } else { t::TEXT_DIM() });
                 let width = galley.size().x;
-                p.galley(pos2(x, header.center().y - galley.size().y / 2.0), galley, t::TEXT());
-                x += width;
-                if front && tab != Panel::Rack && tab != Panel::Mixer {
-                    let c = pos2(x + 10.0, header.center().y);
-                    p.add(egui::Shape::line(vec![c + vec2(-2.0, -4.0), c + vec2(2.0, 0.0), c + vec2(-2.0, 4.0)], egui::Stroke::new(1.3, t::TEXT_DIM())));
-                    x += 20.0;
+                if rtl {
+                    p.galley(pos2(x - width, header.center().y - galley.size().y / 2.0), galley, t::TEXT());
+                    x -= width;
+                    if front && tab != Panel::Rack && tab != Panel::Mixer {
+                        let c = pos2(x - 10.0, header.center().y);
+                        p.add(egui::Shape::line(vec![c + vec2(2.0, -4.0), c + vec2(-2.0, 0.0), c + vec2(2.0, 4.0)], egui::Stroke::new(1.3, t::TEXT_DIM())));
+                        x -= 20.0;
+                    } else {
+                        x -= 6.0;
+                    }
                 } else {
-                    x += 6.0;
+                    p.galley(pos2(x, header.center().y - galley.size().y / 2.0), galley, t::TEXT());
+                    x += width;
+                    if front && tab != Panel::Rack && tab != Panel::Mixer {
+                        let c = pos2(x + 10.0, header.center().y);
+                        p.add(egui::Shape::line(vec![c + vec2(-2.0, -4.0), c + vec2(2.0, 0.0), c + vec2(-2.0, 4.0)], egui::Stroke::new(1.3, t::TEXT_DIM())));
+                        x += 20.0;
+                    } else {
+                        x += 6.0;
+                    }
                 }
             }
-            let r = Rect::from_x_y_ranges(start - 4.0..=(x - 2.0).min(room.right()).max(start + widgets::MIN_HIT - 4.0), header.y_range());
-            let hint = if tabs.len() > 1 {
-                "Show this window in front of the others docked with it"
+            let r = if rtl {
+                Rect::from_x_y_ranges((x + 2.0).max(room.left()).min(start + 4.0 - widgets::MIN_HIT)..=start + 4.0, header.y_range())
             } else {
-                "Drag the window's edges to resize it; float or close it at the right"
+                Rect::from_x_y_ranges(start - 4.0..=(x - 2.0).min(room.right()).max(start + widgets::MIN_HIT - 4.0), header.y_range())
+            };
+            let hint = if tabs.len() > 1 {
+                i18n::tl!("Show this window in front of the others docked with it")
+            } else {
+                i18n::tl!("Drag the window's edges to resize it; float or close it at the right")
             };
             let resp = widgets::hit(self, ui, &format!("panel.{}.tab", tab.id()), r, Sense::click(), hint);
             widgets::access(self, ui, resp.id, |node| {
@@ -2314,22 +2483,32 @@ impl LoopcraftApp {
                 self.dock.top_tab = tab;
             }
             flip |= resp.double_clicked() && front;
-            x += 10.0;
+            if rtl {
+                x -= 10.0;
+            } else {
+                x += 10.0;
+            }
         }
         let p = ui.painter().with_clip_rect(header);
         let floating = *self.floating(active);
         let windows = self.session.view.layout == Layout::Windows;
-        let float = match (windows, floating) {
-            (true, true) => "Maximise this window in the workspace",
-            (false, true) => "Dock this window",
-            (_, false) => "Float this window",
+        let (float_action, float_hint) = match (windows, floating) {
+            (true, true) => (i18n::tl!("Maximise in workspace"), i18n::tl!("Maximise this window in the workspace")),
+            (false, true) => (i18n::tl!("Dock"), i18n::tl!("Dock this window")),
+            (_, false) => (i18n::tl!("Float"), i18n::tl!("Float this window")),
         };
-        let keys = [("close", "Close this window"), ("float", float), ("minimize", "Minimise this window to its title bar, or restore it")];
-        for (i, (what, hint)) in keys.into_iter().take(if windows { 3 } else { 2 }).enumerate() {
+        let keys = [
+            ("close", i18n::tl!("Close"), i18n::tl!("Close this window")),
+            ("float", float_action, float_hint),
+            ("minimize", i18n::tl!("Minimise"), i18n::tl!("Minimise this window to its title bar, or restore it")),
+        ];
+        for (i, (what, action, hint)) in keys.into_iter().take(if windows { 3 } else { 2 }).enumerate() {
             // The marks are small; what answers to the pointer is all the room there is between them.
-            let r = Rect::from_center_size(pos2(header.right() - 13.0 - 20.0 * i as f32, header.center().y), egui::Vec2::splat(widgets::MIN_HIT));
+            let key_x = if rtl { header.left() + 13.0 + 20.0 * i as f32 } else { header.right() - 13.0 - 20.0 * i as f32 };
+            let r = Rect::from_center_size(pos2(key_x, header.center().y), egui::Vec2::splat(widgets::MIN_HIT));
             let resp = widgets::hit(self, ui, &format!("panel.{}.{what}", active.id()), r, Sense::click(), hint);
-            widgets::access(self, ui, resp.id, |node| node.set_label(format!("{} {}", hint.trim_end_matches(" this window"), active.title())));
+            let a11y_label = i18n::fmt("{action} {panel}", &[("action", action), ("panel", active.title())]);
+            widgets::access(self, ui, resp.id, |node| node.set_label(a11y_label));
             let stroke = egui::Stroke::new(1.3, if resp.hovered() { t::TEXT() } else { t::TEXT_DIM() });
             let c = r.center();
             if i == 2 {
@@ -2387,22 +2566,37 @@ impl LoopcraftApp {
         let main: Vec<Panel> = [Panel::Playlist, Panel::PianoRoll].into_iter().filter(|p| docked(*p)).collect();
 
         const GAP: f32 = 4.0;
+        let rtl = i18n::is_rtl();
         let area = ws.shrink(GAP);
         let (mut side, mut rest) = (None, None);
         match (rack || mixer, !main.is_empty()) {
             (true, true) => {
                 let width = self.dock.side_width.clamp(260.0, (area.width() - 320.0).max(260.0));
-                let (left, _) = area.split_left_right_at_x(area.right() - width - GAP);
-                let handle = Rect::from_min_max(pos2(left.right(), area.top()), pos2(left.right() + GAP, area.bottom()));
-                let resp = widgets::hit(self, ui, "dock.split", handle, Sense::drag(), "Drag to resize the panels");
-                if resp.hovered() || resp.dragged() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                    ui.painter().rect_filled(handle.shrink2(vec2(1.0, 0.0)), 1.0, t::ACCENT().gamma_multiply(0.6));
+                if rtl {
+                    let (left, _) = area.split_left_right_at_x(area.left() + width);
+                    let handle = Rect::from_min_max(pos2(left.right(), area.top()), pos2(left.right() + GAP, area.bottom()));
+                    let resp = widgets::hit(self, ui, "dock.split", handle, Sense::drag(), i18n::tl!("Drag to resize the panels"));
+                    if resp.hovered() || resp.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        ui.painter().rect_filled(handle.shrink2(vec2(1.0, 0.0)), 1.0, t::ACCENT().gamma_multiply(0.6));
+                    }
+                    if resp.dragged() {
+                        self.dock.side_width = width + resp.drag_delta().x;
+                    }
+                    (side, rest) = (Some(left), Some(Rect::from_min_max(pos2(handle.right(), area.top()), area.max)));
+                } else {
+                    let (left, _) = area.split_left_right_at_x(area.right() - width - GAP);
+                    let handle = Rect::from_min_max(pos2(left.right(), area.top()), pos2(left.right() + GAP, area.bottom()));
+                    let resp = widgets::hit(self, ui, "dock.split", handle, Sense::drag(), i18n::tl!("Drag to resize the panels"));
+                    if resp.hovered() || resp.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        ui.painter().rect_filled(handle.shrink2(vec2(1.0, 0.0)), 1.0, t::ACCENT().gamma_multiply(0.6));
+                    }
+                    if resp.dragged() {
+                        self.dock.side_width = width - resp.drag_delta().x;
+                    }
+                    (rest, side) = (Some(left), Some(Rect::from_min_max(pos2(handle.right(), area.top()), area.max)));
                 }
-                if resp.dragged() {
-                    self.dock.side_width = width - resp.drag_delta().x;
-                }
-                (rest, side) = (Some(left), Some(Rect::from_min_max(pos2(handle.right(), area.top()), area.max)));
             }
             (true, false) => side = Some(area),
             (false, true) => rest = Some(area),
@@ -2642,22 +2836,30 @@ impl LoopcraftApp {
         // First, as it is the first thing read: the keyboard walks the controls in the order they are laid out.
         self.toolbar(ui, bar);
         if self.session.view.browser {
-            // The browser, then its splitter: 6 points with a dark line down its right side.
+            // The browser, then its splitter: 6 points with a dark line down its workspace edge.
+            let rtl = i18n::is_rtl();
             let width = self.dock.browser_w.clamp(150.0, (ws.width() * 0.5).max(150.0));
-            let (side, rest) = ws.split_left_right_at_x(ws.left() + width);
-            let (side, split) = side.split_left_right_at_x(side.right() - 6.0);
+            let (side, split, rest, line) = if rtl {
+                let (rest, pane) = ws.split_left_right_at_x(ws.right() - width);
+                let (split, side) = pane.split_left_right_at_x(pane.left() + 6.0);
+                (side, split, rest, Rect::from_min_max(split.min, pos2(split.left() + 2.0, split.bottom())))
+            } else {
+                let (pane, rest) = ws.split_left_right_at_x(ws.left() + width);
+                let (side, split) = pane.split_left_right_at_x(pane.right() - 6.0);
+                (side, split, rest, Rect::from_min_max(pos2(split.right() - 2.0, split.top()), split.max))
+            };
             ws = rest;
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(side));
             self.focus.panel();
             browser::show(self, &mut child, side);
-            let resp = widgets::hit(self, ui, "dock.browser", split, Sense::drag(), "Drag to resize the browser");
+            let resp = widgets::hit(self, ui, "dock.browser", split, Sense::drag(), i18n::tl!("Drag to resize the browser"));
             ui.painter().rect_filled(split, 0.0, t::WORKSPACE());
-            ui.painter().rect_filled(Rect::from_min_max(pos2(split.right() - 2.0, split.top()), split.max), 0.0, t::BORDER());
+            ui.painter().rect_filled(line, 0.0, t::BORDER());
             if resp.hovered() || resp.dragged() {
                 ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             if resp.dragged() {
-                self.dock.browser_w = width + resp.drag_delta().x;
+                self.dock.browser_w = if rtl { width - resp.drag_delta().x } else { width + resp.drag_delta().x };
             }
         }
         self.dropped_files(&ctx);

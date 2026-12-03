@@ -73,7 +73,7 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
             app.exec(command, json!({"open": false}));
             continue;
         };
-        let title = format!("{title}: {}", auto.name);
+        let title = format!("{}: {}", crate::i18n::t(title), auto.name);
         if !widgets::window(app, ctx, egui::Id::new(id), &title, workspace.center() - size / 2.0, workspace, frame, |app, ui| {
             body(app, ui, &project, clip, auto)
         }) {
@@ -102,7 +102,10 @@ fn slot(left: &mut f32, top: f32, width: f32) -> Rect {
 /// A tick as the song counts it: `bar 2 · beat 3 · +12`.
 fn position(project: &Project, tick: u32) -> String {
     let (bar, beat) = (project.bar_ticks().max(1), project.beat_ticks().max(1));
-    format!("bar {} · beat {} · +{}", tick / bar + 1, tick % bar / beat + 1, tick % bar % beat)
+    crate::i18n::fmt(
+        "bar {bar} · beat {beat} · +{tick}",
+        &[("bar", &(tick / bar + 1).to_string()), ("beat", &(tick % bar / beat + 1).to_string()), ("tick", &(tick % bar % beat).to_string())],
+    )
 }
 
 fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, auto: &AutomationClip) {
@@ -134,12 +137,28 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
     // The bar: the tools, snap, and what the pointer is on.
     let mut left = bar.left();
     for (tool, id, caption, hint) in Tool::ALL {
-        if widgets::text_button(app, ui, &format!("autoedit.tool.{id}"), slot(&mut left, bar.top(), 54.0), caption, state.tool == tool, hint) {
+        if widgets::text_button(
+            app,
+            ui,
+            &format!("autoedit.tool.{id}"),
+            slot(&mut left, bar.top(), 54.0),
+            crate::i18n::t(caption),
+            state.tool == tool,
+            crate::i18n::t(hint),
+        ) {
             app.exec("automation.edit", json!({"tool": id}));
         }
     }
     left += 8.0;
-    if widgets::text_button(app, ui, "autoedit.snap", slot(&mut left, bar.top(), 50.0), "Snap", state.snap, "Points land on the grid the snap setting names") {
+    if widgets::text_button(
+        app,
+        ui,
+        "autoedit.snap",
+        slot(&mut left, bar.top(), 50.0),
+        crate::i18n::tl!("Snap"),
+        state.snap,
+        crate::i18n::tl!("Points land on the grid the snap setting names"),
+    ) {
         app.exec("automation.edit", json!({"snap": !state.snap}));
     }
     let about = Rect::from_min_max(pos2(left + 10.0, bar.top()), bar.max);
@@ -178,7 +197,10 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
     }
 
     let hint = Tool::ALL.iter().find(|(tool, ..)| *tool == state.tool).map_or("", |(.., hint)| hint);
-    let hint = format!("{hint}. Drag a stretch's handle to bend it. Right-click a point for its menu, a handle to straighten it. Ctrl+scroll zooms");
+    let hint = crate::i18n::fmt(
+        "{tool}. Drag a stretch's handle to bend it. Right-click a point for its menu, a handle to straighten it. Ctrl+scroll zooms",
+        &[("tool", crate::i18n::t(hint))],
+    );
     let resp = widgets::hit(app, ui, "autoedit.curve", area, Sense::click_and_drag(), &hint);
     let (memory, key) = (resp.id.with("drag"), app.drag_key("autoedit"));
     let draw = |app: &mut LoopcraftApp, points: Value| app.exec("automation.draw", json!({"automation": clip, "points": points, "drag": key}));
@@ -287,7 +309,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
     });
 
     // Under the pointer: where and what level, in the target's own units; the wheel moves along and zooms.
-    let mut reading = format!("{} points", auto.points.len());
+    let mut reading = crate::i18n::fmt("{n} points", &[("n", &auto.points.len().to_string())]);
     if let Some(pos) = resp.hover_pos() {
         let (tick, level) = at(pos);
         reading = format!("{}  ·  {}", position(project, tick), readout(project, &auto.target, level));
@@ -311,7 +333,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
     }
     lens.scroll = lens.scroll.max(0.0);
     ui.data_mut(|d| d.insert_temp(lens_id, lens));
-    p.with_clip_rect(about).text(about.right_center(), Align2::RIGHT_CENTER, reading, font(12.0), t::TEXT());
+    p.with_clip_rect(about).text(about.right_center(), Align2::RIGHT_CENTER, crate::i18n::display(&reading), font(12.0), t::TEXT());
 
     // The keys: an edit each, on the selected points or, with none selected, on the whole curve.
     left = keys.left();
@@ -331,7 +353,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
         ("delete", "Delete", 56.0, "Deletes the selected points (Delete)", "automation.removePoints", json!({})),
     ];
     for (id, caption, width, hint, command, params) in edits {
-        if widgets::text_button(app, ui, &format!("autoedit.{id}"), slot(&mut left, keys.top(), width), caption, false, hint) {
+        if widgets::text_button(app, ui, &format!("autoedit.{id}"), slot(&mut left, keys.top(), width), crate::i18n::t(caption), false, crate::i18n::t(hint)) {
             app.exec(command, of(clip, params));
         }
     }
@@ -343,19 +365,36 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
     };
     left += 8.0;
     let current = TOLERANCES.iter().position(|tolerance| *tolerance == state.tolerance);
-    let shown = format!("Within {}", percent(state.tolerance));
-    if let Some(tolerance) =
-        pick(app, "tolerance", slot(&mut left, keys.top(), 104.0), &shown, &tolerances, current, "How far off the curve Simplify lets a point be")
-            .and_then(|n| TOLERANCES.get(n))
+    let shown = crate::i18n::fmt("Within {pct}", &[("pct", &percent(state.tolerance))]);
+    if let Some(tolerance) = pick(
+        app,
+        "tolerance",
+        slot(&mut left, keys.top(), 104.0),
+        &shown,
+        &tolerances,
+        current,
+        crate::i18n::tl!("How far off the curve Simplify lets a point be"),
+    )
+    .and_then(|n| TOLERANCES.get(n))
     {
         app.exec("automation.edit", json!({"tolerance": tolerance}));
     }
-    let hint = "Scale levels: makes the curve's swings about its middle larger or smaller";
-    if let Some(levels) = pick(app, "scale", slot(&mut left, keys.top(), 112.0), "Scale levels", &scales, None, hint).and_then(|n| SCALES.get(n)) {
+    let hint = crate::i18n::tl!("Scale levels: makes the curve's swings about its middle larger or smaller");
+    if let Some(levels) =
+        pick(app, "scale", slot(&mut left, keys.top(), 112.0), crate::i18n::tl!("Scale levels"), &scales, None, hint).and_then(|n| SCALES.get(n))
+    {
         app.exec("automation.scale", of(clip, json!({"levels": levels})));
     }
     let lfo = Rect::from_min_max(pos2(keys.right() - 60.0, keys.top()), keys.max);
-    if widgets::text_button(app, ui, "autoedit.lfo", lfo, "LFO…", auto.lfo.on, "The clip's properties: an LFO on top of the drawn curve") {
+    if widgets::text_button(
+        app,
+        ui,
+        "autoedit.lfo",
+        lfo,
+        crate::i18n::tl!("LFO…"),
+        auto.lfo.on,
+        crate::i18n::tl!("The clip's properties: an LFO on top of the drawn curve"),
+    ) {
         app.exec("automation.props", of(clip, json!({})));
     }
 }
@@ -363,11 +402,11 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
 /// A cycle length in beats as its drop-down names it.
 fn beats_label(beats: f32) -> String {
     if beats < 1.0 {
-        format!("1/{} beat", (1.0 / beats).round())
+        crate::i18n::fmt("1/{denom} beat", &[("denom", &(1.0 / beats).round().to_string())])
     } else if beats == 1.0 {
-        "1 beat".into()
+        crate::i18n::t("1 beat").to_string()
     } else {
-        format!("{beats} beats")
+        crate::i18n::fmt("{beats} beats", &[("beats", &beats.to_string())])
     }
 }
 
@@ -400,23 +439,41 @@ fn properties(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usiz
     let row = Rect::from_min_size(pos2(inner.left(), well.bottom() + GAP + 2.0), vec2(inner.width(), ROW));
     let mut left = row.left();
     let slot = |left: &mut f32, width: f32| slot(left, row.top(), width);
-    if widgets::led(app, ui, "autoprops.lfo.on", slot(&mut left, ROW), lfo.on, "LFO: an oscillation on top of the drawn curve").clicked() {
+    if widgets::led(app, ui, "autoprops.lfo.on", slot(&mut left, ROW), lfo.on, crate::i18n::tl!("LFO: an oscillation on top of the drawn curve")).clicked() {
         set(app, json!({"on": !lfo.on}));
     }
-    p.text(pos2(left, row.center().y), Align2::LEFT_CENTER, "LFO", t::font(13.0), t::TEXT());
+    p.text(pos2(left, row.center().y), Align2::LEFT_CENTER, crate::i18n::display(crate::i18n::tl!("LFO")), t::font(13.0), t::TEXT());
     left += 38.0;
-    let shapes = LfoShape::ALL.map(LfoShape::label);
+    let shapes: Vec<String> = LfoShape::ALL.iter().map(|s| crate::i18n::t(s.label()).to_string()).collect();
+    let shape_refs: Vec<&str> = shapes.iter().map(String::as_str).collect();
     let current = LfoShape::ALL.iter().position(|shape| *shape == lfo.shape);
-    if let Some(shape) = widgets::dropdown(app, ui, "autoprops.lfo.shape", slot(&mut left, 118.0), lfo.shape.label(), &shapes, current, "The LFO's wave")
-        .and_then(|n| LfoShape::ALL.get(n))
+    if let Some(shape) = widgets::dropdown(
+        app,
+        ui,
+        "autoprops.lfo.shape",
+        slot(&mut left, 118.0),
+        crate::i18n::t(lfo.shape.label()),
+        &shape_refs,
+        current,
+        crate::i18n::tl!("The LFO's wave"),
+    )
+    .and_then(|n| LfoShape::ALL.get(n))
     {
         set(app, json!({"shape": shape}));
     }
-    if widgets::text_button(app, ui, "autoprops.lfo.sync", slot(&mut left, 52.0), "Sync", lfo.sync, "Timed by the song's beats; off, by the clock in Hz") {
+    if widgets::text_button(
+        app,
+        ui,
+        "autoprops.lfo.sync",
+        slot(&mut left, 52.0),
+        crate::i18n::tl!("Sync"),
+        lfo.sync,
+        crate::i18n::tl!("Timed by the song's beats; off, by the clock in Hz"),
+    ) {
         set(app, json!({"sync": !lfo.sync}));
     }
-    let hint = "Multiply: the LFO takes away from the drawn curve instead of swinging about it";
-    if widgets::text_button(app, ui, "autoprops.lfo.multiply", slot(&mut left, 74.0), "Multiply", lfo.multiply, hint) {
+    let hint = crate::i18n::tl!("Multiply: the LFO takes away from the drawn curve instead of swinging about it");
+    if widgets::text_button(app, ui, "autoprops.lfo.multiply", slot(&mut left, 74.0), crate::i18n::tl!("Multiply"), lfo.multiply, hint) {
         set(app, json!({"multiply": !lfo.multiply}));
     }
 
@@ -425,29 +482,51 @@ fn properties(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usiz
     let cell = |n: f32| Rect::from_min_size(pos2(dials.left() + 132.0 * n, dials.top()), vec2(124.0, dials.height()));
     let dial = |app: &mut LoopcraftApp, n: f32, id: &str, name: &str, at: f32, default: f32, shown: String, hint: &str| {
         let cell = cell(n);
-        p.text(cell.center_top() + vec2(0.0, 7.0), Align2::CENTER_CENTER, name, font(11.0), t::TEXT_DIM());
-        p.text(cell.center_bottom() - vec2(0.0, 7.0), Align2::CENTER_CENTER, shown, font(11.0), t::TEXT());
+        p.text(cell.center_top() + vec2(0.0, 7.0), Align2::CENTER_CENTER, crate::i18n::display(name), font(11.0), t::TEXT_DIM());
+        p.text(cell.center_bottom() - vec2(0.0, 7.0), Align2::CENTER_CENTER, crate::i18n::display(&shown), font(11.0), t::TEXT());
         widgets::knob(app, ui, &format!("autoprops.lfo.{id}"), Rect::from_center_size(cell.center(), egui::Vec2::splat(40.0)), at, default, hint)
     };
     let key = app.drag_key("lfo");
     if lfo.sync {
         let rate = cell(0.0);
-        p.text(rate.center_top() + vec2(0.0, 7.0), Align2::CENTER_CENTER, "Rate", font(11.0), t::TEXT_DIM());
+        p.text(rate.center_top() + vec2(0.0, 7.0), Align2::CENTER_CENTER, crate::i18n::display(crate::i18n::tl!("Rate")), font(11.0), t::TEXT_DIM());
         let labels: Vec<String> = LFO_BEATS.iter().map(|beats| beats_label(*beats)).collect();
         let options: Vec<&str> = labels.iter().map(String::as_str).collect();
         let drop = Rect::from_center_size(rate.center(), vec2(112.0, ROW));
         let current = LFO_BEATS.iter().position(|beats| *beats == lfo.beats);
-        let picked = widgets::dropdown(app, ui, "autoprops.lfo.beats", drop, &beats_label(lfo.beats), &options, current, "How long one cycle of the LFO takes");
+        let picked = widgets::dropdown(
+            app,
+            ui,
+            "autoprops.lfo.beats",
+            drop,
+            &beats_label(lfo.beats),
+            &options,
+            current,
+            crate::i18n::tl!("How long one cycle of the LFO takes"),
+        );
         if let Some(beats) = picked.and_then(|n| LFO_BEATS.get(n)) {
             set(app, json!({"beats": beats}));
         }
-    } else if let Some(at) = dial(app, 0.0, "hz", "Rate", hz_knob(lfo.hz), hz_knob(2.0), format!("{:.2} Hz", lfo.hz), "How fast the LFO runs") {
+    } else if let Some(at) =
+        dial(app, 0.0, "hz", crate::i18n::tl!("Rate"), hz_knob(lfo.hz), hz_knob(2.0), format!("{:.2} Hz", lfo.hz), crate::i18n::tl!("How fast the LFO runs"))
+    {
         set(app, json!({"hz": knob_hz(at), "drag": key}));
     }
-    if let Some(depth) = dial(app, 1.0, "depth", "Depth", lfo.depth, 0.5, format!("{:.0}%", lfo.depth * 100.0), "How far the LFO swings") {
+    if let Some(depth) =
+        dial(app, 1.0, "depth", crate::i18n::tl!("Depth"), lfo.depth, 0.5, format!("{:.0}%", lfo.depth * 100.0), crate::i18n::tl!("How far the LFO swings"))
+    {
         set(app, json!({"depth": depth, "drag": key}));
     }
-    if let Some(phase) = dial(app, 2.0, "phase", "Phase", lfo.phase, 0.0, format!("{:.0}°", lfo.phase * 360.0), "Where in its cycle the LFO starts") {
+    if let Some(phase) = dial(
+        app,
+        2.0,
+        "phase",
+        crate::i18n::tl!("Phase"),
+        lfo.phase,
+        0.0,
+        format!("{:.0}°", lfo.phase * 360.0),
+        crate::i18n::tl!("Where in its cycle the LFO starts"),
+    ) {
         set(app, json!({"phase": phase, "drag": key}));
     }
 }

@@ -25,13 +25,20 @@ use crate::theme::{self as t, font, line};
 use crate::{DragPayload, LoopcraftApp, widgets};
 
 /// The tabs: the name in their ids, what assistive technology calls them, their glyphs and hints.
-const TABS: [(&str, &str, widgets::Icon, &str); 5] = [
-    ("all", "All", widgets::Icon::Wave, "All: the project, the plugins and your folders"),
-    ("project", "Project", widgets::Icon::File, "Current project: its patterns, history and channels"),
-    ("plugins", "Plugins", widgets::Icon::Speaker, "Plugin database: the instruments and effects, and their presets"),
-    ("files", "Files", widgets::Icon::Folder, "Files: the folders you have added"),
-    ("favorites", "Favourites", widgets::Icon::Star, "Favourites: every file, instrument, effect and preset you starred"),
-];
+fn tabs() -> [(&'static str, &'static str, widgets::Icon, &'static str); 5] {
+    [
+        ("all", crate::i18n::tl!("All"), widgets::Icon::Wave, crate::i18n::tl!("All: the project, the plugins and your folders")),
+        ("project", crate::i18n::tl!("Project"), widgets::Icon::File, crate::i18n::tl!("Current project: its patterns, history and channels")),
+        ("plugins", crate::i18n::tl!("Plugins"), widgets::Icon::Speaker, crate::i18n::tl!("Plugin database: the instruments and effects, and their presets")),
+        ("files", crate::i18n::tl!("Files"), widgets::Icon::Folder, crate::i18n::tl!("Files: the folders you have added")),
+        (
+            "favorites",
+            crate::i18n::tl!("Favourites"),
+            widgets::Icon::Star,
+            crate::i18n::tl!("Favourites: every file, instrument, effect and preset you starred"),
+        ),
+    ]
+}
 /// The Favourites tab.
 const FAVOURITES: usize = 4;
 /// Every section of the tree, by its key in `browser_closed`: Collapse all closes them all.
@@ -285,19 +292,21 @@ impl Node {
     /// What the hint bar says of the row. (A file says where it is instead, or what it holds.)
     fn hint(&self) -> &str {
         match &self.kind {
-            Kind::Folder(_) => "Click to open or close this section",
-            Kind::Dir { root: true, .. } => "One of your folders: click to open or close it, right-click to rescan it, process its audio files or remove it",
-            Kind::Dir { .. } => "Folder: click to open or close it, right-click to rescan it or process its audio files",
+            Kind::Folder(_) => crate::i18n::tl!("Click to open or close this section"),
+            Kind::Dir { root: true, .. } => {
+                crate::i18n::tl!("One of your folders: click to open or close it, right-click to rescan it, process its audio files or remove it")
+            }
+            Kind::Dir { .. } => crate::i18n::tl!("Folder: click to open or close it, right-click to rescan it or process its audio files"),
             Kind::File(path, _) => path,
             Kind::Run { command, .. } => match *command {
-                "pattern.select" => "Pattern: click to select it, or drag it onto the playlist",
-                "channel.select" => "Channel: click to select it",
-                "edit.step" => "History: click to go back or forward to this step",
-                "channel.add" => "Instrument: click to add it as a channel, or drag it onto the channel rack",
-                "mixer.addEffect" => "Effect: click to add it to the selected mixer track, or drag it onto a track",
-                _ => "Preset: click to load it into the selected channel or mixer track; right-click for the same",
+                "pattern.select" => crate::i18n::tl!("Pattern: click to select it, or drag it onto the playlist"),
+                "channel.select" => crate::i18n::tl!("Channel: click to select it"),
+                "edit.step" => crate::i18n::tl!("History: click to go back or forward to this step"),
+                "channel.add" => crate::i18n::tl!("Instrument: click to add it as a channel, or drag it onto the channel rack"),
+                "mixer.addEffect" => crate::i18n::tl!("Effect: click to add it to the selected mixer track, or drag it onto a track"),
+                _ => crate::i18n::tl!("Preset: click to load it into the selected channel or mixer track; right-click for the same"),
             },
-            Kind::AddFolder => "Add a folder of yours: its audio, MIDI and project files are listed and searched here",
+            Kind::AddFolder => crate::i18n::tl!("Add a folder of yours: its audio, MIDI and project files are listed and searched here"),
             // Lettering only: it says what it says.
             Kind::Note => &self.text,
         }
@@ -514,7 +523,11 @@ fn starred(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: 
         }
     }
     if tree.nodes.is_empty() {
-        let note = if tree.narrowed() { "Nothing matches" } else { "Star a file, an instrument, an effect or a preset to keep it here" };
+        let note = if tree.narrowed() {
+            crate::i18n::tl!("Nothing matches")
+        } else {
+            crate::i18n::tl!("Star a file, an instrument, an effect or a preset to keep it here")
+        };
         tree.fixed("browser.favorites.none".into(), 0, Glyph::None, note, t::TEXT_DIM(), Kind::Note);
     }
     tree.nodes
@@ -568,8 +581,8 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
     let searching = !tree.query.is_empty();
     let filtering = !tree.filter.is_empty();
     let run = |command, params| Kind::Run { command, params, menu: "" };
-    if (tab == 0 || tab == 1) && tree.folder("project", 0, "Current project", t::TREE_PROJECT()) {
-        if tree.folder("patterns", 1, "Patterns", t::TREE_PATTERNS()) {
+    if (tab == 0 || tab == 1) && tree.folder("project", 0, crate::i18n::tl!("Current project"), t::TREE_PROJECT()) {
+        if tree.folder("patterns", 1, crate::i18n::tl!("Patterns"), t::TREE_PATTERNS()) {
             for (i, pat) in project.patterns.iter().enumerate() {
                 tree.leaf(
                     format!("browser.pattern{i}"),
@@ -584,19 +597,43 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
         }
         // Undo history: every step by name. Click one to return to just after it. A search is
         // for things, not for what was done to them.
-        if !tree.narrowed() && tree.folder("history", 1, "History", t::TREE_HISTORY()) {
+        if !tree.narrowed() && tree.folder("history", 1, crate::i18n::tl!("History"), t::TREE_HISTORY()) {
             let (undo, redo) = app.session.history();
             let done = undo.len();
             let step = |steps: i64| if steps == 0 { Kind::Note } else { run("edit.step", json!({"steps": steps})) };
-            tree.leaf("browser.history.start".into(), 2, Glyph::History, "Project as opened", t::TREE_HISTORY(), done == 0, step(-(done as i64)));
+            tree.leaf(
+                "browser.history.start".into(),
+                2,
+                Glyph::History,
+                crate::i18n::tl!("Project as opened"),
+                t::TREE_HISTORY(),
+                done == 0,
+                step(-(done as i64)),
+            );
             for (i, label) in undo.iter().enumerate() {
-                tree.leaf(format!("browser.history.{i}"), 2, Glyph::History, label, t::TREE_HISTORY(), i + 1 == done, step(-((done - 1 - i) as i64)));
+                tree.leaf(
+                    format!("browser.history.{i}"),
+                    2,
+                    Glyph::History,
+                    crate::i18n::t(label),
+                    t::TREE_HISTORY(),
+                    i + 1 == done,
+                    step(-((done - 1 - i) as i64)),
+                );
             }
             for (j, label) in redo.iter().enumerate() {
-                tree.leaf(format!("browser.history.redo{j}"), 2, Glyph::History, label, t::TEXT_DIM().gamma_multiply(0.6), false, step(j as i64 + 1));
+                tree.leaf(
+                    format!("browser.history.redo{j}"),
+                    2,
+                    Glyph::History,
+                    crate::i18n::t(label),
+                    t::TEXT_DIM().gamma_multiply(0.6),
+                    false,
+                    step(j as i64 + 1),
+                );
             }
         }
-        if tree.folder("channels", 1, "Channels", t::TREE_CHANNELS()) {
+        if tree.folder("channels", 1, crate::i18n::tl!("Channels"), t::TREE_CHANNELS()) {
             for (i, ch) in project.channels.iter().enumerate() {
                 tree.leaf(
                     format!("browser.channel{i}"),
@@ -610,11 +647,11 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
             }
         }
     }
-    if (tab == 0 || tab == 2) && tree.folder("plugins", 0, "Plugin database", t::TREE_PLUGINS()) {
+    if (tab == 0 || tab == 2) && tree.folder("plugins", 0, crate::i18n::tl!("Plugin database"), t::TREE_PLUGINS()) {
         let look = |generator| if generator { (Glyph::Generator, t::TREE_PLUGINS()) } else { (Glyph::Effect, t::TREE_EFFECTS()) };
         for (key, title, generators, command, menu) in [
-            ("generators", "Generators", true, "channel.add", "Add as channel"),
-            ("effects", "Effects", false, "mixer.addEffect", "Add to selected mixer track"),
+            ("generators", crate::i18n::tl!("Generators"), true, "channel.add", crate::i18n::tl!("Add as channel")),
+            ("effects", crate::i18n::tl!("Effects"), false, "mixer.addEffect", crate::i18n::tl!("Add to selected mixer track")),
         ] {
             let (icon, tint) = look(generators);
             if tree.folder(key, 1, title, tint) {
@@ -625,30 +662,31 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
                 }
             }
         }
-        if tree.folder("presets", 1, "Presets", t::TREE_PLUGINS()) {
+        if tree.folder("presets", 1, crate::i18n::tl!("Presets"), t::TREE_PLUGINS()) {
             // The factory presets, then the user's own (marked: they are saved, renamed and
             // deleted in the plugin's window).
             let own = userpresets::all();
             let factory = presets::FACTORY.iter().map(|preset| (preset.kind, preset.name, ""));
-            for (kind, name, mark) in factory.chain(own.iter().map(|(kind, name)| (*kind, name.as_str(), "  (yours)"))) {
+            let yours = crate::i18n::tl!("  (yours)");
+            for (kind, name, mark) in factory.chain(own.iter().map(|(kind, name)| (*kind, name.as_str(), yours))) {
                 // An instrument's preset goes to the selected channel, an effect's to the first
                 // such effect on the selected mixer track.
                 let (params, menu) = if kind.is_generator() {
-                    (json!({"name": name}), "Load into selected channel")
+                    (json!({"name": name}), crate::i18n::tl!("Load into selected channel"))
                 } else {
                     let effects = project.mixer.get(app.session.insert).map(|insert| &insert.effects);
                     let slot = effects.and_then(|fx| fx.iter().position(|slot| slot.plugin.kind == kind)).unwrap_or(0);
-                    (json!({"name": name, "slot": slot}), "Load into selected mixer track")
+                    (json!({"name": name, "slot": slot}), crate::i18n::tl!("Load into selected mixer track"))
                 };
                 let (icon, tint) = look(kind.is_generator());
-                let text = format!("{}: {name}{mark}", kind.label());
+                let text = format!("{}: {name}{mark}", crate::i18n::t(kind.label()));
                 let id = format!("browser.preset.{}.{name}", kind.id());
                 tree.leaf(id, 2, icon, &text, tint, false, Kind::Run { command: "preset.apply", params, menu });
             }
         }
     }
-    if (tab == 0 || tab == 3) && tree.folder("files", 0, "Files", t::TREE_FILES()) {
-        if tree.folder("favorites", 1, "Favourites", t::ACCENT()) {
+    if (tab == 0 || tab == 3) && tree.folder("files", 0, crate::i18n::tl!("Files"), t::TREE_FILES()) {
+        if tree.folder("favorites", 1, crate::i18n::tl!("Favourites"), t::ACCENT()) {
             for path in favorites {
                 tree.file("favorite", 2, file_name(path), path, library::kind_of(Path::new(path)));
             }
@@ -664,7 +702,7 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
                 tree.file("found", 1, name, path, kind);
             }
             if found.is_some_and(|f| f.truncated) {
-                tree.fixed("browser.found.more".into(), 1, Glyph::None, "More in your folders: narrow the search", t::TEXT_DIM(), Kind::Note);
+                tree.fixed("browser.found.more".into(), 1, Glyph::None, crate::i18n::tl!("More in your folders: narrow the search"), t::TEXT_DIM(), Kind::Note);
             }
         } else if filtering {
             // The files that carry the tags, wherever they are: no folder is walked for them.
@@ -676,13 +714,13 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
             for root in &roots {
                 tree.directory(&app.browser_listing.dirs, root, file_name(root), 1, true);
             }
-            tree.fixed("browser.addFolder".into(), 1, Glyph::Add, "Add a folder…", t::TEXT_DIM(), Kind::AddFolder);
+            tree.fixed("browser.addFolder".into(), 1, Glyph::Add, crate::i18n::tl!("Add a folder…"), t::TEXT_DIM(), Kind::AddFolder);
         }
     }
     if tree.narrowed() {
         tree.prune();
         if tree.nodes.is_empty() {
-            tree.fixed("browser.found.none".into(), 0, Glyph::None, "Nothing matches", t::TEXT_DIM(), Kind::Note);
+            tree.fixed("browser.found.none".into(), 0, Glyph::None, crate::i18n::tl!("Nothing matches"), t::TEXT_DIM(), Kind::Note);
         }
     }
     tree.nodes
@@ -693,6 +731,7 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
 /// favourite. A row that can be starred shows its star under the pointer, to click
 /// (`<row>.star`).
 fn row(app: &mut LoopcraftApp, ui: &mut Ui, node: &Node, cursor: bool, star: bool, hint: &str) -> egui::Response {
+    let rtl = crate::i18n::is_rtl();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
     let payload = node.payload();
     let sense = match node.kind {
@@ -721,19 +760,30 @@ fn row(app: &mut LoopcraftApp, ui: &mut Ui, node: &Node, cursor: bool, star: boo
     }
     // A row keeps its section's tint: brighter at the top of the tree, a little dimmer down it.
     let color = widgets::tint(node.tint, if node.depth == 0 { 0.12 } else { -0.06 * node.depth.min(2) as f32 });
-    let x = rect.left() + GUTTER + node.depth as f32 * INDENT;
-    glyph(&p, node.glyph, pos2(x + 14.0, rect.center().y + down), color);
+    let x = if rtl { rect.right() - GUTTER - node.depth as f32 * INDENT } else { rect.left() + GUTTER + node.depth as f32 * INDENT };
+    glyph(&p, node.glyph, pos2(if rtl { x - 14.0 } else { x + 14.0 }, rect.center().y + down), color);
     let mut lettering = rect;
     if let Some((param, key)) = node.star().filter(|_| star || ui.rect_contains_pointer(rect)) {
-        lettering.set_right(rect.right() - 20.0);
-        let at = Rect::from_center_size(pos2(rect.right() - 11.0, rect.center().y), egui::Vec2::splat(18.0));
-        let hint = if star { "Take it out of the favourites" } else { "Star it: keep it in the Favourites tab" };
+        let star_center = if rtl {
+            lettering.set_left(rect.left() + 20.0);
+            pos2(rect.left() + 11.0, rect.center().y)
+        } else {
+            lettering.set_right(rect.right() - 20.0);
+            pos2(rect.right() - 11.0, rect.center().y)
+        };
+        let at = Rect::from_center_size(star_center, egui::Vec2::splat(18.0));
+        let hint = if star { crate::i18n::tl!("Take it out of the favourites") } else { crate::i18n::tl!("Star it: keep it in the Favourites tab") };
         let pressed = widgets::bare_button(app, ui, &format!("{}.star", node.id), at, widgets::Icon::Star, star, t::TEXT_DIM(), hint);
         if pressed.clicked() {
             app.exec("browser.favorite", json!({param: key}));
         }
     }
-    p.with_clip_rect(lettering).text(pos2(x + 25.0, rect.center().y + down), egui::Align2::LEFT_CENTER, &node.text, font(t::BODY), color);
+    let shown = crate::i18n::display(&node.text);
+    if rtl {
+        p.with_clip_rect(lettering).text(pos2(x - 25.0, rect.center().y + down), egui::Align2::RIGHT_CENTER, shown.as_ref(), font(t::BODY), color);
+    } else {
+        p.with_clip_rect(lettering).text(pos2(x + 25.0, rect.center().y + down), egui::Align2::LEFT_CENTER, shown.as_ref(), font(t::BODY), color);
+    }
     resp
 }
 
@@ -743,34 +793,44 @@ fn row(app: &mut LoopcraftApp, ui: &mut Ui, node: &Node, cursor: bool, star: boo
 /// submenu that ticks the user's tags on it (`<id>.menu.tags.<tag>`) and makes new ones
 /// (`<id>.menu.tags.new`).
 fn menu(app: &mut LoopcraftApp, resp: &egui::Response, node: &Node, favorite: bool, tags: &BTreeMap<String, Vec<String>>) -> Option<&'static str> {
-    let star: &[&str] = match node.star() {
-        Some(_) if favorite => &[UNSTAR],
-        Some(_) => &[STAR],
+    let star: &[(&str, &str)] = match node.star() {
+        Some(_) if favorite => &[(UNSTAR, crate::i18n::tl!("Remove from favourites"))],
+        Some(_) => &[(STAR, crate::i18n::tl!("Add to favourites"))],
         None => &[],
     };
-    let items = match &node.kind {
+    let items: Vec<(&str, &str)> = match &node.kind {
         Kind::File(_, kind) => {
-            let own: &[&str] = match kind.as_str() {
-                "audio" => &["Preview", "Load into selected channel", "Add as new channel"],
-                "midi" => &["Import"],
-                "soundfont" => &["Add as new channel"],
-                _ => &["Open"],
+            let own: &[(&str, &str)] = match kind.as_str() {
+                "audio" => &[
+                    ("Preview", crate::i18n::tl!("Preview")),
+                    ("Load into selected channel", crate::i18n::tl!("Load into selected channel")),
+                    ("Add as new channel", crate::i18n::tl!("Add as new channel")),
+                ],
+                "midi" => &[("Import", crate::i18n::tl!("Import"))],
+                "soundfont" => &[("Add as new channel", crate::i18n::tl!("Add as new channel"))],
+                _ => &[("Open", crate::i18n::tl!("Open"))],
             };
             // The web build has no file manager to show anything in.
-            [own, star, if cfg!(target_arch = "wasm32") { &[] } else { &[REVEAL] }].concat()
+            let reveal: &[(&str, &str)] = &[(REVEAL, crate::i18n::tl!("Show in file manager"))];
+            [own, star, if cfg!(target_arch = "wasm32") { &[] } else { reveal }].concat()
         }
         // (The web build has no folders to write processed files into.)
         Kind::Dir { root, .. } => {
-            [&["Rescan"][..], if cfg!(target_arch = "wasm32") { &[] } else { &[PROCESS] }, if *root { &["Remove folder"] } else { &[] }].concat()
+            let rescan: &[(&str, &str)] = &[("Rescan", crate::i18n::tl!("Rescan"))];
+            let process: &[(&str, &str)] = &[(PROCESS, crate::i18n::tl!("Process…"))];
+            let remove: &[(&str, &str)] = &[("Remove folder", crate::i18n::tl!("Remove folder"))];
+            [rescan, if cfg!(target_arch = "wasm32") { &[] } else { process }, if *root { remove } else { &[] }].concat()
         }
-        Kind::Run { menu, .. } if node.taggable() => std::iter::once(*menu).filter(|menu| !menu.is_empty()).chain(star.iter().copied()).collect(),
+        Kind::Run { menu, .. } if node.taggable() => {
+            std::iter::once((*menu, crate::i18n::t(menu))).filter(|(id, _)| !id.is_empty()).chain(star.iter().copied()).collect()
+        }
         _ => return None,
     };
     let mut chosen = None;
     resp.context_menu(|ui| {
         let menu = format!("{}.menu", node.id);
-        for item in &items {
-            if widgets::menu_item(app, ui, &menu, &widgets::menu_id(item), item, true) {
+        for (item, label) in &items {
+            if widgets::menu_item(app, ui, &menu, &widgets::menu_id(item), label, true) {
                 chosen = Some(*item);
             }
         }
@@ -782,7 +842,8 @@ fn menu(app: &mut LoopcraftApp, resp: &egui::Response, node: &Node, favorite: bo
             let mut all: Vec<&String> = tags.values().flatten().collect();
             all.sort();
             all.dedup();
-            let entry = widgets::sub_menu(ui, "Tags", |ui| {
+            let tags_label = crate::i18n::tl!("Tags");
+            let entry = widgets::sub_menu(ui, tags_label, |ui| {
                 let mine = tags.get(key);
                 for tag in all {
                     let row = widgets::MenuRow::new(tag.as_str()).mark(widgets::Mark::Tick(mine.is_some_and(|mine| mine.contains(tag))));
@@ -790,11 +851,11 @@ fn menu(app: &mut LoopcraftApp, resp: &egui::Response, node: &Node, favorite: bo
                         app.exec("browser.tag", json!({"key": key, "tag": tag}));
                     }
                 }
-                if widgets::menu_item(app, ui, &sub, "new", "New tag…", true) {
-                    app.ask("New tag", "", "browser.tag", json!({"key": key, "on": true}));
+                if widgets::menu_item(app, ui, &sub, "new", crate::i18n::tl!("New tag…"), true) {
+                    app.ask(crate::i18n::tl!("New tag"), "", "browser.tag", json!({"key": key, "on": true}));
                 }
             });
-            widgets::submenu(app, ui, &sub, "Tags", &entry);
+            widgets::submenu(app, ui, &sub, tags_label, &entry);
         }
     });
     chosen
@@ -834,11 +895,19 @@ fn list(app: &mut LoopcraftApp, path: &str) {
 fn preview(app: &mut LoopcraftApp, st: &mut State, path: &str) {
     st.info = app.exec("browser.preview", json!({"path": path})).map(|info| {
         let channels = match info["channels"].as_u64() {
-            Some(1) => "mono".to_string(),
-            Some(2) => "stereo".to_string(),
-            n => format!("{} channels", n.unwrap_or(0)),
+            Some(1) => crate::i18n::tl!("mono").to_string(),
+            Some(2) => crate::i18n::tl!("stereo").to_string(),
+            n => crate::i18n::trn(n.unwrap_or(0), "{n} channel", "{n} channels"),
         };
-        (path.to_string(), format!("{} · {:.2} s · {} Hz · {channels}", file_name(path), info["seconds"].as_f64().unwrap_or(0.0), info["sample_rate"]))
+        let secs = format!("{:.2}", info["seconds"].as_f64().unwrap_or(0.0));
+        let rate = info["sample_rate"].to_string();
+        (
+            path.to_string(),
+            crate::i18n::fmt(
+                "{name} · {secs} s · {rate} Hz · {channels}",
+                &[("name", file_name(path)), ("secs", &secs), ("rate", &rate), ("channels", &channels)],
+            ),
+        )
     });
 }
 
@@ -855,7 +924,7 @@ fn file(app: &mut LoopcraftApp, st: &mut State, path: &str, kind: &str, act: Act
         }
         Act::Menu(REVEAL) => {
             if let Err(e) = reveal(path) {
-                app.status = format!("{REVEAL}: {e}");
+                app.status = format!("{}: {e}", crate::i18n::t(REVEAL));
             }
         }
         Act::Arrive | Act::Click | Act::Menu(_) if kind == "audio" => preview(app, st, path),
@@ -958,15 +1027,30 @@ fn search(app: &mut LoopcraftApp, ui: &mut Ui, well: Rect, st: &mut State, hover
         app.browser_closed.retain(|key| !["project", "patterns"].contains(key));
         st.selected = format!("browser.pattern{pattern}");
     }
+    let rtl = crate::i18n::is_rtl();
     let focused = ui.memory(|m| m.has_focus(id));
-    let field = Rect::from_min_max(pos2(well.left() + 5.0, well.top()), pos2(well.right() - 16.0, well.bottom()));
-    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    let edit =
-        egui::TextEdit::singleline(&mut st.query).id(id).frame(egui::Frame::NONE).margin(0.0).hint_text("Search…").font(font(14.0)).text_color(t::TEXT());
+    let field = if rtl {
+        Rect::from_min_max(pos2(well.left() + 16.0, well.top()), pos2(well.right() - 5.0, well.bottom()))
+    } else {
+        Rect::from_min_max(pos2(well.left() + 5.0, well.top()), pos2(well.right() - 16.0, well.bottom()))
+    };
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(if rtl {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    }));
+    let edit = egui::TextEdit::singleline(&mut st.query)
+        .id(id)
+        .frame(egui::Frame::NONE)
+        .margin(0.0)
+        .horizontal_align(if rtl { egui::Align::Max } else { egui::Align::Min })
+        .hint_text(crate::i18n::display(crate::i18n::tl!("Search…")).into_owned())
+        .font(font(14.0))
+        .text_color(t::TEXT());
     let edit = inner.add(edit.desired_width(field.width()));
     app.register("browser.search", edit.rect);
     if edit.hovered() {
-        app.hint = widgets::shortcut_hint("Search the project, the plugins and your folders", "tools.browserFind");
+        app.hint = widgets::shortcut_hint(crate::i18n::tl!("Search the project, the plugins and your folders"), "tools.browserFind");
     }
     if find.is_some() {
         edit.request_focus();
@@ -977,8 +1061,9 @@ fn search(app: &mut LoopcraftApp, ui: &mut Ui, well: Rect, st: &mut State, hover
         st.query.clear();
     }
     if !st.query.is_empty() {
-        let r = Rect::from_center_size(pos2(well.right() - 8.0, well.center().y), vec2(14.0, 16.0));
-        let resp = widgets::hit(app, ui, "browser.search.clear", r, Sense::click(), "Clear the search (Esc)");
+        let clear_x = if rtl { well.left() + 8.0 } else { well.right() - 8.0 };
+        let r = Rect::from_center_size(pos2(clear_x, well.center().y), vec2(14.0, 16.0));
+        let resp = widgets::hit(app, ui, "browser.search.clear", r, Sense::click(), crate::i18n::tl!("Clear the search (Esc)"));
         let stroke = Stroke::new(1.3, widgets::mix(t::TEXT_DIM(), t::TEXT(), widgets::hover(&p, &resp)));
         for side in [-1.0, 1.0] {
             p.line_segment([r.center() - vec2(3.5, 3.5 * side), r.center() + vec2(3.5, 3.5 * side)], stroke);
@@ -1033,9 +1118,15 @@ pub(crate) fn date(secs: u64) -> String {
 /// A file's size: `512 bytes`, `14.2 KB`, `3.1 MB`.
 pub(crate) fn size(bytes: u64) -> String {
     match bytes {
-        0..1024 => format!("{bytes} bytes"),
-        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
-        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+        0..1024 => crate::i18n::trn(bytes, "{n} byte", "{n} bytes"),
+        1024..1_048_576 => {
+            let kb = format!("{:.1}", bytes as f64 / 1024.0);
+            crate::i18n::fmt("{kb} KB", &[("kb", &kb)])
+        }
+        _ => {
+            let mb = format!("{:.1}", bytes as f64 / 1_048_576.0);
+            crate::i18n::fmt("{mb} MB", &[("mb", &mb)])
+        }
     }
 }
 
@@ -1048,18 +1139,44 @@ fn about(app: &mut LoopcraftApp, ui: &Ui, panel: Rect, st: &mut State, path: &st
             Some((path.to_string(), modified.map_or_else(|| "?".into(), |since| date(since.as_secs())), meta.map_or_else(|| "?".into(), |m| size(m.len()))));
     }
     let Some((_, when, how_big)) = &st.about else { return };
+    let rtl = crate::i18n::is_rtl();
     let p = ui.painter().with_clip_rect(panel);
     p.rect_filled(panel, 0.0, t::INSET());
     p.line_segment([panel.left_top(), panel.right_top()], line(t::BORDER()));
     let title = Path::new(path).file_stem().and_then(|stem| stem.to_str()).unwrap_or(path);
     let at = |line: f32| panel.top() + 6.0 + 15.0 * line;
-    for (n, (label, value)) in [("Title", title), ("Date", when.as_str()), ("Size", how_big.as_str()), ("Path", "")].into_iter().enumerate() {
-        p.text(pos2(panel.left() + 5.0, at(n as f32)), egui::Align2::LEFT_TOP, label, font(13.0), t::TEXT_DIM());
-        p.text(pos2(panel.left() + 40.0, at(n as f32)), egui::Align2::LEFT_TOP, value, font(13.0), t::TEXT());
+    for (n, (label, value)) in [
+        (crate::i18n::tl!("Title"), title),
+        (crate::i18n::tl!("Date"), when.as_str()),
+        (crate::i18n::tl!("Size"), how_big.as_str()),
+        (crate::i18n::tl!("Path"), ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if rtl {
+            p.text(pos2(panel.right() - 5.0, at(n as f32)), egui::Align2::RIGHT_TOP, crate::i18n::display(label).as_ref(), font(13.0), t::TEXT_DIM());
+            p.text(pos2(panel.right() - 48.0, at(n as f32)), egui::Align2::RIGHT_TOP, crate::i18n::display(value).as_ref(), font(13.0), t::TEXT());
+        } else {
+            p.text(pos2(panel.left() + 5.0, at(n as f32)), egui::Align2::LEFT_TOP, crate::i18n::display(label).as_ref(), font(13.0), t::TEXT_DIM());
+            p.text(pos2(panel.left() + 40.0, at(n as f32)), egui::Align2::LEFT_TOP, crate::i18n::display(value).as_ref(), font(13.0), t::TEXT());
+        }
     }
-    let wrapped = p.layout(path.to_string(), font(13.0), t::TEXT(), panel.width() - 45.0);
-    p.galley(pos2(panel.left() + 40.0, at(3.0)), wrapped, t::TEXT());
-    widgets::readout(app, ui, "browser.about", panel, "Selected file", path, "The selected file: its title, date, size and where it is");
+    let wrapped = p.layout(crate::i18n::display(path).into_owned(), font(13.0), t::TEXT(), panel.width() - 52.0);
+    if rtl {
+        p.galley(pos2(panel.right() - 48.0 - wrapped.size().x, at(3.0)), wrapped, t::TEXT());
+    } else {
+        p.galley(pos2(panel.left() + 40.0, at(3.0)), wrapped, t::TEXT());
+    }
+    widgets::readout(
+        app,
+        ui,
+        "browser.about",
+        panel,
+        crate::i18n::tl!("Selected file"),
+        path,
+        crate::i18n::tl!("The selected file: its title, date, size and where it is"),
+    );
 }
 
 /// The options key's menu (`browser.options.menu.<item>`): which tab shows, Collapse all, Back,
@@ -1067,18 +1184,18 @@ fn about(app: &mut LoopcraftApp, ui: &Ui, panel: Rect, st: &mut State, path: &st
 fn options(app: &mut LoopcraftApp, ui: &mut Ui, st: &State) -> Option<&'static str> {
     let menu = "browser.options.menu";
     let mut chosen = None;
-    widgets::menu_header(ui, "Show");
-    for (i, (id, name, ..)) in TABS.into_iter().enumerate() {
+    widgets::menu_header(ui, crate::i18n::tl!("Show"));
+    for (i, (id, name, ..)) in tabs().into_iter().enumerate() {
         if widgets::menu_entry(app, ui, menu, id, name, widgets::MenuRow::new(name).mark(widgets::Mark::Radio(app.browser_tab == i)), true) {
             app.browser_tab = i;
         }
     }
     ui.separator();
     for (item, label, enabled) in [
-        ("collapseAll", "Collapse all", true),
-        ("back", "Back", !st.back.is_empty()),
-        ("addFolder", "Add a folder…", true),
-        ("clearTags", "Clear the tags chosen", !st.filter.is_empty()),
+        ("collapseAll", crate::i18n::tl!("Collapse all"), true),
+        ("back", crate::i18n::tl!("Back"), !st.back.is_empty()),
+        ("addFolder", crate::i18n::tl!("Add a folder…"), true),
+        ("clearTags", crate::i18n::tl!("Clear the tags chosen"), !st.filter.is_empty()),
     ] {
         if widgets::menu_item(app, ui, menu, item, label, enabled) {
             chosen = Some(item);
@@ -1088,15 +1205,23 @@ fn options(app: &mut LoopcraftApp, ui: &mut Ui, st: &State) -> Option<&'static s
 }
 
 pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
+    let rtl = crate::i18n::is_rtl();
     let p = ui.painter().clone();
     p.rect_filled(rect, 0.0, t::BROWSER());
-    p.line_segment([rect.right_top(), rect.right_bottom()], line(t::BORDER()));
+    if rtl {
+        p.line_segment([rect.left_top(), rect.left_bottom()], line(t::BORDER()));
+    } else {
+        p.line_segment([rect.right_top(), rect.right_bottom()], line(t::BORDER()));
+    }
     let mut st: State = ui.data_mut(|d| d.remove_temp(State::id())).unwrap_or_default();
 
     // The title bar: the options key, Collapse all and Back, then the title.
     let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER));
     p.rect_filled(header, 0.0, t::WINDOW_TITLE());
-    let key = |x: f32| Rect::from_min_size(pos2(header.left() + x, header.center().y - 9.0), vec2(16.0, 18.0));
+    let key = |x: f32| {
+        let left = if rtl { header.right() - x - 16.0 } else { header.left() + x };
+        Rect::from_min_size(pos2(left, header.center().y - 9.0), vec2(16.0, 18.0))
+    };
     let opts = widgets::bare_button(
         app,
         ui,
@@ -1105,18 +1230,34 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
         widgets::Icon::Down,
         false,
         t::TEXT_DIM(),
-        "Browser options: which tab shows, collapse all, back, add a folder",
+        crate::i18n::tl!("Browser options: which tab shows, collapse all, back, add a folder"),
     );
     let mut chosen = egui::Popup::menu(&opts).show(|ui| options(app, ui, &st)).and_then(|shown| shown.inner);
-    if widgets::bare_button(app, ui, "browser.collapse", key(17.0), widgets::Icon::Up, false, t::TEXT_DIM(), "Collapse all: close every open folder").clicked()
+    if widgets::bare_button(
+        app,
+        ui,
+        "browser.collapse",
+        key(17.0),
+        widgets::Icon::Up,
+        false,
+        t::TEXT_DIM(),
+        crate::i18n::tl!("Collapse all: close every open folder"),
+    )
+    .clicked()
     {
         chosen = Some("collapseAll");
     }
     let dim = if st.back.is_empty() { t::TEXT_DIM().gamma_multiply(0.4) } else { t::TEXT_DIM() };
-    if widgets::bare_button(app, ui, "browser.back", key(33.0), widgets::Icon::Left, false, dim, "Back: to the row selected before").clicked() {
+    let back_icon = if rtl { widgets::Icon::Right } else { widgets::Icon::Left };
+    if widgets::bare_button(app, ui, "browser.back", key(33.0), back_icon, false, dim, crate::i18n::tl!("Back: to the row selected before")).clicked() {
         chosen = Some("back");
     }
-    p.text(header.left_center() + vec2(52.0, 0.0), egui::Align2::LEFT_CENTER, "Browser", t::display(14.0), t::TEXT_DIM());
+    let title = crate::i18n::display(crate::i18n::tl!("Browser")).into_owned();
+    if rtl {
+        p.text(header.right_center() - vec2(52.0, 0.0), egui::Align2::RIGHT_CENTER, title, t::display(14.0), t::TEXT_DIM());
+    } else {
+        p.text(header.left_center() + vec2(52.0, 0.0), egui::Align2::LEFT_CENTER, title, t::display(14.0), t::TEXT_DIM());
+    }
     // The row Back went to is brought into view.
     let mut went_back = false;
     match chosen {
@@ -1140,12 +1281,14 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     }
 
     // A row of tabs, each a glyph: the one shown is outlined in the accent.
-    let tabs = Rect::from_min_size(header.left_bottom() + vec2(0.0, 1.0), vec2(rect.width(), 35.0));
-    p.rect_filled(tabs, 0.0, t::INSET());
-    let pitch = ((rect.width() - 8.0) / TABS.len() as f32).min(42.0);
-    for (i, (id, name, glyph, hint)) in TABS.into_iter().enumerate() {
+    let tabs_rect = Rect::from_min_size(header.left_bottom() + vec2(0.0, 1.0), vec2(rect.width(), 35.0));
+    p.rect_filled(tabs_rect, 0.0, t::INSET());
+    let tab_list = tabs();
+    let pitch = ((rect.width() - 8.0) / tab_list.len() as f32).min(42.0);
+    for (i, (id, name, glyph, hint)) in tab_list.into_iter().enumerate() {
         let active = app.browser_tab == i;
-        let r = Rect::from_center_size(pos2(tabs.left() + 4.0 + pitch * (i as f32 + 0.5), tabs.center().y), vec2((pitch - 4.0).min(36.0), 30.0));
+        let cx = if rtl { tabs_rect.right() - 4.0 - pitch * (i as f32 + 0.5) } else { tabs_rect.left() + 4.0 + pitch * (i as f32 + 0.5) };
+        let r = Rect::from_center_size(pos2(cx, tabs_rect.center().y), vec2((pitch - 4.0).min(36.0), 30.0));
         let resp = widgets::hit(app, ui, &format!("browser.tab.{id}"), r, Sense::click(), hint);
         widgets::access(app, ui, resp.id, |told| {
             told.set_role(egui::accesskit::Role::Tab);
@@ -1172,24 +1315,50 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     }
 
     // The footer: the tags, the search field, the selected row's folder and the search key.
-    let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - FOOTER), rect.max - vec2(1.0, 0.0));
+    let bar = if rtl {
+        Rect::from_min_max(pos2(rect.left() + 1.0, rect.bottom() - FOOTER), rect.max)
+    } else {
+        Rect::from_min_max(pos2(rect.left(), rect.bottom() - FOOTER), rect.max - vec2(1.0, 0.0))
+    };
     p.rect_filled(bar, 0.0, t::WINDOW_TITLE());
     let y = bar.center().y;
-    let tag_key = Rect::from_min_size(pos2(bar.left() + 4.0, y - 10.0), vec2(41.0, 20.0));
-    let find = Rect::from_min_size(pos2(bar.right() - 24.0, y - 10.5), vec2(21.0, 21.0));
-    let folder = Rect::from_min_size(pos2(find.left() - 17.0, y - 7.0), vec2(14.0, 14.0));
-    let well = Rect::from_min_max(pos2(tag_key.right() + 4.0, y - 10.0), pos2(folder.left() - 4.0, y + 10.0));
+    let (tag_key, find, folder, well) = if rtl {
+        let tag_key = Rect::from_min_size(pos2(bar.right() - 45.0, y - 10.0), vec2(41.0, 20.0));
+        let find = Rect::from_min_size(pos2(bar.left() + 3.0, y - 10.5), vec2(21.0, 21.0));
+        let folder = Rect::from_min_size(pos2(find.right() + 3.0, y - 7.0), vec2(14.0, 14.0));
+        let well = Rect::from_min_max(pos2(folder.right() + 4.0, y - 10.0), pos2(tag_key.left() - 4.0, y + 10.0));
+        (tag_key, find, folder, well)
+    } else {
+        let tag_key = Rect::from_min_size(pos2(bar.left() + 4.0, y - 10.0), vec2(41.0, 20.0));
+        let find = Rect::from_min_size(pos2(bar.right() - 24.0, y - 10.5), vec2(21.0, 21.0));
+        let folder = Rect::from_min_size(pos2(find.left() - 17.0, y - 7.0), vec2(14.0, 14.0));
+        let well = Rect::from_min_max(pos2(tag_key.right() + 4.0, y - 10.0), pos2(folder.left() - 4.0, y + 10.0));
+        (tag_key, find, folder, well)
+    };
     let tagged = !st.filter.is_empty();
-    let resp = widgets::hit(app, ui, "browser.tags", tag_key, Sense::click(), "Tags: show only what carries the tags you choose (tag a row from its menu)");
+    let resp = widgets::hit(
+        app,
+        ui,
+        "browser.tags",
+        tag_key,
+        Sense::click(),
+        crate::i18n::tl!("Tags: show only what carries the tags you choose (tag a row from its menu)"),
+    );
     let near = widgets::hover(&p, &resp);
     let face = if tagged { widgets::mix(t::ACCENT(), widgets::accent_light(), near) } else { widgets::mix(t::BUTTON(), t::HAIRLINE(), 0.35 * near) };
     p.rect_filled(tag_key, 3.0, face);
-    p.text(tag_key.center(), egui::Align2::CENTER_CENTER, "TAGS", font(11.0), if tagged { t::TEXT_DARK() } else { t::TEXT() });
+    p.text(
+        tag_key.center(),
+        egui::Align2::CENTER_CENTER,
+        crate::i18n::display(crate::i18n::tl!("TAGS")).as_ref(),
+        font(11.0),
+        if tagged { t::TEXT_DARK() } else { t::TEXT() },
+    );
     let mut all: Vec<String> = library::tags().into_values().flatten().collect();
     all.sort();
     all.dedup();
     egui::Popup::menu(&resp).show(|ui| {
-        widgets::menu_header(ui, if all.is_empty() { "No tags yet: tag a row from its menu" } else { "Show what carries" });
+        widgets::menu_header(ui, if all.is_empty() { crate::i18n::tl!("No tags yet: tag a row from its menu") } else { crate::i18n::tl!("Show what carries") });
         for tag in &all {
             let on = st.filter.contains(tag);
             let row = widgets::MenuRow::new(tag.as_str()).mark(widgets::Mark::Tick(on));
@@ -1202,15 +1371,24 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
             }
         }
         ui.separator();
-        if widgets::menu_item(app, ui, "browser.tags.menu", "clear", "Clear", !st.filter.is_empty()) {
+        if widgets::menu_item(app, ui, "browser.tags.menu", "clear", crate::i18n::tl!("Clear"), !st.filter.is_empty()) {
             st.filter.clear();
         }
     });
     // (A tag that is gone narrows nothing.)
     st.filter.retain(|tag| all.contains(tag));
     let typing = search(app, ui, well, &mut st, hovered);
-    if widgets::bare_button(app, ui, "browser.find", find, widgets::Icon::Search, false, t::TEXT_DIM(), &widgets::shortcut_hint("Search", "tools.browserFind"))
-        .clicked()
+    if widgets::bare_button(
+        app,
+        ui,
+        "browser.find",
+        find,
+        widgets::Icon::Search,
+        false,
+        t::TEXT_DIM(),
+        &widgets::shortcut_hint(crate::i18n::tl!("Search"), "tools.browserFind"),
+    )
+    .clicked()
     {
         ui.memory_mut(|m| m.request_focus(egui::Id::new("browser.search")));
     }
@@ -1222,19 +1400,23 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
         _ => None,
     };
     if !cfg!(target_arch = "wasm32") {
-        let hint = "Show the selected file or folder in the file manager";
+        let hint = crate::i18n::tl!("Show the selected file or folder in the file manager");
         let ink = if place.is_some() { t::TEXT_DIM() } else { t::TEXT_DIM().gamma_multiply(0.4) };
         if widgets::bare_button(app, ui, "browser.reveal", folder, widgets::Icon::Folder, false, ink, hint).clicked()
             && let Some(path) = &place
             && let Err(e) = reveal(path)
         {
-            app.status = format!("{REVEAL}: {e}");
+            app.status = format!("{}: {e}", crate::i18n::t(REVEAL));
         }
     }
     // A file on disk selected: the panel about it over the footer.
     let mut foot = bar.top();
     if let Some(Kind::File(path, _)) = selected.map(|node| &node.kind) {
-        let panel = Rect::from_min_max(pos2(rect.left(), bar.top() - ABOUT), pos2(rect.right() - 1.0, bar.top()));
+        let panel = if rtl {
+            Rect::from_min_max(pos2(rect.left() + 1.0, bar.top() - ABOUT), pos2(rect.right(), bar.top()))
+        } else {
+            Rect::from_min_max(pos2(rect.left(), bar.top() - ABOUT), pos2(rect.right() - 1.0, bar.top()))
+        };
         about(app, ui, panel, &mut st, path);
         foot = panel.top();
     }
@@ -1243,7 +1425,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     let mut act = key;
     let tags = library::tags();
 
-    let body = Rect::from_min_max(tabs.left_bottom() + vec2(0.0, 4.0), pos2(rect.right() - 1.0, foot - 2.0));
+    let body = if rtl {
+        Rect::from_min_max(pos2(rect.left() + 1.0, tabs_rect.bottom() + 4.0), pos2(rect.right(), foot - 2.0))
+    } else {
+        Rect::from_min_max(tabs_rect.left_bottom() + vec2(0.0, 4.0), pos2(rect.right() - 1.0, foot - 2.0))
+    };
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body));
     inner.spacing_mut().item_spacing.y = 0.0;
     let items = library::favorite_items();

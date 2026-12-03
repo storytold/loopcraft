@@ -65,7 +65,8 @@ pub fn desk(p: &egui::Painter, rect: Rect) {
 
 /// A plugin's name as the pickers, the browser and the menus show it: a favourite carries a star.
 pub fn kind_label(kind: PluginKind) -> Cow<'static, str> {
-    if engine::is_favorite(kind) { format!("★ {}", kind.label()).into() } else { kind.label().into() }
+    let name = crate::i18n::t(kind.label());
+    if engine::is_favorite(kind) { format!("★ {name}").into() } else { name.into() }
 }
 
 /// The egui id of a window: each has its own, since egui remembers a window's size by it.
@@ -76,9 +77,9 @@ pub fn egui_id(window: Window) -> egui::Id {
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
     let Some(window) = app.session.view.workspace else { return };
     let (title, size) = match window {
-        Window::Files => ("File settings", vec2(520.0, 424.0)),
-        Window::Plugins => ("Manage plugins", vec2(700.0, 420.0)),
-        Window::Background => ("Background", vec2(340.0, 126.0)),
+        Window::Files => (crate::i18n::tl!("File settings"), vec2(520.0, 424.0)),
+        Window::Plugins => (crate::i18n::tl!("Manage plugins"), vec2(700.0, 420.0)),
+        Window::Background => (crate::i18n::tl!("Background"), vec2(340.0, 126.0)),
     };
     let open = widgets::window(app, ctx, egui_id(window), title, workspace.center() - size / 2.0, workspace, frame, |app, ui| {
         let area = pickers::well(ui, size);
@@ -93,28 +94,35 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
     }
 }
 
-/// The next row of a page: its caption on the left; returns the rect its control has.
+/// The next row of a page: its caption on the leading edge; returns the rect its control has.
 fn row(p: &egui::Painter, area: Rect, y: &mut f32, caption: &str) -> Rect {
     let row = Rect::from_min_max(pos2(area.left(), *y), pos2(area.right(), *y + ROW - 6.0));
     *y += ROW;
     widgets::label(p, row, caption, 12.0, t::TEXT());
-    row.with_min_x(row.left() + CAPTION)
+    if crate::i18n::is_rtl() { row.with_max_x(row.right() - CAPTION) } else { row.with_min_x(row.left() + CAPTION) }
 }
 
-/// Cuts a key `width` wide off the right end of `rect`.
+/// Cuts a key `width` wide off the trailing end of `rect`.
 fn cut(rect: &mut Rect, width: f32) -> Rect {
-    let key = rect.with_min_x(rect.right() - width);
-    *rect = rect.with_max_x(key.left() - 6.0);
-    key
+    if crate::i18n::is_rtl() {
+        let key = rect.with_max_x(rect.left() + width);
+        *rect = rect.with_min_x(key.right() + 6.0);
+        key
+    } else {
+        let key = rect.with_min_x(rect.right() - width);
+        *rect = rect.with_max_x(key.left() - 6.0);
+        key
+    }
 }
 
 /// A folder: its path in a display (whole in the hint bar) and a key that shows it in the file manager.
 fn folder(app: &mut LoopcraftApp, ui: &Ui, id: &str, mut rect: Rect, path: Option<&Path>) {
     let open = cut(&mut rect, 54.0);
-    let shown = path.map_or(Cow::Borrowed("Not available"), Path::to_string_lossy);
+    let not_available = crate::i18n::tl!("Not available");
+    let shown = path.map_or(Cow::Borrowed(not_available), Path::to_string_lossy);
     widgets::hit(app, ui, &format!("{id}.path"), rect, Sense::hover(), &shown);
     widgets::lcd(ui.painter(), rect, &shown, 11.0, t::TEXT(), Align2::LEFT_CENTER);
-    if widgets::text_button(app, ui, &format!("{id}.open"), open, "Open", false, "Show this folder in the file manager")
+    if widgets::text_button(app, ui, &format!("{id}.open"), open, crate::i18n::tl!("Open"), false, crate::i18n::tl!("Show this folder in the file manager"))
         && path.is_some()
         && let Err(e) = browser::reveal(&shown)
     {
@@ -126,10 +134,15 @@ fn folder(app: &mut LoopcraftApp, ui: &Ui, id: &str, mut rect: Rect, path: Optio
 /// (-1 or 1) a key asked for.
 fn stepper(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, shown: &str, hint: &str) -> Option<i32> {
     const KEY: f32 = 24.0;
-    let display = Rect::from_min_max(rect.min + vec2(KEY + 6.0, 0.0), pos2(rect.left() + KEY + 6.0 + 132.0, rect.bottom()));
+    let display = if crate::i18n::is_rtl() {
+        Rect::from_min_max(pos2(rect.right() - KEY - 6.0 - 132.0, rect.top()), pos2(rect.right() - KEY - 6.0, rect.bottom()))
+    } else {
+        Rect::from_min_max(rect.min + vec2(KEY + 6.0, 0.0), pos2(rect.left() + KEY + 6.0 + 132.0, rect.bottom()))
+    };
     widgets::lcd(ui.painter(), display, shown, 12.0, t::TEXT(), Align2::CENTER_CENTER);
     let mut asked = None;
-    for (name, caption, left, step) in [("less", "−", rect.left(), -1), ("more", "+", display.right() + 6.0, 1)] {
+    let (less_x, more_x) = if crate::i18n::is_rtl() { (rect.right() - KEY, display.left() - 6.0 - KEY) } else { (rect.left(), display.right() + 6.0) };
+    for (name, caption, left, step) in [("less", "−", less_x, -1), ("more", "+", more_x, 1)] {
         let key = Rect::from_min_size(pos2(left, rect.top()), vec2(KEY, rect.height()));
         if widgets::text_button(app, ui, &format!("{id}.{name}"), key, caption, false, hint) {
             asked = Some(step);
@@ -166,60 +179,107 @@ fn files(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
     let p = ui.painter().clone();
     let prefs = app.session.prefs();
     let mut y = area.top();
-    folder(app, ui, "files.data", row(&p, area, &mut y, "User data"), engine::data_folder().as_deref());
+    folder(app, ui, "files.data", row(&p, area, &mut y, crate::i18n::tl!("User data")), engine::data_folder().as_deref());
 
-    let mut backup = row(&p, area, &mut y, "Backup folder");
-    if widgets::text_button(app, ui, "files.backup.choose", cut(&mut backup, 64.0), "Choose…", false, "Keep the backups in another folder")
-        && let Some(path) = app.pick(FileDialog::ExportFolder)
+    let mut backup = row(&p, area, &mut y, crate::i18n::tl!("Backup folder"));
+    if widgets::text_button(
+        app,
+        ui,
+        "files.backup.choose",
+        cut(&mut backup, 64.0),
+        crate::i18n::tl!("Choose…"),
+        false,
+        crate::i18n::tl!("Keep the backups in another folder"),
+    ) && let Some(path) = app.pick(FileDialog::ExportFolder)
     {
         app.exec("options.set", json!({"backup_folder": path}));
     }
     if !prefs.workspace.backup_folder.is_empty()
-        && widgets::text_button(app, ui, "files.backup.default", cut(&mut backup, 58.0), "Default", false, "Keep the backups in the user data folder again")
+        && widgets::text_button(
+            app,
+            ui,
+            "files.backup.default",
+            cut(&mut backup, 58.0),
+            crate::i18n::tl!("Default"),
+            false,
+            crate::i18n::tl!("Keep the backups in the user data folder again"),
+        )
     {
         app.exec("options.set", json!({"backup_folder": ""}));
     }
     folder(app, ui, "files.backup", backup, engine::backup_folder().as_deref());
 
     let keep = prefs.workspace.backups_keep;
-    let kept = if keep == 0 { "None".to_string() } else { format!("{keep} of each project") };
-    let hint = "How many earlier saves of each project stay in the backup folder";
-    if let Some(step) = stepper(app, ui, "files.keep", row(&p, area, &mut y, "Backups kept"), &kept, hint) {
+    let kept = if keep == 0 {
+        crate::i18n::tl!("None").to_string()
+    } else {
+        let count = keep.to_string();
+        crate::i18n::fmt("{count} of each project", &[("count", &count)])
+    };
+    let hint = crate::i18n::tl!("How many earlier saves of each project stay in the backup folder");
+    if let Some(step) = stepper(app, ui, "files.keep", row(&p, area, &mut y, crate::i18n::tl!("Backups kept")), &kept, hint) {
         app.exec("options.set", json!({"backups_keep": keep.saturating_add_signed(step).min(engine::MAX_BACKUPS)}));
     }
     let secs = prefs.autosave_secs;
-    let every = if secs < 60 { format!("Every {secs} seconds") } else { format!("Every {} min", secs / 60) };
-    if let Some(step) = stepper(app, ui, "files.autosave", row(&p, area, &mut y, "Recovery copy"), &every, "How often unsaved work is copied for recovery") {
+    let every = if secs < 60 {
+        crate::i18n::trn(secs as u64, "Every {n} second", "Every {n} seconds")
+    } else {
+        let mins = secs / 60;
+        crate::i18n::fmt("Every {mins} min", &[("mins", &mins.to_string())])
+    };
+    if let Some(step) = stepper(
+        app,
+        ui,
+        "files.autosave",
+        row(&p, area, &mut y, crate::i18n::tl!("Recovery copy")),
+        &every,
+        crate::i18n::tl!("How often unsaved work is copied for recovery"),
+    ) {
         let at = EVERY.iter().position(|s| *s >= secs).unwrap_or(EVERY.len() - 1);
         let next = EVERY.get(at.saturating_add_signed(step as isize)).or(EVERY.get(at)).copied();
         app.exec("options.set", json!({"autosave_secs": next}));
     }
 
-    let mut head = row(&p, area, &mut y, "Search folders");
-    if widgets::text_button(app, ui, "files.folders.add", cut(&mut head, 92.0), "Add folder…", false, "Add a folder to the browser")
-        && let Some(path) = app.pick(FileDialog::ExportFolder)
+    let mut head = row(&p, area, &mut y, crate::i18n::tl!("Search folders"));
+    if widgets::text_button(
+        app,
+        ui,
+        "files.folders.add",
+        cut(&mut head, 92.0),
+        crate::i18n::tl!("Add folder…"),
+        false,
+        crate::i18n::tl!("Add a folder to the browser"),
+    ) && let Some(path) = app.pick(FileDialog::ExportFolder)
     {
         app.exec("browser.addFolder", json!({"path": path}));
     }
-    widgets::label(&p, head, "What the browser lists and searches", 11.0, t::TEXT_DIM());
+    widgets::label(&p, head, crate::i18n::tl!("What the browser lists and searches"), 11.0, t::TEXT_DIM());
     let folders = library::folders();
     let list = Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), y + 3.0 * LINE + 4.0));
     y = list.bottom() + 8.0;
-    listing(app, ui, "files.folders", list, folders.len(), "No folders yet.", |app, ui, n, mut line| {
+    listing(app, ui, "files.folders", list, folders.len(), crate::i18n::tl!("No folders yet."), |app, ui, n, mut line| {
         let Some(path) = folders.get(n) else { return };
         let remove = cut(&mut line, 62.0).shrink2(vec2(0.0, 2.0));
-        if widgets::text_button(app, ui, &format!("files.folder{n}.remove"), remove, "Remove", false, "Take this folder out of the browser") {
+        if widgets::text_button(
+            app,
+            ui,
+            &format!("files.folder{n}.remove"),
+            remove,
+            crate::i18n::tl!("Remove"),
+            false,
+            crate::i18n::tl!("Take this folder out of the browser"),
+        ) {
             app.exec("browser.removeFolder", json!({"path": path}));
         }
         widgets::label(ui.painter(), line.shrink2(vec2(8.0, 0.0)), path, 12.0, t::TEXT());
     });
 
-    widgets::label(&p, Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), LINE)), "Backups, newest first", 12.0, t::TEXT());
+    widgets::label(&p, Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), LINE)), crate::i18n::tl!("Backups, newest first"), 12.0, t::TEXT());
     let saved = backups(ui, app.now);
     let list = Rect::from_min_max(pos2(area.left(), y + LINE), area.max);
-    listing(app, ui, "files.backups", list, saved.len(), "None yet: each save keeps the version it replaces.", |app, ui, n, line| {
+    listing(app, ui, "files.backups", list, saved.len(), crate::i18n::tl!("None yet: each save keeps the version it replaces."), |app, ui, n, line| {
         let Some(backup) = saved.get(n) else { return };
-        if pickers::row(app, ui, &format!("files.backup{n}"), line, false, "Open this backup as a new, unsaved project").clicked() {
+        if pickers::row(app, ui, &format!("files.backup{n}"), line, false, crate::i18n::tl!("Open this backup as a new, unsaved project")).clicked() {
             // Opening one throws the open project away: unsaved work is asked about first.
             app.invoke_with("file.restoreBackup", json!({"name": backup.name}));
         }
@@ -231,59 +291,90 @@ fn files(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
 /// Options ▸ Manage plugins: every instrument and effect with a star (listed first) and a light
 /// (lit while it is on offer in the pickers, the browser and the menus).
 fn plugins(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
-    let (built_in, installed) = area.split_left_right_at_x(area.left() + 300.0);
-    built_ins(app, ui, built_in.with_max_x(built_in.right() - 12.0));
-    installed_plugins(app, ui, installed);
+    if crate::i18n::is_rtl() {
+        let (installed, built_in) = area.split_left_right_at_x(area.right() - 300.0);
+        built_ins(app, ui, built_in.with_min_x(built_in.left() + 12.0));
+        installed_plugins(app, ui, installed);
+    } else {
+        let (built_in, installed) = area.split_left_right_at_x(area.left() + 300.0);
+        built_ins(app, ui, built_in.with_max_x(built_in.right() - 12.0));
+        installed_plugins(app, ui, installed);
+    }
 }
 
 /// LoopCraft's own instruments and effects: each offered or not, and a favourite or not.
 fn built_ins(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
+    let rtl = crate::i18n::is_rtl();
     let options = prefs::stored().workspace;
     let (head, lines) = area.split_top_bottom_at_y(area.top() + LINE);
-    widgets::label(ui.painter(), head, "Built-in (★ listed first)", 11.0, t::TEXT_DIM());
-    ui.painter().text(head.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, "on offer", t::font(11.0), t::TEXT_DIM());
+    widgets::label(ui.painter(), head, crate::i18n::tl!("Built-in (★ listed first)"), 11.0, t::TEXT_DIM());
+    let offer = crate::i18n::display(crate::i18n::tl!("on offer")).into_owned();
+    if rtl {
+        ui.painter().text(head.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, offer, t::font(11.0), t::TEXT_DIM());
+    } else {
+        ui.painter().text(head.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, offer, t::font(11.0), t::TEXT_DIM());
+    }
     widgets::list(app, ui, "plugins.list", lines, PluginKind::ALL.len(), |app, ui, n, mut line| {
         let Some(kind) = PluginKind::ALL.get(n) else { return };
         let (id, favorite, hidden) = (kind.id(), options.favorite_plugins.contains(kind.id()), options.hidden_plugins.contains(kind.id()));
         let lamp = cut(&mut line, LINE);
-        if widgets::led(app, ui, &format!("plugins.{id}.shown"), lamp, !hidden, "Offer this plugin in the pickers, the browser and the menus").clicked() {
+        if widgets::led(app, ui, &format!("plugins.{id}.shown"), lamp, !hidden, crate::i18n::tl!("Offer this plugin in the pickers, the browser and the menus"))
+            .clicked()
+        {
             app.exec("options.plugins", json!({"kind": id, "hidden": !hidden}));
         }
-        let (star, name) = line.split_left_right_at_x(line.left() + LINE);
-        let resp = widgets::hit(app, ui, &format!("plugins.{id}.favorite"), star, Sense::click(), "List this plugin first");
+        let (star, name) = if rtl {
+            let (rest, star) = line.split_left_right_at_x(line.right() - LINE);
+            (star, rest)
+        } else {
+            line.split_left_right_at_x(line.left() + LINE)
+        };
+        let resp = widgets::hit(app, ui, &format!("plugins.{id}.favorite"), star, Sense::click(), crate::i18n::tl!("List this plugin first"));
         let ink = if favorite { t::ACCENT() } else { t::TEXT_DIM().gamma_multiply(0.35 + 0.4 * widgets::hover(ui.painter(), &resp)) };
         ui.painter().text(star.center(), Align2::CENTER_CENTER, "★", t::font(14.0), ink);
         if resp.clicked() {
             app.exec("options.plugins", json!({"kind": id, "favorite": !favorite}));
         }
-        pickers::pair(ui.painter(), name, kind.label(), if kind.is_generator() { "Instrument" } else { "Effect" });
+        let role = if kind.is_generator() { crate::i18n::tl!("Instrument") } else { crate::i18n::tl!("Effect") };
+        pickers::pair(ui.painter(), name, crate::i18n::t(kind.label()), role);
     });
 }
 
 /// The plugins installed on the computer, each offered or not and a favourite or not; the folders
 /// of one's own they are looked for in besides the standard ones; and a look for them again.
 fn installed_plugins(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
+    let rtl = crate::i18n::is_rtl();
     let list = loopcraft_engine::hosting::installed_plugins();
     let options = prefs::stored().workspace;
     let folders = options.plugin_folders.clone();
     let foot = 3.0 * LINE + folders.len().min(4) as f32 * LINE;
     let (head, rest) = area.split_top_bottom_at_y(area.top() + LINE);
     let (lines, below) = rest.split_top_bottom_at_y((rest.bottom() - foot).max(rest.top() + LINE));
-    widgets::label(ui.painter(), head, "Installed (CLAP and VST3)", 11.0, t::TEXT_DIM());
-    ui.painter().text(head.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, "on offer", t::font(11.0), t::TEXT_DIM());
+    widgets::label(ui.painter(), head, crate::i18n::tl!("Installed (CLAP and VST3)"), 11.0, t::TEXT_DIM());
+    let offer = crate::i18n::display(crate::i18n::tl!("on offer")).into_owned();
+    if rtl {
+        ui.painter().text(head.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, offer, t::font(11.0), t::TEXT_DIM());
+    } else {
+        ui.painter().text(head.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, offer, t::font(11.0), t::TEXT_DIM());
+    }
     if list.is_empty() {
-        widgets::label(ui.painter(), lines.with_max_y(lines.top() + LINE), "No installed plugins were found yet.", 12.0, t::TEXT_DIM());
+        widgets::label(ui.painter(), lines.with_max_y(lines.top() + LINE), crate::i18n::tl!("No installed plugins were found yet."), 12.0, t::TEXT_DIM());
     }
     widgets::list(app, ui, "plugins.installed", lines, list.len(), |app, ui, n, mut line| {
         let Some(found) = list.get(n) else { return };
         let key = found.key();
         let (favorite, hidden) = (options.favorite_installed.contains(&key), options.hidden_installed.contains(&key));
         let lamp = cut(&mut line, LINE);
-        if widgets::led(app, ui, &format!("plugins.installed.{n}.shown"), lamp, !hidden, "Offer this plugin in the plugin picker").clicked() {
+        if widgets::led(app, ui, &format!("plugins.installed.{n}.shown"), lamp, !hidden, crate::i18n::tl!("Offer this plugin in the plugin picker")).clicked() {
             app.exec("options.plugins", json!({"installed": n, "hidden": !hidden}));
         }
-        let (star, name) = line.split_left_right_at_x(line.left() + LINE);
-        let resp = widgets::hit(app, ui, &format!("plugins.installed.{n}.favorite"), star, Sense::click(), "List this plugin first");
+        let (star, name) = if rtl {
+            let (rest, star) = line.split_left_right_at_x(line.right() - LINE);
+            (star, rest)
+        } else {
+            line.split_left_right_at_x(line.left() + LINE)
+        };
+        let resp = widgets::hit(app, ui, &format!("plugins.installed.{n}.favorite"), star, Sense::click(), crate::i18n::tl!("List this plugin first"));
         let ink = if favorite { t::ACCENT() } else { t::TEXT_DIM().gamma_multiply(0.35 + 0.4 * widgets::hover(ui.painter(), &resp)) };
         ui.painter().text(star.center(), Align2::CENTER_CENTER, "★", t::font(14.0), ink);
         if resp.clicked() {
@@ -296,30 +387,36 @@ fn installed_plugins(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
     // The folders of one's own, each with its button to drop it.
     let mut y = below.top() + 6.0;
     let p = ui.painter().clone();
-    widgets::label(&p, Rect::from_min_max(pos2(below.left(), y), pos2(below.right(), y + LINE)), "Also look in", 11.0, t::TEXT_DIM());
+    widgets::label(&p, Rect::from_min_max(pos2(below.left(), y), pos2(below.right(), y + LINE)), crate::i18n::tl!("Also look in"), 11.0, t::TEXT_DIM());
     y += LINE;
     for (n, folder) in folders.iter().enumerate().take(4) {
         let mut line = Rect::from_min_max(pos2(below.left(), y), pos2(below.right(), y + LINE - 2.0));
         y += LINE;
-        let drop = Rect::from_min_max(pos2(line.right() - LINE, line.top()), line.max);
-        line.max.x = drop.left() - 4.0;
+        let drop = cut(&mut line, LINE);
         widgets::label(&p, line, folder, 12.0, t::TEXT());
-        if widgets::text_button(app, ui, &format!("plugins.folder.{n}.remove"), drop, "×", false, "Stop looking in this folder") {
+        if widgets::text_button(app, ui, &format!("plugins.folder.{n}.remove"), drop, "×", false, crate::i18n::tl!("Stop looking in this folder")) {
             app.exec("plugin.folders", json!({"remove": folder}));
         }
     }
     // Add a folder, look again, and what the last look found.
     let buttons = Rect::from_min_max(pos2(below.left(), below.bottom() - LINE), below.max);
-    let (add, rest) = buttons.split_left_right_at_x(buttons.left() + 110.0);
-    let (rescan, status) = rest.split_left_right_at_x(rest.left() + 90.0);
+    let (add, rescan, status) = if rtl {
+        let (rest, add) = buttons.split_left_right_at_x(buttons.right() - 110.0);
+        let (status, rescan) = rest.split_left_right_at_x(rest.right() - 90.0);
+        (add, rescan, status)
+    } else {
+        let (add, rest) = buttons.split_left_right_at_x(buttons.left() + 110.0);
+        let (rescan, status) = rest.split_left_right_at_x(rest.left() + 90.0);
+        (add, rescan, status)
+    };
     if widgets::text_button(
         app,
         ui,
         "plugins.addFolder",
         add.shrink2(vec2(2.0, 1.0)),
-        "Add folder…",
+        crate::i18n::tl!("Add folder…"),
         false,
-        "Look for installed plugins in a folder of your own too",
+        crate::i18n::tl!("Look for installed plugins in a folder of your own too"),
     ) && let Some(folder) = app.pick(crate::FileDialog::PluginFolder)
         && app.exec("plugin.folders", json!({"add": folder})).is_some()
     {
@@ -331,21 +428,22 @@ fn installed_plugins(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
         ui,
         "plugins.rescan",
         rescan.shrink2(vec2(2.0, 1.0)),
-        "Rescan",
+        crate::i18n::tl!("Rescan"),
         scan.busy,
-        "Look for installed plugins again: each file is opened by a process of its own, so a plugin that crashes is only left out",
+        crate::i18n::tl!("Look for installed plugins again: each file is opened by a process of its own, so a plugin that crashes is only left out"),
     ) {
         app.exec("plugin.rescan", json!({}));
     }
+    let found_count = list.len().to_string();
     let said = match (scan.busy, scan.looked, scan.skipped.len()) {
-        (true, ..) => "Looking for plugins…".to_string(),
+        (true, ..) => crate::i18n::tl!("Looking for plugins…").to_string(),
         (false, false, _) => String::new(),
-        (false, true, 0) => format!("{} found", list.len()),
-        (false, true, left) => format!("{} found, {left} left out", list.len()),
+        (false, true, 0) => crate::i18n::fmt("{found} found", &[("found", &found_count)]),
+        (false, true, left) => crate::i18n::fmt("{found} found, {left} left out", &[("found", &found_count), ("left", &left.to_string())]),
     };
     let hint = match scan.skipped.is_empty() {
-        true => "What the last look for installed plugins found".to_string(),
-        false => format!("Left out:\n{}", scan.skipped.join("\n")),
+        true => crate::i18n::tl!("What the last look for installed plugins found").to_string(),
+        false => crate::i18n::fmt("Left out:\n{list}", &[("list", &scan.skipped.join("\n"))]),
     };
     widgets::hit(app, ui, "plugins.scanStatus", status, Sense::hover(), &hint);
     widgets::label(&p, status.shrink2(vec2(8.0, 0.0)), &said, 11.5, t::TEXT_DIM());
@@ -367,25 +465,38 @@ fn background(app: &mut LoopcraftApp, ui: &Ui, area: Rect) {
     let p = ui.painter().clone();
     let (style, tone) = engine::backdrop();
     let mut y = area.top();
+    let rtl = crate::i18n::is_rtl();
     let cells = |rect: Rect, count: usize, n: usize| {
         let width = (rect.width() + 6.0) / count as f32;
-        Rect::from_min_size(pos2(rect.left() + width * n as f32, rect.top()), vec2(width - 6.0, rect.height()))
+        let slot = if rtl { count - 1 - n } else { n };
+        Rect::from_min_size(pos2(rect.left() + width * slot as f32, rect.top()), vec2(width - 6.0, rect.height()))
     };
-    let styles = row(&p, area, &mut y, "Style").with_max_y(y + 18.0);
+    let styles = row(&p, area, &mut y, crate::i18n::tl!("Style")).with_max_y(y + 18.0);
     y = styles.bottom() + 10.0;
     for (n, option) in Backdrop::ALL.into_iter().enumerate() {
         let (id, cell) = (option.id(), cells(styles, Backdrop::ALL.len(), n));
-        if swatch(app, ui, &format!("background.style.{id}"), cell, option == style, "How the desk behind the windows is painted", |p, rect| {
-            paint(p, rect, option, tone_color(tone), 8.0);
-            p.text(rect.center(), Align2::CENTER_CENTER, id.to_uppercase(), t::font(11.0), t::TEXT());
-        }) {
+        let upper = id.to_uppercase();
+        let label = crate::i18n::t(&upper);
+        if swatch(
+            app,
+            ui,
+            &format!("background.style.{id}"),
+            cell,
+            option == style,
+            crate::i18n::tl!("How the desk behind the windows is painted"),
+            |p, rect| {
+                paint(p, rect, option, tone_color(tone), 8.0);
+                p.text(rect.center(), Align2::CENTER_CENTER, crate::i18n::display(label).as_ref(), t::font(11.0), t::TEXT());
+            },
+        ) {
             app.exec("view.background", json!({"style": id}));
         }
     }
-    let tones = row(&p, area, &mut y, "Tone");
+    let tones = row(&p, area, &mut y, crate::i18n::tl!("Tone"));
     for (n, option) in Tone::ALL.into_iter().enumerate() {
         let (id, cell) = (option.id(), cells(tones, Tone::ALL.len(), n));
-        if swatch(app, ui, &format!("background.tone.{id}"), cell, option == tone, &format!("The desk's colour: {id}, as the theme has it"), |p, rect| {
+        let hint = crate::i18n::fmt("The desk's colour: {id}, as the theme has it", &[("id", crate::i18n::t(id))]);
+        if swatch(app, ui, &format!("background.tone.{id}"), cell, option == tone, &hint, |p, rect| {
             p.rect_filled(rect, 2.0, tone_color(option));
         }) {
             app.exec("view.background", json!({"tone": id}));

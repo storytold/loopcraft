@@ -177,41 +177,43 @@ pub fn point_menu(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, automation: u
         params[key] = value;
         params
     };
-    let mode = widgets::sub_menu(ui, "Mode", |ui| {
+    let mode_label = crate::i18n::tl!("Mode");
+    let mode = widgets::sub_menu(ui, mode_label, |ui| {
         for mode in CurveMode::ALL {
             let id = json!(mode);
-            if widgets::menu_item(app, ui, menu, &format!("mode.{}", id.as_str().unwrap_or_default()), mode.label(), point.mode != mode) {
+            if widgets::menu_item(app, ui, menu, &format!("mode.{}", id.as_str().unwrap_or_default()), crate::i18n::t(mode.label()), point.mode != mode) {
                 app.exec("automation.shape", with("mode", id));
             }
         }
     });
-    widgets::submenu(app, ui, &format!("{menu}.mode"), "Mode", &mode);
+    widgets::submenu(app, ui, &format!("{menu}.mode"), mode_label, &mode);
     if point.mode.stepped() {
-        let steps = widgets::sub_menu(ui, "Steps", |ui| {
+        let steps_label = crate::i18n::tl!("Steps");
+        let steps = widgets::sub_menu(ui, steps_label, |ui| {
             for steps in STEPS {
                 if widgets::menu_item(app, ui, menu, &format!("steps.{steps}"), &steps.to_string(), point.stairs() != steps) {
                     app.exec("automation.shape", with("steps", json!(steps)));
                 }
             }
         });
-        widgets::submenu(app, ui, &format!("{menu}.steps"), "Steps", &steps);
+        widgets::submenu(app, ui, &format!("{menu}.steps"), steps_label, &steps);
     }
-    if widgets::menu_item(app, ui, menu, "straighten", "Reset tension", point.bend() != 0.0) {
+    if widgets::menu_item(app, ui, menu, "straighten", crate::i18n::tl!("Reset tension"), point.bend() != 0.0) {
         app.exec("automation.shape", with("tension", json!(0)));
     }
     ui.separator();
-    if widgets::menu_item(app, ui, menu, "typeValue", "Type in value…", true) {
+    if widgets::menu_item(app, ui, menu, "typeValue", crate::i18n::tl!("Type in value…"), true) {
         let shown = loopcraft_engine::autoedit::readout(&project, &auto.target, point.value);
-        app.ask("Point value", &shown, "automation.pointValue", at.clone());
+        app.ask(crate::i18n::tl!("Point value"), &shown, "automation.pointValue", at.clone());
     }
-    if widgets::menu_item(app, ui, menu, "copyValue", "Copy value", true) {
+    if widgets::menu_item(app, ui, menu, "copyValue", crate::i18n::tl!("Copy value"), true) {
         app.exec("automation.copyValue", at.clone());
     }
-    if widgets::menu_item(app, ui, menu, "pasteValue", "Paste value", app.session.view.automation.value.is_some()) {
+    if widgets::menu_item(app, ui, menu, "pasteValue", crate::i18n::tl!("Paste value"), app.session.view.automation.value.is_some()) {
         app.exec("automation.pasteValue", at.clone());
     }
     ui.separator();
-    if widgets::menu_item(app, ui, menu, "delete", "Delete", true) {
+    if widgets::menu_item(app, ui, menu, "delete", crate::i18n::tl!("Delete"), true) {
         app.exec("automation.removePoint", at);
     }
 }

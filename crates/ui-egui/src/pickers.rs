@@ -49,12 +49,12 @@ impl Tool {
 
     fn title(self) -> &'static str {
         match self {
-            Tool::Generators => "Generators in use",
-            Tool::Effects => "Effects in use",
-            Tool::Performance => "Performance monitor",
-            Tool::Toolbars => "Toolbars",
-            Tool::Log => "Debugging log",
-            Tool::Scripts => "Script output",
+            Tool::Generators => crate::i18n::tl!("Generators in use"),
+            Tool::Effects => crate::i18n::tl!("Effects in use"),
+            Tool::Performance => crate::i18n::tl!("Performance monitor"),
+            Tool::Toolbars => crate::i18n::tl!("Toolbars"),
+            Tool::Log => crate::i18n::tl!("Debugging log"),
+            Tool::Scripts => crate::i18n::tl!("Script output"),
         }
     }
 
@@ -139,11 +139,19 @@ pub(crate) fn row(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, current
     resp
 }
 
-/// `name` on the left of `rect` and `detail`, dimmer, on its right.
+/// `name` on the leading edge of `rect` and `detail`, dimmer, on its trailing edge.
 pub(crate) fn pair(p: &egui::Painter, rect: Rect, name: &str, detail: &str) {
-    let (left, right) = rect.shrink2(vec2(8.0, 0.0)).split_left_right_at_fraction(0.56);
-    widgets::label(p, left, name, 12.0, t::TEXT());
-    p.with_clip_rect(right).text(right.right_center(), Align2::RIGHT_CENTER, detail, t::font(11.0), t::TEXT_DIM());
+    let rtl = crate::i18n::is_rtl();
+    let detail_shown = crate::i18n::display(detail);
+    if rtl {
+        let (right, left) = rect.shrink2(vec2(8.0, 0.0)).split_left_right_at_fraction(0.44);
+        p.with_clip_rect(right).text(right.left_center(), Align2::LEFT_CENTER, detail_shown.as_ref(), t::font(11.0), t::TEXT_DIM());
+        widgets::label(p, left, name, 12.0, t::TEXT());
+    } else {
+        let (left, right) = rect.shrink2(vec2(8.0, 0.0)).split_left_right_at_fraction(0.56);
+        widgets::label(p, left, name, 12.0, t::TEXT());
+        p.with_clip_rect(right).text(right.right_center(), Align2::RIGHT_CENTER, detail_shown.as_ref(), t::font(11.0), t::TEXT_DIM());
+    }
 }
 
 /// The instruments (a line per channel) or the effects (a line per slot) of the project. A click
@@ -155,22 +163,37 @@ fn in_use(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: Tool) {
     } else {
         let slots = |i: usize, insert: &loopcraft_project::Insert| -> Vec<(PluginTarget, String, PluginKind)> {
             let name = mixer::insert_name(&app.session, i);
-            insert.effects.iter().enumerate().map(|(slot, fx)| (PluginTarget::Effect(i, slot), format!("{name}, slot {}", slot + 1), fx.plugin.kind)).collect()
+            insert
+                .effects
+                .iter()
+                .enumerate()
+                .map(|(slot, fx)| {
+                    (
+                        PluginTarget::Effect(i, slot),
+                        crate::i18n::fmt("{name}, slot {slot}", &[("name", &name), ("slot", &(slot + 1).to_string())]),
+                        fx.plugin.kind,
+                    )
+                })
+                .collect()
         };
         project.mixer.iter().enumerate().flat_map(|(i, insert)| slots(i, insert)).collect()
     };
     if lines.is_empty() {
-        let none = if tool == Tool::Generators { "This project has no channels." } else { "No mixer track of this project has an effect." };
+        let none = if tool == Tool::Generators {
+            crate::i18n::tl!("This project has no channels.")
+        } else {
+            crate::i18n::tl!("No mixer track of this project has an effect.")
+        };
         widgets::label(ui.painter(), Rect::from_min_size(area.min, vec2(area.width(), LINE)), none, 12.0, t::TEXT_DIM());
         return;
     }
     let prefix = tool.id();
     widgets::list(app, ui, &format!("{prefix}.list"), area, lines.len(), |app, ui, n, line| {
         let Some((target, name, kind)) = lines.get(n) else { return };
-        if row(app, ui, &format!("{prefix}.{n}"), line, app.plugin_windows.contains(target), "Open this plugin's editor").clicked() {
+        if row(app, ui, &format!("{prefix}.{n}"), line, app.plugin_windows.contains(target), crate::i18n::tl!("Open this plugin's editor")).clicked() {
             app.open_plugin(*target);
         }
-        pair(ui.painter(), line, name, kind.label());
+        pair(ui.painter(), line, name, crate::i18n::t(kind.label()));
     });
 }
 
@@ -178,6 +201,7 @@ fn in_use(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: Tool) {
 /// read-out is registered (`performance.load`, `.peak`, `.voices`, `.output`, `.contended`,
 /// `.allocations`), so that it can be pointed at, and read by a screen reader.
 fn performance(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
+    let rtl = crate::i18n::is_rtl();
     let (load, voices, rate) = (app.heard.load, app.heard.voices, app.heard.sample_rate);
     let p = ui.painter().clone();
     let mut y = area.top();
@@ -185,50 +209,76 @@ fn performance(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
         let line = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), LINE));
         y += LINE + 4.0;
         widgets::label(&p, line, caption, 12.0, t::TEXT());
-        Rect::from_min_max(pos2(line.left() + 92.0, line.top()), line.max)
+        if rtl {
+            Rect::from_min_max(line.min, pos2(line.right() - 92.0, line.bottom()))
+        } else {
+            Rect::from_min_max(pos2(line.left() + 92.0, line.top()), line.max)
+        }
     };
 
     // The load as a bar: green with room to spare, amber when it gets tight, red when blocks arrive late.
     let color = |load: f32| if load >= 1.0 { t::RECORD() } else { widgets::mix(t::METER_LOW(), t::METER_HIGH(), (load - 0.5) * 2.0) };
-    let line = next("Audio load");
+    let audio_load = crate::i18n::tl!("Audio load");
+    let line = next(audio_load);
     let average = format!("{:.0}%", load.average * 100.0);
     widgets::readout(
         app,
         ui,
         "performance.load",
         line,
-        "Audio load",
+        audio_load,
         &average,
-        "Audio load: the share of its time the engine takes to make the sound; the mark is the peak",
+        crate::i18n::tl!("Audio load: the share of its time the engine takes to make the sound; the mark is the peak"),
     );
-    let (bar, read_out) = line.split_left_right_at_x(area.right() - 48.0);
+    let (bar, read_out) = if rtl {
+        let (r, b) = line.split_left_right_at_x(line.left() + 48.0);
+        (b, r)
+    } else {
+        line.split_left_right_at_x(area.right() - 48.0)
+    };
     let groove = bar.shrink2(vec2(0.0, 7.0));
     widgets::sunken(&p, groove, 2.0, t::FADER_SLOT());
     let inner = groove.shrink(1.5);
     let x_of = |load: f32| inner.left() + inner.width() * load.clamp(0.0, 1.0);
     p.rect_filled(Rect::from_min_max(inner.min, pos2(x_of(load.average), inner.bottom())), 1.0, color(load.average));
     p.vline(x_of(load.peak), inner.y_range(), egui::Stroke::new(1.5, color(load.peak)));
-    p.text(read_out.right_center(), Align2::RIGHT_CENTER, average, t::display(12.0), t::TEXT());
+    if rtl {
+        p.text(read_out.left_center(), Align2::LEFT_CENTER, average, t::display(12.0), t::TEXT());
+    } else {
+        p.text(read_out.right_center(), Align2::RIGHT_CENTER, average, t::display(12.0), t::TEXT());
+    }
 
     let block_ms = load.block as f32 * 1000.0 / rate.max(1.0);
-    let output = if load.block == 0 { format!("{rate:.0} Hz") } else { format!("{rate:.0} Hz, {} frames ({block_ms:.1} ms)", load.block) };
+    let output = if load.block == 0 {
+        crate::i18n::fmt("{rate} Hz", &[("rate", &format!("{rate:.0}"))])
+    } else {
+        crate::i18n::fmt(
+            "{rate} Hz, {frames} frames ({ms} ms)",
+            &[("rate", &format!("{rate:.0}")), ("frames", &load.block.to_string()), ("ms", &format!("{block_ms:.1}"))],
+        )
+    };
     // The last two stand still on a healthy engine once it is warm: a block the callback could not
     // render because the renderer was held, and memory asked for on the render path, can each be heard.
     let read_outs = [
-        ("peak", "Peak load", format!("{:.0}%", load.peak * 100.0), "Peak load: the most a block has taken; at 100% it came late and can be heard"),
-        ("voices", "Voices", voices.to_string(), "Voices: the notes and audio clips sounding now"),
-        ("output", "Output", output, "Output: the device's sample rate and the size of the blocks it asks for"),
+        (
+            "peak",
+            crate::i18n::tl!("Peak load"),
+            format!("{:.0}%", load.peak * 100.0),
+            crate::i18n::tl!("Peak load: the most a block has taken; at 100% it came late and can be heard"),
+        ),
+        ("voices", crate::i18n::tl!("Voices"), voices.to_string(), crate::i18n::tl!("Voices: the notes and audio clips sounding now")),
+        ("output", crate::i18n::tl!("Output"), output, crate::i18n::tl!("Output: the device's sample rate and the size of the blocks it asks for")),
         (
             "contended",
-            "Contended blocks",
+            crate::i18n::tl!("Contended blocks"),
             load.contended.to_string(),
-            "Contended blocks: blocks left silent because the engine was held; it stands still on a healthy engine",
+            crate::i18n::tl!("Contended blocks: blocks left silent because the engine was held; it stands still on a healthy engine"),
         ),
         (
             "allocations",
-            "Allocation events",
+            crate::i18n::tl!("Allocation events"),
             load.allocations.to_string(),
-            "Allocation events: memory asked for while making sound; it stands still once the engine is warm",
+            crate::i18n::tl!("Allocation events: memory asked for while making sound; it stands still once the engine is warm"),
         ),
     ];
     for (id, caption, value, hint) in read_outs {
@@ -239,13 +289,14 @@ fn performance(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
 
     let project = app.session.project.clone();
     let busy: Vec<(usize, usize)> = project.mixer.iter().enumerate().filter(|(_, m)| !m.effects.is_empty()).map(|(i, m)| (i, m.effects.len())).collect();
-    let head = next(if busy.is_empty() { "No effects in the mixer" } else { "Effects by mixer track" });
+    let head = next(if busy.is_empty() { crate::i18n::tl!("No effects in the mixer") } else { crate::i18n::tl!("Effects by mixer track") });
     widgets::list(app, ui, "performance.list", Rect::from_min_max(pos2(area.left(), head.bottom()), area.max), busy.len(), |app, ui, n, line| {
         let Some(&(insert, count)) = busy.get(n) else { return };
-        if row(app, ui, &format!("performance.insert{insert}"), line, app.session.insert == insert, "Select this mixer track").clicked() {
+        if row(app, ui, &format!("performance.insert{insert}"), line, app.session.insert == insert, crate::i18n::tl!("Select this mixer track")).clicked() {
             app.exec("mixer.select", json!({"insert": insert}));
         }
-        pair(ui.painter(), line, &mixer::insert_name(&app.session, insert), &format!("{count} effect{}", if count == 1 { "" } else { "s" }));
+        let fx = crate::i18n::trn(count as u64, "{n} effect", "{n} effects");
+        pair(ui.painter(), line, &mixer::insert_name(&app.session, insert), &fx);
     });
     // The read-outs move while nothing else does.
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
@@ -253,13 +304,30 @@ fn performance(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
 
 /// A light per toolbar group: the lit ones are on the toolbar.
 fn toolbars(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
+    let rtl = crate::i18n::is_rtl();
     widgets::list(app, ui, "toolbars.list", area, views::TOOLBARS.len(), |app, ui, n, line| {
         let Some(&(id, name)) = views::TOOLBARS.get(n) else { return };
-        let lamp = Rect::from_min_size(line.min, vec2(LINE, LINE));
-        if widgets::led(app, ui, &format!("toolbars.{id}"), lamp, loopcraft_engine::prefs::toolbar_shown(id), "Show this group on the toolbar").clicked() {
+        let (lamp, text) = if rtl {
+            (
+                Rect::from_min_size(pos2(line.right() - LINE, line.top()), vec2(LINE, LINE)),
+                Rect::from_min_max(line.min, pos2(line.right() - LINE - 6.0, line.bottom())),
+            )
+        } else {
+            (Rect::from_min_size(line.min, vec2(LINE, LINE)), Rect::from_min_max(pos2(line.left() + LINE + 6.0, line.top()), line.max))
+        };
+        if widgets::led(
+            app,
+            ui,
+            &format!("toolbars.{id}"),
+            lamp,
+            loopcraft_engine::prefs::toolbar_shown(id),
+            crate::i18n::tl!("Show this group on the toolbar"),
+        )
+        .clicked()
+        {
             app.exec("view.toolbars", json!({"group": id}));
         }
-        widgets::label(ui.painter(), Rect::from_min_max(pos2(lamp.right() + 6.0, line.top()), line.max), name, 12.0, t::TEXT());
+        widgets::label(ui.painter(), text, crate::i18n::t(name), 12.0, t::TEXT());
     });
 }
 
@@ -267,9 +335,10 @@ fn toolbars(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
 fn log(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
     let entries: Vec<views::LogEntry> = app.session.log().iter().rev().cloned().collect();
     let (lines, foot) = area.split_top_bottom_at_y(area.bottom() - 30.0);
+    let ok = crate::i18n::tl!("ok");
     widgets::list(app, ui, "log.list", lines, entries.len(), |app, ui, n, line| {
         let Some(entry) = entries.get(n) else { return };
-        let outcome = entry.error.as_deref().unwrap_or("ok");
+        let outcome = entry.error.as_deref().unwrap_or(ok);
         // The whole of a line that does not fit reads in the hint bar.
         widgets::hit(app, ui, &format!("log.{n}"), line, Sense::hover(), &format!("{} {}: {outcome}", entry.command, entry.params));
         let p = ui.painter();
@@ -281,10 +350,17 @@ fn log(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
         widgets::label(p, result, outcome, 11.0, if entry.error.is_some() { t::RECORD() } else { t::LED() });
     });
     let failed = entries.iter().filter(|e| e.error.is_some()).count();
-    let count = format!("{} command{}, {failed} failed", entries.len(), if entries.len() == 1 { "" } else { "s" });
-    widgets::label(ui.painter(), foot.with_min_y(foot.bottom() - 24.0), &count, 11.0, t::TEXT_DIM());
-    let clear = Rect::from_min_max(pos2(foot.right() - 88.0, foot.bottom() - 24.0), foot.max);
-    if widgets::text_button(app, ui, "log.clear", clear, "Clear", false, "Forget the commands listed here") {
+    let head = crate::i18n::trn(entries.len() as u64, "{n} command", "{n} commands");
+    let count = crate::i18n::fmt("{commands}, {failed} failed", &[("commands", &head), ("failed", &failed.to_string())]);
+    let rtl = crate::i18n::is_rtl();
+    let (summary, clear) = if rtl {
+        let c = Rect::from_min_max(pos2(foot.left(), foot.bottom() - 24.0), pos2(foot.left() + 88.0, foot.bottom()));
+        (foot.with_min_x(c.right() + 8.0).with_min_y(foot.bottom() - 24.0), c)
+    } else {
+        (foot.with_min_y(foot.bottom() - 24.0), Rect::from_min_max(pos2(foot.right() - 88.0, foot.bottom() - 24.0), foot.max))
+    };
+    widgets::label(ui.painter(), summary, &count, 11.0, t::TEXT_DIM());
+    if widgets::text_button(app, ui, "log.clear", clear, crate::i18n::tl!("Clear"), false, crate::i18n::tl!("Forget the commands listed here")) {
         app.exec("options.log", json!({"clear": true}));
     }
 }
@@ -297,7 +373,7 @@ fn overlay(app: &mut LoopcraftApp, ctx: &egui::Context) {
     let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     egui::Area::new(egui::Id::new("picker")).order(egui::Order::Foreground).fixed_pos(full.min).show(ctx, |ui| {
         ui.allocate_exact_size(full.size(), Sense::hover());
-        close |= widgets::hit(app, ui, "picker.backdrop", full, Sense::click(), "Click beside the picker to close it (Esc)").clicked();
+        close |= widgets::hit(app, ui, "picker.backdrop", full, Sense::click(), crate::i18n::tl!("Click beside the picker to close it (Esc)")).clicked();
         let p = ui.painter().clone();
         p.rect_filled(full, 0.0, Color32::from_black_alpha(150));
         let panel = Rect::from_center_size(full.center(), vec2((full.width() - 80.0).clamp(320.0, 980.0), (full.height() - 100.0).clamp(240.0, 560.0)));
@@ -310,16 +386,37 @@ fn overlay(app: &mut LoopcraftApp, ctx: &egui::Context) {
         p.rect_stroke(panel, 5.0, t::line(t::BORDER()), egui::StrokeKind::Inside);
         let inner = panel.shrink(PAD);
 
+        let rtl = crate::i18n::is_rtl();
         let (head, rest) = inner.split_top_bottom_at_y(inner.top() + 26.0);
-        let title = if picker == Picker::Plugin { "Plugin picker" } else { "Project picker" };
-        p.text(head.left_center(), Align2::LEFT_CENTER, title, t::display(t::TITLE), t::TEXT());
-        let well = Rect::from_min_max(pos2(head.right() - 260.0, head.top()), head.max);
+        let title = if picker == Picker::Plugin { crate::i18n::tl!("Plugin picker") } else { crate::i18n::tl!("Project picker") };
+        let title_shown = crate::i18n::display(title).into_owned();
+        let well = if rtl {
+            p.text(head.right_center(), Align2::RIGHT_CENTER, title_shown, t::display(t::TITLE), t::TEXT());
+            Rect::from_min_max(head.min, pos2(head.left() + 260.0, head.bottom()))
+        } else {
+            p.text(head.left_center(), Align2::LEFT_CENTER, title_shown, t::display(t::TITLE), t::TEXT());
+            Rect::from_min_max(pos2(head.right() - 260.0, head.top()), head.max)
+        };
         widgets::sunken(&p, well, 3.0, t::INSET_DARK());
         let field = well.shrink2(vec2(8.0, 0.0));
-        let mut typed = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        let edit = egui::TextEdit::singleline(&mut app.session.view.tools.search).char_limit(views::MAX_SEARCH);
-        let edit =
-            typed.add(edit.frame(egui::Frame::NONE).margin(0.0).hint_text("Search…").font(t::font(13.0)).text_color(t::TEXT()).desired_width(field.width()));
+        let mut typed = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(if rtl {
+            egui::Layout::right_to_left(egui::Align::Center)
+        } else {
+            egui::Layout::left_to_right(egui::Align::Center)
+        }));
+        let edit = egui::TextEdit::singleline(&mut app.session.view.tools.search).char_limit(views::MAX_SEARCH).horizontal_align(if rtl {
+            egui::Align::Max
+        } else {
+            egui::Align::Min
+        });
+        let edit = typed.add(
+            edit.frame(egui::Frame::NONE)
+                .margin(0.0)
+                .hint_text(crate::i18n::display(crate::i18n::tl!("Search…")).into_owned())
+                .font(t::font(13.0))
+                .text_color(t::TEXT())
+                .desired_width(field.width()),
+        );
         app.register("picker.search", edit.rect);
         // The caret stays in the search box: a picker is typed into, then clicked.
         if !edit.has_focus() {
@@ -359,28 +456,52 @@ fn plugins(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, query: &str) -> Opti
     // Each section: its title, its lamp, and its keys (automation id, label, hint, command and what it is given).
     type Key = (String, String, String, &'static str, Value);
     let mut sections: Vec<(&str, Color32, Vec<Key>)> = Vec::new();
-    for (title, generators, command, lamp) in [("Instruments", true, "channel.add", t::LED()), ("Effects", false, "mixer.addEffect", t::ACCENT())] {
-        let keys = offered.iter().filter(|k| k.is_generator() == generators && k.label().to_lowercase().contains(query)).map(|kind| {
-            let hint =
-                if generators { format!("Add {} as a channel", kind.label()) } else { format!("Add {} to the selected mixer track ({track})", kind.label()) };
-            (format!("picker.plugin.{}", kind.id()), workspace::kind_label(*kind).into_owned(), hint, command, json!({"kind": kind.id()}))
-        });
+    for (title, generators, command, lamp) in
+        [(crate::i18n::tl!("Instruments"), true, "channel.add", t::LED()), (crate::i18n::tl!("Effects"), false, "mixer.addEffect", t::ACCENT())]
+    {
+        let keys = offered
+            .iter()
+            .filter(|k| {
+                k.is_generator() == generators && (k.label().to_lowercase().contains(query) || crate::i18n::t(k.label()).to_lowercase().contains(query))
+            })
+            .map(|kind| {
+                let kind_name = crate::i18n::t(kind.label());
+                let hint = if generators {
+                    crate::i18n::fmt("Add {plugin} as a channel", &[("plugin", kind_name)])
+                } else {
+                    crate::i18n::fmt("Add {plugin} to the selected mixer track ({track})", &[("plugin", kind_name), ("track", &track)])
+                };
+                (format!("picker.plugin.{}", kind.id()), workspace::kind_label(*kind).into_owned(), hint, command, json!({"kind": kind.id()}))
+            });
         sections.push((title, lamp, keys.collect()));
     }
-    for (title, instruments, lamp) in [("Installed instruments", true, t::LED()), ("Installed effects", false, t::ACCENT())] {
+    for (title, instruments, lamp) in [(crate::i18n::tl!("Installed instruments"), true, t::LED()), (crate::i18n::tl!("Installed effects"), false, t::ACCENT())]
+    {
         let keys =
             installed.iter().filter(|(_, f)| f.instrument == instruments && (f.name.to_lowercase().contains(query) || f.vendor.to_lowercase().contains(query)));
         let keys = keys.map(|&(n, ref f)| {
-            let made = if f.vendor.is_empty() { String::new() } else { format!(" by {}", f.vendor) };
-            let hint = if instruments {
-                format!("Add {}{made} ({}) as a channel", f.name, f.format.label())
+            let hint = if f.vendor.is_empty() {
+                if instruments {
+                    crate::i18n::fmt("Add {name} ({format}) as a channel", &[("name", &f.name), ("format", f.format.label())])
+                } else {
+                    crate::i18n::fmt(
+                        "Add {name} ({format}) to the selected mixer track ({track})",
+                        &[("name", &f.name), ("format", f.format.label()), ("track", &track)],
+                    )
+                }
+            } else if instruments {
+                crate::i18n::fmt("Add {name} by {vendor} ({format}) as a channel", &[("name", &f.name), ("vendor", &f.vendor), ("format", f.format.label())])
             } else {
-                format!("Add {}{made} ({}) to the selected mixer track ({track})", f.name, f.format.label())
+                crate::i18n::fmt(
+                    "Add {name} by {vendor} ({format}) to the selected mixer track ({track})",
+                    &[("name", &f.name), ("vendor", &f.vendor), ("format", f.format.label()), ("track", &track)],
+                )
             };
             (format!("picker.installed.{n}"), f.name.clone(), hint, "plugin.addInstalled", json!({"plugin": n, "insert": insert}))
         });
         sections.push((title, lamp, keys.collect()));
     }
+    let rtl = crate::i18n::is_rtl();
     let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area).id_salt("picker.plugins"));
     ui.set_clip_rect(area);
     egui::ScrollArea::vertical().auto_shrink(false).show(&mut ui, |ui| {
@@ -392,9 +513,17 @@ fn plugins(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, query: &str) -> Opti
             let rows = keys.len().div_ceil(columns);
             let (block, _) = ui.allocate_exact_size(vec2(ui.available_width(), LINE + rows as f32 * (CELL.y + GAP) + 8.0), Sense::hover());
             let p = ui.painter();
-            p.text(block.left_top() + vec2(2.0, LINE / 2.0), Align2::LEFT_CENTER, title.to_uppercase(), t::display(11.5), t::TEXT_DIM());
+            let head_shown = crate::i18n::display(&title.to_uppercase()).into_owned();
+            if rtl {
+                p.text(block.right_top() + vec2(-2.0, LINE / 2.0), Align2::RIGHT_CENTER, head_shown, t::display(11.5), t::TEXT_DIM());
+            } else {
+                p.text(block.left_top() + vec2(2.0, LINE / 2.0), Align2::LEFT_CENTER, head_shown, t::display(11.5), t::TEXT_DIM());
+            }
             for (n, (id, label, hint, command, params)) in keys.into_iter().enumerate() {
-                let at = block.min + vec2((n % columns) as f32 * (CELL.x + GAP), LINE + (n / columns) as f32 * (CELL.y + GAP));
+                let col = n % columns;
+                let row = n / columns;
+                let x = if rtl { block.right() - CELL.x - col as f32 * (CELL.x + GAP) } else { block.left() + col as f32 * (CELL.x + GAP) };
+                let at = pos2(x, block.top() + LINE + row as f32 * (CELL.y + GAP));
                 let cell = Rect::from_min_size(at, CELL);
                 if !ui.is_rect_visible(cell) {
                     continue;
@@ -402,8 +531,13 @@ fn plugins(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, query: &str) -> Opti
                 let resp = widgets::hit(app, ui, &id, cell, Sense::click(), &hint);
                 widgets::button_face(p, cell, &resp, t::BUTTON(), false);
                 let down = vec2(0.0, if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 });
-                widgets::light(p, cell.left_center() + vec2(13.0, 0.0) + down, 3.0, lamp, true);
-                widgets::label(p, Rect::from_min_max(cell.min + vec2(26.0, 0.0), cell.max - vec2(6.0, 0.0)).translate(down), &label, 12.5, t::TEXT());
+                if rtl {
+                    widgets::light(p, cell.right_center() + vec2(-13.0, 0.0) + down, 3.0, lamp, true);
+                    widgets::label(p, Rect::from_min_max(cell.min + vec2(6.0, 0.0), cell.max - vec2(26.0, 0.0)).translate(down), &label, 12.5, t::TEXT());
+                } else {
+                    widgets::light(p, cell.left_center() + vec2(13.0, 0.0) + down, 3.0, lamp, true);
+                    widgets::label(p, Rect::from_min_max(cell.min + vec2(26.0, 0.0), cell.max - vec2(6.0, 0.0)).translate(down), &label, 12.5, t::TEXT());
+                }
                 if resp.clicked() {
                     picked = Some((command, params));
                 }
@@ -412,7 +546,7 @@ fn plugins(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, query: &str) -> Opti
         if !found {
             let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), LINE), Sense::hover());
             app.register("picker.none", line);
-            widgets::label(ui.painter(), line, "No instrument or effect has that in its name.", 12.0, t::TEXT_DIM());
+            widgets::label(ui.painter(), line, crate::i18n::tl!("No instrument or effect has that in its name."), 12.0, t::TEXT_DIM());
         }
     });
     picked.or_else(|| first.filter(|_| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))))
@@ -429,23 +563,36 @@ fn project(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, query: &str) -> Opti
     let tracks = (0..project.mixer.len()).map(|i| (i, mixer::insert_name(&app.session, i))).filter(|(_, name)| has(name));
     let tracks = tracks.map(|(i, name)| (i, name, project.mixer.get(i).map_or_else(Default::default, |m| m.color))).collect();
     let columns: [(&str, &'static str, &'static str, usize, Vec<(usize, String, loopcraft_project::Rgb)>); 3] = [
-        ("Patterns", "pattern.select", "pattern", app.session.pattern, patterns),
-        ("Channels", "channel.select", "channel", app.session.channel, channels),
-        ("Mixer tracks", "mixer.select", "insert", app.session.insert, tracks),
+        (crate::i18n::tl!("Patterns"), "pattern.select", "pattern", app.session.pattern, patterns),
+        (crate::i18n::tl!("Channels"), "channel.select", "channel", app.session.channel, channels),
+        (crate::i18n::tl!("Mixer tracks"), "mixer.select", "insert", app.session.insert, tracks),
     ];
     let width = (area.width() + PAD) / columns.len() as f32;
+    let rtl = crate::i18n::is_rtl();
+    let count = columns.len();
     let mut picked = None;
     for (n, (title, command, key, current, lines)) in columns.into_iter().enumerate() {
-        let column = Rect::from_min_size(area.min + vec2(width * n as f32, 0.0), vec2(width - PAD, area.height()));
-        ui.painter().text(column.left_top() + vec2(2.0, LINE / 2.0), Align2::LEFT_CENTER, title.to_uppercase(), t::display(11.5), t::TEXT_DIM());
+        let slot = if rtl { count - 1 - n } else { n };
+        let column = Rect::from_min_size(area.min + vec2(width * slot as f32, 0.0), vec2(width - PAD, area.height()));
+        let head_shown = crate::i18n::display(&title.to_uppercase()).into_owned();
+        if rtl {
+            ui.painter().text(column.right_top() + vec2(-2.0, LINE / 2.0), Align2::RIGHT_CENTER, head_shown, t::display(11.5), t::TEXT_DIM());
+        } else {
+            ui.painter().text(column.left_top() + vec2(2.0, LINE / 2.0), Align2::LEFT_CENTER, head_shown, t::display(11.5), t::TEXT_DIM());
+        }
         widgets::list(app, ui, &format!("picker.{key}s"), column.with_min_y(column.top() + LINE), lines.len(), |app, ui, n, line| {
             let Some((index, name, color)) = lines.get(n) else { return };
-            if row(app, ui, &format!("picker.{key}{index}"), line, *index == current, "Select it").clicked() {
+            if row(app, ui, &format!("picker.{key}{index}"), line, *index == current, crate::i18n::tl!("Select it")).clicked() {
                 picked = Some((command, json!({key: index})));
             }
             let p = ui.painter();
-            p.rect_filled(Rect::from_center_size(line.left_center() + vec2(13.0, 0.0), vec2(8.0, 8.0)), 2.0, t::rgb_of(*color));
-            widgets::label(p, Rect::from_min_max(line.min + vec2(26.0, 0.0), line.max), name, 12.5, t::TEXT());
+            if rtl {
+                p.rect_filled(Rect::from_center_size(line.right_center() + vec2(-13.0, 0.0), vec2(8.0, 8.0)), 2.0, t::rgb_of(*color));
+                widgets::label(p, Rect::from_min_max(line.min, line.max - vec2(26.0, 0.0)), name, 12.5, t::TEXT());
+            } else {
+                p.rect_filled(Rect::from_center_size(line.left_center() + vec2(13.0, 0.0), vec2(8.0, 8.0)), 2.0, t::rgb_of(*color));
+                widgets::label(p, Rect::from_min_max(line.min + vec2(26.0, 0.0), line.max), name, 12.5, t::TEXT());
+            }
         });
     }
     picked

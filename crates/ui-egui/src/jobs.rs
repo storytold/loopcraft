@@ -61,8 +61,13 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect)
     } else {
         ctx.request_repaint();
     }
+    let rtl = crate::i18n::is_rtl();
     let size = vec2(WIDTH, rows as f32 * ROW + PAD);
-    let panel = Rect::from_min_size(workspace.max - size - vec2(12.0, 12.0), size);
+    let panel = if rtl {
+        Rect::from_min_size(pos2(workspace.left() + 12.0, workspace.bottom() - size.y - 12.0), size)
+    } else {
+        Rect::from_min_size(workspace.max - size - vec2(12.0, 12.0), size)
+    };
     egui::Area::new(egui::Id::new("jobs")).order(egui::Order::Foreground).fixed_pos(panel.min).show(ctx, |ui| {
         ui.allocate_exact_size(size, Sense::hover());
         // The panel takes the clicks that land on it.
@@ -72,14 +77,23 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect)
         p.rect_filled(panel, 4.0, t::WINDOW());
         p.rect_stroke(panel, 4.0, t::line(t::BORDER()), egui::StrokeKind::Inside);
         let mut rows = (0..).map(|n| Rect::from_min_size(panel.min + vec2(PAD, PAD + n as f32 * ROW), vec2(WIDTH - PAD * 2.0, ROW - PAD)));
-        // A row's two lines, the lower one with room for buttons `keys` wide at its right.
+        // A row's two lines, the lower one with room for buttons `keys` wide at its trailing end.
         let lines = |row: Rect, keys: f32| {
             let (top, bottom) = row.split_top_bottom_at_y(row.top() + 18.0);
             let bottom = bottom.shrink2(vec2(0.0, 1.0));
-            (top, Rect::from_min_max(bottom.min, pos2(bottom.right() - keys - 6.0, bottom.bottom())), bottom)
+            let content = if rtl {
+                Rect::from_min_max(pos2(bottom.left() + keys + 6.0, bottom.top()), bottom.max)
+            } else {
+                Rect::from_min_max(bottom.min, pos2(bottom.right() - keys - 6.0, bottom.bottom()))
+            };
+            (top, content, bottom)
         };
-        let key = |bottom: Rect, from_right: f32, width: f32| {
-            Rect::from_min_max(pos2(bottom.right() - from_right - width, bottom.top()), pos2(bottom.right() - from_right, bottom.bottom()))
+        let key = |bottom: Rect, offset: f32, width: f32| {
+            if rtl {
+                Rect::from_min_max(pos2(bottom.left() + offset, bottom.top()), pos2(bottom.left() + offset + width, bottom.bottom()))
+            } else {
+                Rect::from_min_max(pos2(bottom.right() - offset - width, bottom.top()), pos2(bottom.right() - offset, bottom.bottom()))
+            }
         };
 
         for (job, row) in running.iter().zip(&mut rows) {
@@ -91,12 +105,19 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect)
                 }
             };
             let (top, bar, bottom) = lines(row, 64.0);
-            widgets::hit(app, ui, &format!("jobs.{}", job.id), top, Sense::hover(), &job.label);
+            let label = crate::i18n::t(&job.label);
+            widgets::hit(app, ui, &format!("jobs.{}", job.id), top, Sense::hover(), label);
             let elapsed = (now - began).max(0.0) as u32;
             let percent = if job.stage == "Rendering" { format!(" {:.0}%", job.progress * 100.0) } else { String::new() };
-            let state = format!("{}{percent}  {}:{:02}", job.stage, elapsed / 60, elapsed % 60);
-            p.text(top.right_center(), egui::Align2::RIGHT_CENTER, &state, t::font(11.0), t::TEXT_DIM());
-            widgets::label(&p, Rect::from_min_max(top.min, top.max - vec2(130.0, 0.0)), &job.label, 12.0, t::TEXT());
+            let state = format!("{}{percent}  {}:{:02}", crate::i18n::t(&job.stage), elapsed / 60, elapsed % 60);
+            let top_label = if rtl {
+                p.text(top.left_center(), egui::Align2::LEFT_CENTER, crate::i18n::display(&state).as_ref(), t::font(11.0), t::TEXT_DIM());
+                Rect::from_min_max(top.min + vec2(130.0, 0.0), top.max)
+            } else {
+                p.text(top.right_center(), egui::Align2::RIGHT_CENTER, crate::i18n::display(&state).as_ref(), t::font(11.0), t::TEXT_DIM());
+                Rect::from_min_max(top.min, top.max - vec2(130.0, 0.0))
+            };
+            widgets::label(&p, top_label, label, 12.0, t::TEXT());
             let bar = bar.shrink2(vec2(0.0, 6.0));
             widgets::sunken(&p, bar, 3.0, t::INSET_DARK());
             let done = Rect::from_min_size(bar.min, vec2(bar.width() * job.progress.clamp(0.0, 1.0), bar.height())).shrink(1.0);
@@ -108,9 +129,9 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect)
                 ui,
                 &format!("jobs.{}.cancel", job.id),
                 key(bottom, 0.0, 64.0),
-                "Cancel",
+                crate::i18n::tl!("Cancel"),
                 false,
-                "Stop this render: nothing is written and the project is left as it is",
+                crate::i18n::tl!("Stop this render: nothing is written and the project is left as it is"),
             ) {
                 let _ = app.session.cancel_jobs(Some(job.id));
             }
@@ -119,14 +140,15 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect)
         let mut dismissed = None;
         for ((ended, _), row) in app.jobs.notices.clone().iter().zip(&mut rows) {
             let id = format!("jobs.done.{}", ended.id);
+            let ended_label = crate::i18n::t(&ended.label);
             // (the heading and its colour, what is told under it, the file to show)
             let (title, color, detail, file) = match &ended.result {
                 Ok(result) => {
                     let folder = file_of(result).and_then(|file| std::path::Path::new(file).parent()).map(|folder| folder.to_string_lossy().into_owned());
                     let detail = result["warning"].as_str().map(str::to_string).or(folder).unwrap_or_default();
-                    (format!("{}: done", ended.label), t::TEXT(), detail, file_of(result))
+                    (crate::i18n::fmt("{label}: done", &[("label", ended_label)]), t::TEXT(), detail, file_of(result))
                 }
-                Err(why) => (format!("{} failed", ended.label), t::RECORD(), why.clone(), None),
+                Err(why) => (crate::i18n::fmt("{label} failed", &[("label", ended_label)]), t::RECORD(), why.clone(), None),
             };
             // The web build has no file manager to show anything in.
             let file = file.filter(|_| !cfg!(target_arch = "wasm32"));
@@ -141,15 +163,23 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect)
                     ui,
                     &format!("{id}.reveal"),
                     key(bottom, 70.0, 134.0),
-                    browser::REVEAL,
+                    crate::i18n::t(browser::REVEAL),
                     false,
-                    "Open the folder with the file selected",
+                    crate::i18n::tl!("Open the folder with the file selected"),
                 )
                 && let Err(e) = browser::reveal(file)
             {
-                app.status = format!("{}: {e}", browser::REVEAL);
+                app.status = format!("{}: {e}", crate::i18n::t(browser::REVEAL));
             }
-            if widgets::text_button(app, ui, &format!("{id}.dismiss"), key(bottom, 0.0, 64.0), "Dismiss", false, "Take this notice away") {
+            if widgets::text_button(
+                app,
+                ui,
+                &format!("{id}.dismiss"),
+                key(bottom, 0.0, 64.0),
+                crate::i18n::tl!("Dismiss"),
+                false,
+                crate::i18n::tl!("Take this notice away"),
+            ) {
                 dismissed = Some(ended.id);
             }
         }

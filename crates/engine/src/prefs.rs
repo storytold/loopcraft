@@ -24,7 +24,7 @@ pub const COMMANDS: &[Command] = &[
         "Change preferences",
         "",
         "",
-        "any of: theme (charcoal|dark|light), layout (tiled|windows), metronome, typing_keyboard, record_audio, precount, start_on_input, blend_notes, loop_record, step_edit, \
+        "any of: theme (charcoal|dark|light), layout (tiled|windows), language (auto|en|he), metronome, typing_keyboard, record_audio, precount, start_on_input, blend_notes, loop_record, step_edit, \
          auto_scroll, record_automation, punch, output_device, input_device ('' = system default), \
          input_channel (the first input channel recorded, counted from 0), input_stereo (it and the next one, as a stereo pair), \
          mono_files (one channel is kept as a mono file), record_offset_ms (-500–500: takes are moved this much earlier on top of the reported latency), \
@@ -125,6 +125,8 @@ pub struct Prefs {
     #[serde(default)]
     pub version: u32,
     pub theme: Theme,
+    /// Interface language (`auto`, `en`, `he`; legacy `iw` normalizes to `he`).
+    pub language: String,
     /// How the workspace windows are laid out (`view.layout`).
     pub layout: views::Layout,
     pub metronome: bool,
@@ -190,6 +192,7 @@ impl Default for Prefs {
         Prefs {
             version: PREFS_VERSION,
             theme: Theme::default(),
+            language: "auto".to_string(),
             layout: views::Layout::default(),
             metronome: false,
             typing_keyboard: true,
@@ -318,6 +321,22 @@ fn own_shortcut(id: &str) -> Option<&'static str> {
     ALL.iter().find(|c| c.id == id).map(|c| c.shortcut)
 }
 
+/// Normalizes a saved or user-supplied interface language preference (`auto`, `en`, `he`,
+/// mapping legacy `iw` / `iw-*` and regional `he-*` tags to `he`).
+pub fn normalize_language_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return "auto".to_string();
+    }
+    let stripped = trimmed.split(['.', '@']).next().unwrap_or(trimmed);
+    let primary = stripped.split(['-', '_']).find(|part| !part.is_empty()).unwrap_or("");
+    match primary.to_ascii_lowercase().as_str() {
+        "he" | "iw" => "he".to_string(),
+        "en" => "en".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
 impl Prefs {
     /// Every number brought into the range the app can honour: a hand-edited or hostile file (or
     /// command) cannot ask for a zero-frame buffer or a 90x interface.
@@ -325,6 +344,7 @@ impl Prefs {
         let or_default = |v: u32, min: u32, max: u32| if v == 0 { 0 } else { v.clamp(min, max) };
         let finite = |v: f64, fallback: f64, min: f64, max: f64| if v.is_finite() { v.clamp(min, max) } else { fallback };
         let defaults = Prefs::default();
+        self.language = normalize_language_code(&self.language);
         if self.version < 2 {
             self.theme = Theme::Charcoal;
         }
@@ -747,7 +767,7 @@ pub(crate) mod tests {
             "background": "grid", "background_tone": "mint", "groups": true,
             "midi_output_port": "Synth", "midi_remote": true, "midi_output": true, "midi_sync": false,
             "recent_projects": ["a.loopproj", "b.loopproj"], "reopen_last": true, "show_welcome": false,
-            "high_contrast": true, "reduce_motion": true, "version": PREFS_VERSION,
+            "high_contrast": true, "reduce_motion": true, "language": "he", "version": PREFS_VERSION,
         });
         // (More than one `json!` takes at once.)
         let recording = json!({"punch": true, "input_channel": 2, "input_stereo": false, "mono_files": false, "record_offset_ms": 3.5, "monitor_track": 4});

@@ -123,7 +123,7 @@ impl LoopcraftApp {
     pub(crate) fn follow_input(&mut self) {
         if self.session.monitor_input && self.recorder.is_none() {
             self.exec("options.monitorInput", json!({"on": false}));
-            self.status = "Monitoring needs an audio input: it is not available in this version of LoopCraft".into();
+            self.status = crate::i18n::t("Monitoring needs an audio input: it is not available in this version of LoopCraft").to_string();
         }
         self.rec.level = self.recorder.as_mut().map_or(0.0, |recorder| recorder.level());
         self.rec.clipped |= self.rec.level >= CLIP;
@@ -133,8 +133,10 @@ impl LoopcraftApp {
         if let Some(longest) = longest.filter(|longest| self.now - self.rec.started >= *longest) {
             self.end_take();
             if self.status.is_empty() {
-                self.status =
-                    format!("The take reached {} minutes, the longest LoopCraft records: it was kept, and recording stopped", (longest / 60.0) as u64);
+                self.status = crate::i18n::fmt(
+                    "The take reached {minutes} minutes, the longest LoopCraft records: it was kept, and recording stopped",
+                    &[("minutes", &((longest / 60.0) as u64).to_string())],
+                );
             }
         }
         let key = (self.session.monitor_input, prefs::revision(), self.session.view.settings.is_some());
@@ -162,24 +164,24 @@ impl LoopcraftApp {
         self.rec.input = recorder.input();
         if let Some(e) = failed {
             self.exec("options.monitorInput", json!({"on": false}));
-            self.status = format!("Input monitoring: {e}");
+            self.status = crate::i18n::fmt("Input monitoring: {error}", &[("error", &e)]);
         }
     }
 
     /// Starts capturing a take into a new file of the recordings folder (see `AudioRecorder`).
     pub(crate) fn start_capture(&mut self) -> Result<(), String> {
         let file = self.session.take_file().map_err(|e| e.to_string())?;
-        self.recorder.as_mut().ok_or("this version of LoopCraft has no audio input")?.start(file)
+        self.recorder.as_mut().ok_or_else(|| crate::i18n::t("this version of LoopCraft has no audio input"))?.start(file)
     }
 
     /// Settings ▸ Audio ▸ Measure round trip: starts a take and plays the sweep into it.
     pub(crate) fn measure_round_trip(&mut self) {
         if self.take.is_some() || self.transport.playing || self.rec.measuring.is_some() || self.rec.analysis.is_some() {
-            self.rec.measured = Some(Err("Stop the song first: the measurement needs the input and the output to itself".into()));
+            self.rec.measured = Some(Err(crate::i18n::t("Stop the song first: the measurement needs the input and the output to itself").to_string()));
             return;
         }
         if self.recorder.is_none() {
-            self.rec.measured = Some(Err("This version of LoopCraft has no audio input".into()));
+            self.rec.measured = Some(Err(crate::i18n::t("This version of LoopCraft has no audio input").to_string()));
             return;
         }
         match self.start_capture() {
@@ -190,7 +192,7 @@ impl LoopcraftApp {
                 drop(before);
                 (self.rec.measuring, self.rec.measured) = (Some(self.now + LISTEN_SECS), None);
             }
-            Err(e) => self.rec.measured = Some(Err(format!("The audio input did not open: {e}"))),
+            Err(e) => self.rec.measured = Some(Err(crate::i18n::fmt("The audio input did not open: {error}", &[("error", &e)]))),
         }
     }
 
@@ -199,7 +201,7 @@ impl LoopcraftApp {
     /// a frame after.
     fn end_measurement(&mut self) {
         if self.rec.analysis.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
-            let done = self.rec.analysis.take().map(|job| job.join().unwrap_or_else(|_| Err("The measurement failed".into())));
+            let done = self.rec.analysis.take().map(|job| job.join().unwrap_or_else(|_| Err(crate::i18n::t("The measurement failed").to_string())));
             self.rec.measured = done;
         }
         if !self.rec.measuring.is_some_and(|until| self.now >= until) {
@@ -210,6 +212,7 @@ impl LoopcraftApp {
         // (The file the take went to goes as soon as it is read.)
         let (heard, channel) = (recorder.stop().and_then(|mut file| file.read().map_err(|e| e.to_string())), prefs::stored().input_channel as usize);
         self.rec.input = recorder.input();
+        let nothing = crate::i18n::t("Nothing heard. Join output and input with a cable, or hold the microphone to the speaker.").to_string();
         let find = move || {
             heard.and_then(|audio| {
                 let (rate, audio) = (audio.sample_rate, chosen(audio, channel, false, true));
@@ -217,13 +220,12 @@ impl LoopcraftApp {
                     .channels
                     .first()
                     .and_then(|heard| loopcraft_dsp::delay_of(&loopcraft_dsp::sweep(rate), heard, (f64::from(rate) * MAX_ROUND_TRIP_SECS) as usize));
-                let nothing = "Nothing heard. Join output and input with a cable, or hold the microphone to the speaker.";
-                found.map(|frames| frames as f64 / f64::from(rate.max(1))).ok_or_else(|| nothing.to_string())
+                found.map(|frames| frames as f64 / f64::from(rate.max(1))).ok_or(nothing)
             })
         };
         match std::thread::Builder::new().name("lc-round-trip".into()).spawn(find) {
             Ok(job) => self.rec.analysis = Some(job),
-            Err(e) => self.rec.measured = Some(Err(format!("The measurement could not run: {e}"))),
+            Err(e) => self.rec.measured = Some(Err(crate::i18n::fmt("The measurement could not run: {error}", &[("error", &e.to_string())]))),
         }
     }
 }

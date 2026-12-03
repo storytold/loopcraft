@@ -306,31 +306,37 @@ fn track_menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, i: usize, 
     let menu = format!("playlist.track{i}.menu");
     let on = |key: &str, value: Value| json!({"track": i, key: value});
     let mut action = None;
-    if widgets::menu_item(app, ui, &menu, "rename", "Rename…", true) {
+    if widgets::menu_item(app, ui, &menu, "rename", crate::i18n::tl!("Rename…"), true) {
         action = Some((RENAME, Value::Null));
     }
-    if let Some(color) = widgets::color_menu(app, ui, &menu, track.color, "Track colour") {
+    if let Some(color) = widgets::color_menu(app, ui, &menu, track.color, crate::i18n::tl!("Track colour")) {
         action = Some(("playlist.track", on("color", json!(color))));
     }
     let last = i + 1 == project.tracks.len();
     let armed = app.session.view.arrange.armed == Some(i);
     for (item, label, enabled, command, params) in [
         ("", "", true, "", Value::Null),
-        ("mute", if track.muted { "Unmute" } else { "Mute" }, true, "playlist.track", on("muted", json!(!track.muted))),
-        ("solo", "Solo", true, "playlist.soloTrack", json!({"track": i})),
-        ("arm", "Arm for recording", !armed, "playlist.armTrack", json!({"track": i})),
-        ("lock", if track.locked { "Unlock from content" } else { "Lock to content" }, true, "playlist.track", on("locked", json!(!track.locked))),
+        ("mute", if track.muted { crate::i18n::tl!("Unmute") } else { crate::i18n::tl!("Mute") }, true, "playlist.track", on("muted", json!(!track.muted))),
+        ("solo", crate::i18n::tl!("Solo"), true, "playlist.soloTrack", json!({"track": i})),
+        ("arm", crate::i18n::tl!("Arm for recording"), !armed, "playlist.armTrack", json!({"track": i})),
+        (
+            "lock",
+            if track.locked { crate::i18n::tl!("Unlock from content") } else { crate::i18n::tl!("Lock to content") },
+            true,
+            "playlist.track",
+            on("locked", json!(!track.locked)),
+        ),
         // A frozen track plays one audio clip in place of its clips, which wait behind it.
         if project.clips.iter().any(|c| c.track == i && c.audio.frozen != 0) {
-            ("unfreeze", "Unfreeze", true, "playlist.unfreezeTrack", json!({"track": i}))
+            ("unfreeze", crate::i18n::tl!("Unfreeze"), true, "playlist.unfreezeTrack", json!({"track": i}))
         } else {
-            ("freeze", "Freeze to audio", true, "playlist.freezeTrack", json!({"track": i, "background": true}))
+            ("freeze", crate::i18n::tl!("Freeze to audio"), true, "playlist.freezeTrack", json!({"track": i, "background": true}))
         },
         ("", "", true, "", Value::Null),
-        ("insert", "Insert track above", true, "playlist.insertTrack", json!({"track": i})),
-        ("delete", "Delete track", project.tracks.len() > 1, "playlist.deleteTrack", json!({"track": i})),
-        ("moveUp", "Move up", i > 0, "playlist.moveTrack", on("to", json!(i.saturating_sub(1)))),
-        ("moveDown", "Move down", !last, "playlist.moveTrack", on("to", json!(i + 1))),
+        ("insert", crate::i18n::tl!("Insert track above"), true, "playlist.insertTrack", json!({"track": i})),
+        ("delete", crate::i18n::tl!("Delete track"), project.tracks.len() > 1, "playlist.deleteTrack", json!({"track": i})),
+        ("moveUp", crate::i18n::tl!("Move up"), i > 0, "playlist.moveTrack", on("to", json!(i.saturating_sub(1)))),
+        ("moveDown", crate::i18n::tl!("Move down"), !last, "playlist.moveTrack", on("to", json!(i + 1))),
         ("", "", true, "", Value::Null),
     ] {
         if item.is_empty() {
@@ -340,16 +346,18 @@ fn track_menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, i: usize, 
         }
     }
     // The heights by name; Alt+wheel over the track gives any other.
-    let entry = widgets::sub_menu(ui, "Height", |ui| {
+    let height_label = crate::i18n::t("Height");
+    let entry = widgets::sub_menu(ui, height_label, |ui| {
         for (name, points) in TRACK_HEIGHTS {
-            let label = format!("{}{}", name.get(..1).unwrap_or_default().to_uppercase(), name.get(1..).unwrap_or_default());
-            let row = widgets::MenuRow::new(label.as_str()).mark(widgets::Mark::Radio(track.height == points));
-            if widgets::menu_entry(app, ui, &menu, name, &label, row, true) {
+            let key = format!("{}{}", name.get(..1).unwrap_or_default().to_uppercase(), name.get(1..).unwrap_or_default());
+            let label = crate::i18n::t(&key);
+            let row = widgets::MenuRow::new(label).mark(widgets::Mark::Radio(track.height == points));
+            if widgets::menu_entry(app, ui, &menu, name, label, row, true) {
                 action = Some(("playlist.trackHeight", json!({"track": i, "height": points})));
             }
         }
     });
-    widgets::submenu(app, ui, &format!("{menu}.height"), "Height", &entry);
+    widgets::submenu(app, ui, &format!("{menu}.height"), height_label, &entry);
     action
 }
 
@@ -386,9 +394,9 @@ pub(crate) fn clip_name(project: &Project, source: &ClipSource) -> (String, [u8;
 /// moves or deletes the current one: each an `arrangement.*` command.
 fn arrangements(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, key: Rect, project: &Project) {
     const MENU: &str = "playlist.arrangement";
-    let hint = "Arrangements: show and play another version of the song, or make one";
+    let hint = crate::i18n::tl!("Arrangements: show and play another version of the song, or make one");
     let resp = widgets::strip_button(app, ui, p, MENU, key, None, false, hint);
-    p.text(key.center() - vec2(5.0, 0.0), Align2::CENTER_CENTER, "ARR", font(10.5), t::TEXT_DIM());
+    p.text(key.center() - vec2(5.0, 0.0), Align2::CENTER_CENTER, crate::i18n::display(crate::i18n::tl!("ARR")), font(10.5), t::TEXT_DIM());
     widgets::caret(p, key.right_center() - vec2(8.0, 0.0), t::TEXT_DIM());
     let (current, count) = (project.arrangement, project.arrangements.len());
     egui::Popup::menu(&resp).show(|ui| {
@@ -399,21 +407,24 @@ fn arrangements(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, key: Rect, p
             }
         }
         ui.separator();
-        let moves = [("left", "Move up", current.checked_sub(1)), ("right", "Move down", Some(current + 1).filter(|to| *to < count))];
+        let moves = [
+            ("left", crate::i18n::tl!("Move up"), current.checked_sub(1)),
+            ("right", crate::i18n::tl!("Move down"), Some(current + 1).filter(|to| *to < count)),
+        ];
         for (item, label, command, params, enabled) in [
-            ("add", "New arrangement", "arrangement.add", json!({}), true),
-            ("clone", "Clone", "arrangement.clone", json!({}), true),
+            ("add", crate::i18n::tl!("New arrangement"), "arrangement.add", json!({}), true),
+            ("clone", crate::i18n::tl!("Clone"), "arrangement.clone", json!({}), true),
             (moves[0].0, moves[0].1, "arrangement.move", json!({"to": moves[0].2}), moves[0].2.is_some()),
             (moves[1].0, moves[1].1, "arrangement.move", json!({"to": moves[1].2}), moves[1].2.is_some()),
-            ("delete", "Delete", "arrangement.remove", json!({}), count > 1),
+            ("delete", crate::i18n::tl!("Delete"), "arrangement.remove", json!({}), count > 1),
         ] {
             if widgets::menu_item(app, ui, MENU, item, label, enabled) {
                 app.exec(command, params);
             }
         }
-        if widgets::menu_item(app, ui, MENU, "rename", "Rename…", true) {
+        if widgets::menu_item(app, ui, MENU, "rename", crate::i18n::tl!("Rename…"), true) {
             let name = project.arrangements.get(current).map_or("", |a| a.name.as_str());
-            app.ask("Rename arrangement", name, "arrangement.rename", json!({}));
+            app.ask(crate::i18n::tl!("Rename arrangement"), name, "arrangement.rename", json!({}));
         }
     });
 }
@@ -443,24 +454,35 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let key_at = |slot: f32| Rect::from_center_size(pos2(strip.left() + 11.0 + 22.0 * slot, strip.center().y), vec2(21.0, 21.0));
     for (slot, (tool, name, hint)) in TOOLS.into_iter().enumerate() {
         let active = app.session.view.arrange.tool == tool;
-        if widgets::strip_button(app, ui, &p, &format!("playlist.tool.{name}"), key_at(slot as f32), Some(widgets::tool_icon(tool)), active, hint).clicked() {
+        if widgets::strip_button(
+            app,
+            ui,
+            &p,
+            &format!("playlist.tool.{name}"),
+            key_at(slot as f32),
+            Some(widgets::tool_icon(tool)),
+            active,
+            crate::i18n::t(hint),
+        )
+        .clicked()
+        {
             app.session.view.arrange.tool = tool;
         }
     }
     let follow = app.session.record.auto_scroll;
-    let hint = "Follow the playhead: scroll along while the song plays";
+    let hint = crate::i18n::tl!("Follow the playhead: scroll along while the song plays");
     if widgets::strip_button(app, ui, &p, "playlist.follow", key_at(TOOLS.len() as f32 + 0.4), Some(Icon::Follow), follow, hint).clicked() {
         app.exec("options.autoScroll", json!({}));
     }
     // The zooms, then the switch of the tempo and signature lane: keys with a caption.
     let lane_on = app.session.view.arrange.tempo_lane;
     let captioned = [
-        ("playlist.zoom.fit", "FIT", "Zoom to fit the song", "playlist.zoomFit", false),
-        ("playlist.zoom.selection", "SEL", "Zoom to the selected clips or time", "playlist.zoomSelection", false),
+        ("playlist.zoom.fit", crate::i18n::tl!("FIT"), crate::i18n::tl!("Zoom to fit the song"), "playlist.zoomFit", false),
+        ("playlist.zoom.selection", crate::i18n::tl!("SEL"), crate::i18n::tl!("Zoom to the selected clips or time"), "playlist.zoomSelection", false),
         (
             "playlist.tempoLane",
-            "BPM",
-            "Tempo and time signature lane: the tempo along the song and its changes of signature, under the ruler",
+            crate::i18n::tl!("BPM"),
+            crate::i18n::tl!("Tempo and time signature lane: the tempo along the song and its changes of signature, under the ruler"),
             "playlist.tempoLane",
             lane_on,
         ),
@@ -469,7 +491,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     for (n, (id, caption, label, command, on)) in captioned.into_iter().enumerate() {
         let key = Rect::from_min_size(key_at(TOOLS.len() as f32 + 1.6).min + vec2(33.0 * n as f32, 0.0), vec2(31.0, 21.0));
         let resp = widgets::strip_button(app, ui, &p, id, key, None, on, &widgets::shortcut_hint(label, command));
-        p.text(key.center(), Align2::CENTER_CENTER, caption, font(10.5), if on { t::TEXT_DARK() } else { t::TEXT_DIM() });
+        p.text(key.center(), Align2::CENTER_CENTER, crate::i18n::display(caption), font(10.5), if on { t::TEXT_DARK() } else { t::TEXT_DIM() });
         if resp.clicked() {
             app.exec(command, json!({"clips": app.playlist.selected}));
         }
@@ -496,7 +518,14 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         if row.bottom() > picker.bottom() {
             break;
         }
-        let resp = widgets::hit(app, ui, &format!("playlist.pattern{i}"), row, Sense::click(), "Pattern: click to select it, then click the grid to place it");
+        let resp = widgets::hit(
+            app,
+            ui,
+            &format!("playlist.pattern{i}"),
+            row,
+            Sense::click(),
+            crate::i18n::tl!("Pattern: click to select it, then click the grid to place it"),
+        );
         app.focus.cell(ui, resp.id, item(i));
         let selected = app.session.pattern == i && app.playlist.source.is_none();
         picked(&p, picker, row, selected, resp.hovered(), t::rgb_of(pat.color));
@@ -520,7 +549,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             &format!("playlist.automation{i}"),
             row,
             Sense::click(),
-            "Automation clip: click to select it, then click the grid to place it; right-click to delete",
+            crate::i18n::tl!("Automation clip: click to select it, then click the grid to place it; right-click to delete"),
         );
         app.focus.cell(ui, resp.id, item(project.patterns.len() + i));
         let selected = app.playlist.source == Some(i);
@@ -654,7 +683,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let (arm_at, lock_at) = (led_at - vec2(18.0, 0.0), led_at - vec2(34.0, 0.0));
         let name_rect =
             Rect::from_min_max(head.min, pos2(head.right() - if two { 6.0 } else { ONE_LINE_NAME }, if two { head.top() + 22.0 } else { head.bottom() }));
-        let name = if track.name.is_empty() { format!("Track {}", i + 1) } else { track.name.clone() };
+        let name = if track.name.is_empty() { crate::i18n::fmt("Track {n}", &[("n", &(i + 1).to_string())]) } else { track.name.clone() };
         let lettering = if track.muted { t::TEXT_DIM().gamma_multiply(0.6) } else { t::TEXT_DIM() };
         widgets::label(&h, name_rect.with_min_x(head.left() + 9.0).with_min_y(head.top() + 1.0), &name, 14.0, lettering);
         let name_rect = name_rect.intersect(heads);
@@ -664,8 +693,14 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let id = format!("playlist.track{i}");
         let mut chosen: Option<(&str, Value)> = None;
         if name_rect.is_positive() {
-            let resp =
-                widgets::hit(app, ui, &format!("{id}.name"), name_rect, Sense::click(), "Track: double-click (or Enter) to rename, right-click for its menu");
+            let resp = widgets::hit(
+                app,
+                ui,
+                &format!("{id}.name"),
+                name_rect,
+                Sense::click(),
+                crate::i18n::tl!("Track: double-click (or Enter) to rename, right-click for its menu"),
+            );
             app.focus.cell(ui, resp.id, slot(0));
             // (A press from the keyboard is no click of the mouse: Enter renames, as a double-click does.)
             if resp.double_clicked() || resp.clicked() && !resp.clicked_by(PointerButton::Primary) {
@@ -682,7 +717,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 &format!("{id}.more"),
                 more,
                 Sense::click(),
-                "Track menu: rename, colour, mute, solo, lock, freeze, height, insert, delete, move",
+                crate::i18n::tl!("Track menu: rename, colour, mute, solo, lock, freeze, height, insert, delete, move"),
             );
             app.focus.cell(ui, resp.id, slot(1));
             let ink = widgets::mix(t::TEXT_DIM(), t::TEXT(), widgets::hover(&h, &resp));
@@ -692,14 +727,14 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             egui::Popup::menu(&resp).show(|ui| chosen = track_menu(app, ui, &project, i, track).or(chosen.take()));
         }
         match chosen {
-            Some((RENAME, _)) => app.ask("Rename track", &name, "playlist.track", json!({"track": i})),
+            Some((RENAME, _)) => app.ask(crate::i18n::tl!("Rename track"), &name, "playlist.track", json!({"track": i})),
             Some((command, params)) => drop(app.exec(command, params)),
             None => {}
         }
         // A track locked to its content wears a padlock; a click takes it off.
         let lock = Rect::from_center_size(lock_at, vec2(11.0, 11.0));
         if two && track.locked && heads.contains(lock.center()) {
-            let hint = "Locked to its content: it takes only clips of what it already holds. Click to unlock";
+            let hint = crate::i18n::tl!("Locked to its content: it takes only clips of what it already holds. Click to unlock");
             let resp = widgets::hit(app, ui, &format!("playlist.track{i}.lock"), lock, Sense::click(), hint);
             app.focus.cell(ui, resp.id, slot(2));
             widgets::padlock(&h, lock, widgets::mix(t::ACCENT(), t::TEXT(), widgets::hover(&h, &resp)));
@@ -710,7 +745,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         // The record-arm light: audio takes go to the one track that wears it lit.
         let arm = Rect::from_center_size(arm_at, vec2(11.0, 11.0));
         if two && heads.contains(arm.center()) {
-            let hint = "Arm this track for recording: audio takes land on it, named after it. One track at a time";
+            let hint = crate::i18n::tl!("Arm this track for recording: audio takes land on it, named after it. One track at a time");
             let resp = widgets::hit(app, ui, &format!("playlist.track{i}.arm"), arm, Sense::click(), hint);
             app.focus.cell(ui, resp.id, slot(2 + after_lock));
             widgets::light(&h, arm.center(), if resp.is_pointer_button_down_on() { 2.3 } else { 3.0 }, t::RECORD(), app.session.view.arrange.armed == Some(i));
@@ -720,7 +755,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
         let led = Rect::from_center_size(led_at, egui::Vec2::splat(17.0));
         if heads.contains(led.center()) {
-            let hint = "Mute / unmute this track; right-click to solo (again brings the others back)";
+            let hint = crate::i18n::tl!("Mute / unmute this track; right-click to solo (again brings the others back)");
             let resp = widgets::led(app, ui, &format!("playlist.track{i}.mute"), led, !track.muted, hint);
             app.focus.cell(ui, resp.id, slot(3 + after_lock));
             if resp.clicked() {
@@ -793,14 +828,20 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             // In the bars of the signature in force where the clip starts.
             let metre = bars.at(clip.start);
             let place = focus::place(metre.bar_of(clip.start).saturating_mul(metre.len).saturating_add(metre.offset(clip.start)), clip.len, metre.len);
-            (format!("{}, track {}, {place}", clip_name(&project, &clip.source).0, clip.track + 1), app.playlist.selected.contains(&i))
+            (
+                crate::i18n::fmt(
+                    "{name}, track {track}, {place}",
+                    &[("name", &clip_name(&project, &clip.source).0), ("track", &(clip.track + 1).to_string()), ("place", &place)],
+                ),
+                app.playlist.selected.contains(&i),
+            )
         });
         let (mut name, rgb) = clip_name(&project, &clip.source);
         if clip.audio.gain != 0.0 {
             name = format!("{name}  {:+.1} dB", clip.audio.gain);
         }
         if clip.audio.frozen != 0 {
-            name = format!("{name}  (frozen)");
+            name = format!("{name}  {}", crate::i18n::t("(frozen)"));
         }
         let muted = clip.muted || project.tracks.get(clip.track).is_some_and(|tr| tr.muted);
         // A muted clip is a faint shape of itself: its colour goes most of the way to the grid's.
@@ -953,7 +994,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         "playlist.ruler",
         ruler,
         Sense::CLICK | Sense::DRAG,
-        "Song position: click or drag (Alt: off the grid). Ctrl+drag sets the loop region, Shift+drag selects time (right-click it to cut, copy, paste or delete it); Ctrl+click and Shift+click clear them. Right-click adds a time marker",
+        crate::i18n::tl!(
+            "Song position: click or drag (Alt: off the grid). Ctrl+drag sets the loop region, Shift+drag selects time (right-click it to cut, copy, paste or delete it); Ctrl+click and Shift+click clear them. Right-click adds a time marker"
+        ),
     );
     // The range a modifier drags out, as the commands that set and clear it.
     let span = if ctrl {
@@ -1017,7 +1060,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         ] {
             if label.is_empty() {
                 ui.separator();
-            } else if widgets::menu_item(app, ui, "playlist.ruler.menu", &widgets::menu_id(label), label, true) {
+            } else if widgets::menu_item(app, ui, "playlist.ruler.menu", &widgets::menu_id(label), crate::i18n::tl!(label), true) {
                 action = Some(command);
             }
         }
@@ -1038,13 +1081,21 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         "playlist.grid",
         grid,
         Sense::click_and_drag(),
-        &format!(
-            "{hint}. Alt: off the grid. Right-click deletes a clip, Alt+right-click opens its menu. Shift+click adds to the selection, Shift+drag copies, Ctrl+click slices, Ctrl+drag on empty space selects. On an audio clip Shift+drag on its end stretches it and Ctrl+Alt+drag slides what it plays. Ctrl+X, C, V cut, copy and paste; Ctrl+B duplicates, Ctrl+E splits at the playhead, Ctrl+F crossfades"
+        &crate::i18n::fmt(
+            "{hint}. Alt: off the grid. Right-click deletes a clip, Alt+right-click opens its menu. Shift+click adds to the selection, Shift+drag copies, Ctrl+click slices, Ctrl+drag on empty space selects. On an audio clip Shift+drag on its end stretches it and Ctrl+Alt+drag slides what it plays. Ctrl+X, C, V cut, copy and paste; Ctrl+B duplicates, Ctrl+E splits at the playhead, Ctrl+F crossfades",
+            &[("hint", crate::i18n::t(hint))],
         ),
     );
     // The grid is a drawing: a screen reader is told what is on it, and of each clip in sight as an item of a list.
     widgets::access(app, ui, resp.id, |node| {
-        node.set_label(format!("Playlist, {} clips on {} tracks, {} selected", project.clips.len(), project.tracks.len(), app.playlist.selected.len()));
+        node.set_label(crate::i18n::fmt(
+            "Playlist, {clips} clips on {tracks} tracks, {selected} selected",
+            &[
+                ("clips", &project.clips.len().to_string()),
+                ("tracks", &project.tracks.len().to_string()),
+                ("selected", &app.playlist.selected.len().to_string()),
+            ],
+        ));
     });
     // The keyboard's cursor, while the grid has the keyboard: kept in sight, ringed in the focus
     // colour, and told to a screen reader as where it stands ("track 2, bar 2 beat 3").
@@ -1065,12 +1116,20 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let (tick, track) = app.playlist.cursor;
         let at = Rect::from_min_max(pos2(x_of(tick as f32), y_of(track)), pos2(x_of(tick.saturating_add(cell) as f32), y_of(track) + h_of(track)));
         g.rect_stroke(at, 2.0, Stroke::new(2.0, t::FOCUS()), StrokeKind::Inside);
-        widgets::access(app, ui, resp.id, |node| node.set_value(format!("track {}, {}", track + 1, focus::beat_place(tick, project.beat_ticks(), bar))));
+        widgets::access(app, ui, resp.id, |node| {
+            node.set_value(crate::i18n::fmt(
+                "track {track}, {place}",
+                &[("track", &(track + 1).to_string()), ("place", &focus::beat_place(tick, project.beat_ticks(), bar))],
+            ));
+        });
     }
     let clip_at = |pos: Pos2| project.clips.iter().enumerate().rev().find(|(_, c)| shown(c) && clip_rect(c).contains(pos)).map(|(i, c)| (i, clip_rect(c), c));
     // An automation clip is drawn in, not moved about: under the pencil the hint says how.
     if tool == Tool::Draw && resp.hover_pos().and_then(clip_at).is_some_and(|(.., clip)| matches!(clip.source, ClipSource::Automation { .. })) {
-        app.hint = "Automation clip: click to add a point, drag a point, drag the middle of a stretch to bend it. Right-click a point for its menu; double-click opens the curve's editor".into();
+        app.hint = crate::i18n::t(
+            "Automation clip: click to add a point, drag a point, drag the middle of a stretch to bend it. Right-click a point for its menu; double-click opens the curve's editor",
+        )
+        .to_string();
     }
     // Picking a clip picks the group it is in.
     let with_group = |clips: Vec<usize>| loopcraft_engine::workspace::grouped(&project, clips);
@@ -1319,15 +1378,26 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     }
     for (i, button) in menu_buttons {
         let id = format!("playlist.clip{i}.menu");
-        if widgets::hit(app, ui, &id, button, Sense::click(), "Clip menu: mute, duplicate, slice, make unique, group, consolidate to audio, select alike; an audio clip's gain, fades, pitch and stretch, crossfade, chop and strip silence")
-            .clicked()
+        if widgets::hit(
+            app,
+            ui,
+            &id,
+            button,
+            Sense::click(),
+            crate::i18n::tl!(
+                "Clip menu: mute, duplicate, slice, make unique, group, consolidate to audio, select alike; an audio clip's gain, fades, pitch and stretch, crossfade, chop and strip silence"
+            ),
+        )
+        .clicked()
         {
             opened = Some((i, app.transport.tick as u32));
         }
     }
     for (i, out, handle) in fade_handles {
         let (name, param) = if out { ("fadeOut", "fade_out") } else { ("fadeIn", "fade_in") };
-        let hint = "Fade: drag along the clip to set how long it takes; Alt+drag up bends it to equal power, down to an S, back level to a straight line";
+        let hint = crate::i18n::tl!(
+            "Fade: drag along the clip to set how long it takes; Alt+drag up bends it to equal power, down to an S, back level to a straight line"
+        );
         let resp = widgets::hit(app, ui, &format!("playlist.clip{i}.{name}"), handle, Sense::drag(), hint);
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(if alt { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
@@ -1347,7 +1417,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     }
     for (i, handle) in gain_handles {
-        let hint = "Clip gain: drag up or down; double-click for 0 dB";
+        let hint = crate::i18n::tl!("Clip gain: drag up or down; double-click for 0 dB");
         let resp = widgets::hit(app, ui, &format!("playlist.clip{i}.gain"), handle, Sense::click_and_drag(), hint);
         let Some(gain) = project.clips.get(i).map(|c| c.audio.gain).filter(|_| resp.hovered() || resp.dragged() || resp.double_clicked()) else { continue };
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
@@ -1392,33 +1462,33 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
         let Some((i, tick, clip)) = menu else { return ui.close() };
         // The submenus' own entries, registered once the items have let go of the app.
-        let mut subs: Vec<(&str, &str, egui::Response)> = Vec::new();
+        let mut subs: Vec<(&str, String, egui::Response)> = Vec::new();
         let mut item = |ui: &mut Ui, id: &str, label: &str, enabled: bool| widgets::menu_item(app, ui, "playlist.menu", id, label, enabled);
-        if item(ui, "mute", if clip.muted { "Unmute" } else { "Mute" }, true) {
+        if item(ui, "mute", if clip.muted { crate::i18n::tl!("Unmute") } else { crate::i18n::tl!("Mute") }, true) {
             action = Some(("playlist.muteClips", json!({"clips": group, "muted": !clip.muted})));
         }
-        if item(ui, "duplicate", "Duplicate", true) {
+        if item(ui, "duplicate", crate::i18n::tl!("Duplicate"), true) {
             action = Some(("playlist.duplicateClips", json!({"clips": group})));
         }
         // Where the menu was opened when that is inside the clip, else under the playhead.
         let cut = [tick, playhead].into_iter().find(|at| *at > clip.start && *at < clip.end());
-        if item(ui, "slice", if cut == Some(tick) { "Slice here" } else { "Slice at the playhead" }, cut.is_some()) {
+        if item(ui, "slice", if cut == Some(tick) { crate::i18n::tl!("Slice here") } else { crate::i18n::tl!("Slice at the playhead") }, cut.is_some()) {
             action = Some(("playlist.sliceClip", json!({"clip": i, "tick": cut})));
         }
-        if item(ui, "split", "Split selected at the playhead", true) {
+        if item(ui, "split", crate::i18n::tl!("Split selected at the playhead"), true) {
             action = Some(("playlist.split", json!({"clips": group, "tick": playhead})));
         }
-        if matches!(clip.source, ClipSource::Pattern { .. }) && item(ui, "unique", "Make unique", true) {
+        if matches!(clip.source, ClipSource::Pattern { .. }) && item(ui, "unique", crate::i18n::tl!("Make unique"), true) {
             action = Some(("playlist.makeUnique", json!({"clip": i})));
         }
         // The selection becomes one group; a grouped clip can leave with the rest of its group.
-        if item(ui, "group", "Group", group.len() > 1) {
+        if item(ui, "group", crate::i18n::tl!("Group"), group.len() > 1) {
             action = Some(("playlist.group", json!({"clips": group})));
         }
-        if item(ui, "ungroup", "Ungroup", clip.group != 0) {
+        if item(ui, "ungroup", crate::i18n::tl!("Ungroup"), clip.group != 0) {
             action = Some(("playlist.ungroup", json!({"clips": [i]})));
         }
-        if !matches!(clip.source, ClipSource::Automation { .. }) && item(ui, "consolidate", "Consolidate selected clips to audio…", true) {
+        if !matches!(clip.source, ClipSource::Automation { .. }) && item(ui, "consolidate", crate::i18n::tl!("Consolidate selected clips to audio…"), true) {
             dialog = Some(("consolidate", json!({"clips": group, "effects": true})));
         }
         if let ClipSource::Audio { channel } = clip.source {
@@ -1429,77 +1499,83 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 other.group == clip.group && other.track == clip.track && other.start < clip.end() && clip.start < other.end()
             };
             if clip.group != 0 && project.clips.iter().filter(|other| lies_over(other)).count() > 1 {
-                for (id, label, enabled, step) in
-                    [("useTake", "Use this take", clip.muted, 0), ("nextTake", "Use next take", true, 1), ("previousTake", "Use previous take", true, -1)]
-                {
+                for (id, label, enabled, step) in [
+                    ("useTake", crate::i18n::tl!("Use this take"), clip.muted, 0),
+                    ("nextTake", crate::i18n::tl!("Use next take"), true, 1),
+                    ("previousTake", crate::i18n::tl!("Use previous take"), true, -1),
+                ] {
                     if item(ui, id, label, enabled) {
                         action = Some(("playlist.useTake", json!({"clip": i, "step": step})));
                     }
                 }
-                if item(ui, "deleteOtherTakes", "Delete other takes", true) {
+                if item(ui, "deleteOtherTakes", crate::i18n::tl!("Delete other takes"), true) {
                     action = Some(("playlist.deleteOtherTakes", json!({"clip": i})));
                 }
                 ui.separator();
             }
-            if item(ui, "edit", "Edit sample…", true) {
+            if item(ui, "edit", crate::i18n::tl!("Edit sample…"), true) {
                 action = Some(("audio.edit", json!({"channel": project.channels.iter().position(|c| c.id == channel)})));
             }
-            if item(ui, "reverse", if audio.reversed { "Play forwards" } else { "Reverse" }, true) {
+            if item(ui, "reverse", if audio.reversed { crate::i18n::tl!("Play forwards") } else { crate::i18n::tl!("Reverse") }, true) {
                 action = Some(("playlist.clipProps", json!({"clip": i, "reversed": !audio.reversed})));
             }
-            let gain = widgets::sub_menu(ui, "Gain", |ui| {
+            let gain_label = crate::i18n::t("Gain").to_string();
+            let gain = widgets::sub_menu(ui, &gain_label, |ui| {
                 for db in CLIP_GAINS {
                     if item(ui, &format!("gain{db}"), &format!("{db:+} dB"), audio.gain != db) {
                         action = Some(("playlist.clipProps", json!({"clip": i, "gain": db})));
                     }
                 }
             });
-            if item(ui, "removeFades", "Remove fades", audio.fade_in > 0 || audio.fade_out > 0) {
+            if item(ui, "removeFades", crate::i18n::tl!("Remove fades"), audio.fade_in > 0 || audio.fade_out > 0) {
                 action = Some(("playlist.clipProps", json!({"clip": i, "fade_in": 0, "fade_out": 0})));
             }
-            let curve = widgets::sub_menu(ui, "Fade curve", |ui| {
-                for (shape, label) in FadeCurve::ALL.into_iter().zip(["Straight", "Equal power", "S-curve"]) {
+            let curve_label = crate::i18n::t("Fade curve").to_string();
+            let curve = widgets::sub_menu(ui, &curve_label, |ui| {
+                for (shape, label) in
+                    FadeCurve::ALL.into_iter().zip([crate::i18n::tl!("Straight"), crate::i18n::tl!("Equal power"), crate::i18n::tl!("S-curve")])
+                {
                     if item(ui, &format!("curve{shape:?}"), label, (audio.curve_in, audio.curve_out) != (shape, shape)) {
                         action = Some(("playlist.clipProps", json!({"clip": i, "curve_in": shape, "curve_out": shape})));
                     }
                 }
             });
-            if item(ui, "crossfade", "Crossfade", true) {
+            if item(ui, "crossfade", crate::i18n::tl!("Crossfade"), true) {
                 action = Some(("playlist.crossfade", crossing(&group)));
             }
             ui.separator();
-            if item(ui, "pitch", "Pitch and stretch…", true) {
+            if item(ui, "pitch", crate::i18n::tl!("Pitch and stretch…"), true) {
                 dialog = Some(("clipPitch", json!({"clip": i, "transpose": audio.transpose, "fine": audio.fine, "stretch": audio.stretch})));
             }
-            if item(ui, "fitBars", "Fit to bars…", true) {
+            if item(ui, "fitBars", crate::i18n::tl!("Fit to bars…"), true) {
                 dialog = Some(("fitBars", json!({"clip": i, "bars": (clip.len as f32 / bars.at(clip.start).len as f32).round().max(1.0)})));
             }
-            if item(ui, "resetStretch", "Reset stretch", audio.stretched()) {
+            if item(ui, "resetStretch", crate::i18n::tl!("Reset stretch"), audio.stretched()) {
                 action = Some(("playlist.clipProps", json!({"clip": i, "stretch": 1})));
             }
-            if item(ui, "chop", "Chop at transients…", !audio.reversed) {
+            if item(ui, "chop", crate::i18n::tl!("Chop at transients…"), !audio.reversed) {
                 dialog = Some(("chopClip", json!({"clip": i})));
             }
-            if item(ui, "stripSilence", "Strip silence…", !audio.reversed) {
+            if item(ui, "stripSilence", crate::i18n::tl!("Strip silence…"), !audio.reversed) {
                 dialog = Some(("stripSilence", json!({"clip": i})));
             }
-            subs = vec![("playlist.menu.gain", "Gain", gain), ("playlist.menu.fadeCurve", "Fade curve", curve)];
+            subs = vec![("playlist.menu.gain", gain_label, gain), ("playlist.menu.fadeCurve", curve_label, curve)];
         }
         if let ClipSource::Automation { index } = clip.source {
             ui.separator();
-            if item(ui, "editCurve", "Edit curve…", true) {
+            if item(ui, "editCurve", crate::i18n::tl!("Edit curve…"), true) {
                 action = Some(("automation.edit", json!({"automation": index})));
             }
-            if item(ui, "properties", "Properties and LFO…", true) {
+            if item(ui, "properties", crate::i18n::tl!("Properties and LFO…"), true) {
                 action = Some(("automation.props", json!({"automation": index})));
             }
         }
         ui.separator();
-        if item(ui, "selectSource", "Select all of this source", true) {
+        if item(ui, "selectSource", crate::i18n::tl!("Select all of this source"), true) {
             alike = Some(&clip.source);
         }
         for (id, label, entry) in subs {
-            widgets::submenu(app, ui, id, label, &entry);
+            widgets::submenu(app, ui, id, &label, &entry);
         }
     });
     if let Some((command, params)) = action {
@@ -1570,7 +1646,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     p.rect_filled(Rect::from_min_max(pos2(picker.right(), rect.top()), pos2(rect.right(), ruler.top())), 0.0, t::INSET());
     overview::show(app, ui, &project, Rect::from_min_max(pos2(grid.left(), rect.top()), pos2(grid.right(), ruler.top())), grid.width(), song);
     let down = Rect::from_min_max(grid.right_top(), pos2(rect.right(), grid.bottom()));
-    if let Some(to) = widgets::scrollbar(app, ui, &p, "playlist.scroll.y", down, scroll_y, grid.height(), rows_h, "Scroll through the tracks") {
+    if let Some(to) = widgets::scrollbar(app, ui, &p, "playlist.scroll.y", down, scroll_y, grid.height(), rows_h, crate::i18n::tl!("Scroll through the tracks"))
+    {
         app.playlist.scroll_y = to;
     }
     // The pointer shows what a press would do: take hold of a clip, or use the tool in hand.

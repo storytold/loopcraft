@@ -97,26 +97,25 @@ pub fn show_windows(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect
         });
     }
     for (n, target) in app.plugin_windows.clone().into_iter().enumerate() {
-        let shown = match target {
-            PluginTarget::Channel(id) => project
-                .channels
-                .iter()
-                .enumerate()
-                .find(|(_, c)| c.id == id)
-                .map(|(i, c)| (Place::Channel(i), &c.plugin, format!("{} ({})", c.name, c.plugin.kind.label()))),
-            PluginTarget::Effect(i, s) => project
-                .mixer
-                .get(i)
-                .and_then(|ins| ins.effects.get(s))
-                .map(|fx| (Place::Effect(i, s), &fx.plugin, format!("{} ({})", fx.plugin.kind.label(), mixer::insert_name(&app.session, i)))),
-        };
+        let shown =
+            match target {
+                PluginTarget::Channel(id) => project
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.id == id)
+                    .map(|(i, c)| (Place::Channel(i), &c.plugin, format!("{} ({})", c.name, crate::i18n::t(c.plugin.kind.label())))),
+                PluginTarget::Effect(i, s) => project.mixer.get(i).and_then(|ins| ins.effects.get(s)).map(|fx| {
+                    (Place::Effect(i, s), &fx.plugin, format!("{} ({})", crate::i18n::t(fx.plugin.kind.label()), mixer::insert_name(&app.session, i)))
+                }),
+            };
         let Some((place, plugin, title)) = shown else {
             app.plugin_windows.retain(|w| *w != target);
             continue;
         };
         let mut open = true;
         app.focus.window(window_id(target));
-        let mut window = egui::Window::new(title)
+        let mut window = egui::Window::new(crate::i18n::display(&title).as_ref())
             .id(window_id(target))
             .open(&mut open)
             .default_pos(workspace.center() - vec2(220.0, 150.0) + vec2(24.0, 24.0) * n as f32)
@@ -240,17 +239,33 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
 
     // Preset row: a menu of the factory presets for this kind of plugin, then the user's own
     // (each a submenu: load, rename, delete), then the entry that saves the settings as one.
+    let rtl = crate::i18n::is_rtl();
     let (kind, menu) = (plugin.kind, format!("{tag}.presets.menu"));
     let presets: Vec<&'static str> = loopcraft_engine::presets::of(kind).map(|pr| pr.name).collect();
     // Listed when they change, not every frame.
     let own = widgets::cached(ui.ctx(), "plugin.presets", (kind, userpresets::revision()), || Arc::new(userpresets::of(kind)));
     let button = Rect::from_min_size(pos2(rect.left() + 6.0, top), vec2(rect.width() - 12.0, PRESET_ROW - 6.0));
-    let resp = widgets::hit(app, ui, &format!("{tag}.presets"), button, Sense::click(), "Presets: click to choose one, or to save these settings as your own");
+    let resp = widgets::hit(
+        app,
+        ui,
+        &format!("{tag}.presets"),
+        button,
+        Sense::click(),
+        crate::i18n::tl!("Presets: click to choose one, or to save these settings as your own"),
+    );
     widgets::button_face(&p, button, &resp, t::BUTTON(), false);
-    p.text(button.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "PRESETS", t::display(10.5), t::TEXT_DIM());
-    let count = format!("{} to choose from", presets.len() + own.len());
-    p.text(button.right_center() - vec2(24.0, 0.0), Align2::RIGHT_CENTER, count, font(10.5), t::TEXT());
-    widgets::caret(&p, button.right_center() - vec2(12.0, 0.0), t::TEXT());
+    let presets_heading = crate::i18n::display(crate::i18n::tl!("PRESETS")).into_owned();
+    let count = crate::i18n::fmt("{count} to choose from", &[("count", &(presets.len() + own.len()).to_string())]);
+    let count_shown = crate::i18n::display(&count).into_owned();
+    if rtl {
+        p.text(button.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, presets_heading, t::display(10.5), t::TEXT_DIM());
+        p.text(button.left_center() + vec2(24.0, 0.0), Align2::LEFT_CENTER, count_shown, font(10.5), t::TEXT());
+        widgets::caret(&p, button.left_center() + vec2(12.0, 0.0), t::TEXT());
+    } else {
+        p.text(button.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, presets_heading, t::display(10.5), t::TEXT_DIM());
+        p.text(button.right_center() - vec2(24.0, 0.0), Align2::RIGHT_CENTER, count_shown, font(10.5), t::TEXT());
+        widgets::caret(&p, button.right_center() - vec2(12.0, 0.0), t::TEXT());
+    }
     // What was picked: a preset to load, or one of the user's to rename or delete, or to save one.
     let (mut chosen, mut renamed, mut deleted, mut save) = (None, None, None, false);
     egui::Popup::menu(&resp).show(|ui| {
@@ -265,13 +280,13 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         for (n, name) in own.iter().enumerate() {
             let item = format!("own{n}");
             let entry = widgets::sub_menu(ui, name.as_str(), |ui| {
-                if widgets::menu_item(app, ui, &menu, &format!("{item}.load"), "Load", true) {
+                if widgets::menu_item(app, ui, &menu, &format!("{item}.load"), crate::i18n::tl!("Load"), true) {
                     chosen = Some(name.as_str());
                 }
-                if widgets::menu_item(app, ui, &menu, &format!("{item}.rename"), "Rename…", true) {
+                if widgets::menu_item(app, ui, &menu, &format!("{item}.rename"), crate::i18n::tl!("Rename…"), true) {
                     renamed = Some(name.as_str());
                 }
-                if widgets::menu_item(app, ui, &menu, &format!("{item}.delete"), "Delete", true) {
+                if widgets::menu_item(app, ui, &menu, &format!("{item}.delete"), crate::i18n::tl!("Delete"), true) {
                     deleted = Some(name.as_str());
                 }
             });
@@ -280,7 +295,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         if !own.is_empty() {
             ui.separator();
         }
-        save = widgets::menu_item(app, ui, &menu, "save", "Save preset…", true);
+        save = widgets::menu_item(app, ui, &menu, "save", crate::i18n::tl!("Save preset…"), true);
     });
     let (_, here) = param_command(target);
     if let Some(name) = chosen {
@@ -289,21 +304,21 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         app.exec("preset.apply", params);
     }
     if let Some(name) = renamed {
-        app.ask("Rename preset", name, "preset.rename", json!({"kind": kind.id(), "from": name}));
+        app.ask(crate::i18n::tl!("Rename preset"), name, "preset.rename", json!({"kind": kind.id(), "from": name}));
     }
     if let Some(name) = deleted {
         app.exec("preset.delete", json!({"kind": kind.id(), "name": name}));
     }
     if save {
-        app.ask("Save preset", "", "preset.save", here);
+        app.ask(crate::i18n::tl!("Save preset"), "", "preset.save", here);
     }
     top += PRESET_ROW;
 
     if filed {
         let wave = Rect::from_min_size(pos2(rect.left() + 6.0, top), vec2(rect.width() - 12.0, WAVE_H));
-        let (what, a, tip) = match plugin.kind {
-            PluginKind::SoundFont => ("SoundFont", "a SoundFont", "SoundFont: click to load an .sf2 file"),
-            _ => ("Sample", "a sample", "Sample: click to load an audio file"),
+        let tip = match plugin.kind {
+            PluginKind::SoundFont => crate::i18n::tl!("SoundFont: click to load an .sf2 file"),
+            _ => crate::i18n::tl!("Sample: click to load an audio file"),
         };
         let resp = widgets::hit(app, ui, &format!("{tag}.sample"), wave, Sense::click(), tip);
         widgets::lcd(&p, wave, "", 10.0, t::TEXT(), Align2::LEFT_TOP);
@@ -313,7 +328,13 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
                 // The preset the knob picks: its place in the file and its name.
                 let index = (plugin.get(soundfont::PRESET).round() as usize).min(sf.presets.len().saturating_sub(1));
                 let name = sf.preset(index).map_or("", |preset| preset.name.as_str());
-                p.text(wave.center(), Align2::CENTER_CENTER, format!("{} / {}  {name}", index + 1, sf.presets.len()), t::display(13.0), t::TEXT());
+                p.text(
+                    wave.center(),
+                    Align2::CENTER_CENTER,
+                    crate::i18n::display(&format!("{} / {}  {name}", index + 1, sf.presets.len())).as_ref(),
+                    t::display(13.0),
+                    t::TEXT(),
+                );
             })
         } else {
             app.session.sample(&plugin.sample).map(|buf| {
@@ -325,8 +346,13 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
             })
         };
         if shown.is_none() {
-            let hint = if plugin.sample.is_empty() { format!("Click to load {a}") } else { format!("{what} not found — click to replace") };
-            p.text(wave.center(), Align2::CENTER_CENTER, hint, font(11.0), t::TEXT_DIM());
+            let hint = match (plugin.kind, plugin.sample.is_empty()) {
+                (PluginKind::SoundFont, true) => crate::i18n::tl!("Click to load a SoundFont"),
+                (PluginKind::SoundFont, false) => crate::i18n::tl!("SoundFont not found — click to replace"),
+                (_, true) => crate::i18n::tl!("Click to load a sample"),
+                (_, false) => crate::i18n::tl!("Sample not found — click to replace"),
+            };
+            p.text(wave.center(), Align2::CENTER_CENTER, crate::i18n::display(hint).as_ref(), font(11.0), t::TEXT_DIM());
         }
         let file = std::path::Path::new(&plugin.sample).file_name().and_then(|f| f.to_str()).unwrap_or("");
         p.text(wave.left_top() + vec2(5.0, 3.0), Align2::LEFT_TOP, file, font(10.0), t::ACCENT());
@@ -349,9 +375,9 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
                 ui,
                 &format!("{tag}.edit"),
                 edit,
-                "Edit",
+                crate::i18n::tl!("Edit"),
                 false,
-                "Open the sample in the audio editor: trim, fade, reverse, normalise…",
+                crate::i18n::tl!("Open the sample in the audio editor: trim, fade, reverse, normalise…"),
             )
         {
             app.exec("audio.edit", json!({"channel": i}));
@@ -374,16 +400,23 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         // Like linking a hardware controller, the other way round: it waits, and takes the next knob that moves.
         let row = Rect::from_min_size(plot.min, vec2(plot.width(), PRESET_ROW - 6.0));
         let waiting = app.session.controllers.linking == Some((insert, slot));
-        let hint = "Link to…: click, then move a knob or fader. Right-click unlinks";
+        let hint = crate::i18n::tl!("Link to…: click, then move a knob or fader. Right-click unlinks");
         let resp = widgets::hit(app, ui, &format!("{tag}.link"), row, Sense::click(), hint);
         widgets::button_face(&p, row, &resp, t::BUTTON(), false);
-        p.text(row.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "LINK TO…", t::display(10.5), t::TEXT_DIM());
+        let link_heading = crate::i18n::display(crate::i18n::tl!("LINK TO…")).into_owned();
         let (what, color) = match driven {
-            _ if waiting => ("Move a knob or fader".to_string(), t::ACCENT()),
+            _ if waiting => (crate::i18n::tl!("Move a knob or fader").to_string(), t::ACCENT()),
             Some(driven) => (loopcraft_engine::controllers::target_name(&app.session, driven), t::TEXT()),
-            None => ("Nothing yet".to_string(), t::TEXT_DIM()),
+            None => (crate::i18n::tl!("Nothing yet").to_string(), t::TEXT_DIM()),
         };
-        p.with_clip_rect(row).text(row.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, what, font(10.5), color);
+        let what_shown = crate::i18n::display(&what).into_owned();
+        if rtl {
+            p.text(row.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, link_heading, t::display(10.5), t::TEXT_DIM());
+            p.with_clip_rect(row).text(row.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, what_shown, font(10.5), color);
+        } else {
+            p.text(row.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, link_heading, t::display(10.5), t::TEXT_DIM());
+            p.with_clip_rect(row).text(row.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, what_shown, font(10.5), color);
+        }
         if resp.clicked() {
             app.exec("mixer.linkEffect", json!({"insert": insert, "slot": slot, "learn": !waiting}));
         } else if resp.secondary_clicked() {
@@ -394,9 +427,12 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
 
     let span = (rect.width() - 12.0) / pages.len().max(1) as f32;
     for (n, (name, _)) in pages.iter().enumerate() {
-        let tab = Rect::from_min_size(pos2(rect.left() + 6.0 + span * n as f32, top), vec2(span - 2.0, TAB_ROW - 6.0));
+        let slot = if rtl { pages.len() - 1 - n } else { n };
+        let tab = Rect::from_min_size(pos2(rect.left() + 6.0 + span * slot as f32, top), vec2(span - 2.0, TAB_ROW - 6.0));
         let id = format!("{tag}.page.{}", name.to_lowercase());
-        if widgets::text_button(app, ui, &id, tab, name, n == page, &format!("{name}: show these settings")) {
+        let label = crate::i18n::t(name);
+        let hint = crate::i18n::fmt("{page}: show these settings", &[("page", label)]);
+        if widgets::text_button(app, ui, &id, tab, label, n == page, &hint) {
             ui.data_mut(|d| d.insert_temp(turned, n));
         }
     }
@@ -422,18 +458,25 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
     let Some((index, channel)) = channel else { return };
     top += CELL.y * rows as f32;
     let bar = Rect::from_min_size(pos2(rect.left() + 6.0, top + 4.0), vec2(rect.width() - 12.0, STRIP_ROW - 6.0));
-    let hint = "Channel settings: polyphony, cut groups, arpeggiator, echoes, timing, tuning and levels. Click to show or hide";
+    let hint = crate::i18n::tl!("Channel settings: polyphony, cut groups, arpeggiator, echoes, timing, tuning and levels. Click to show or hide");
     let resp = widgets::hit(app, ui, &format!("{tag}.channel"), bar, Sense::click(), hint);
     widgets::button_face(&p, bar, &resp, t::BUTTON(), false);
-    p.text(bar.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "CHANNEL", t::display(10.5), t::TEXT_DIM());
+    let channel_heading = crate::i18n::display(crate::i18n::tl!("CHANNEL")).into_owned();
     // What the bar says while closed: the layer, if the channel is one, else what is in there.
     let layered: Vec<&str> = channel.layer.iter().filter_map(|id| project.channels.iter().find(|c| c.id == *id)).map(|c| c.name.as_str()).collect();
     let summary = match (layered.is_empty(), open) {
-        (false, _) => format!("Layer: {}", layered.join(", ")),
-        (true, true) => "Hide".to_string(),
-        (true, false) => "Polyphony, cut, arpeggio, echo, time, tuning".to_string(),
+        (false, _) => crate::i18n::fmt("Layer: {layers}", &[("layers", &layered.join(", "))]),
+        (true, true) => crate::i18n::tl!("Hide").to_string(),
+        (true, false) => crate::i18n::tl!("Polyphony, cut, arpeggio, echo, time, tuning").to_string(),
     };
-    p.with_clip_rect(bar).text(bar.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, summary, font(10.5), t::TEXT());
+    let summary_shown = crate::i18n::display(&summary).into_owned();
+    if rtl {
+        p.text(bar.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, channel_heading, t::display(10.5), t::TEXT_DIM());
+        p.with_clip_rect(bar).text(bar.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, summary_shown, font(10.5), t::TEXT());
+    } else {
+        p.text(bar.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, channel_heading, t::display(10.5), t::TEXT_DIM());
+        p.with_clip_rect(bar).text(bar.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, summary_shown, font(10.5), t::TEXT());
+    }
     if resp.clicked() {
         app.exec("view.channelSettings", json!({}));
     }
@@ -457,34 +500,44 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
 /// An installed plugin's window: what it is, whether it plays, and the button that shows its own
 /// editor, where its knobs are.
 fn installed(app: &mut LoopcraftApp, ui: &mut Ui, target: Place, hosted: &Hosted) {
+    let rtl = crate::i18n::is_rtl();
     let tag = format!("plugin.{target:?}");
     let (rect, _) = ui.allocate_exact_size(vec2(CELL.x * 4.0 + 12.0, 112.0), Sense::hover());
     let p = ui.painter().clone();
     p.rect_filled(rect, egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, t::RACK());
     let inner = rect.shrink(10.0);
-    p.text(inner.left_top(), Align2::LEFT_TOP, &hosted.name, t::display(t::TITLE), t::TEXT());
     let made = if hosted.vendor.is_empty() { hosted.format.label().to_string() } else { format!("{} · {}", hosted.vendor, hosted.format.label()) };
-    p.text(inner.left_top() + vec2(0.0, 22.0), Align2::LEFT_TOP, made, font(11.5), t::TEXT_DIM());
     // The copy the song plays, and what became of it.
     let hosts = app.session.with_renderer(|r| r.hosts());
     let handle = hosts.get(hosted.uid).and_then(|shared| shared.try_lock().ok().map(|plugin| plugin.handle())).filter(|handle| *handle != 0);
     let host = app.plugin_host.as_ref();
     let status = match (handle, hosts.failure(hosted.uid)) {
-        (Some(handle), _) => host.and_then(|host| host.stopped(handle)).map_or_else(|| "Loaded".to_string(), |why| format!("Stopped after {why}")),
+        (Some(handle), _) => host
+            .and_then(|host| host.stopped(handle))
+            .map_or_else(|| crate::i18n::tl!("Loaded").to_string(), |why| crate::i18n::fmt("Stopped after {why}", &[("why", &why)])),
         (None, Some(why)) => why.to_string(),
-        (None, None) => "Loading…".to_string(),
+        (None, None) => crate::i18n::tl!("Loading…").to_string(),
     };
-    p.text(inner.left_top() + vec2(0.0, 40.0), Align2::LEFT_TOP, status, font(11.5), t::TEXT_DIM());
+    if rtl {
+        p.text(inner.right_top(), Align2::RIGHT_TOP, crate::i18n::display(&hosted.name).as_ref(), t::display(t::TITLE), t::TEXT());
+        p.text(inner.right_top() + vec2(0.0, 22.0), Align2::RIGHT_TOP, crate::i18n::display(&made).as_ref(), font(11.5), t::TEXT_DIM());
+        p.text(inner.right_top() + vec2(0.0, 40.0), Align2::RIGHT_TOP, crate::i18n::display(&status).as_ref(), font(11.5), t::TEXT_DIM());
+    } else {
+        p.text(inner.left_top(), Align2::LEFT_TOP, &hosted.name, t::display(t::TITLE), t::TEXT());
+        p.text(inner.left_top() + vec2(0.0, 22.0), Align2::LEFT_TOP, made, font(11.5), t::TEXT_DIM());
+        p.text(inner.left_top() + vec2(0.0, 40.0), Align2::LEFT_TOP, status, font(11.5), t::TEXT_DIM());
+    }
     let button = Rect::from_min_size(pos2(inner.left(), inner.bottom() - 26.0), vec2(inner.width(), 26.0));
     let open = handle.is_some_and(|handle| host.is_some_and(|host| host.editor_open(handle)));
-    let resp = widgets::hit(app, ui, &format!("{tag}.editor"), button, Sense::click(), "Show the plugin's own editor, where its controls are");
+    let resp =
+        widgets::hit(app, ui, &format!("{tag}.editor"), button, Sense::click(), crate::i18n::tl!("Show the plugin's own editor, where its controls are"));
     widgets::button_face(&p, button, &resp, t::BUTTON(), open);
-    widgets::label(&p, button, if open { "Editor shown" } else { "Show editor" }, 12.5, t::TEXT());
+    widgets::label(&p, button, if open { crate::i18n::tl!("Editor shown") } else { crate::i18n::tl!("Show editor") }, 12.5, t::TEXT());
     if resp.clicked() {
         let shown = match (handle, app.plugin_host.as_mut()) {
             (Some(handle), Some(host)) => host.open_editor(handle, &hosted.name),
-            (None, _) => Err(format!("{} is not loaded", hosted.name)),
-            (_, None) => Err("this build of LoopCraft does not show plugin editors".to_string()),
+            (None, _) => Err(crate::i18n::fmt("{name} is not loaded", &[("name", &hosted.name)])),
+            (_, None) => Err(crate::i18n::tl!("this build of LoopCraft does not show plugin editors").to_string()),
         };
         if let Err(why) = shown {
             app.status = why;
@@ -494,14 +547,19 @@ fn installed(app: &mut LoopcraftApp, ui: &mut Ui, target: Place, hosted: &Hosted
 
 fn control(app: &mut LoopcraftApp, ui: &mut Ui, cell: Rect, id: &str, d: &ParamDesc, value: f32, whole: bool, driven: Option<Value>) -> Option<f32> {
     let p = ui.painter().clone();
+    let name = crate::i18n::t(d.name);
     let mut new = None;
     let shown = if d.choices.is_empty() {
         // A range of many octaves (a frequency in Hz) turns logarithmically.
         let octaves = if d.min > 0.0 && d.max / d.min >= 500.0 { (d.max / d.min).log2() } else { 0.0 };
         let norm = |v: f32| if octaves > 0.0 { (v / d.min).log2() / octaves } else { (v - d.min) / (d.max - d.min).max(1e-9) };
         let knob = Rect::from_center_size(pos2(cell.center().x, cell.top() + 22.0), vec2(34.0, 34.0));
-        let automate = if driven.is_some() { ", right-click to automate or link a controller" } else { "" };
-        new = widgets::knob(app, ui, id, knob, norm(value), norm(d.default), &format!("{}: drag, double-click to reset{automate}", d.name))
+        let hint = if driven.is_some() {
+            crate::i18n::fmt("{param}: drag, double-click to reset, right-click to automate or link a controller", &[("param", name)])
+        } else {
+            crate::i18n::fmt("{param}: drag, double-click to reset", &[("param", name)])
+        };
+        new = widgets::knob(app, ui, id, knob, norm(value), norm(d.default), &hint)
             .map(|n| if octaves > 0.0 { d.min * 2f32.powf(n * octaves) } else { d.min + n * (d.max - d.min) });
         if let Some(driven) = driven {
             mixer::target_menu(app, ui, id, driven);
@@ -511,7 +569,7 @@ fn control(app: &mut LoopcraftApp, ui: &mut Ui, cell: Rect, id: &str, d: &ParamD
         shown
     } else {
         let selector = Rect::from_center_size(pos2(cell.center().x, cell.top() + 22.0), vec2(CELL.x - 8.0, 22.0));
-        let resp = widgets::hit(app, ui, id, selector, Sense::click(), "Click for the next choice, right-click for the previous");
+        let resp = widgets::hit(app, ui, id, selector, Sense::click(), crate::i18n::tl!("Click for the next choice, right-click for the previous"));
         let (count, value) = (d.choices.len() as f32, if whole { value.round() } else { value });
         if resp.clicked() {
             new = Some((value + 1.0) % count);
@@ -519,15 +577,16 @@ fn control(app: &mut LoopcraftApp, ui: &mut Ui, cell: Rect, id: &str, d: &ParamD
         if resp.secondary_clicked() {
             new = Some((value + count - 1.0) % count);
         }
-        let text = d.choices.get(value as usize).copied().unwrap_or("?");
+        let raw_text = d.choices.get(value as usize).copied().unwrap_or("?");
+        let text = crate::i18n::t(raw_text);
         widgets::access(app, ui, resp.id, |node| {
-            node.set_label(d.name);
+            node.set_label(name);
             node.set_value(text);
         });
         widgets::lcd(&p, selector, text, 10.0, t::ACCENT(), Align2::CENTER_CENTER);
         String::new()
     };
-    p.text(pos2(cell.center().x, cell.top() + 48.0), Align2::CENTER_CENTER, d.name, font(10.0), t::TEXT());
+    p.text(pos2(cell.center().x, cell.top() + 48.0), Align2::CENTER_CENTER, crate::i18n::display(name).as_ref(), font(10.0), t::TEXT());
     p.text(pos2(cell.center().x, cell.top() + 61.0), Align2::CENTER_CENTER, shown, font(9.0), t::TEXT_DIM());
     new
 }
@@ -642,7 +701,7 @@ pub(crate) fn wave_handles(app: &mut LoopcraftApp, ui: &Ui, id: &str, inner: Rec
         let (at, control) = (plugin.get(handle.param).clamp(0.0, 1.0), format!("{id}.{}", handle.name));
         let edge = inner.left() + width * at;
         let grip = Rect::from_center_size(pos2(edge, inner.center().y), vec2(12.0, inner.height()));
-        let hint = format!("{}: drag (Alt for fine), double-click to reset", d.name);
+        let hint = crate::i18n::fmt("{param}: drag (Alt for fine), double-click to reset", &[("param", crate::i18n::t(d.name))]);
         let resp = widgets::hit(app, ui, &control, grip, Sense::click_and_drag(), &hint);
         widgets::access(app, ui, resp.id, |node| crate::focus::slider(node, at, Some(format!("{:.1}%", at * 100.0))));
         let p = ui.painter();
@@ -738,25 +797,40 @@ fn readings(app: &mut LoopcraftApp, ui: &Ui, rect: Rect, at: (usize, usize), plu
         }
         let shown = |text: String| if hz > 0.0 { text } else { "–".to_string() };
         let note = shown(crate::piano::key_name(value(1).clamp(0.0, 127.0) as u8));
-        (vec![("PITCH (Hz)", shown(format!("{hz:.1}")), t::TEXT()), ("NOTE", note, good), ("CENTS", shown(format!("{cents:+.0}")), good)], hz > 0.0)
+        (
+            vec![
+                (crate::i18n::tl!("PITCH (Hz)"), shown(format!("{hz:.1}")), t::TEXT()),
+                (crate::i18n::tl!("NOTE"), note, good),
+                (crate::i18n::tl!("CENTS"), shown(format!("{cents:+.0}")), good),
+            ],
+            hz > 0.0,
+        )
     } else {
         let off = value(2) - plugin.get(loudness::TARGET);
         let measured = value(2) > loudness::FLOOR;
         let good = tint(measured, off.abs() <= 1.0);
         if measured {
-            let note = format!("{off:+.1} LU against the target");
-            p.text(rect.center_bottom() - vec2(0.0, 3.0), Align2::CENTER_BOTTOM, note, font(9.0), good);
+            let off_str = format!("{off:+.1}");
+            let note = crate::i18n::fmt("{off} LU against the target", &[("off", &off_str)]);
+            p.text(rect.center_bottom() - vec2(0.0, 3.0), Align2::CENTER_BOTTOM, crate::i18n::display(&note).as_ref(), font(9.0), good);
         }
         let over = if value(3) > 0.0 { t::RECORD() } else { t::TEXT() };
-        let cells =
-            vec![("MOMENTARY", level(0), t::TEXT()), ("SHORT-TERM", level(1), t::TEXT()), ("INTEGRATED", level(2), good), ("TRUE PEAK (dB)", level(3), over)];
+        let cells = vec![
+            (crate::i18n::tl!("MOMENTARY"), level(0), t::TEXT()),
+            (crate::i18n::tl!("SHORT-TERM"), level(1), t::TEXT()),
+            (crate::i18n::tl!("INTEGRATED"), level(2), good),
+            (crate::i18n::tl!("TRUE PEAK (dB)"), level(3), over),
+        ];
         (cells, value(0) > loudness::FLOOR)
     };
     let width = rect.width() / cells.len() as f32;
+    let rtl = crate::i18n::is_rtl();
+    let count = cells.len();
     for (n, (name, text, colour)) in cells.into_iter().enumerate() {
-        let centre = rect.left() + width * (n as f32 + 0.5);
-        p.text(pos2(centre, rect.top() + 6.0), Align2::CENTER_TOP, name, font(8.5), t::TEXT_DIM());
-        p.text(pos2(centre, rect.top() + 20.0), Align2::CENTER_TOP, text, t::display(17.0), colour);
+        let slot = if rtl { count - 1 - n } else { n };
+        let centre = rect.left() + width * (slot as f32 + 0.5);
+        p.text(pos2(centre, rect.top() + 6.0), Align2::CENTER_TOP, crate::i18n::display(name).as_ref(), font(8.5), t::TEXT_DIM());
+        p.text(pos2(centre, rect.top() + 20.0), Align2::CENTER_TOP, crate::i18n::display(&text).as_ref(), t::display(17.0), colour);
     }
     // The readings move for as long as there is sound: keep drawing until it has gone.
     if live {
@@ -825,7 +899,7 @@ fn equalizer(app: &mut LoopcraftApp, ui: &Ui, rect: Rect, target: Place, tag: &s
         let (freq, gain, q) = (peq::FREQ + n, peq::GAIN + n, peq::Q + n);
         let centre = pos2(x_of(plugin.get(freq)), y_of(plugin.get(gain)));
         let id = format!("{tag}.band{}", n + 1);
-        let hint = "Drag: frequency and gain. Wheel or Shift+drag: Q. Double-click: reset the band";
+        let hint = crate::i18n::tl!("Drag: frequency and gain. Wheel or Shift+drag: Q. Double-click: reset the band");
         let resp = widgets::hit(app, ui, &id, Rect::from_center_size(centre, vec2(18.0, 18.0)), Sense::click_and_drag(), hint);
         let near = widgets::hover(&p, &resp);
         p.circle_filled(centre + vec2(0.0, 1.5), 7.5, t::BORDER().gamma_multiply(0.6));

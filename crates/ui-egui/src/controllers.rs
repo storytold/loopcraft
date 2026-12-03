@@ -193,11 +193,11 @@ fn announce(app: &mut LoopcraftApp) {
     if waiting > before
         && let Some(next) = session.controllers.learning.front()
     {
-        app.notice = format!("Move a knob or slider on your controller to link it to {}", target_name(session, next));
+        app.notice = crate::i18n::fmt("Move a knob or slider on your controller to link it to {target}", &[("target", &target_name(session, next))]);
     } else if waiting < before
         && let Some(link) = session.project.controllers.last()
     {
-        app.notice = format!("{} now moves {}", source_name(link), target_name(session, &link.target));
+        app.notice = crate::i18n::fmt("{source} now moves {target}", &[("source", &source_name(link)), ("target", &target_name(session, &link.target))]);
     }
 }
 
@@ -205,24 +205,28 @@ fn announce(app: &mut LoopcraftApp) {
 fn window(
     app: &mut LoopcraftApp,
     ctx: &egui::Context,
+    id_key: &str,
     title: &str,
     at: egui::Pos2,
     workspace: Rect,
     frame: egui::Frame,
     body: impl FnOnce(&mut LoopcraftApp, &mut Ui),
 ) -> bool {
-    widgets::window(app, ctx, egui::Id::new(("controllers", title)), title, at, workspace, frame, body)
+    widgets::window(app, ctx, egui::Id::new(("controllers", id_key)), title, at, workspace, frame, body)
 }
 
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
     announce(app);
-    if app.session.view.remote_control && !window(app, ctx, "Remote control", workspace.min + vec2(60.0, 60.0), workspace, frame, remote) {
+    if app.session.view.remote_control
+        && !window(app, ctx, "Remote control", crate::i18n::tl!("Remote control"), workspace.min + vec2(60.0, 60.0), workspace, frame, remote)
+    {
         app.session.view.remote_control = false;
     }
     let mut pressed = None;
     if app.session.view.touch_controller {
         let at = pos2(workspace.center().x - 320.0, workspace.bottom() - 300.0);
-        app.session.view.touch_controller = window(app, ctx, "Touch controller", at, workspace, frame, |app, ui| pressed = touch(app, ui));
+        app.session.view.touch_controller =
+            window(app, ctx, "Touch controller", crate::i18n::tl!("Touch controller"), at, workspace, frame, |app, ui| pressed = touch(app, ui));
     }
     // One pointer, one note: it sounds until the pointer lets go, slides off, or the window closes.
     let now = pressed.map(|(note, _)| note);
@@ -252,55 +256,101 @@ fn well(ui: &mut Ui, size: egui::Vec2) -> Rect {
 /// The links, each with the controller, what it moves and a button to remove it; above them the
 /// two switches and what is waiting for a controller.
 fn remote(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let rtl = crate::i18n::is_rtl();
     let area = well(ui, REMOTE);
     let (switches, rest) = area.split_top_bottom_at_y(area.top() + LINE);
     let (state, list) = rest.split_top_bottom_at_y(rest.top() + LINE + 4.0);
     let c = &app.session.controllers;
     let (remote_on, multilink) = (c.switches.midi_remote, c.multilink);
     for (n, (id, command, caption, on, hint)) in [
-        ("remote.enabled", "options.midiRemote", "Remote control", remote_on, "Linked controllers move their parameters"),
+        ("remote.enabled", "options.midiRemote", crate::i18n::tl!("Remote control"), remote_on, crate::i18n::tl!("Linked controllers move their parameters")),
         (
             "remote.multilink",
             "options.multilink",
-            "Multilink",
+            crate::i18n::tl!("Multilink"),
             multilink,
-            "While on, every control you tweak waits for a controller: move one for each, in the same order",
+            crate::i18n::tl!("While on, every control you tweak waits for a controller: move one for each, in the same order"),
         ),
     ]
     .into_iter()
     .enumerate()
     {
-        let cell = Rect::from_min_size(switches.min + vec2(switches.width() / 2.0 * n as f32, 0.0), vec2(switches.width() / 2.0, LINE));
-        if widgets::led(app, ui, id, Rect::from_min_size(cell.min, vec2(LINE, LINE)), on, hint).clicked() {
+        let slot = if rtl { 1 - n } else { n };
+        let cell = Rect::from_min_size(switches.min + vec2(switches.width() / 2.0 * slot as f32, 0.0), vec2(switches.width() / 2.0, LINE));
+        let (lamp, cap) = if rtl {
+            (Rect::from_min_size(pos2(cell.right() - LINE, cell.top()), vec2(LINE, LINE)), cell.with_max_x(cell.right() - LINE - 4.0))
+        } else {
+            (Rect::from_min_size(cell.min, vec2(LINE, LINE)), cell.with_min_x(cell.left() + LINE + 4.0))
+        };
+        if widgets::led(app, ui, id, lamp, on, hint).clicked() {
             app.exec(command, json!({}));
         }
-        widgets::label(ui.painter(), cell.with_min_x(cell.left() + LINE + 4.0), caption, 12.0, t::TEXT());
+        widgets::label(ui.painter(), cap, caption, 12.0, t::TEXT());
     }
 
     let session = &app.session;
     let links: Vec<(String, String)> = session.project.controllers.iter().map(|link| (source_name(link), target_name(session, &link.target))).collect();
     let waiting = session.controllers.learning.len();
-    let (text, cancel) = state.split_left_right_at_x(state.right() - 70.0);
+    let (text, cancel) = if rtl {
+        let (c, t) = state.split_left_right_at_x(state.left() + 70.0);
+        (t, c)
+    } else {
+        state.split_left_right_at_x(state.right() - 70.0)
+    };
     let (line, color) = match session.controllers.learning.front() {
-        Some(next) if waiting > 1 => (format!("Waiting for a controller: {} (and {} more)", target_name(session, next), waiting - 1), t::ACCENT()),
-        Some(next) => (format!("Waiting for a controller: {}", target_name(session, next)), t::ACCENT()),
-        None if links.is_empty() => ("Right-click a knob or fader and choose Link to controller…".to_string(), t::TEXT_DIM()),
-        None if !remote_on => ("Remote control is off: the links below are not heard".to_string(), t::TEXT_DIM()),
-        None => (format!("{} linked", if links.len() == 1 { "1 controller".to_string() } else { format!("{} controllers", links.len()) }), t::TEXT_DIM()),
+        Some(next) if waiting > 1 => (
+            crate::i18n::fmt(
+                "Waiting for a controller: {target} (and {more} more)",
+                &[("target", &target_name(session, next)), ("more", &(waiting - 1).to_string())],
+            ),
+            t::ACCENT(),
+        ),
+        Some(next) => (crate::i18n::fmt("Waiting for a controller: {target}", &[("target", &target_name(session, next))]), t::ACCENT()),
+        None if links.is_empty() => (crate::i18n::tl!("Right-click a knob or fader and choose Link to controller…").to_string(), t::TEXT_DIM()),
+        None if !remote_on => (crate::i18n::tl!("Remote control is off: the links below are not heard").to_string(), t::TEXT_DIM()),
+        None => (crate::i18n::trn(links.len() as u64, "{n} controller linked", "{n} controllers linked"), t::TEXT_DIM()),
     };
     widgets::label(ui.painter(), text, &line, 12.0, color);
-    if waiting > 0 && widgets::text_button(app, ui, "remote.cancel", cancel.shrink2(vec2(0.0, 3.0)), "Cancel", false, "Stop waiting for a controller") {
+    if waiting > 0
+        && widgets::text_button(
+            app,
+            ui,
+            "remote.cancel",
+            cancel.shrink2(vec2(0.0, 3.0)),
+            crate::i18n::tl!("Cancel"),
+            false,
+            crate::i18n::tl!("Stop waiting for a controller"),
+        )
+    {
         app.exec("controller.learn", json!({"cancel": true}));
     }
 
     widgets::list(app, ui, "remote.list", list, links.len(), |app, ui, n, line| {
         let Some((source, target)) = links.get(n) else { return };
-        let (text, remove) = line.split_left_right_at_x(line.right() - 64.0);
-        let (from, to) = text.shrink2(vec2(4.0, 0.0)).split_left_right_at_fraction(0.4);
+        let (text, remove) = if rtl {
+            let (r, t) = line.split_left_right_at_x(line.left() + 64.0);
+            (t, r)
+        } else {
+            line.split_left_right_at_x(line.right() - 64.0)
+        };
+        let (from, to) = if rtl {
+            let (t, f) = text.shrink2(vec2(4.0, 0.0)).split_left_right_at_fraction(0.6);
+            (f, t)
+        } else {
+            text.shrink2(vec2(4.0, 0.0)).split_left_right_at_fraction(0.4)
+        };
         app.register(&format!("remote.{n}"), text);
         widgets::label(ui.painter(), from, source, 12.0, t::TEXT_DIM());
         widgets::label(ui.painter(), to, target, 12.0, t::TEXT());
-        if widgets::text_button(app, ui, &format!("remote.{n}.remove"), remove.shrink2(vec2(0.0, 2.0)), "Remove", false, "Remove this link") {
+        if widgets::text_button(
+            app,
+            ui,
+            &format!("remote.{n}.remove"),
+            remove.shrink2(vec2(0.0, 2.0)),
+            crate::i18n::tl!("Remove"),
+            false,
+            crate::i18n::tl!("Remove this link"),
+        ) {
             app.exec("controller.unlink", json!({"link": n}));
         }
     });
@@ -322,7 +372,7 @@ fn touch(app: &mut LoopcraftApp, ui: &mut Ui) -> Option<(u8, f32)> {
     // A key or pad: registered, and noted when the pointer is on it. A click that came and went
     // within one frame still plays.
     let mut key = |app: &mut LoopcraftApp, id: String, rect: Rect, note: u8| {
-        let hint = format!("{}: plays the selected channel, harder the lower you press", piano::key_name(note));
+        let hint = crate::i18n::fmt("{key}: plays the selected channel, harder the lower you press", &[("key", &piano::key_name(note))]);
         let resp = widgets::hit(app, ui, &id, rect, Sense::click(), &hint);
         if resp.is_pointer_button_down_on() || resp.clicked() {
             pressed = Some((note, force(rect, resp.interact_pointer_pos())));
