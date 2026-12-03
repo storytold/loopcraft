@@ -378,8 +378,12 @@ fn open_zip(s: &mut Session, p: &Value) -> Result<Value> {
     let bytes = crate::read_file(path).map_err(|e| io(&e))?;
     // The reader rejects archives with entry names that are not plain relative paths.
     let entries = zip::read(&bytes).map_err(|e| io(&e))?;
-    let json =
-        entries.iter().find(|(name, _)| name == PROJECT_ENTRY).ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?.1.clone();
+    let json = entries
+        .iter()
+        .find(|(name, _)| name == PROJECT_ENTRY)
+        .ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?
+        .1
+        .clone();
     let mut project: Project = serde_json::from_slice(&json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
     let stem = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("package");
     let folder = Path::new(path).with_file_name(format!("{stem}_unpacked"));

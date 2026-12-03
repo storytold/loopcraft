@@ -888,6 +888,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-nightly"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=d7464f20edfef63deabe3cb272d9e92cf57f6c80#d7464f20edfef63deabe3cb272d9e92cf57f6c80"
+dependencies = [
+ "uds_windows",
+ "winsafe",
+]
+
+[[package]]
 name = "craft-quit"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=1c59a349f0f14f10e69ac211e08b823364e9ea37#1c59a349f0f14f10e69ac211e08b823364e9ea37"
@@ -2142,6 +2151,7 @@ name = "loopcraft"
 version = "0.1.1"
 dependencies = [
  "cpal",
+ "craft-nightly",
  "craft-window",
  "eframe",
  "egui",

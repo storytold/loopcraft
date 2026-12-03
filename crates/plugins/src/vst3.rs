@@ -380,9 +380,9 @@ impl IBStreamTrait for Stream {
     unsafe fn seek(&self, pos: int64, mode: int32, result: *mut int64) -> tresult {
         let len = self.bytes.borrow().len() as int64;
         let base = match mode as u32 {
-            m if m == IBStream_::IStreamSeekMode_::kIBSeekSet as u32 => 0,
-            m if m == IBStream_::IStreamSeekMode_::kIBSeekCur as u32 => self.at.get() as int64,
-            m if m == IBStream_::IStreamSeekMode_::kIBSeekEnd as u32 => len,
+            IBStream_::IStreamSeekMode_::kIBSeekSet => 0,
+            IBStream_::IStreamSeekMode_::kIBSeekCur => self.at.get() as int64,
+            IBStream_::IStreamSeekMode_::kIBSeekEnd => len,
             _ => return kInvalidArgument,
         };
         let to = base.saturating_add(pos).clamp(0, len);

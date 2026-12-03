@@ -19,6 +19,8 @@ loopcraft-ui-egui = { workspace = true }
 loopcraft-plugins = { workspace = true }
 # Who draws the window frame on Linux and the BSDs: the suite's shared rule.
 craft-window = { workspace = true }
+# Nightly-v1 startup protocol and profile isolation fencing.
+craft-nightly = { workspace = true }
 egui = { workspace = true }
 # `links`: Help-menu links open in the system browser. `accesskit`: screen readers are told of
 # every control (UI Automation, NSAccessibility, AT-SPI); the tree is built only while one listens.

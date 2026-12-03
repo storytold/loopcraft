@@ -75,6 +75,12 @@ cover every asset in the repository.
 | `assets/app-icon/loopcraft-macos-512.png` | LoopCraft contributors | Original work: LoopCraft macOS runtime Dock icon, 512 px | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
 | `assets/app-icon/loopcraft.icns` | LoopCraft contributors | Original work: LoopCraft macOS app icon | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
 | `assets/app-icon/loopcraft.ico` | LoopCraft contributors | Original work: LoopCraft Windows app icon | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
+| `assets/app-icon/loopcraft-nightly.svg` | LoopCraft contributors | Original work: LoopCraft Nightly app icon (master vector) | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
+| `assets/app-icon/loopcraft-nightly.png` | LoopCraft contributors | Original work: LoopCraft Nightly app icon, 256 px | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
+| `assets/app-icon/loopcraft-nightly-1024.png` | LoopCraft contributors | Original work: LoopCraft Nightly app icon, 1024 px | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
+| `assets/app-icon/loopcraft-nightly-macos-512.png` | LoopCraft contributors | Original work: LoopCraft Nightly macOS runtime Dock icon, 512 px | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
+| `assets/app-icon/loopcraft-nightly.icns` | LoopCraft contributors | Original work: LoopCraft Nightly macOS app icon | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
+| `assets/app-icon/loopcraft-nightly.ico` | LoopCraft contributors | Original work: LoopCraft Nightly Windows app icon | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
 | `assets/app-icon/hicolor/16x16/apps/ai.storyteller.loopcraft.png` | LoopCraft contributors | Original work: LoopCraft app icon, 16 px (Linux hicolor theme) | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
 | `assets/app-icon/hicolor/24x24/apps/ai.storyteller.loopcraft.png` | LoopCraft contributors | Original work: LoopCraft app icon, 24 px (Linux hicolor theme) | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
 | `assets/app-icon/hicolor/32x32/apps/ai.storyteller.loopcraft.png` | LoopCraft contributors | Original work: LoopCraft app icon, 32 px (Linux hicolor theme) | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |

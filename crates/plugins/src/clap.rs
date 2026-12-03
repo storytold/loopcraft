@@ -601,14 +601,13 @@ impl Instance {
 
     /// Takes its editor down, and the window it was in. Main thread.
     pub fn close_editor(&self) {
-        let Some(window) = self.editor.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
+        let Some(_window) = self.editor.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
         let gui = self.gui;
         // SAFETY: its own editor extension, on the main thread, while the editor exists.
         let _ = self.call(|plugin| unsafe {
             (*gui).hide.map(|f| f(plugin));
             (*gui).destroy.inspect(|f| f(plugin));
         });
-        drop(window);
     }
 }
 
