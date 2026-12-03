@@ -153,6 +153,10 @@ pub fn encode_mp3(audio: &AudioBuffer, kbps: u32) -> Result<Vec<u8>, String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub use craft_audio::OGG_BITRATES;
 
+/// The bitrates an Ogg Vorbis export is asked for, in kbit/s (matches `craft_audio::OGG_BITRATES`).
+#[cfg(target_arch = "wasm32")]
+pub const OGG_BITRATES: (u32, u32) = (64, 500);
+
 /// Encodes audio as an Ogg Vorbis stream at about `kbps` (variable, as Vorbis is): stereo, or
 /// mono for a mono buffer. A bitrate the encoder has no setup for at that rate and channel
 /// count falls back to a quality that suits it. `Err` says why there is nothing.
