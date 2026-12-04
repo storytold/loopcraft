@@ -159,11 +159,16 @@ fn heard(mut audio: loopcraft_dsp::AudioBuffer) -> loopcraft_dsp::AudioBuffer {
 
 /// The system's audio devices, supplied by hosts that can choose among them. `apply` opens the
 /// output as the preferences ask (falling back where the device will not) and answers with what
-/// was actually opened, for display; an error leaves the app running silent.
+/// was actually opened, for display; an error leaves the app running silent until it opens.
 pub trait AudioSettingsHost {
     fn outputs(&self) -> Vec<String>;
     fn inputs(&self) -> Vec<String>;
     fn apply(&mut self, prefs: &loopcraft_engine::prefs::Prefs) -> Result<String, String>;
+    /// Whether the output the last `apply` opened is playing. One that is not (it could not be
+    /// opened, or its device failed since) is applied again every few seconds until it is.
+    fn running(&self) -> bool {
+        true
+    }
     /// How late what is played is heard, as far as the open output says.
     fn latency(&self) -> Option<Latency> {
         None
