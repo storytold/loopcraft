@@ -32,6 +32,8 @@ pub(crate) struct State {
     /// The audio settings last handed to the host, and what it opened (or why it could not).
     applied: Option<Value>,
     opened: Option<Result<String, String>>,
+    /// When the audio output, which is not playing, is to be opened again (see [`reopen_due`]).
+    reopen_at: Option<f64>,
     midi: Option<Box<dyn MidiInputHost>>,
     /// The MIDI input ports last handed to the host to open.
     midi_applied: Option<BTreeSet<String>>,
@@ -62,6 +64,7 @@ impl State {
             seen: Some(prefs::revision()),
             applied: None,
             opened: None,
+            reopen_at: None,
             midi: None,
             midi_applied: None,
             midi_out: None,
@@ -161,18 +164,87 @@ pub fn capture(app: &mut LoopcraftApp, ctx: &egui::Context) -> bool {
     true
 }
 
-/// Applies the preferences when they have changed, and ends a test tone that has run its time.
+/// Seconds between attempts to open an audio output that is not playing: a sound server that
+/// starts after the app (PipeWire at login), a device that went away and comes back.
+const REOPEN: f64 = 2.0;
+
+/// Applies the preferences when they have changed, ends a test tone that has run its time, and
+/// opens the audio output again while it is not playing.
 fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
     if let Some((_, channel)) = app.settings.tone.filter(|(until, _)| app.now >= *until) {
         app.settings.tone = None;
         app.exec("channel.noteOff", json!({"channel": channel, "key": loopcraft_project::ROOT_KEY}));
     }
+    let reopen = reopen_due(app, ctx);
     let revision = prefs::revision();
-    if app.settings.seen == Some(revision) {
+    if app.settings.seen == Some(revision) && !reopen {
         return;
     }
+    let changed = app.settings.seen != Some(revision);
     app.settings.seen = Some(revision);
     let prefs = app.session.prefs();
+    if changed {
+        follow(app, ctx, &prefs);
+    }
+    let audio = json!([prefs.output_device, prefs.input_device, prefs.buffer_size, prefs.sample_rate]);
+    if app.settings.applied.as_ref() == Some(&audio) {
+        return;
+    }
+    let Some(host) = app.settings.host.as_mut() else { return };
+    let was_down = app.settings.reopen_at.is_some();
+    let opened = host.apply(&prefs);
+    match &opened {
+        // The app runs on, silent, and says why, once: a retry that fails as the last one did
+        // leaves the status line to whatever has been said since. A change of settings that
+        // fails is always said, as the user is waiting for its outcome.
+        Err(e) => {
+            if !reopen || changed || app.settings.opened.as_ref() != Some(&opened) {
+                app.status = format!("No audio: {e}");
+            }
+        }
+        Ok(name) if was_down => app.status = format!("Audio output back: {}", name.lines().next().unwrap_or_default()),
+        Ok(_) => {}
+    }
+    // The next attempt is scheduled here, and the interface woken for it: a failed attempt made
+    // while the app is idle is not followed by another frame on its own.
+    app.settings.reopen_at = opened.is_err().then(|| {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(REOPEN));
+        app.now + REOPEN
+    });
+    app.settings.applied = Some(audio);
+    app.settings.opened = Some(opened);
+}
+
+/// Whether the audio output, opened once and not playing now (it could not be opened, or its
+/// device failed since), is due to be opened again. Until then the interface wakes in time for it,
+/// even when nothing else asks for a frame.
+fn reopen_due(app: &mut LoopcraftApp, ctx: &egui::Context) -> bool {
+    let Some(host) = app.settings.host.as_ref() else { return false };
+    let down = app.settings.applied.is_some() && (matches!(app.settings.opened, Some(Err(_))) || !host.running());
+    if !down {
+        app.settings.reopen_at = None;
+        return false;
+    }
+    let at = match app.settings.reopen_at {
+        Some(at) => at,
+        None => {
+            // Only an output that played and stopped gets here (`sync` schedules the retry of
+            // one that would not open, and has said why).
+            app.status = "No audio: the output stopped; trying to open it again".into();
+            *app.settings.reopen_at.insert(app.now + REOPEN)
+        }
+    };
+    if app.now < at {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(at - app.now));
+        return false;
+    }
+    app.settings.applied = None;
+    true
+}
+
+/// What follows the preferences besides the audio output: the interface's scale and sight, the
+/// autosave interval and the MIDI ports.
+fn follow(app: &mut LoopcraftApp, ctx: &egui::Context, prefs: &prefs::Prefs) {
     ctx.set_zoom_factor(prefs.ui_scale as f32);
     if (prefs.high_contrast, prefs.reduce_motion) != (t::high_contrast(), !t::eases()) {
         t::set_sight(prefs.high_contrast, prefs.reduce_motion);
@@ -197,18 +269,6 @@ fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
         }
         app.settings.midi_out_applied = Some(prefs.midi_output_port.clone());
     }
-    let audio = json!([prefs.output_device, prefs.input_device, prefs.buffer_size, prefs.sample_rate]);
-    if app.settings.applied.as_ref() == Some(&audio) {
-        return;
-    }
-    let Some(host) = app.settings.host.as_mut() else { return };
-    let opened = host.apply(&prefs);
-    if let Err(e) = &opened {
-        // The app runs on, silent, and says why.
-        app.status = format!("No audio: {e}");
-    }
-    app.settings.applied = Some(audio);
-    app.settings.opened = Some(opened);
 }
 
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
@@ -345,6 +405,7 @@ fn audio(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) {
     app.register("settings.audio.opened", display);
     let (text, color) = match (&app.settings.host, &app.settings.opened) {
         (None, _) => ("This version of LoopCraft plays through the system's own output.\nAudio devices cannot be chosen here.".to_string(), t::TEXT_DIM()),
+        (Some(host), Some(Ok(_))) if !host.running() => ("No audio\nThe output stopped; trying to open it again".to_string(), t::RECORD()),
         (_, Some(Ok(opened))) => (opened.clone(), t::LED()),
         (_, Some(Err(e))) => (format!("No audio\n{e}"), t::RECORD()),
         (_, None) => ("The output is not open yet".to_string(), t::TEXT_DIM()),
@@ -1054,6 +1115,89 @@ mod tests {
         app.now = 2.0;
         sync(&mut app, &ctx);
         assert!(app.settings.tone.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An output that the system will not open yet (a sound server that is not up), then does;
+    /// once open, it can stop playing (`up` false while `fail` is false).
+    struct Late {
+        calls: Rc<RefCell<u32>>,
+        fail: Rc<RefCell<bool>>,
+        up: Rc<RefCell<bool>>,
+    }
+
+    impl AudioSettingsHost for Late {
+        fn outputs(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn inputs(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn apply(&mut self, _: &prefs::Prefs) -> Result<String, String> {
+            *self.calls.borrow_mut() += 1;
+            let ok = !*self.fail.borrow();
+            *self.up.borrow_mut() = ok;
+            if ok { Ok("Speakers\n48000 Hz, 2 ch".into()) } else { Err("no audio output device".into()) }
+        }
+
+        fn running(&self) -> bool {
+            *self.up.borrow()
+        }
+    }
+
+    #[test]
+    fn an_output_that_does_not_play_is_opened_again_until_it_does() {
+        let dir = sandbox("reopen");
+        let ctx = egui::Context::default();
+        let (calls, fail, up) = (Rc::new(RefCell::new(0)), Rc::new(RefCell::new(true)), Rc::new(RefCell::new(false)));
+        let host = Late { calls: calls.clone(), fail: fail.clone(), up: up.clone() };
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_audio_settings(Box::new(host));
+        let frame = |app: &mut LoopcraftApp, now: f64| {
+            app.now = now;
+            sync(app, &ctx);
+        };
+
+        // Nothing to open at start: the app says so, and does not try again on every frame.
+        frame(&mut app, 0.0);
+        frame(&mut app, 0.5);
+        frame(&mut app, 1.0);
+        assert_eq!(*calls.borrow(), 1);
+        assert!(app.status.starts_with("No audio:"), "{}", app.status);
+        // Every few seconds it does, while the output still will not open. A failed attempt
+        // schedules the next itself, so an idle app is woken for it; one that fails as the last
+        // did leaves the status line alone.
+        frame(&mut app, REOPEN + 0.6);
+        assert_eq!(*calls.borrow(), 2);
+        assert_eq!(app.settings.reopen_at, Some(2.0 * REOPEN + 0.6));
+        app.status = "Saved".into();
+        frame(&mut app, 2.0 * REOPEN + 0.6);
+        assert_eq!((*calls.borrow(), app.status.as_str()), (3, "Saved"));
+        frame(&mut app, 2.0 * REOPEN + 1.0);
+        assert_eq!(*calls.borrow(), 3);
+        // A change of settings that fails as before is said all the same.
+        app.exec("options.set", json!({"buffer_size": 512}));
+        frame(&mut app, 2.0 * REOPEN + 1.5);
+        assert_eq!(*calls.borrow(), 4);
+        assert!(app.status.starts_with("No audio:"), "{}", app.status);
+
+        // The sound server is up: the next attempt opens it, and then it is left alone.
+        *fail.borrow_mut() = false;
+        frame(&mut app, 3.0 * REOPEN + 1.5);
+        assert_eq!(*calls.borrow(), 5);
+        assert!(matches!(app.settings.opened, Some(Ok(_))) && app.status == "Audio output back: Speakers", "{}", app.status);
+        frame(&mut app, 10.0 * REOPEN);
+        assert_eq!(*calls.borrow(), 5);
+
+        // An open output that stops playing (its device failed) is said, and opened again.
+        *up.borrow_mut() = false;
+        frame(&mut app, 11.0 * REOPEN);
+        assert!(app.status.contains("the output stopped"), "{}", app.status);
+        assert_eq!(*calls.borrow(), 5);
+        frame(&mut app, 12.0 * REOPEN);
+        assert_eq!(*calls.borrow(), 6);
+        assert!(*up.borrow() && app.status.starts_with("Audio output back"), "{}", app.status);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
