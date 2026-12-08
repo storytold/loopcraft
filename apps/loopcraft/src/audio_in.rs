@@ -95,14 +95,14 @@ fn stream<T: SizedSample>(
 where
     f32: FromSample<T>,
 {
-    let (channels, rate) = (usize::from(config.channels).max(1), f64::from(config.sample_rate.0));
+    let (channels, rate) = (usize::from(config.channels).max(1), f64::from(config.sample_rate));
     device
         .build_input_stream(
-            config,
+            *config,
             move |data: &[T], info: &cpal::InputCallbackInfo| {
                 let stamp = info.timestamp();
                 shared.block.store(u32::try_from(data.len() / channels).unwrap_or(u32::MAX), Ordering::Relaxed);
-                if let Some(late) = stamp.callback.duration_since(&stamp.capture) {
+                if let Some(late) = stamp.callback.checked_duration_since(stamp.capture) {
                     shared.delay.store((late.as_secs_f64() * rate) as u32, Ordering::Relaxed);
                 }
                 let mut peak = 0.0f32;
@@ -175,7 +175,7 @@ fn run(tx: Sender<Msg>, rx: &Receiver<Msg>, ready: &Sender<Result<(u16, u32), St
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let (channels, rate) = (config.channels.max(1), config.sample_rate.0);
+    let (channels, rate) = (config.channels.max(1), config.sample_rate);
     let _ = ready.send(Ok((channels, rate)));
     // (The file stops growing at the longest a take is, and says why.)
     let mut take: Option<TakeFile> = None;
@@ -277,7 +277,7 @@ impl AudioRecorder for CpalIn {
         }
         // Asking the device for its format does not open it: no latency yet.
         let config = device(&chosen).ok()?.default_input_config().ok()?;
-        Some(InputInfo { channels: config.channels(), latency: Latency { frames: 0, rate: config.sample_rate().0 } })
+        Some(InputInfo { channels: config.channels(), latency: Latency { frames: 0, rate: config.sample_rate() } })
     }
 
     fn monitor(&mut self, to: Option<Monitored>) -> Result<(), String> {
