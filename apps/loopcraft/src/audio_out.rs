@@ -275,8 +275,12 @@ impl AudioSettingsHost for AudioHost {
         Ok(opened)
     }
 
+    fn running(&self) -> bool {
+        self.open.as_ref().is_some_and(|open| !open.signals.failed.load(Ordering::Relaxed))
+    }
+
     fn latency(&self) -> Option<Latency> {
-        let open = self.open.as_ref().filter(|open| !open.signals.failed.load(Ordering::Relaxed))?;
+        let open = self.open.as_ref().filter(|_| self.running())?;
         let block = open.signals.block.load(Ordering::Relaxed);
         let delay = Some(open.signals.delay.load(Ordering::Relaxed)).filter(|d| *d != 0).unwrap_or(block);
         Some(Latency { frames: delay.saturating_add(block / 2), rate: open.rate })
