@@ -50,11 +50,11 @@ pub fn named(mut devices: impl Iterator<Item = cpal::Device>, name: &str) -> Opt
     if name.is_empty() {
         return None;
     }
-    devices.find(|d| d.name().is_ok_and(|n| n == name))
+    devices.find(|d| d.description().map(|desc| desc.name().to_owned()).is_ok_and(|n| n == name))
 }
 
 fn names(devices: Option<impl Iterator<Item = cpal::Device>>) -> Vec<String> {
-    devices.into_iter().flatten().filter_map(|d| d.name().ok()).collect()
+    devices.into_iter().flatten().filter_map(|d| d.description().map(|desc| desc.name().to_owned()).ok()).collect()
 }
 
 fn stream<T: SizedSample + FromSample<f32>>(
@@ -63,18 +63,18 @@ fn stream<T: SizedSample + FromSample<f32>>(
     renderer: Arc<Mutex<Renderer>>,
     signals: Arc<Signals>,
 ) -> Result<cpal::Stream, String> {
-    let (channels, rate) = (usize::from(config.channels).max(1), f64::from(config.sample_rate.0));
+    let (channels, rate) = (usize::from(config.channels).max(1), f64::from(config.sample_rate));
     // Room for any usual buffer, so the callback does not have to make it.
     let mut stereo: Vec<f32> = Vec::with_capacity(2 * 8192);
     let mut callback = Callback::default();
     let failed = signals.clone();
     device
         .build_output_stream(
-            config,
+            *config,
             move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
                 signals.block.store(u32::try_from(out.len() / channels).unwrap_or(u32::MAX), Ordering::Relaxed);
                 let stamp = info.timestamp();
-                if let Some(late) = stamp.playback.duration_since(&stamp.callback) {
+                if let Some(late) = stamp.playback.checked_duration_since(stamp.callback) {
                     signals.delay.store((late.as_secs_f64() * rate) as u32, Ordering::Relaxed);
                 }
                 stereo.resize(out.len() / channels * 2, 0.0);
@@ -105,7 +105,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
 /// The device's own format and channel count, at `rate` when it is asked for and offered.
 fn config_for(device: &cpal::Device, rate: u32) -> Result<cpal::SupportedStreamConfig, String> {
     let default = device.default_output_config().map_err(|e| e.to_string())?;
-    if rate == 0 || rate == default.sample_rate().0 {
+    if rate == 0 || rate == default.sample_rate() {
         return Ok(default);
     }
     device
@@ -114,7 +114,7 @@ fn config_for(device: &cpal::Device, rate: u32) -> Result<cpal::SupportedStreamC
         .into_iter()
         .flatten()
         .filter(|c| c.channels() == default.channels())
-        .filter_map(|c| c.try_with_sample_rate(cpal::SampleRate(rate)))
+        .filter_map(|c| c.try_with_sample_rate(rate))
         .max_by_key(|c| c.sample_format() == default.sample_format())
         .ok_or_else(|| format!("{rate} Hz is not offered"))
 }
@@ -143,11 +143,13 @@ fn start(
         cpal::SampleFormat::I16 => stream::<i16>(device, &config, r, s),
         cpal::SampleFormat::U16 => stream::<u16>(device, &config, r, s),
         cpal::SampleFormat::I32 => stream::<i32>(device, &config, r, s),
+        cpal::SampleFormat::I24 => stream::<cpal::I24>(device, &config, r, s),
+        cpal::SampleFormat::F64 => stream::<f64>(device, &config, r, s),
         other => Err(format!("unsupported sample format {other:?}")),
     }?;
     let held = || renderer.lock().unwrap_or_else(PoisonError::into_inner);
     let basis = held().basis();
-    let staged = basis.retune(config.sample_rate.0 as f32);
+    let staged = basis.retune(config.sample_rate as f32);
     let replaced = held().install(staged);
     drop(replaced);
     stream.play().map_err(|e| e.to_string())?;
@@ -167,7 +169,9 @@ fn open(req: &Request, renderer: &Arc<Mutex<Renderer>>, signals: &Arc<Signals>) 
     for device in chosen.into_iter().chain(host.default_output_device()) {
         for (rate, buffer) in std::iter::once(asked).chain((asked != (0, 0)).then_some((0, 0))) {
             match config_for(&device, rate).and_then(|supported| start(&device, &supported, buffer, renderer, signals)) {
-                Ok((stream, config)) => return Ok((stream, device.name().unwrap_or_else(|_| "Unnamed device".into()), config, notes)),
+                Ok((stream, config)) => {
+                    return Ok((stream, device.description().map(|desc| desc.name().to_owned()).unwrap_or_else(|_| "Unnamed device".into()), config, notes));
+                }
                 Err(e) => notes.push(e),
             }
         }
@@ -178,7 +182,7 @@ fn open(req: &Request, renderer: &Arc<Mutex<Renderer>>, signals: &Arc<Signals>) 
 /// What was opened, for the settings window: the device, then its configuration and the latency
 /// of one buffer, then anything that was asked for and not honoured.
 fn describe(name: &str, config: &cpal::StreamConfig, block: u32, notes: &[String]) -> String {
-    let rate = config.sample_rate.0;
+    let rate = config.sample_rate;
     let mut text = format!("{name}\n{rate} Hz, {} ch", config.channels);
     if block != 0 {
         text += &format!(", {block} frames = {:.1} ms latency", f64::from(block) * 1000.0 / f64::from(rate.max(1)));
@@ -205,7 +209,7 @@ fn run(req: &Request, renderer: &Arc<Mutex<Renderer>>, signals: &Arc<Signals>, r
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let _ = ready.send(Ok((describe(&name, &config, signals.block.load(Ordering::Relaxed), &notes), config.sample_rate.0)));
+    let _ = ready.send(Ok((describe(&name, &config, signals.block.load(Ordering::Relaxed), &notes), config.sample_rate)));
     let _ = stop.recv();
     drop(stream);
 }
@@ -291,7 +295,7 @@ mod tests {
 
     #[test]
     fn the_opened_configuration_reads_as_device_rate_and_latency() {
-        let config = cpal::StreamConfig { channels: 2, sample_rate: cpal::SampleRate(48000), buffer_size: cpal::BufferSize::Default };
+        let config = cpal::StreamConfig { channels: 2, sample_rate: 48000, buffer_size: cpal::BufferSize::Default };
         assert_eq!(describe("Speakers", &config, 480, &[]), "Speakers\n48000 Hz, 2 ch, 480 frames = 10.0 ms latency");
         // No callback yet: no latency is claimed. A fallback is said.
         assert_eq!(
@@ -299,5 +303,58 @@ mod tests {
             "Speakers\n48000 Hz, 2 ch\nInstead of what was asked: 'DAC' is not connected"
         );
         assert!(named(std::iter::empty(), "").is_none() && named(std::iter::empty(), "DAC").is_none());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod virtual_device_tests {
+    use super::*;
+    use crate::audio_in::CpalIn;
+    use loopcraft_audio::{MonitorRing, SampleBank};
+    use loopcraft_project::Project;
+    use loopcraft_ui_egui::{AudioRecorder, Monitored};
+
+    #[test]
+    fn selected_device_plays_and_captures_at_the_negotiated_rate() -> Result<(), Box<dyn std::error::Error>> {
+        let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/null-asound.conf");
+        if std::env::var_os("ALSA_CONFIG_PATH").as_deref() != Some(config.as_os_str()) {
+            // ALSA reads its configuration process-wide. Run the same test alone so changing
+            // the default cannot affect other tests or record from the developer's microphone.
+            let current = std::thread::current();
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", current.name().ok_or("missing test name")?, "--nocapture"])
+                .env("ALSA_CONFIG_PATH", config)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+            return Ok(());
+        }
+
+        let device = "LoopCraft test PCM";
+        let chosen = Arc::new(Mutex::new(String::new()));
+        let renderer = Arc::new(Mutex::new(Renderer::new(Arc::new(Project::default()), Arc::new(SampleBank::new()), 32000.0)));
+        let mut output = AudioHost::new(renderer.clone(), chosen.clone());
+        let mut input = CpalIn::new(chosen);
+        assert!(output.outputs().iter().any(|name| name == device));
+        assert!(output.inputs().iter().any(|name| name == device));
+        let prefs = Prefs { output_device: device.into(), input_device: device.into(), sample_rate: 44100, buffer_size: 256, ..Prefs::default() };
+        let description = output.apply(&prefs)?;
+        assert!(description.starts_with(device), "unexpected output: {description}");
+        let latency = output.latency().ok_or("no output stream")?;
+        assert_eq!(latency.rate, prefs.sample_rate);
+        assert!(latency.frames > 0);
+        assert_eq!(renderer.lock().unwrap_or_else(PoisonError::into_inner).sample_rate(), latency.rate as f32);
+
+        let info = input.input().ok_or("no input configuration")?;
+        let ring = Arc::new(MonitorRing::new(1024));
+        input.monitor(Some(Monitored { ring: ring.clone(), channel: 0, stereo: true, rate: info.latency.rate }))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ring.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ring.pop().is_some(), "the capture callback never supplied a frame");
+        assert_eq!(input.input().ok_or("capture device closed")?.latency.rate, info.latency.rate);
+        input.monitor(None)?;
+        Ok(())
     }
 }
