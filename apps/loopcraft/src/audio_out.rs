@@ -305,3 +305,55 @@ mod tests {
         assert!(named(std::iter::empty(), "").is_none() && named(std::iter::empty(), "DAC").is_none());
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod virtual_device_tests {
+    use super::*;
+    use crate::audio_in::CpalIn;
+    use loopcraft_audio::{MonitorRing, SampleBank};
+    use loopcraft_project::Project;
+    use loopcraft_ui_egui::{AudioRecorder, Monitored};
+
+    #[test]
+    fn selected_device_plays_and_captures_at_the_negotiated_rate() -> Result<(), Box<dyn std::error::Error>> {
+        let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/null-asound.conf");
+        if std::env::var_os("ALSA_CONFIG_PATH").as_deref() != Some(config.as_os_str()) {
+            // ALSA reads its configuration process-wide. Run the same test alone so changing
+            // the default cannot affect other tests or record from the developer's microphone.
+            let current = std::thread::current();
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", current.name().ok_or("missing test name")?, "--nocapture"])
+                .env("ALSA_CONFIG_PATH", config)
+                .status()?;
+            assert!(status.success(), "virtual audio test process failed");
+            return Ok(());
+        }
+
+        let device = "LoopCraft test PCM";
+        let chosen = Arc::new(Mutex::new(String::new()));
+        let renderer = Arc::new(Mutex::new(Renderer::new(Arc::new(Project::default()), Arc::new(SampleBank::new()), 44100.0)));
+        let mut output = AudioHost::new(renderer.clone(), chosen.clone());
+        let mut input = CpalIn::new(chosen);
+        assert!(output.outputs().iter().any(|name| name == device));
+        assert!(output.inputs().iter().any(|name| name == device));
+        let prefs = Prefs { output_device: device.into(), input_device: device.into(), sample_rate: 48000, buffer_size: 256, ..Prefs::default() };
+        let description = output.apply(&prefs)?;
+        assert!(description.starts_with(device), "unexpected output: {description}");
+        let latency = output.latency().ok_or("no output stream")?;
+        assert_eq!(latency.rate, prefs.sample_rate);
+        assert!(latency.frames > 0);
+        assert_eq!(renderer.lock().unwrap_or_else(PoisonError::into_inner).sample_rate(), latency.rate as f32);
+
+        let info = input.input().ok_or("no input configuration")?;
+        let ring = Arc::new(MonitorRing::new(1024));
+        input.monitor(Some(Monitored { ring: ring.clone(), channel: 0, stereo: true, rate: info.latency.rate }))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ring.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ring.pop().is_some(), "the capture callback never supplied a frame");
+        assert_eq!(input.input().ok_or("capture device closed")?.latency.rate, info.latency.rate);
+        input.monitor(None)?;
+        Ok(())
+    }
+}
