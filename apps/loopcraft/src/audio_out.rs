@@ -321,22 +321,23 @@ mod virtual_device_tests {
             // ALSA reads its configuration process-wide. Run the same test alone so changing
             // the default cannot affect other tests or record from the developer's microphone.
             let current = std::thread::current();
-            let status = std::process::Command::new(std::env::current_exe()?)
+            let result = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", current.name().ok_or("missing test name")?, "--nocapture"])
                 .env("ALSA_CONFIG_PATH", config)
-                .status()?;
-            assert!(status.success(), "virtual audio test process failed");
+                .output()?;
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
             return Ok(());
         }
 
         let device = "LoopCraft test PCM";
         let chosen = Arc::new(Mutex::new(String::new()));
-        let renderer = Arc::new(Mutex::new(Renderer::new(Arc::new(Project::default()), Arc::new(SampleBank::new()), 44100.0)));
+        let renderer = Arc::new(Mutex::new(Renderer::new(Arc::new(Project::default()), Arc::new(SampleBank::new()), 32000.0)));
         let mut output = AudioHost::new(renderer.clone(), chosen.clone());
         let mut input = CpalIn::new(chosen);
         assert!(output.outputs().iter().any(|name| name == device));
         assert!(output.inputs().iter().any(|name| name == device));
-        let prefs = Prefs { output_device: device.into(), input_device: device.into(), sample_rate: 48000, buffer_size: 256, ..Prefs::default() };
+        let prefs = Prefs { output_device: device.into(), input_device: device.into(), sample_rate: 44100, buffer_size: 256, ..Prefs::default() };
         let description = output.apply(&prefs)?;
         assert!(description.starts_with(device), "unexpected output: {description}");
         let latency = output.latency().ok_or("no output stream")?;
