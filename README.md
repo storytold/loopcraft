@@ -372,3 +372,5 @@ Forks and modified versions must remove them.
   <a href="https://getartcraft.com/"><img alt="ArtCraft" src="docs/brand/artcraft-mark.png" width="28"></a><br>
   <sub>Made by the <a href="https://getartcraft.com/">ArtCraft</a> team and community.</sub>
 </p>
+
+[LoopCraft code quality on SonarQube Cloud](https://sonarcloud.io/dashboard?id=storytold_loopcraft)
