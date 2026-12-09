@@ -95,5 +95,11 @@ eframe = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb
 winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
 
 [workspace.metadata.cl]
-selection = ["loopcraft", "loopcraft-ui-egui"]
+# Include the native test targets alongside the desktop and UI feature contributors.
+selection = ["loopcraft", "loopcraft-audio", "loopcraft-audiofile", "loopcraft-automation", "loopcraft-cli", "loopcraft-dsp", "loopcraft-engine", "loopcraft-midi", "loopcraft-plugins", "loopcraft-project", "loopcraft-ui-egui", "loopcraft-web", "xtask"]
 tracked = ["egui", "eframe", "craft"]
+
+[workspace.metadata.cl.expected_features]
+egui = ["bytemuck", "default", "default_fonts"]
+eframe = ["accesskit", "default_fonts", "links", "wayland", "wgpu", "wgpu_no_default_features", "x11"]
+craft = ["keymap", "quit", "ui", "ui-app", "window"]
