@@ -121,6 +121,8 @@ fn config_for(device: &cpal::Device, rate: u32) -> Result<cpal::SupportedStreamC
         .ok_or_else(|| format!("{rate} Hz is not offered"))
 }
 
+const SUPERSEDED: &str = "audio output request superseded";
+
 /// Builds and starts a stream; the renderer is told its rate before the first callback. What the
 /// rate takes (effect chains, impulse responses) is made while the renderer is not held, and what
 /// that replaces is freed likewise: the interface never waits for it.
@@ -133,7 +135,7 @@ fn start(
     cancelled: &AtomicBool,
 ) -> Result<(cpal::Stream, cpal::StreamConfig), String> {
     if cancelled.load(Ordering::Relaxed) {
-        return Err("audio output request superseded".into());
+        return Err(SUPERSEDED.into());
     }
     let mut config = supported.config();
     if buffer != 0 {
@@ -154,15 +156,33 @@ fn start(
         other => Err(format!("unsupported sample format {other:?}")),
     }?;
     if cancelled.load(Ordering::Relaxed) {
-        return Err("audio output request superseded".into());
+        return Err(SUPERSEDED.into());
     }
-    let held = || renderer.lock().unwrap_or_else(PoisonError::into_inner);
-    let basis = held().basis();
+    let basis = renderer.lock().unwrap_or_else(PoisonError::into_inner).basis();
     let staged = basis.retune(config.sample_rate as f32);
-    let replaced = held().install(staged);
-    drop(replaced);
+    if !install_unless_cancelled(renderer, staged, cancelled) {
+        // Superseded while the rate was being staged: the stream is dropped unplayed, and the
+        // renderer keeps the rate (and the sounding notes) of the open that replaced this one.
+        return Err(SUPERSEDED.into());
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(SUPERSEDED.into());
+    }
     stream.play().map_err(|e| e.to_string())?;
     Ok((stream, config))
+}
+
+/// Swaps `staged` into the renderer unless this open was superseded. The check and the swap share
+/// the renderer lock, so they are one step against anything else that changes the renderer.
+fn install_unless_cancelled(renderer: &Mutex<Renderer>, staged: loopcraft_audio::Staged, cancelled: &AtomicBool) -> bool {
+    let mut held = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+    if cancelled.load(Ordering::Relaxed) {
+        return false;
+    }
+    let replaced = held.install(staged);
+    drop(held);
+    drop(replaced);
+    true
 }
 
 /// Opens the output: as asked, then with the device's own settings, then the system default
@@ -174,7 +194,7 @@ fn open(
     cancelled: &AtomicBool,
 ) -> Result<(cpal::Stream, String, cpal::StreamConfig, Vec<String>), String> {
     if cancelled.load(Ordering::Relaxed) {
-        return Err("audio output request superseded".into());
+        return Err(SUPERSEDED.into());
     }
     let host = cpal::default_host();
     let chosen = named(host.output_devices().ok().into_iter().flatten(), &req.device);
@@ -186,7 +206,7 @@ fn open(
     for device in chosen.into_iter().chain(host.default_output_device()) {
         for (rate, buffer) in std::iter::once(asked).chain((asked != (0, 0)).then_some((0, 0))) {
             if cancelled.load(Ordering::Relaxed) {
-                return Err("audio output request superseded".into());
+                return Err(SUPERSEDED.into());
             }
             match config_for(&device, rate).and_then(|supported| start(&device, &supported, buffer, renderer, signals, cancelled)) {
                 Ok((stream, config)) => {
@@ -300,7 +320,12 @@ impl AudioHost {
         if let Some(pending) = self.pending.take() {
             // Do not join: a backend blocked in `snd_pcm_open` / PulseAudio connection must not
             // freeze a settings change or app exit. The thread checks `cancelled` if it unblocks.
+            // Under the renderer lock, so an open that is between its check and its install
+            // either sees this flag or installed before it: a superseded open never retunes the
+            // renderer after the fact.
+            let held = self.renderer.lock().unwrap_or_else(PoisonError::into_inner);
             pending.cancelled.store(true, Ordering::Relaxed);
+            drop(held);
             drop(pending.stop);
             drop(pending.ready);
             drop(pending.thread);
@@ -429,6 +454,47 @@ mod tests {
             "Speakers\n48000 Hz, 2 ch\nInstead of what was asked: 'DAC' is not connected"
         );
         assert!(named(std::iter::empty(), "").is_none() && named(std::iter::empty(), "DAC").is_none());
+    }
+
+    fn renderer_at(rate: f32) -> Mutex<Renderer> {
+        Mutex::new(Renderer::new(Arc::new(loopcraft_project::Project::default()), Arc::new(loopcraft_audio::SampleBank::new()), rate))
+    }
+
+    fn rate_of(renderer: &Mutex<Renderer>) -> f32 {
+        renderer.lock().unwrap_or_else(PoisonError::into_inner).sample_rate()
+    }
+
+    #[test]
+    fn a_superseded_open_never_retunes_the_renderer() {
+        let renderer = renderer_at(32000.0);
+        let staged = renderer.lock().unwrap_or_else(PoisonError::into_inner).basis().retune(48000.0);
+        let cancelled = AtomicBool::new(true);
+        assert!(!install_unless_cancelled(&renderer, staged, &cancelled), "a superseded open must not install");
+        assert_eq!(rate_of(&renderer), 32000.0, "a superseded open retuned the renderer");
+
+        // The open that is still wanted does install its rate.
+        let staged = renderer.lock().unwrap_or_else(PoisonError::into_inner).basis().retune(48000.0);
+        assert!(install_unless_cancelled(&renderer, staged, &AtomicBool::new(false)));
+        assert_eq!(rate_of(&renderer), 48000.0);
+    }
+
+    #[test]
+    fn cancelling_a_pending_open_sets_its_flag() {
+        let (stop_tx, _stop_rx) = mpsc::channel();
+        let (_ready_tx, ready_rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut host = AudioHost::new(Arc::new(renderer_at(48000.0)), Arc::new(Mutex::new(String::new())));
+        host.pending = Some(Pending {
+            request: Request::default(),
+            signals: Arc::new(Signals::default()),
+            cancelled: cancelled.clone(),
+            stop: stop_tx,
+            ready: ready_rx,
+            thread: std::thread::spawn(|| {}),
+        });
+        host.cancel_pending();
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(host.pending.is_none());
     }
 
     #[test]
