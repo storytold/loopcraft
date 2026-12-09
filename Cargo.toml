@@ -80,6 +80,19 @@ lto = "thin"
 codegen-units = 1
 
 [patch.crates-io]
+# BEGIN port-kit framework overrides
+krilla = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/vendor/krilla" }
+hayro = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/vendor/hayro" }
+hayro-interpret = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/vendor/hayro-interpret" }
+hayro-syntax = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/vendor/hayro-syntax" }
+hayro-jbig2 = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/vendor/hayro-jbig2" }
+hayro-cmap = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/vendor/hayro-cmap" }
+hayro-postscript = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/vendor/hayro-postscript" }
+linesweeper = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/vendor/linesweeper" }
+vello_common = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/vendor/vello_common" }
+vello_cpu = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/vendor/vello_cpu" }
+skrifa = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/vendor/skrifa" }
+kurbo = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/vendor/kurbo" }
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
 emath = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
 epaint = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
@@ -90,9 +103,21 @@ egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a
 egui_glow = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
 egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
 eframe = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
+# END port-kit framework overrides
+# port-kit overridden: ecolor = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: emath = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: epaint = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui-winit = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui_glow = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: eframe = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
 # egui-winit at the egui rev above calls `with_tool_window`, which this winit rev adds. Move the two
 # pins together; craft::egui_fork::{WINIT_GIT, WINIT_REV} must equal this entry.
-winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
+# port-kit overridden: winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
 
 [workspace.metadata.cl]
 # Include the native test targets alongside the desktop and UI feature contributors.
@@ -103,3 +128,71 @@ tracked = ["egui", "eframe", "craft"]
 egui = ["bytemuck", "default", "default_fonts"]
 eframe = ["accesskit", "default_fonts", "links", "wayland", "wgpu", "wgpu_no_default_features", "x11"]
 craft = ["keymap", "quit", "ui", "ui-app", "window"]
+
+# BEGIN port-kit framework patch
+[patch."https://github.com/storytold/craft-libs"]
+craft = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/craft" }
+craft-appkit = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/appkit" }
+craft-atomic = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/atomic" }
+craft-audio = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/audio" }
+craft-automation = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/automation" }
+craft-behavior = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/behavior" }
+craft-browse = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/browse" }
+craft-cloud-ui = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/cloud-ui" }
+craft-cms = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/cms" }
+craft-codepage = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/codepage" }
+craft-color = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/color" }
+craft-color-ui = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/color-ui" }
+craft-control = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/control" }
+craft-control-protocol = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/control-protocol" }
+craft-dialogs = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/dialogs" }
+craft-docpath = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/docpath" }
+craft-draw = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/draw" }
+craft-font-catalog = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/font-catalog" }
+craft-font-manager = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/font-manager" }
+craft-font-os-windows = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/font-os-windows" }
+craft-font-store = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/font-store" }
+craft-fonts-build = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/fonts-build" }
+craft-geom = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/geom" }
+craft-host = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/host" }
+craft-i18n = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/i18n" }
+craft-imaging = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/imaging" }
+craft-jpeg = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/jpeg" }
+craft-keymap = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/keymap" }
+craft-media = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/media" }
+craft-midi = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/midi" }
+craft-mime = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/mime" }
+craft-nightly = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/nightly" }
+craft-pages = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/pages" }
+craft-pathops = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/pathops" }
+craft-pdf = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/pdf" }
+craft-platform = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/platform" }
+craft-plist = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/plist" }
+craft-print = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/print" }
+craft-quit = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/quit" }
+craft-review = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/review" }
+craft-settings = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/settings" }
+craft-sf2 = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/sf2" }
+craft-stream-codecs = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/stream-codecs" }
+craft-svg = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/svg" }
+craft-table = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/table" }
+craft-text = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/text" }
+craft-theme = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/theme" }
+craft-theme-store = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/theme-store" }
+craft-time = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/time" }
+craft-timeline = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/timeline" }
+craft-tracked = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/tracked" }
+craft-ui = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/ui" }
+craft-ui-canvas = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/ui-canvas" }
+craft-ui-contract = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/ui-contract" }
+craft-ui-macros = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/ui-macros" }
+craft-ui-panels = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/ui-panels" }
+craft-ui-patterns = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/ui-patterns" }
+craft-ui-shell = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/ui-shell" }
+craft-ui-widgets = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/ui-widgets" }
+craft-update = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/update" }
+craft-win32 = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/win32" }
+craft-window = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/window" }
+craft-xml = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/xml" }
+craft-zip = { path = "/var/home/dylan/Projects/loopcraft-port/trees/framework/crates/zip" }
+# END port-kit framework patch

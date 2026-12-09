@@ -43,6 +43,7 @@ mod recording;
 mod rig;
 mod scripts;
 mod settings;
+mod setup_compat;
 mod tempolane;
 #[cfg(test)]
 mod tests_agent;
@@ -477,7 +478,7 @@ pub struct LoopcraftApp {
     synthetic_modifiers: Option<egui::Modifiers>,
     release_modifiers: bool,
     /// Pending `ui.screenshot` requests: path and where to answer.
-    shots: Vec<(String, Sender<Value>)>,
+    shots: Vec<control::Capture>,
     /// Pending `ui.widgets` requests, answered after the frame that notes the controls' values.
     widget_asks: Vec<ControlRequest>,
     /// Automation ids and rects of the controls painted this frame / last frame.
@@ -1861,7 +1862,7 @@ impl LoopcraftApp {
             self.register_in(ui, "window.titlebar", rect);
             // No stop for the keyboard: the bar does nothing a key could ask of it. Its empty part
             // moves the window, and a double-click there maximises it.
-            craft_window::title_bar::empty_area(ui, rect);
+            setup_compat::empty_area(ui, rect);
         }
         let project = self.session.project.clone();
         let on = |app: &LoopcraftApp, id: &str| app.session.checked(id) == Some(true);
@@ -2713,7 +2714,7 @@ impl eframe::App for LoopcraftApp {
             // Keep control commands from changing the saved document while files are replaced.
             // Once ready, retain macOS's application-quit path for the deferred restart.
             if self.updates.ready() {
-                craft_quit::on_close_request(ctx);
+                setup_compat::on_close_request(ctx);
             } else if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
@@ -2721,7 +2722,7 @@ impl eframe::App for LoopcraftApp {
         }
         self.begin_frame(ctx);
         self.drain_control(ctx);
-        self.collect_screenshots(ctx);
+        self.collect_screenshots();
         if !self.synthetic.is_empty() {
             ctx.request_repaint();
         }
@@ -2733,7 +2734,7 @@ impl eframe::App for LoopcraftApp {
         }
         // Last, so it sees the CancelClose above: on macOS the app quits through AppKit, as closing
         // the window there can crash.
-        craft_quit::on_close_request(ctx);
+        setup_compat::on_close_request(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

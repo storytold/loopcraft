@@ -807,7 +807,7 @@ pub fn mini_notes(p: &egui::Painter, rect: Rect, project: &Arc<Project>, pattern
             let x = rect.left() + rect.width() * n.start as f32 / len;
             let w = (rect.width() * n.len as f32 / len - 1.0).max(1.5);
             let y = rect.bottom() - (f32::from(n.key.saturating_sub(lo)) + 1.0) / span * rect.height();
-            egui::epaint::ClippedShape { clip_rect: clip, shape: egui::Shape::rect_filled(Rect::from_min_size(pos2(x, y), vec2(w, h)), 0.0, color) }
+            egui::epaint::ClippedShape::new(clip, egui::Shape::rect_filled(Rect::from_min_size(pos2(x, y), vec2(w, h)), 0.0, color))
         };
         let meshes = ctx.tessellate(notes.map(shape).collect(), ctx.pixels_per_point()).into_iter().filter_map(|made| match made.primitive {
             egui::epaint::Primitive::Mesh(mesh) => Some(mesh),

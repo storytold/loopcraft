@@ -55,10 +55,17 @@
 //! (its Tools key and a right-click on empty space) `piano.menu.<item>`. The piano roll's View key
 //! lists its entries as `piano.view.<item>`.
 
+use craft::ui::runtime::windows::{ScreenshotSlot, WindowHost};
 use egui::{Event, Modifiers, PointerButton, Pos2, pos2};
 use serde_json::{Value, json};
 
-use crate::LoopcraftApp;
+use crate::{ControlRequest, LoopcraftApp};
+
+/// Requests admitted in the same logic pass share one capture of the upcoming frame.
+pub(crate) struct Capture {
+    slot: ScreenshotSlot,
+    requests: Vec<ControlRequest>,
+}
 
 /// A `ui.click` on a control that a scroll area has out of sight (a row far down a menu): the
 /// control is scrolled to first, and the click and its reply follow once it has come to rest.
@@ -183,7 +190,7 @@ impl LoopcraftApp {
                 let values: std::collections::HashMap<egui::Id, &str> = self.focus.values.iter().map(|(id, value)| (*id, value.as_str())).collect();
                 let listed = self.last_widgets.iter().enumerate().filter(|(_, (id, _))| id.starts_with(prefix)).map(|(n, (id, r))| {
                     let mut widget = json!({"id": id, "x": r.left(), "y": r.top(), "w": r.width(), "h": r.height()});
-                    if let Some(value) = values.get(&egui::Id::new(id.as_str())) {
+                    if let Some(value) = values.get(&egui::Id::unique(id.as_str())) {
                         widget["value"] = json!(value);
                     }
                     // Listed in the order they were painted, so this is a search in a sorted list.
@@ -226,6 +233,7 @@ impl LoopcraftApp {
                 self.synthetic.push(Event::PointerMoved(pos));
                 self.synthetic.push(Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Unknown,
                     delta: egui::vec2(d("dx"), d("dy")),
                     phase: egui::TouchPhase::Move,
                     modifiers: modifiers(p),
@@ -279,6 +287,7 @@ impl LoopcraftApp {
             self.answer(&ask.reply, &ask.method, &ask.params);
         }
         let requests: Vec<_> = self.control.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        let mut screenshots = Vec::new();
         for req in requests {
             if req.method == "ui.widgets" {
                 // Answered next frame: this one notes what each control tells (only now, as it costs).
@@ -294,30 +303,38 @@ impl LoopcraftApp {
                 continue;
             }
             if req.method == "ui.screenshot" {
-                // Answered when the frame capture arrives (see `collect_screenshots`).
-                self.shots.push((req.params.get("path").and_then(Value::as_str).unwrap_or("loopcraft.png").to_string(), req.reply));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                screenshots.push(req);
                 continue;
             }
             self.answer(&req.reply, &req.method, &req.params);
             ctx.request_repaint();
         }
+        if !screenshots.is_empty() {
+            let host = WindowHost::of(ctx);
+            let slot = host.screenshot(host.current(), 128 * 1024 * 1024);
+            self.shots.push(Capture { slot, requests: screenshots });
+        }
     }
 
-    pub(crate) fn collect_screenshots(&mut self, ctx: &egui::Context) {
-        if self.shots.is_empty() {
-            return;
-        }
-        let Some(image) = ctx.input(|i| i.events.iter().find_map(|e| if let Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None })) else {
-            ctx.request_repaint();
-            return;
-        };
-        for (path, reply) in self.shots.drain(..) {
-            let saved = image::save_buffer(&path, image.as_raw(), image.width() as u32, image.height() as u32, image::ColorType::Rgba8);
-            let _ = reply.send(match saved {
-                Ok(()) => json!({"ok": true, "result": {"path": path, "width": image.width(), "height": image.height()}}),
-                Err(e) => json!({"ok": false, "error": format!("{path}: {e}")}),
-            });
-        }
+    pub(crate) fn collect_screenshots(&mut self) {
+        self.shots.retain(|capture| {
+            // The renderer wakes this viewport when the readback completes.
+            let Some(result) = capture.slot.take() else { return true };
+            for request in &capture.requests {
+                let path = request.params.get("path").and_then(Value::as_str).unwrap_or("loopcraft.png");
+                let saved = match &result {
+                    Ok(image) => image::save_buffer(path, image.as_raw(), image.width() as u32, image.height() as u32, image::ColorType::Rgba8)
+                        .map(|()| json!({"path": path, "width": image.width(), "height": image.height()}))
+                        .map_err(|e| e.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let reply = match saved {
+                    Ok(dimensions) => json!({"ok": true, "result": dimensions}),
+                    Err(error) => json!({"ok": false, "error": format!("{path}: {error}")}),
+                };
+                let _ = request.reply.send(reply);
+            }
+            false
+        });
     }
 }

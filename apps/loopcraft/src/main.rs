@@ -36,7 +36,7 @@ fn custom_chrome() -> bool {
     if cfg!(any(target_os = "macos", target_os = "windows")) {
         return cfg!(target_os = "windows");
     }
-    !craft_window::Choice::probe(craft_window::Prefix::new("LOOPCRAFT")).frame().decorations()
+    !craft::window::Choice::probe(craft::window::Prefix::new("LOOPCRAFT")).frame().decorations()
 }
 
 fn pick_file(dialog: FileDialog) -> Option<String> {
