@@ -159,7 +159,7 @@ pub(crate) fn target_menu_old(app: &mut LoopcraftApp, ui: &Ui, id: &str, target:
 
 /// Mixer tracks were renumbered, or one took another's effects: the peaks held were other tracks'.
 /// (The open effect editors see to themselves: `plugin::show_windows`.)
-fn renumbered(app: &mut LoopcraftApp) {
+pub(crate) fn renumbered(app: &mut LoopcraftApp) {
     app.mixer.held.clear();
 }
 
@@ -545,7 +545,7 @@ fn cables(app: &LoopcraftApp, p: &egui::Painter, foot: impl Fn(usize) -> (f32, b
 }
 
 /// The kinds on offer for an effect slot, the favourites first.
-fn effect_kinds() -> impl Iterator<Item = loopcraft_project::PluginKind> {
+pub(crate) fn effect_kinds() -> impl Iterator<Item = loopcraft_project::PluginKind> {
     loopcraft_engine::workspace::visible_kinds().into_iter().filter(|kind| !kind.is_generator())
 }
 

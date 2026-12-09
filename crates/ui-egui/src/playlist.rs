@@ -190,7 +190,7 @@ impl LoopcraftApp {
     }
 
     /// Places the picker's choice (the selected pattern, or an automation clip) on a track.
-    fn place_clip(&mut self, track: usize, start: u32, drag: Option<&str>) -> Option<usize> {
+    pub(crate) fn place_clip(&mut self, track: usize, start: u32, drag: Option<&str>) -> Option<usize> {
         let mut params = json!({"track": track, "start": start});
         if let Some(automation) = self.playlist.source {
             params["automation"] = json!(automation);
@@ -203,7 +203,7 @@ impl LoopcraftApp {
 
     /// Runs a command on the selected time. One that takes time out of the song renumbers the
     /// clips, so the clip selection goes; the others keep it, or hand over the clips they name.
-    fn time_command(&mut self, command: &str) {
+    pub(crate) fn time_command(&mut self, command: &str) {
         if matches!(command, "playlist.cutTime" | "playlist.deleteTime") {
             self.playlist.selected.clear();
         }

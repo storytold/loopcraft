@@ -439,7 +439,7 @@ fn open_props(app: &mut LoopcraftApp, notes: &[Note]) {
 
 impl LoopcraftApp {
     /// Sounds `note` (channel, key) at `vel` (the channel's own when left out) until another, or none, is asked for.
-    fn preview(&mut self, note: Option<(usize, u8)>, vel: Option<f32>) {
+    pub(crate) fn preview(&mut self, note: Option<(usize, u8)>, vel: Option<f32>) {
         if self.piano.previewing == note {
             return;
         }
