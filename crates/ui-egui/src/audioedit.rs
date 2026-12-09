@@ -75,7 +75,15 @@ pub(crate) fn claims(ctx: &egui::Context, id: &str) -> bool {
     over && matches!(id, "edit.undo" | "edit.redo" | "edit.cut" | "edit.copy" | "edit.paste")
 }
 
-pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+/// The audio editor and its batch window, shown in the hub's workspace pass.
+#[allow(dead_code)] // P3(editors-w9): ed.A8
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut egui::Ui) {
+    let _ = (app, ui);
+    todo!("ed.A8")
+}
+
+pub fn show_old(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+    // P3(editors-w9): ed.A8
     batch_window(app, ctx, workspace, frame);
     let shown = app.session.view.audio_editor.clone();
     let Some(id) = shown.channel else { return };
@@ -986,7 +994,8 @@ fn batch_window(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, fr
             "Choose…",
             false,
             "Choose the folder the processed files go into: never the folder they come from",
-        ) && let Some(path) = app.pick(FileDialog::ExportFolder)
+        ) && let Some(path) = app.pick_old(FileDialog::ExportFolder)
+        // P3(editors-w9): sh.A7
         {
             batch.out = path;
         }

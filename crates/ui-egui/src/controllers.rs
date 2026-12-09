@@ -214,6 +214,27 @@ fn window(
     widgets::window(app, ctx, egui::Id::new(("controllers", title)), title, at, workspace, frame, body)
 }
 
+/// The Remote control tool-window body.
+#[allow(dead_code)] // P3(settings-performance-w6): sp.A3
+pub(crate) fn body_remote(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let _ = (app, ui);
+    todo!("sp.A3")
+}
+
+/// The Touch controller tool-window body.
+#[allow(dead_code)] // P3(settings-performance-w6): sp.A3
+pub(crate) fn body_touch(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let _ = (app, ui);
+    todo!("sp.A3")
+}
+
+/// The per-frame non-UI work: announcements and the touch release on close.
+#[allow(dead_code)] // P3(settings-performance-w6): sp.A3
+pub(crate) fn follow(app: &mut LoopcraftApp) {
+    let _ = app;
+    todo!("sp.A3")
+}
+
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
     announce(app);
     if app.session.view.remote_control && !window(app, ctx, "Remote control", workspace.min + vec2(60.0, 60.0), workspace, frame, remote) {

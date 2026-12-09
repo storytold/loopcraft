@@ -11,4 +11,6 @@ workspace = true
 
 [dependencies]
 loopcraft-engine = { workspace = true }
+# P3(shell-w5): sh.A17 names `craft_automation::client::ConnectError`.
+craft = { workspace = true, features = ["automation"] }
 serde_json = { workspace = true }

@@ -24,6 +24,46 @@ use serde_json::{Value, json};
 use crate::theme::{self as t, font, line};
 use crate::{DragPayload, LoopcraftApp, widgets};
 
+pub(crate) mod model;
+
+use crate::payload::channel_for;
+
+/// The browser's state on one carrier: the tab, the closed sections, the cursor row, the selected
+/// file's facts, the open folders' entries, the search and its reply, the last audition's note,
+/// the Back history and the tag filter.
+#[derive(Default)]
+#[allow(dead_code)] // P3(browser-w5): br.A5
+pub(crate) struct Browser {
+    pub tab: model::Tab,
+    pub closed: Vec<&'static str>,
+    pub cursor: Option<String>,
+    pub about: Option<About>,
+    pub listing: model::Listing,
+    pub query: String,
+    pub found: Option<model::Found>,
+    pub info: Option<(String, String)>,
+    pub back: Vec<String>,
+    pub filter: Vec<String>,
+}
+
+/// What the panel over the footer says about the selected file.
+#[allow(dead_code)] // P3(browser-w5): br.A5
+pub(crate) struct About {
+    pub path: String,
+    pub date: String,
+    pub size: String,
+}
+
+/// The dock spec of the browser panel: least width 150, initial 248.
+#[allow(dead_code)] // P3(browser-w5): br.A5
+pub(crate) fn spec() -> craft::ui::docking::PanelSpec {
+    todo!("br.A5")
+}
+
+/// The key of the divider between the browser and the workspace.
+#[allow(dead_code)] // P3(browser-w5): br.A5
+pub(crate) const DIVIDER_KEY: &str = "dock.browser";
+
 /// The tabs: the name in their ids, what assistive technology calls them, their glyphs and hints.
 const TABS: [(&str, &str, widgets::Icon, &str); 5] = [
     ("all", "All", widgets::Icon::Wave, "All: the project, the plugins and your folders"),
@@ -317,13 +357,6 @@ impl Node {
     }
 }
 
-/// The `channel.add` parameters of a channel that plays the file at `path`: a sampler for audio,
-/// the SoundFont player for a SoundFont, named after the file.
-fn channel_for(path: &str, kind: &str) -> Value {
-    let plugin = if kind == "soundfont" { PluginKind::SoundFont } else { PluginKind::Sampler };
-    json!({"kind": plugin.id(), "sample": path, "name": Path::new(path).file_stem().and_then(|stem| stem.to_str())})
-}
-
 impl LoopcraftApp {
     /// Takes the file at `path` into the project by its kind (`library::kind_of`), opened in the
     /// browser or dropped on the window: a project opens, a MIDI file opens its import dialog, a
@@ -337,78 +370,6 @@ impl LoopcraftApp {
             _ => ("file.importSample", json!({"path": path})),
         };
         self.exec(command, params);
-    }
-}
-
-/// What letting go of a drag does, by where: the command and its parameters, or nothing.
-impl DragPayload {
-    /// The import of a MIDI file dropped where it adds channels (the rack, the playlist): the
-    /// project keeps its tempo. Nothing for anything else.
-    fn midi(&self, place: Value) -> Option<(&'static str, Value)> {
-        let DragPayload::File(path, kind) = self else { return None };
-        let mut params = place;
-        (params["path"], params["mode"], params["tempo"]) = (json!(path), json!("appendChannels"), json!(false));
-        (kind == "midi").then_some(("file.importMidi", params))
-    }
-
-    /// On the piano roll: a MIDI file's notes go into the pattern shown, for `channel`. A file of
-    /// several tracks opens the import dialog set to that, to choose one or all.
-    pub(crate) fn on_piano(&self, channel: usize) -> Option<(&'static str, Value)> {
-        match self {
-            DragPayload::File(path, kind) if kind == "midi" => {
-                Some(("view.midiImport", json!({"path": path, "mode": "intoPattern", "channel": channel, "choose": true})))
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether this is a file a channel playing a `kind` instrument can load in place of its own.
-    pub(crate) fn loads_into(&self, kind: PluginKind) -> bool {
-        matches!(self, DragPayload::File(_, file) if kind.plays_files() && file != "midi" && (file == "soundfont") == (kind == PluginKind::SoundFont))
-    }
-
-    /// On the channel rack: a file goes into the channel `over` (one that [`Self::loads_into`]
-    /// it: a kit takes it on its first free pad), else it or an instrument becomes a new channel in
-    /// row `at`. A MIDI file becomes a channel for each of its tracks, with their pattern and clip.
-    pub(crate) fn on_rack(&self, over: Option<usize>, at: usize) -> Option<(&'static str, Value)> {
-        if let Some(import) = self.midi(json!({})) {
-            return Some(import);
-        }
-        let mut added = match (self, over) {
-            (DragPayload::File(path, _), Some(channel)) => return Some(("channel.sample", json!({"channel": channel, "path": path}))),
-            (DragPayload::File(path, kind), None) => channel_for(path, kind),
-            (DragPayload::Plugin(kind), _) if kind.is_generator() => json!({"kind": kind.id()}),
-            _ => return None,
-        };
-        added["at"] = json!(at);
-        Some(("channel.add", added))
-    }
-
-    /// On pad `pad` of the Drum Pads kit on `channel`: a file the kit can play becomes the pad's.
-    pub(crate) fn on_pad(&self, channel: usize, pad: usize) -> Option<(&'static str, Value)> {
-        match self {
-            DragPayload::File(path, _) if self.loads_into(PluginKind::DrumPads) => Some(("pads.load", json!({"channel": channel, "pad": pad, "path": path}))),
-            _ => None,
-        }
-    }
-
-    /// On the playlist grid: an audio file becomes a channel and its clip, a pattern a clip of it,
-    /// a MIDI file channels and the clips of its patterns from there on.
-    pub(crate) fn on_playlist(&self, track: usize, tick: u32) -> Option<(&'static str, Value)> {
-        match self {
-            DragPayload::File(_, kind) if kind == "midi" => self.midi(json!({"tick": tick, "track": track})),
-            DragPayload::File(path, kind) if kind == "audio" => Some(("record.import", json!({"path": path, "tick": tick, "track": track}))),
-            DragPayload::Pattern(pattern) => Some(("playlist.addClip", json!({"pattern": pattern, "track": track, "start": tick}))),
-            _ => None,
-        }
-    }
-
-    /// On a mixer track: an effect joins its chain.
-    pub(crate) fn on_mixer(&self, insert: usize) -> Option<(&'static str, Value)> {
-        match self {
-            DragPayload::Plugin(kind) if !kind.is_generator() => Some(("mixer.addEffect", json!({"insert": insert, "kind": kind.id()}))),
-            _ => None,
-        }
     }
 }
 
@@ -917,7 +878,8 @@ fn apply(app: &mut LoopcraftApp, st: &mut State, node: &Node, act: Act) {
             }
         }
         (Kind::AddFolder, Act::Click | Act::Open) => {
-            if let Some(path) = app.pick(crate::FileDialog::ExportFolder) {
+            if let Some(path) = app.pick_old(crate::FileDialog::ExportFolder) {
+                // P3(browser-w5): sh.A7
                 app.exec("browser.addFolder", json!({"path": path}));
             }
         }
@@ -1087,7 +1049,8 @@ fn options(app: &mut LoopcraftApp, ui: &mut Ui, st: &State) -> Option<&'static s
     chosen
 }
 
-pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
+pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let rect = ui.max_rect(); // P3(browser-w5): br.A5
     let p = ui.painter().clone();
     p.rect_filled(rect, 0.0, t::BROWSER());
     p.line_segment([rect.right_top(), rect.right_bottom()], line(t::BORDER()));
@@ -1131,7 +1094,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
             }
         }
         Some("addFolder") => {
-            if let Some(path) = app.pick(crate::FileDialog::ExportFolder) {
+            if let Some(path) = app.pick_old(crate::FileDialog::ExportFolder) {
+                // P3(browser-w5): sh.A7
                 app.exec("browser.addFolder", json!({"path": path}));
             }
         }

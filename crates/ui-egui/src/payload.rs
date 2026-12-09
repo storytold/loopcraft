@@ -1,0 +1,104 @@
+//! What is dragged out of the browser, and what letting go of it does where.
+
+use std::path::Path;
+
+use loopcraft_project::PluginKind;
+use serde_json::{Value, json};
+
+use crate::LoopcraftApp;
+
+/// What is dragged out of the browser (what a drop of each does where is in the impl below).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DragPayload {
+    /// A file on disk: its path and kind.
+    File(String, String),
+    Plugin(PluginKind),
+    Pattern(usize),
+}
+
+/// The `channel.add` parameters of a channel that plays the file at `path`: a sampler for audio,
+/// the SoundFont player for a SoundFont, named after the file.
+pub(crate) fn channel_for(path: &str, kind: &str) -> Value {
+    let plugin = if kind == "soundfont" { PluginKind::SoundFont } else { PluginKind::Sampler };
+    json!({"kind": plugin.id(), "sample": path, "name": Path::new(path).file_stem().and_then(|stem| stem.to_str())})
+}
+
+/// Takes the file at `path` into the project by its kind: a project opens, a MIDI file opens its
+/// import dialog, a SoundFont gets a player channel and audio a sampler.
+#[allow(dead_code)] // P3(browser-w4): br.A3
+pub(crate) fn open_file(app: &mut LoopcraftApp, path: &str, kind: &str) {
+    let _ = (app, path, kind);
+    todo!("br.A3")
+}
+
+/// What letting go of a drag does, by where: the command and its parameters, or nothing.
+impl DragPayload {
+    /// The import of a MIDI file dropped where it adds channels (the rack, the playlist): the
+    /// project keeps its tempo. Nothing for anything else.
+    fn midi(&self, place: Value) -> Option<(&'static str, Value)> {
+        let DragPayload::File(path, kind) = self else { return None };
+        let mut params = place;
+        (params["path"], params["mode"], params["tempo"]) = (json!(path), json!("appendChannels"), json!(false));
+        (kind == "midi").then_some(("file.importMidi", params))
+    }
+
+    /// On the piano roll: a MIDI file's notes go into the pattern shown, for `channel`. A file of
+    /// several tracks opens the import dialog set to that, to choose one or all.
+    pub(crate) fn on_piano(&self, channel: usize) -> Option<(&'static str, Value)> {
+        match self {
+            DragPayload::File(path, kind) if kind == "midi" => {
+                Some(("view.midiImport", json!({"path": path, "mode": "intoPattern", "channel": channel, "choose": true})))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this is a file a channel playing a `kind` instrument can load in place of its own.
+    pub(crate) fn loads_into(&self, kind: PluginKind) -> bool {
+        matches!(self, DragPayload::File(_, file) if kind.plays_files() && file != "midi" && (file == "soundfont") == (kind == PluginKind::SoundFont))
+    }
+
+    /// On the channel rack: a file goes into the channel `over` (one that [`Self::loads_into`]
+    /// it: a kit takes it on its first free pad), else it or an instrument becomes a new channel in
+    /// row `at`. A MIDI file becomes a channel for each of its tracks, with their pattern and clip.
+    pub(crate) fn on_rack(&self, over: Option<usize>, at: usize) -> Option<(&'static str, Value)> {
+        if let Some(import) = self.midi(json!({})) {
+            return Some(import);
+        }
+        let mut added = match (self, over) {
+            (DragPayload::File(path, _), Some(channel)) => return Some(("channel.sample", json!({"channel": channel, "path": path}))),
+            (DragPayload::File(path, kind), None) => channel_for(path, kind),
+            (DragPayload::Plugin(kind), _) if kind.is_generator() => json!({"kind": kind.id()}),
+            _ => return None,
+        };
+        added["at"] = json!(at);
+        Some(("channel.add", added))
+    }
+
+    /// On pad `pad` of the Drum Pads kit on `channel`: a file the kit can play becomes the pad's.
+    pub(crate) fn on_pad(&self, channel: usize, pad: usize) -> Option<(&'static str, Value)> {
+        match self {
+            DragPayload::File(path, _) if self.loads_into(PluginKind::DrumPads) => Some(("pads.load", json!({"channel": channel, "pad": pad, "path": path}))),
+            _ => None,
+        }
+    }
+
+    /// On the playlist grid: an audio file becomes a channel and its clip, a pattern a clip of it,
+    /// a MIDI file channels and the clips of its patterns from there on.
+    pub(crate) fn on_playlist(&self, track: usize, tick: u32) -> Option<(&'static str, Value)> {
+        match self {
+            DragPayload::File(_, kind) if kind == "midi" => self.midi(json!({"tick": tick, "track": track})),
+            DragPayload::File(path, kind) if kind == "audio" => Some(("record.import", json!({"path": path, "tick": tick, "track": track}))),
+            DragPayload::Pattern(pattern) => Some(("playlist.addClip", json!({"pattern": pattern, "track": track, "start": tick}))),
+            _ => None,
+        }
+    }
+
+    /// On a mixer track: an effect joins its chain.
+    pub(crate) fn on_mixer(&self, insert: usize) -> Option<(&'static str, Value)> {
+        match self {
+            DragPayload::Plugin(kind) if !kind.is_generator() => Some(("mixer.addEffect", json!({"insert": insert, "kind": kind.id()}))),
+            _ => None,
+        }
+    }
+}

@@ -61,6 +61,15 @@ use serde_json::{Value, json};
 
 use crate::{ControlRequest, LoopcraftApp};
 
+/// The framework control channel the app answers on, the running server that feeds it (held so the
+/// server stops when the app drops) and the scripted request held until its answer can be given.
+#[allow(dead_code)] // P3(shell-w5): sh.A3
+pub(crate) struct Control {
+    channel: craft::automation::control::ControlChannel,
+    listening: Option<craft::automation::server::Listening>,
+    held: Option<craft::automation::control::ControlRequest>,
+}
+
 /// Requests admitted in the same logic pass share one capture of the upcoming frame.
 pub(crate) struct Capture {
     slot: ScreenshotSlot,

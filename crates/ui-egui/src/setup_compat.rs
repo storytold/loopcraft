@@ -126,7 +126,6 @@ fn movable_id() -> egui::Id {
     egui::Id::new("title_bar_window_movable")
 }
 
-
 use egui::{Context, ViewportCommand, ViewportId};
 fn take_over_close(ctx: &Context, quit: impl FnOnce() -> bool) -> bool {
     if ctx.viewport_id() != ViewportId::ROOT || !ctx.input(|i| i.viewport().close_requested()) {
@@ -143,5 +142,6 @@ fn take_over_close(ctx: &Context, quit: impl FnOnce() -> bool) -> bool {
     true
 }
 
-
-pub fn on_close_request(ctx: &Context) -> bool { take_over_close(ctx, craft::quit::quit) }
+pub fn on_close_request(ctx: &Context) -> bool {
+    take_over_close(ctx, craft::quit::quit)
+}

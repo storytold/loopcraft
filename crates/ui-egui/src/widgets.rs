@@ -325,7 +325,8 @@ pub const SWATCHES: [Rgb; 12] = [
 
 /// The "Color…" entry of the right-click menu `menu`: a grid of the [`SWATCHES`] (`<menu>.color<n>`)
 /// with a dot on the `current` one. Returns the one picked, as the `#rrggbb` the commands take.
-pub fn color_menu(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, current: Rgb, hint: &str) -> Option<String> {
+// P3(controls-w5): cw.A3 (the old `color_menu`, kept until its readers move to the new one)
+pub fn color_menu_old(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, current: Rgb, hint: &str) -> Option<String> {
     let mut picked = None;
     let entry = sub_menu(ui, "Color…", |ui| {
         let (grid, _) = ui.allocate_exact_size(vec2(6.0 * 24.0 - 4.0, 2.0 * 24.0 - 4.0), Sense::hover());
@@ -346,6 +347,22 @@ pub fn color_menu(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, current: Rgb,
     });
     submenu(app, ui, &format!("{menu}.color"), "Color", &entry);
     picked
+}
+
+/// The "Color…" entry of the right-click menu `menu`: a swatch palette of the [`SWATCHES`] with
+/// `current` selected. Returns the one picked, as the `#rrggbb` the commands take.
+#[allow(dead_code)] // P3(controls-w5): cw.A3
+pub fn color_menu(ui: &mut Ui, menu: &str, current: Rgb) -> Option<String> {
+    let _ = (ui, menu, current);
+    todo!("cw.A3")
+}
+
+/// A modeless tool window: automation key `key`, bound to `open`, scrolling body, not resizable;
+/// the caller adds the footer and buttons and shows it.
+#[allow(dead_code)] // P3(controls-w5): cw.A4
+pub fn tool_window<'a>(key: &str, title: &str, open: &'a mut bool) -> craft::ui::dialog::Dialog<'a> {
+    let _ = (key, title, open);
+    todo!("cw.A4")
 }
 
 /// Vertical-drag value change as a fraction of `range_px` (up is positive); Shift is fine control.

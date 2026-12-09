@@ -70,7 +70,7 @@ fn step_mask(notes: &[Note]) -> Option<u64> {
 
 /// What the graph editor's bars edit.
 #[derive(Clone, Copy, Default, PartialEq)]
-enum Graph {
+pub(crate) enum Graph {
     #[default]
     Velocity,
     Pan,
@@ -433,7 +433,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             node.set_label(named("panning"));
             node.set_value(mixer::pan_reading(ch.pan));
         });
-        mixer::target_menu(app, ui, &id("pan"), json!({"type": "channel-pan", "channel": ch.id}));
+        mixer::target_menu_old(app, ui, &id("pan"), json!({"type": "channel-pan", "channel": ch.id})); // P3(rack-mixer-w6): rm.A4
         if let Some(v) = widgets::knob(app, ui, &id("volume"), cell(46.0, 17.0, 17.0), ch.volume, 0.78, "Channel volume") {
             let key = app.drag_key(&id("volume"));
             app.exec("channel.set", json!({"channel": i, "volume": v, "drag": key}));
@@ -443,7 +443,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             node.set_label(named("volume"));
             node.set_value(format!("{:.0}%", ch.volume * 100.0));
         });
-        mixer::target_menu(app, ui, &id("volume"), json!({"type": "channel-volume", "channel": ch.id}));
+        mixer::target_menu_old(app, ui, &id("volume"), json!({"type": "channel-volume", "channel": ch.id})); // P3(rack-mixer-w6): rm.A4
 
         let route = cell(66.0, 33.0, 24.0);
         // (The box answers a little beyond its drawing: there is that much room around it.)
@@ -520,7 +520,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             let layer: Vec<usize> = ch.settings.layer.iter().filter_map(|child| project.channels.iter().position(|c| c.id == *child)).collect();
             let layered: Vec<usize> = layer.iter().chain(&selected).copied().filter(|child| *child != i).collect();
             rename = widgets::menu_item(app, ui, &menu, "rename", "Rename…", true);
-            if let Some(color) = widgets::color_menu(app, ui, &menu, ch.color, "Channel colour") {
+            if let Some(color) = widgets::color_menu_old(app, ui, &menu, ch.color, "Channel colour") {
+                // P3(rack-mixer-w6): cw.A3
                 action = Some(("channel.set", json!({"channels": targets(i), "color": color})));
             }
             let entry = widgets::sub_menu(ui, "Move to group", |ui| {
@@ -591,7 +592,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         if let Some((command, mut params)) = action {
             app.exec("channel.select", json!({"channel": i}));
             // The state files are picked in the host's dialog.
-            match FileDialog::of_state(command).map(|dialog| app.pick(dialog)) {
+            match FileDialog::of_state(command).map(|dialog| app.pick_old(dialog)) {
+                // P3(rack-mixer-w6): sh.A7
                 // The dialog was cancelled.
                 Some(None) => {}
                 picked => {
@@ -686,7 +688,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             let resp = widgets::hit(app, ui, &id("notes"), r, Sense::click(), "Click to edit these notes in the piano roll");
             app.focus.cell(ui, resp.id, Cell::at(stepped, 0, row).stop(stepped.with(row)));
             widgets::sunken(&p, r, 2.0, t::INSET());
-            mini_notes(&p, r.shrink(2.0), &project, pattern, Some(ch.id), t::rgb_of(ch.color).gamma_multiply(1.4));
+            mini_notes_old(&p, r.shrink(2.0), &project, pattern, Some(ch.id), t::rgb_of(ch.color).gamma_multiply(1.4)); // P3(rack-mixer-w6): rm.A2
             if resp.clicked() {
                 app.exec("channel.select", json!({"channel": i}));
                 app.exec("view.pianoRoll", json!({"open": true}));
@@ -789,10 +791,26 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The pattern miniature without the mesh cache; `color` is the channel colour in the rack and the
+/// text ink in the playlist.
+#[allow(dead_code)] // P3(rack-mixer-w6): rm.A2
+pub(crate) fn mini_notes(
+    cx: &craft::ui::primitives::ContentPainterCx<'_>,
+    rect: Rect,
+    project: &Arc<Project>,
+    pattern: usize,
+    channel: Option<u32>,
+    color: egui::Color32,
+) {
+    let _ = (cx, rect, project, pattern, channel, color);
+    todo!("rm.A2")
+}
+
 /// The notes of a pattern (every channel's, or only `channel`'s) drawn to fit `rect`: time across,
 /// pitch (over the notes' own range) up. A miniature is turned into triangles once for a project
 /// and a place on screen, and painted from that for as long as both stay.
-pub fn mini_notes(p: &egui::Painter, rect: Rect, project: &Arc<Project>, pattern: usize, channel: Option<u32>, color: egui::Color32) {
+pub fn mini_notes_old(p: &egui::Painter, rect: Rect, project: &Arc<Project>, pattern: usize, channel: Option<u32>, color: egui::Color32) {
+    // P3(rack-mixer-w6): rm.A2
     let p = p.with_clip_rect(rect);
     let (ctx, clip) = (p.ctx(), p.clip_rect());
     let place = [rect.min, rect.max, clip.min, clip.max].map(|at| (at.x.to_bits(), at.y.to_bits()));

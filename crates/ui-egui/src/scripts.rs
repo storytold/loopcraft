@@ -29,8 +29,27 @@ const ROW: f32 = 26.0;
 /// The most command ids the line under the prompt names.
 const OFFERED: usize = 6;
 
+/// What the prompt keeps on the app: its text, how far back in what was typed Up has gone, the
+/// line picked and the text a completion replaces.
+#[derive(Default)]
+#[allow(dead_code)] // P3(shell-w9): sh.A15
+pub(crate) struct Prompt {
+    text: String,
+    back: usize,
+    picked: Option<usize>,
+    replace: Option<String>,
+}
+
+/// Script output and prompt body, sized by its container.
+#[allow(dead_code)] // P3(shell-w9): sh.A14
+pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let _ = (app, ui);
+    todo!("sh.A14")
+}
+
 /// The window's body, in the room `area` of its well.
-pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
+pub(crate) fn body_old(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
+    // P3(shell-w9): sh.A14
     let memory = egui::Id::new("scripts.typed");
     let mut typed: Typed = ui.data(|d| d.get_temp(memory)).unwrap_or_default();
     let frame = ui.ctx().cumulative_frame_nr();

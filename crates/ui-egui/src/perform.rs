@@ -32,6 +32,13 @@ const SCENE: f32 = 24.0;
 /// What a well puts around what it holds ([`pickers::well`]).
 const WELL: f32 = 40.0;
 
+/// The Performance tool-window body.
+#[allow(dead_code)] // P3(settings-performance-w7): sp.A3
+pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let _ = (app, ui);
+    todo!("sp.A3")
+}
+
 pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
     if !app.session.perform.on {
         return;
@@ -42,7 +49,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect,
     let mut asked = Vec::new();
     let open = widgets::window(app, ctx, egui::Id::new("perform"), "Performance", workspace.min + vec2(90.0, 70.0), workspace, frame, |app, ui| {
         let area = pickers::well(ui, size + egui::Vec2::splat(WELL));
-        asked = body(app, ui, area, &project, &grid);
+        asked = body_old(app, ui, area, &project, &grid); // P3(settings-performance-w7): sp.A3
     });
     if !open {
         asked.push(("perform.toggle", json!({"on": false})));
@@ -83,7 +90,8 @@ fn ring(p: &egui::Painter, center: egui::Pos2, radius: f32, along: f32, color: e
     p.add(Shape::line((0..=24).map(|i| center + vec2(turn(i).cos(), turn(i).sin()) * radius).collect(), Stroke::new(2.5, color)));
 }
 
-fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, project: &Project, grid: &Grid) -> Vec<(&'static str, Value)> {
+fn body_old(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, project: &Project, grid: &Grid) -> Vec<(&'static str, Value)> {
+    // P3(settings-performance-w7): sp.A3
     let (p, perform, mut asked) = (ui.painter().clone(), app.session.perform.clone(), Vec::new());
     let (lanes, tick, now) = (app.heard.lanes.clone(), app.heard.tick, app.now);
 

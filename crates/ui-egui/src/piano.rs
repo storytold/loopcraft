@@ -131,6 +131,9 @@ enum Pick {
 }
 
 pub(crate) struct View {
+    /// The time axis, bound to the roll.
+    #[allow(dead_code)] // P3(editors-w12): ed.A5
+    pub view: craft::timeline::TimeView,
     pub px_per_tick: f32,
     pub scroll: f32,
     /// The key in the top row.
@@ -152,13 +155,14 @@ pub(crate) struct View {
     strip_rows: usize,
     /// The keyboard's cursor on the grid (a tick and a key), and where a selection made with
     /// Shift and the arrows began ([`keyboard`]).
-    pub cursor: (u32, u8),
+    pub cursor: (craft::time::Tick, u8),
     anchor: Option<(u32, u8)>,
 }
 
 impl Default for View {
     fn default() -> Self {
         View {
+            view: craft::timeline::TimeView::default(),
             px_per_tick: 1.0,
             scroll: 0.0,
             top_key: 84.0,
@@ -171,13 +175,25 @@ impl Default for View {
             strip_rows: 1,
             held: Held::default(),
             lane: Lane::default(),
-            cursor: (0, loopcraft_project::ROOT_KEY),
+            cursor: (craft::time::Tick(0), loopcraft_project::ROOT_KEY),
             anchor: None,
         }
     }
 }
 
 impl View {
+    /// The first tick the grid shows.
+    #[allow(dead_code)] // P3(editors-w12): ed.A5
+    pub fn scroll(&self) -> f32 {
+        todo!("ed.A5")
+    }
+
+    /// Points a tick.
+    #[allow(dead_code)] // P3(editors-w12): ed.A5
+    pub fn px_per_tick(&self) -> f32 {
+        todo!("ed.A5")
+    }
+
     /// The selection when note `i` is part of it, that note alone otherwise.
     fn group(&self, i: usize) -> Vec<usize> {
         if self.selected.contains(&i) { self.selected.clone() } else { vec![i] }
@@ -202,7 +218,7 @@ fn keyboard(app: &mut LoopcraftApp, keys: &[(Modifiers, Key)], (channel, id, pat
         // (As the key before left them.)
         let project = app.session.project.clone();
         let notes = project.patterns.get(pattern).and_then(|pattern| pattern.notes.get(&id)).map_or(&[][..], Vec::as_slice);
-        let (tick, pitch) = app.piano.cursor;
+        let (tick, pitch) = (app.piano.cursor.0.0 as u32, app.piano.cursor.1); // P3(editors-w12): ed.A5
         let under: Vec<usize> = notes
             .iter()
             .enumerate()
@@ -260,7 +276,7 @@ fn keyboard(app: &mut LoopcraftApp, keys: &[(Modifiers, Key)], (channel, id, pat
         } else if app.piano.anchor.take().is_some() {
             app.piano.selected.clear();
         }
-        app.piano.cursor = to;
+        app.piano.cursor = (craft::time::Tick(i64::from(to.0)), to.1); // P3(editors-w12): ed.A5
     }
 }
 
@@ -466,6 +482,13 @@ impl LoopcraftApp {
         self.piano.held.keep(&self.session.project);
         true
     }
+}
+
+/// The piano roll panel's header controls.
+#[allow(dead_code)] // P3(editors-w12): ed.A8
+pub(crate) fn tools(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let _ = (app, ui);
+    todo!("ed.A8")
 }
 
 pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
@@ -910,13 +933,13 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let keys = app.focus.canvas(ui, &resp);
     if !keys.is_empty() {
         keyboard(app, &keys, (channel, ch.id, pattern), (tool_grid, bar));
-        let (tick, pitch, view) = (app.piano.cursor.0 as f32, f32::from(app.piano.cursor.1), &mut app.piano);
+        let (tick, pitch, view) = (app.piano.cursor.0.0 as f32, f32::from(app.piano.cursor.1), &mut app.piano); // P3(editors-w12): ed.A5
         view.scroll = view.scroll.min(tick).max(tick + tool_grid as f32 - grid.width() / ppt).max(0.0);
         view.top_key = top_row(view.top_key.max(pitch).min(pitch + (grid.height() / key_h).floor() - 1.0));
         ui.ctx().request_repaint();
     }
     if resp.has_focus() {
-        let (tick, pitch) = app.piano.cursor;
+        let (tick, pitch) = (app.piano.cursor.0.0 as u32, app.piano.cursor.1); // P3(editors-w12): ed.A5
         let top = y_of(f32::from(pitch));
         let at = Rect::from_min_max(pos2(x_of(tick as f32), top), pos2(x_of(tick.saturating_add(tool_grid) as f32), top + key_h));
         g.rect_stroke(at, 2.0, Stroke::new(2.0, t::FOCUS()), egui::StrokeKind::Inside);

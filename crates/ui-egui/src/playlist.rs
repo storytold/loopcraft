@@ -58,15 +58,11 @@ const PAINT_BURST: usize = 64;
 
 pub(crate) use crate::widgets::Tool;
 
-/// Each tool with its automation name and hint.
-const TOOLS: [(Tool, &str, &str); 6] = [
-    (Tool::Draw, "draw", "Draw: click to place the selected pattern, drag a clip to move it or an edge to resize"),
-    (Tool::Paint, "paint", "Paint: drag to lay copies of the selected pattern end to end along a track"),
-    (Tool::Delete, "delete", "Delete: click or drag over clips to remove them"),
-    (Tool::Mute, "mute", "Mute: click a clip to mute or unmute it"),
-    (Tool::Slice, "slice", "Slice: click a clip to cut it in two at the grid"),
-    (Tool::Select, "select", "Select: drag a box around clips, click one to pick it, drag the selection to move it"),
-];
+mod clips;
+mod strip;
+mod tracks;
+
+use strip::TOOLS;
 
 #[derive(Clone, Copy)]
 enum Drag {
@@ -89,6 +85,9 @@ enum Drag {
 }
 
 pub(crate) struct View {
+    /// The time axis, bound to the timeline and its overview.
+    #[allow(dead_code)] // P3(editors-w13): ed.A4
+    pub view: craft::timeline::TimeView,
     pub px_per_tick: f32,
     /// Left edge of the grid in ticks, top edge in pixels.
     pub scroll: f32,
@@ -115,7 +114,7 @@ pub(crate) struct View {
     gain_grab: f32,
     /// The keyboard's cursor on the grid (a tick and a track), and where a selection made with
     /// Shift and the arrows began ([`keyboard`]).
-    pub cursor: (u32, usize),
+    pub cursor: (craft::time::Tick, craft::timeline::TrackId),
     anchor: Option<(u32, usize)>,
     /// The tempo and signature lane under the ruler, the marker lane and the overview.
     pub(crate) tempo: tempolane::State,
@@ -128,6 +127,7 @@ pub(crate) struct View {
 impl Default for View {
     fn default() -> Self {
         View {
+            view: craft::timeline::TimeView::default(),
             px_per_tick: 0.165,
             scroll: 0.0,
             scroll_y: 0.0,
@@ -140,7 +140,7 @@ impl Default for View {
             ruler_from: None,
             menu: None,
             gain_grab: 0.0,
-            cursor: (0, 0),
+            cursor: (craft::time::Tick(0), craft::timeline::TrackId(0)),
             anchor: None,
             tempo: tempolane::State::default(),
             markers: markerlane::State::default(),
@@ -151,6 +151,18 @@ impl Default for View {
 }
 
 impl View {
+    /// The first tick the grid shows.
+    #[allow(dead_code)] // P3(editors-w13): ed.A4
+    pub fn scroll(&self) -> f32 {
+        todo!("ed.A4")
+    }
+
+    /// Points a tick.
+    #[allow(dead_code)] // P3(editors-w13): ed.A4
+    pub fn px_per_tick(&self) -> f32 {
+        todo!("ed.A4")
+    }
+
     /// Whether the playlist, with the pointer over it, takes the key of the app command `id` for
     /// its clips: cut, copy and paste, and with clips selected the two that duplicate.
     pub fn claims(&self, ctx: &egui::Context, id: &str) -> bool {
@@ -209,7 +221,7 @@ fn keyboard(app: &mut LoopcraftApp, keys: &[(Modifiers, Key)], (step, bar): (u32
     for &(modifiers, key) in keys {
         // (As the key before left them.)
         let project = app.session.project.clone();
-        let (tick, track) = app.playlist.cursor;
+        let (tick, track) = (app.playlist.cursor.0.0 as u32, app.playlist.cursor.1.0 as usize); // P3(editors-w13): ed.A4
         let clips = || project.clips.iter().enumerate().filter(|(_, clip)| !clip.frozen_original());
         let under: Vec<usize> = clips().filter(|(_, clip)| clip.track == track && (clip.start..clip.end()).contains(&tick)).map(|(i, _)| i).collect();
         let under = loopcraft_engine::workspace::grouped(&project, under);
@@ -262,7 +274,7 @@ fn keyboard(app: &mut LoopcraftApp, keys: &[(Modifiers, Key)], (step, bar): (u32
         } else if app.playlist.anchor.take().is_some() {
             app.playlist.selected.clear();
         }
-        app.playlist.cursor = to;
+        app.playlist.cursor = (craft::time::Tick(i64::from(to.0)), craft::timeline::TrackId(to.1 as u64)); // P3(editors-w13): ed.A4
     }
 }
 
@@ -309,7 +321,8 @@ fn track_menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, i: usize, 
     if widgets::menu_item(app, ui, &menu, "rename", "Rename…", true) {
         action = Some((RENAME, Value::Null));
     }
-    if let Some(color) = widgets::color_menu(app, ui, &menu, track.color, "Track colour") {
+    if let Some(color) = widgets::color_menu_old(app, ui, &menu, track.color, "Track colour") {
+        // P3(editors-w13): cw.A3
         action = Some(("playlist.track", on("color", json!(color))));
     }
     let last = i + 1 == project.tracks.len();
@@ -416,6 +429,13 @@ fn arrangements(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, key: Rect, p
             app.ask("Rename arrangement", name, "arrangement.rename", json!({}));
         }
     });
+}
+
+/// The playlist panel's header controls: the tool strip and the pattern picker.
+#[allow(dead_code)] // P3(editors-w13): ed.A8
+pub(crate) fn tools(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let _ = (app, ui);
+    todo!("ed.A8")
 }
 
 pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
@@ -619,7 +639,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     }
     if lane_on {
         let head = Rect::from_min_max(pos2(picker.right(), lane.top()), lane.left_bottom());
-        tempolane::show(app, ui, &project, &bars, &tempolane::Place { lane, head, scroll, ppt });
+        tempolane::show_old(app, ui, &project, &bars, &tempolane::Place { lane, head, scroll, ppt }); // P3(editors-w13): ed.A9
     }
     // The time selection and the loop region: each a band over the ruler and, fainter, down the grid.
     let time = app.session.view.arrange.time;
@@ -839,7 +859,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 pos2(cr.left() - clip.offset as f32 * ppt, cr.top() + CLIP_TITLE + 2.0),
                 vec2(len as f32 * ppt, cr.height() - CLIP_TITLE - 4.0),
             );
-            rack::mini_notes(&g.with_clip_rect(cr.intersect(grid)), inner, &project, index, None, t::TEXT().gamma_multiply(0.85 * ink));
+            rack::mini_notes_old(&g.with_clip_rect(cr.intersect(grid)), inner, &project, index, None, t::TEXT().gamma_multiply(0.85 * ink)); // P3(editors-w13): rm.A2
         }
         if let ClipSource::Audio { channel } = clip.source
             && let Some(buf) = project.channels.iter().find(|c| c.id == channel).and_then(|c| app.session.sample(&c.plugin.sample))
@@ -1027,7 +1047,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     }
     if !marks.is_empty() {
         let head = Rect::from_min_max(pos2(picker.right(), marked.top()), marked.left_bottom());
-        markerlane::show(app, ui, &project, &tempolane::Place { lane: marked, head, scroll, ppt }, &marks, grid.bottom(), &nearest);
+        markerlane::show_old(app, ui, &project, &tempolane::Place { lane: marked, head, scroll, ppt }, &marks, grid.bottom(), &nearest); // P3(editors-w13): ed.A9
     }
 
     // Grid: what the pointer does depends on the tool; Ctrl+drag on empty space always selects.
@@ -1055,14 +1075,14 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     };
     if !keys.is_empty() {
         keyboard(app, &keys, (cell, bar));
-        let ((tick, track), view) = (app.playlist.cursor, &mut app.playlist);
+        let ((tick, track), view) = ((app.playlist.cursor.0.0 as u32, app.playlist.cursor.1.0 as usize), &mut app.playlist); // P3(editors-w13): ed.A4
         let (tick, top) = (tick as f32, tops.get(track).copied().unwrap_or(0.0));
         view.scroll = view.scroll.min(tick).max(tick + cell as f32 - grid.width() / ppt).max(0.0);
         view.scroll_y = view.scroll_y.min(top).max(top + h_of(track) - grid.height()).clamp(0.0, max_scroll_y);
         ui.ctx().request_repaint();
     }
     if resp.has_focus() {
-        let (tick, track) = app.playlist.cursor;
+        let (tick, track) = (app.playlist.cursor.0.0 as u32, app.playlist.cursor.1.0 as usize); // P3(editors-w13): ed.A4
         let at = Rect::from_min_max(pos2(x_of(tick as f32), y_of(track)), pos2(x_of(tick.saturating_add(cell) as f32), y_of(track) + h_of(track)));
         g.rect_stroke(at, 2.0, Stroke::new(2.0, t::FOCUS()), StrokeKind::Inside);
         widgets::access(app, ui, resp.id, |node| node.set_value(format!("track {}, {}", track + 1, focus::beat_place(tick, project.beat_ticks(), bar))));
@@ -1568,7 +1588,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let page = grid.width() / ppt;
     let song = (project.song_len().saturating_add(bar.saturating_mul(8)) as f32).max(scroll + page);
     p.rect_filled(Rect::from_min_max(pos2(picker.right(), rect.top()), pos2(rect.right(), ruler.top())), 0.0, t::INSET());
-    overview::show(app, ui, &project, Rect::from_min_max(pos2(grid.left(), rect.top()), pos2(grid.right(), ruler.top())), grid.width(), song);
+    overview::show_old(app, ui, &project, Rect::from_min_max(pos2(grid.left(), rect.top()), pos2(grid.right(), ruler.top())), grid.width(), song); // P3(editors-w13): ed.A6
     let down = Rect::from_min_max(grid.right_top(), pos2(rect.right(), grid.bottom()));
     if let Some(to) = widgets::scrollbar(app, ui, &p, "playlist.scroll.y", down, scroll_y, grid.height(), rows_h, "Scroll through the tracks") {
         app.playlist.scroll_y = to;

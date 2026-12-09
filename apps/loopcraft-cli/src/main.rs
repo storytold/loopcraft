@@ -253,7 +253,7 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
             let args = Args::parse(argv, &["--bridge"])?;
             let mut backend: Box<dyn Backend> = match args.number("--bridge")? {
                 Some(port) => Box::new(
-                    Bridge::connect(port as u16)
+                    Bridge::connect(port as u16, "") // P3(shell-w5): sh.A17
                         .map_err(|e| format!("cannot reach the app on port {port}: {e} (start it with `loopcraft --control {port}`)"))?,
                 ),
                 None => Box::new(Headless(open(&args)?)),
@@ -265,7 +265,9 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
             let [port, method, rest @ ..] = &args.positional[..] else { return Err("control needs <port> <method> [json params]".into()) };
             let port: u16 = port.parse().map_err(|_| format!("'{port}' is not a port"))?;
             let params = rest.first().map_or(Ok(json!({})), |p| serde_json::from_str(p).map_err(|e| format!("parameters are not JSON: {e}")))?;
-            let result = Bridge::connect(port).map_err(|e| format!("cannot reach the app on port {port}: {e}"))?.call(method, &params)?;
+            let result = Bridge::connect(port, "") /* P3(shell-w5): sh.A17 */
+                .map_err(|e| format!("cannot reach the app on port {port}: {e}"))?
+                .call(method, &params)?;
             say!("{result}");
         }
         "" | "help" | "-h" | "--help" => say!("{}", USAGE.trim_end()),

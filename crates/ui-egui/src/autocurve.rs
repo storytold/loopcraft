@@ -33,6 +33,38 @@ pub struct Picked {
     pub added: Option<(usize, usize)>,
 }
 
+/// An automation clip's curve as data: the owned points and keys that the clip lane lends to the
+/// framework as a `ValueLineInfo`.
+#[allow(dead_code)] // P3(editors-w10): ed.A10
+pub(crate) struct Line {
+    points: Vec<(craft::time::Tick, f32)>,
+    keys: Vec<craft::timeline::ValueKey>,
+    key: String,
+}
+
+#[allow(dead_code)] // P3(editors-w10): ed.A10
+impl Line {
+    /// Lends the line as the framework's `ValueLineInfo`.
+    pub(crate) fn info(&self) -> craft::timeline::ValueLineInfo<'_> {
+        let _ = (&self.points, &self.keys, &self.key);
+        todo!("ed.A10")
+    }
+}
+
+/// The owned points and keys of automation clip `automation`.
+#[allow(dead_code)] // P3(editors-w10): ed.A10
+pub(crate) fn line(project: &loopcraft_project::Project, automation: usize, key: &str) -> Line {
+    let _ = (project, automation, key);
+    todo!("ed.A10")
+}
+
+/// Runs the automation commands for the lane's `line` event, its undo merge key from `gesture`.
+#[allow(dead_code)] // P3(editors-w10): ed.A10
+pub(crate) fn apply(app: &mut LoopcraftApp, automation: usize, edit: &craft::behavior::EditEvent<craft::timeline::ui::ValueLineEdit>, key: &str) {
+    let _ = (app, automation, edit, key);
+    todo!("ed.A10")
+}
+
 /// Where a curve lies on screen.
 #[derive(Clone, Copy)]
 pub struct Frame {

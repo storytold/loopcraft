@@ -27,7 +27,15 @@ fn window_id() -> egui::Id {
     egui::Id::new("midiImport")
 }
 
-pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+/// The MIDI import tool window: a modeless dialog with the import's rows.
+#[allow(dead_code)] // P3(browser-w6): br.A9
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let _ = (app, ui);
+    todo!("br.A9")
+}
+
+pub fn show_old(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+    // P3(browser-w6): br.A9
     let Some(mut dialog) = app.session.view.midi_import.take() else { return };
     let split = dialog.options.split;
     let mut done = false;

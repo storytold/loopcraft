@@ -32,8 +32,17 @@ pub(crate) struct State {
     grab: Option<(Grab, f32)>,
 }
 
+/// The overview over the ruler: each row's clips as `TimelineOverview` runs, bound to the
+/// playlist's view.
+#[allow(dead_code)] // P3(editors-w16): ed.A6
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, shown_width: f32) {
+    let _ = (app, ui, project, shown_width);
+    todo!("ed.A6")
+}
+
 /// The strip in `bar`, for a grid `wide` points across showing `total` ticks of song in all.
-pub(crate) fn show(app: &mut LoopcraftApp, ui: &Ui, project: &Project, bar: Rect, wide: f32, total: f32) {
+pub(crate) fn show_old(app: &mut LoopcraftApp, ui: &Ui, project: &Project, bar: Rect, wide: f32, total: f32) {
+    // P3(editors-w16): ed.A6
     let view = &app.playlist;
     let (scroll, page) = (view.scroll, wide / view.px_per_tick);
     let total = view.overview.grab.map_or(total, |(_, then)| then).max(page).max(1.0);

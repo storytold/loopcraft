@@ -81,6 +81,21 @@ fn follow(then: &Project, now: &Project, target: PluginTarget) -> Option<PluginT
     }
 }
 
+/// Runs the follow and retain step of the open plugin windows without drawing, once per frame
+/// before the desk.
+#[allow(dead_code)] // P3(rack-mixer-w8): rm.A6
+pub(crate) fn follow_windows(app: &mut LoopcraftApp) {
+    let _ = app;
+    todo!("rm.A6")
+}
+
+/// The floating-group body of `Panel::Plugin(target)`.
+#[allow(dead_code)] // P3(rack-mixer-w8): rm.A6
+pub(crate) fn editor_body(app: &mut LoopcraftApp, ui: &mut Ui, target: PluginTarget) {
+    let _ = (app, ui, target);
+    todo!("rm.A6")
+}
+
 pub fn show_windows(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
     let project = app.session.project.clone();
     // The project changed, by whatever path: every window follows its plugin or closes with it.
@@ -190,7 +205,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
     // A kit shows one pad's knobs, the pad that was last touched, and its own.
     let kit = plugin.kind == PluginKind::DrumPads;
     let shown: Vec<usize> = match pages.get(page) {
-        _ if kit => pads::shown(pads::selected(ui, &tag)),
+        _ if kit => pads::shown(pads::selected_old(ui, &tag)), // P3(rack-mixer-w8): rm.A8
         Some((_, on)) => on.to_vec(),
         None => (0..params.len()).collect(),
     };
@@ -332,7 +347,8 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         p.text(wave.left_top() + vec2(5.0, 3.0), Align2::LEFT_TOP, file, font(10.0), t::ACCENT());
         if resp.clicked()
             && let Place::Channel(i) = target
-            && let Some(path) = app.pick(FileDialog::ImportAudio)
+            && let Some(path) = app.pick_old(FileDialog::ImportAudio)
+        // P3(rack-mixer-w8): sh.A7
         {
             app.exec("channel.sample", json!({"channel": i, "path": path}));
         }
@@ -359,7 +375,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
     }
     let plot = Rect::from_min_size(pos2(rect.left() + 6.0, top), vec2(rect.width() - 12.0, EQ_H));
     if kit && let Place::Channel(i) = target {
-        pads::section(app, ui, Rect::from_min_size(plot.min, vec2(plot.width(), pads::HEIGHT)), i, plugin, &tag);
+        pads::section_old(app, ui, Rect::from_min_size(plot.min, vec2(plot.width(), pads::HEIGHT)), i, plugin, &tag); // P3(rack-mixer-w8): rm.A8
     }
     if eq {
         equalizer(app, ui, plot, target, &tag, plugin);
@@ -504,7 +520,7 @@ fn control(app: &mut LoopcraftApp, ui: &mut Ui, cell: Rect, id: &str, d: &ParamD
         new = widgets::knob(app, ui, id, knob, norm(value), norm(d.default), &format!("{}: drag, double-click to reset{automate}", d.name))
             .map(|n| if octaves > 0.0 { d.min * 2f32.powf(n * octaves) } else { d.min + n * (d.max - d.min) });
         if let Some(driven) = driven {
-            mixer::target_menu(app, ui, id, driven);
+            mixer::target_menu_old(app, ui, id, driven); // P3(rack-mixer-w8): rm.A4
         }
         let shown = if whole || value.abs() >= 100.0 { format!("{value:.0}") } else { format!("{value:.2}") };
         widgets::access(app, ui, egui::Id::new(id), |node| node.set_value(shown.as_str()));
@@ -888,7 +904,8 @@ pub fn waveform_from(p: &egui::Painter, rect: Rect, buf: &Arc<AudioBuffer>, mirr
 }
 
 impl LoopcraftApp {
-    pub(crate) fn pick(&mut self, dialog: FileDialog) -> Option<String> {
+    pub(crate) fn pick_old(&mut self, dialog: FileDialog) -> Option<String> {
+        // P3(rack-mixer-w8): sh.A7
         self.picker.as_mut().and_then(|pick| pick(dialog))
     }
 }

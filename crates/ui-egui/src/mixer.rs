@@ -142,8 +142,16 @@ pub(crate) fn target_items(target: Value) -> [(&'static str, &'static str, Value
     ]
 }
 
+/// A context-menu body attached to a control's response: the command picked, when one is.
+#[allow(dead_code)] // P3(rack-mixer-w7): rm.A4
+pub(crate) fn target_menu(ui: &mut Ui, key: &str, target: Value) -> Option<(&'static str, Value)> {
+    let _ = (ui, key, target);
+    todo!("rm.A4")
+}
+
 /// The right-click menu of the control `id` (painted earlier this frame) over `target`.
-pub(crate) fn target_menu(app: &mut LoopcraftApp, ui: &Ui, id: &str, target: Value) {
+pub(crate) fn target_menu_old(app: &mut LoopcraftApp, ui: &Ui, id: &str, target: Value) {
+    // P3(rack-mixer-w7): rm.A4
     if let Some((command, params)) = ui.ctx().read_response(egui::Id::new(id)).and_then(|resp| menu(app, &resp, id, || target_items(target))) {
         app.exec(command, params);
     }
@@ -300,7 +308,7 @@ fn strip(app: &mut LoopcraftApp, ui: &Ui, i: usize, rect: Rect, m: &Metrics) {
         node.set_label(named(app, i, "panning"));
         node.set_value(pan_reading(ins.pan));
     });
-    target_menu(app, ui, &id("pan"), json!({"type": "insert-pan", "insert": i}));
+    target_menu_old(app, ui, &id("pan"), json!({"type": "insert-pan", "insert": i})); // P3(rack-mixer-w7): rm.A4
 
     let top = head.bottom() + 50.0;
     let travel = Rect::from_min_max(pos2(rect.left() + 5.0, top + PEAK_H + 3.0), pos2(rect.right() - 5.0, rect.bottom() - SEND_H));
@@ -394,7 +402,7 @@ fn head_menu(app: &mut LoopcraftApp, resp: &Response, i: usize) {
     let (mut rename, mut color, mut picked) = (resp.double_clicked(), None, None);
     resp.context_menu(|ui| {
         rename |= widgets::menu_item(app, ui, &menu, "rename", "Rename…", true);
-        color = widgets::color_menu(app, ui, &menu, ins.color, "Mixer track colour");
+        color = widgets::color_menu_old(app, ui, &menu, ins.color, "Mixer track colour"); // P3(rack-mixer-w7): cw.A3
         ui.separator();
         let channel = app.session.channel;
         let routed = project.channels.get(channel);
@@ -438,7 +446,7 @@ fn head_menu(app: &mut LoopcraftApp, resp: &Response, i: usize) {
     let Some((command, mut params)) = picked else { return };
     // The state files are picked in the host's dialog; a programmatic call names its path.
     if let Some(dialog) = FileDialog::of_state(command) {
-        let Some(path) = app.pick(dialog) else { return };
+        let Some(path) = app.pick_old(dialog) else { return }; // P3(rack-mixer-w7): sh.A7
         params["path"] = json!(path);
     }
     if !matches!(command, "channel.set" | "mixer.saveState") {
@@ -608,7 +616,7 @@ fn slot(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, (insert, s, count): 
         let key = app.drag_key(&mix);
         app.exec("mixer.effect", json!({"insert": insert, "slot": s, "mix": v, "drag": key}));
     }
-    target_menu(app, ui, &mix, json!({"type": "effect-mix", "insert": insert, "slot": s}));
+    target_menu_old(app, ui, &mix, json!({"type": "effect-mix", "insert": insert, "slot": s})); // P3(rack-mixer-w7): rm.A4
     if resp.clicked() {
         app.open_plugin(PluginTarget::Effect(insert, s));
     }

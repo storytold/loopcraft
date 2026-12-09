@@ -33,7 +33,15 @@ const RIFF_SIZE: egui::Vec2 = vec2(2.0 * COLUMN_W + 2.0 * PAD + 44.0, column_h(4
 /// Longest progression typed.
 const MAX_TYPED: usize = 96;
 
-pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+/// The composer tool windows, shown in the hub's workspace pass.
+#[allow(dead_code)] // P3(editors-w11): ed.A8
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut egui::Ui) {
+    let _ = (app, ui);
+    todo!("ed.A8")
+}
+
+pub fn show_old(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+    // P3(editors-w11): ed.A8
     riff(app, ctx, workspace, frame);
     chords(app, ctx, workspace, frame);
 }

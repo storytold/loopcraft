@@ -7,7 +7,7 @@
 use std::sync::mpsc::{Receiver, Sender};
 
 use egui::{Align2, Rect, Sense, pos2, vec2};
-use loopcraft_engine::views::{self, Layout, Snap};
+use loopcraft_engine::views::{self, Layout};
 use loopcraft_engine::{COMMANDS, Held, LINKS, Session, Snapshot, prefs, recopts::LeadIn};
 use loopcraft_project::{PluginKind, STEP};
 use serde_json::{Value, json};
@@ -19,16 +19,25 @@ mod browser;
 mod composer;
 mod control;
 mod controllers;
+mod dialogs;
+mod dock;
 mod export;
+mod file_settings;
 mod focus;
+mod gesture;
+mod glyphs;
+mod grid;
+mod in_use;
 mod jobs;
 mod markerlane;
+mod menus;
 pub mod midi;
 mod midiimport;
 mod mixer;
 mod overview;
 mod pads;
 mod patterns;
+mod payload;
 #[cfg(test)]
 mod perf;
 mod perform;
@@ -36,8 +45,13 @@ mod piano;
 mod pianotools;
 mod pickers;
 mod playlist;
+mod plots;
 mod plugin;
+mod plugin_manage;
+mod plugin_picker;
+mod project_picker;
 mod rack;
+mod readout;
 mod recording;
 #[cfg(test)]
 mod rig;
@@ -72,44 +86,10 @@ pub struct ControlRequest {
     pub reply: Sender<Value>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileDialog {
-    Open,
-    Save,
-    ExportWav,
-    ImportAudio,
-    ImportMidi,
-    ExportMidi,
-    /// A folder to write several files into.
-    ExportFolder,
-    ExportFlac,
-    ExportMp3,
-    ExportOgg,
-    /// A folder to look for installed plugins in.
-    PluginFolder,
-    ExportZip,
-    OpenZip,
-    /// A mixer track state (`.loopmix`) to write, and one to read.
-    SaveMixerState,
-    OpenMixerState,
-    /// A channel state (`.loopchan`) to write, and one to read.
-    SaveChannelState,
-    OpenChannelState,
-}
-
-impl FileDialog {
-    /// The dialog for the state file `command` reads or writes, when a menu runs it: a
-    /// programmatic call names its path.
-    pub(crate) fn of_state(command: &str) -> Option<FileDialog> {
-        Some(match command {
-            "mixer.saveState" => FileDialog::SaveMixerState,
-            "mixer.loadState" => FileDialog::OpenMixerState,
-            "channel.saveState" => FileDialog::SaveChannelState,
-            "channel.loadState" => FileDialog::OpenChannelState,
-            _ => return None,
-        })
-    }
-}
+// P3(shell-w4): sh.A6 (the contract has `pub(crate)`; `FilePicker` and the launcher still name it, so it stays `pub` until sh.A4 removes them)
+pub use dialogs::FileDialog;
+pub(crate) use grid::{snap, snap_cell};
+pub(crate) use payload::DragPayload;
 
 /// Supplied by the host (native dialogs on desktop); returns the chosen path.
 pub type FilePicker = Box<dyn FnMut(FileDialog) -> Option<String>>;
@@ -186,7 +166,7 @@ pub trait PluginHost {
 /// A plugin whose editor window is open, named so that the window stays on it: a channel's
 /// instrument by the channel's id, an effect by its mixer track and slot, which
 /// `plugin::show_windows` follows as the project changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PluginTarget {
     Channel(u32),
     Effect(usize, usize),
@@ -237,12 +217,18 @@ const FRAME: egui::Margin = egui::Margin { left: 7, right: 7, top: 5, bottom: 7 
 const GRIP: f32 = 4.0;
 
 /// The four workspace windows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Panel {
     Playlist,
     PianoRoll,
     Rack,
     Mixer,
+    /// The browser, a panel of the dock.
+    #[allow(dead_code)] // P3(shell-w4): sh.A10
+    Browser,
+    /// A plugin's editor, a floating group.
+    #[allow(dead_code)] // P3(shell-w4): sh.A10
+    Plugin(PluginTarget),
 }
 
 impl Panel {
@@ -254,6 +240,7 @@ impl Panel {
             Panel::PianoRoll => "Piano roll",
             Panel::Rack => "Channel rack",
             Panel::Mixer => "Mixer",
+            Panel::Browser | Panel::Plugin(_) => todo!("sh.A10"), // P3(shell-w4): sh.A10
         }
     }
 
@@ -263,6 +250,18 @@ impl Panel {
             Panel::PianoRoll => "pianoRoll",
             Panel::Rack => "channelRack",
             Panel::Mixer => "mixer",
+            Panel::Browser | Panel::Plugin(_) => todo!("sh.A10"), // P3(shell-w4): sh.A10
+        }
+    }
+
+    /// Its place in the arrays kept per workspace window.
+    fn index(self) -> usize {
+        match self {
+            Panel::Playlist => 0,
+            Panel::PianoRoll => 1,
+            Panel::Rack => 2,
+            Panel::Mixer => 3,
+            Panel::Browser | Panel::Plugin(_) => todo!("sh.A10"), // P3(shell-w4): sh.A10
         }
     }
 
@@ -282,6 +281,7 @@ impl Panel {
             Panel::PianoRoll => "view.pianoRoll",
             Panel::Rack => "view.channelRack",
             Panel::Mixer => "view.mixer",
+            Panel::Browser | Panel::Plugin(_) => todo!("sh.A10"), // P3(shell-w4): sh.A10
         }
     }
 
@@ -298,6 +298,7 @@ impl Panel {
             Panel::Mixer => Rect::from_min_size(pos2(22.0, 482.0), vec2(1552.0, 435.0)),
             Panel::PianoRoll => Rect::from_min_size(pos2(271.0, 57.0), vec2(1000.0, 640.0)),
             Panel::Rack => Rect::from_min_size(pos2(108.0, 112.0), self.fit(vec2(580.0, 290.0))),
+            Panel::Browser | Panel::Plugin(_) => todo!("sh.A10"), // P3(shell-w4): sh.A10
         }
     }
 
@@ -310,6 +311,7 @@ impl Panel {
             Panel::Mixer => size.max(vec2(560.0, 400.0)),
             Panel::PianoRoll => size.max(vec2(540.0, 320.0)),
             Panel::Rack => rack::fit(size, chrome),
+            Panel::Browser | Panel::Plugin(_) => todo!("sh.A10"), // P3(shell-w4): sh.A10
         }
     }
 }
@@ -452,14 +454,6 @@ pub(crate) struct Transport {
     pub tick: f64,
 }
 
-/// What is dragged out of the browser (`browser.rs` says what a drop of each does where).
-pub(crate) enum DragPayload {
-    /// A file on disk: its path and kind.
-    File(String, String),
-    Plugin(PluginKind),
-    Pattern(usize),
-}
-
 /// A drag out of the browser: what it carries, the lettering that follows the pointer, and the
 /// command letting go would run, which the panel under the pointer offers every frame.
 pub(crate) struct Drag {
@@ -574,6 +568,34 @@ pub struct LoopcraftApp {
     pub(crate) jobs: jobs::State,
     /// Where the keyboard is among the painted controls (see [`focus`]).
     pub(crate) focus: focus::Focus,
+    /// Whether the rack shows the graph editor, and what its bars edit. Not saved.
+    #[allow(dead_code)] // P3(shell-w4): rm.A12
+    pub(crate) rack_graph: bool,
+    #[allow(dead_code)] // P3(shell-w4): rm.A12
+    pub(crate) rack_graph_kind: rack::Graph,
+    /// The page each open plugin editor shows.
+    #[allow(dead_code)] // P3(shell-w4): rm.A12
+    pub(crate) plugin_pages: std::collections::HashMap<PluginTarget, usize>,
+    /// The pad each drum kit shows (by channel id), and the pad copied (channel id and pad).
+    #[allow(dead_code)] // P3(shell-w4): rm.A12
+    pub(crate) pad_selected: std::collections::HashMap<u32, usize>,
+    #[allow(dead_code)] // P3(shell-w4): rm.A12
+    pub(crate) pad_copied: Option<(u32, usize)>,
+    /// The panels and floating groups, through the framework dock.
+    #[allow(dead_code)] // P3(shell-w4): sh.A10
+    pub(crate) desk: dock::Desk,
+    /// The browser panel's state.
+    #[allow(dead_code)] // P3(shell-w4): br.A5
+    pub(crate) browser: browser::Browser,
+    /// The File settings window's state.
+    #[allow(dead_code)] // P3(shell-w4): br.A11
+    pub(crate) file_settings: file_settings::State,
+    /// The scripts window's prompt.
+    #[allow(dead_code)] // P3(shell-w4): sh.A15
+    pub(crate) script_prompt: scripts::Prompt,
+    /// The one pick the host has outstanding, and what its answer runs.
+    #[allow(dead_code)] // P3(shell-w4): sh.A7
+    pick: Option<(craft::host::PickId, dialogs::Then)>,
 }
 
 impl LoopcraftApp {
@@ -663,6 +685,16 @@ impl LoopcraftApp {
             controllers: controllers::State::default(),
             jobs: jobs::State::default(),
             focus: focus::Focus::default(),
+            rack_graph: false,
+            rack_graph_kind: rack::Graph::default(),
+            plugin_pages: Default::default(),
+            pad_selected: Default::default(),
+            pad_copied: None,
+            desk: Default::default(),
+            browser: Default::default(),
+            file_settings: Default::default(),
+            script_prompt: Default::default(),
+            pick: None,
         }
     }
 
@@ -724,6 +756,105 @@ impl LoopcraftApp {
     pub fn with_midi_output(mut self, host: Box<dyn midi::MidiOutputHost>) -> Self {
         self.settings.attach_midi_output(host);
         self
+    }
+
+    /// Installs the framework runtime and the app's glyphs on the eframe context, chained after
+    /// [`LoopcraftApp::new`]: the one install body, `install_on` with the host's window system.
+    #[allow(dead_code)] // P3(shell-w4): sh.A1
+    pub fn install(self, cc: &eframe::CreationContext<'_>) -> Result<Self, craft::ui::InstallError> {
+        let _ = cc;
+        todo!("sh.A1")
+    }
+
+    /// The install body: runs `embed::install` with the app's spec and fonts on `ctx`, then
+    /// registers the glyphs before the first pass.
+    #[allow(dead_code)] // P3(shell-w4): sh.A1
+    pub(crate) fn install_on(
+        self,
+        ctx: &egui::Context,
+        windows: std::sync::Arc<dyn craft::window::system::WindowSystem>,
+    ) -> Result<Self, craft::ui::InstallError> {
+        let _ = (ctx, windows);
+        todo!("sh.A1")
+    }
+
+    /// The one pre-input step: hands the runtime this frame's root env and command states, then
+    /// applies the queued control input to `raw`.
+    #[allow(dead_code)] // P3(shell-w4): sh.A2
+    pub fn before_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let _ = (ctx, raw);
+        todo!("sh.A2")
+    }
+
+    /// Attaches the framework control channel and, from the launcher, the running server: the app
+    /// holds the `Listening`, so the server stops when the app drops.
+    #[allow(dead_code)] // P3(shell-w4): sh.A3
+    pub fn attach_control(&mut self, channel: craft::automation::control::ControlChannel, listening: Option<craft::automation::server::Listening>) {
+        let _ = (channel, listening);
+        todo!("sh.A3")
+    }
+
+    /// The status line text: status, notice, lead-in, the hovered hint and the clock, in that
+    /// priority.
+    #[allow(dead_code)] // P3(shell-w4): sh.A9
+    pub(crate) fn hint(&self) -> String {
+        todo!("sh.A9")
+    }
+
+    /// The app's keymap, for the live shortcuts page.
+    #[allow(dead_code)] // P3(shell-w4): sh.A18
+    pub(crate) fn keymap(&mut self) -> &mut craft::keymap::Keymap {
+        todo!("sh.A18")
+    }
+
+    /// Replaces the file service of the app's host: the platform service, or a scripted one.
+    #[allow(dead_code)] // P3(shell-w4): sh.A20
+    pub fn attach_files(&mut self, files: std::sync::Arc<dyn craft::host::Files>) {
+        let _ = files;
+        todo!("sh.A20")
+    }
+
+    /// Asks the host to pick a file for `dialog`; the answer runs `then` in the pass it arrives.
+    #[allow(dead_code)] // P3(shell-w4): sh.A7
+    pub(crate) fn pick(&mut self, dialog: FileDialog, then: dialogs::Then) {
+        let _ = (dialog, then);
+        todo!("sh.A7")
+    }
+
+    /// For hosts with an audio input: Options ▸ Record audio input captures it into the playlist.
+    #[allow(dead_code)] // P3(shell-w4): sp.A6
+    pub fn attach_audio_recorder(&mut self, recorder: Box<dyn AudioRecorder>) {
+        let _ = recorder;
+        todo!("sp.A6")
+    }
+
+    /// For hosts with a real user and audio devices: applies the stored preferences, then attaches
+    /// the audio settings.
+    #[allow(dead_code)] // P3(shell-w4): sp.A6
+    pub fn attach_audio_settings(&mut self, host: Box<dyn AudioSettingsHost>) {
+        let _ = host;
+        todo!("sp.A6")
+    }
+
+    /// For hosts with MIDI input ports.
+    #[allow(dead_code)] // P3(shell-w4): sp.A6
+    pub fn attach_midi_input(&mut self, host: Box<dyn midi::MidiInputHost>) {
+        let _ = host;
+        todo!("sp.A6")
+    }
+
+    /// For hosts with MIDI output ports.
+    #[allow(dead_code)] // P3(shell-w4): sp.A6
+    pub fn attach_midi_output(&mut self, host: Box<dyn midi::MidiOutputHost>) {
+        let _ = host;
+        todo!("sp.A6")
+    }
+
+    /// For hosts that load installed plugins: their editors show from the plugins' windows.
+    #[allow(dead_code)] // P3(shell-w4): sp.A6
+    pub fn attach_plugin_host(&mut self, host: Box<dyn PluginHost>) {
+        let _ = host;
+        todo!("sp.A6")
     }
 
     /// Ends the take and keeps what it captured in the playlist: the channels the input
@@ -1017,7 +1148,7 @@ impl LoopcraftApp {
             _ => None,
         };
         if let Some(dialog) = dialog.filter(|_| params.get("path").is_none()) {
-            let Some(path) = self.pick(dialog) else { return };
+            let Some(path) = self.pick_old(dialog) else { return }; // P3(shell-w4): sh.A7
             params["path"] = json!(path);
         }
         // A MIDI file is imported in more than one way: its dialog asks how, and runs this again with the answer.
@@ -2174,6 +2305,7 @@ impl LoopcraftApp {
         let body = whole.with_min_y(self.dock.bar.bottom());
         let below = |ui: &mut egui::Ui| ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt("body"));
         match panel {
+            Panel::Browser | Panel::Plugin(_) => todo!("sh.A10"), // P3(shell-w4): sh.A10
             // These two lay out their tool strips themselves: the piano roll's wraps under the bar.
             Panel::Playlist => playlist::show(self, ui),
             Panel::PianoRoll => {
@@ -2195,6 +2327,7 @@ impl LoopcraftApp {
     fn panel_open(&mut self, panel: Panel) -> &mut bool {
         let v = &mut self.session.view;
         match panel {
+            Panel::Browser | Panel::Plugin(_) => todo!("sh.A10"), // P3(shell-w4): sh.A10
             Panel::Playlist => &mut v.playlist,
             Panel::PianoRoll => &mut v.piano_roll,
             Panel::Rack => &mut v.channel_rack,
@@ -2206,6 +2339,7 @@ impl LoopcraftApp {
     pub(crate) fn floating(&mut self, panel: Panel) -> &mut bool {
         let floating = &mut self.session.view.floating;
         match panel {
+            Panel::Browser | Panel::Plugin(_) => todo!("sh.A10"), // P3(shell-w4): sh.A10
             Panel::Playlist => &mut floating.playlist,
             Panel::PianoRoll => &mut floating.piano_roll,
             Panel::Rack => &mut floating.channel_rack,
@@ -2221,6 +2355,7 @@ impl LoopcraftApp {
         let pattern = project.patterns.get(self.session.pattern).map_or(String::new(), |pat| pat.name.clone());
         let channel = project.channels.get(self.session.channel).map_or(String::new(), |ch| ch.name.clone());
         match panel {
+            Panel::Browser | Panel::Plugin(_) => todo!("sh.A10"), // P3(shell-w4): sh.A10
             Panel::Playlist => {
                 let arrangement = project.arrangements.get(project.arrangement).map_or("", |a| a.name.as_str());
                 vec![format!("{} \u{2013} {arrangement}", panel.title()), pattern]
@@ -2374,16 +2509,16 @@ impl LoopcraftApp {
     /// [`Self::window`].
     fn tiled(&mut self, ui: &mut egui::Ui, ws: Rect, open: impl Fn(Panel) -> bool) {
         // A window that was just opened comes to the front of its tab group.
-        if open(Panel::PianoRoll) && !self.dock.was_open[Panel::PianoRoll as usize] {
+        if open(Panel::PianoRoll) && !self.dock.was_open[Panel::PianoRoll.index()] {
             self.dock.top_tab = Panel::PianoRoll;
-        } else if open(Panel::Playlist) && !self.dock.was_open[Panel::Playlist as usize] {
+        } else if open(Panel::Playlist) && !self.dock.was_open[Panel::Playlist.index()] {
             self.dock.top_tab = Panel::Playlist;
         }
         for p in Panel::ALL {
-            self.dock.was_open[p as usize] = open(p);
+            self.dock.was_open[p.index()] = open(p);
         }
         let floating = Panel::ALL.map(|p| *self.floating(p));
-        let docked = |p: Panel| open(p) && !floating[p as usize];
+        let docked = |p: Panel| open(p) && !floating[p.index()];
         let (rack, mixer) = (docked(Panel::Rack), docked(Panel::Mixer));
         let main: Vec<Panel> = [Panel::Playlist, Panel::PianoRoll].into_iter().filter(|p| docked(*p)).collect();
 
@@ -2451,6 +2586,7 @@ impl LoopcraftApp {
     pub(crate) fn win_frame(&mut self, panel: Panel) -> &mut views::Frame {
         let frames = &mut self.session.view.frames;
         match panel {
+            Panel::Browser | Panel::Plugin(_) => todo!("sh.A10"), // P3(shell-w4): sh.A10
             Panel::Playlist => &mut frames.playlist,
             Panel::PianoRoll => &mut frames.piano_roll,
             Panel::Rack => &mut frames.channel_rack,
@@ -2588,6 +2724,7 @@ impl LoopcraftApp {
         let ctx = ui.ctx().clone();
         let view = self.session.view.clone();
         let open = |p: Panel| match p {
+            Panel::Browser | Panel::Plugin(_) => todo!("sh.A10"), // P3(shell-w4): sh.A10
             Panel::Playlist => view.playlist,
             Panel::PianoRoll => view.piano_roll,
             Panel::Rack => view.channel_rack,
@@ -2604,8 +2741,8 @@ impl LoopcraftApp {
         let opened: Vec<Panel> = Panel::ALL.into_iter().filter(|p| open(*p) && !self.dock.order.contains(p)).collect();
         self.dock.order.extend(opened);
         for panel in [Panel::Playlist, Panel::Mixer, Panel::PianoRoll, Panel::Rack] {
-            if open(panel) && (!tiled || floating[panel as usize]) {
-                self.window(&ctx, ws, panel, !tiled && !floating[panel as usize]);
+            if open(panel) && (!tiled || floating[panel.index()]) {
+                self.window(&ctx, ws, panel, !tiled && !floating[panel.index()]);
             }
         }
         self.dock.raise = None;
@@ -2617,17 +2754,17 @@ impl LoopcraftApp {
             .shadow(ctx.global_style().visuals.window_shadow);
         plugin::show_windows(self, &ctx, ws, frame);
         settings::show(self, &ctx, ws, frame);
-        export::show(self, &ctx, ws, frame);
-        midiimport::show(self, &ctx, ws, frame);
+        export::show_old(self, &ctx, ws, frame); // P3(shell-w4): ed.A8/br.A7/br.A9
+        midiimport::show_old(self, &ctx, ws, frame); // P3(shell-w4): ed.A8/br.A7/br.A9
         pickers::show(self, &ctx, ws, frame);
         workspace::show(self, &ctx, ws, frame);
         controllers::show(self, &ctx, ws, frame);
-        composer::show(self, &ctx, ws, frame);
-        pianotools::show(self, &ctx, ws, frame);
-        audioedit::show(self, &ctx, ws, frame);
-        autoedit::show(self, &ctx, ws, frame);
+        composer::show_old(self, &ctx, ws, frame); // P3(shell-w4): ed.A8/br.A7/br.A9
+        pianotools::show_old(self, &ctx, ws, frame); // P3(shell-w4): ed.A8/br.A7/br.A9
+        audioedit::show_old(self, &ctx, ws, frame); // P3(shell-w4): ed.A8/br.A7/br.A9
+        autoedit::show_old(self, &ctx, ws, frame); // P3(shell-w4): ed.A8/br.A7/br.A9
         welcome::show(self, &ctx, ws, frame);
-        jobs::show(self, &ctx, ws);
+        jobs::show_old(self, &ctx, ws); // P3(shell-w4): ed.A8/br.A7/br.A9
         perform::show(self, &ctx, ws, frame);
     }
 
@@ -2650,7 +2787,7 @@ impl LoopcraftApp {
             ws = rest;
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(side));
             self.focus.panel();
-            browser::show(self, &mut child, side);
+            browser::show(self, &mut child); // P3(shell-w4): br.A5
             let resp = widgets::hit(self, ui, "dock.browser", split, Sense::drag(), "Drag to resize the browser");
             ui.painter().rect_filled(split, 0.0, t::WORKSPACE());
             ui.painter().rect_filled(Rect::from_min_max(pos2(split.right() - 2.0, split.top()), split.max), 0.0, t::BORDER());
@@ -2750,23 +2887,6 @@ impl eframe::App for LoopcraftApp {
         }
         self.frame(ui);
     }
-}
-
-/// The snap grid in ticks where a beat is `beat` ticks and a bar `bar`: `auto` is the calling
-/// editor's own grid. (The playlist asks for each stretch of the song with its own signature.)
-pub(crate) fn snap_cell(snap: Snap, auto: u32, beat: u32, bar: u32) -> u32 {
-    match snap {
-        Snap::Auto => auto,
-        Snap::Step => STEP,
-        Snap::Beat => beat,
-        Snap::Bar => bar.max(1),
-        Snap::None => 1,
-    }
-}
-
-/// Ticks per pixel-independent helpers shared by the playlist and the piano roll.
-pub(crate) fn snap(tick: f32, grid: u32) -> u32 {
-    ((tick.max(0.0) / grid as f32).floor() as u32).saturating_mul(grid)
 }
 
 /// Auto scrolling: turns an editor's page (`scroll`, in ticks, `page` of them wide) when the
@@ -2923,7 +3043,7 @@ mod tests {
     fn step_edit_writes_played_chords_at_the_cursor_on_the_snap_grid() {
         let (mut app, _) = app("step-edit");
         app.exec("options.stepEdit", json!({}));
-        app.session.view.snap = Snap::Beat;
+        app.session.view.snap = views::Snap::Beat; // P3(shell-w4): ed.A1
         app.play(60, true, None);
         app.play(60, false, None);
         assert!(notes(&app).is_empty(), "only with Record armed");

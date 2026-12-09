@@ -34,8 +34,11 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    pub fn connect(port: u16) -> std::io::Result<Self> {
-        Ok(Bridge { stream: BufReader::new(TcpStream::connect(("127.0.0.1", port))?), next_id: 0 })
+    /// Connects to the app's control channel on `port` and signs in with `token`.
+    pub fn connect(port: u16, token: &str) -> Result<Self, craft::automation::client::ConnectError> {
+        let _ = token; // P3(shell-w5): sh.A17
+        let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| craft::automation::client::ConnectError::Transport(e.to_string())); // P3(shell-w5): sh.A17
+        Ok(Bridge { stream: BufReader::new(stream?), next_id: 0 })
     }
 }
 

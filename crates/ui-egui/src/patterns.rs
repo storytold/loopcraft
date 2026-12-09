@@ -74,7 +74,8 @@ pub fn picker(app: &mut LoopcraftApp, button: &egui::Response) {
         if widgets::menu_item(app, ui, MENU, "rename", "Rename…", true) {
             rename = Some((i, pattern.name.as_str()));
         }
-        if let Some(color) = widgets::color_menu(app, ui, MENU, pattern.color, "The pattern's colour, in the list and on its playlist clips") {
+        if let Some(color) = widgets::color_menu_old(app, ui, MENU, pattern.color, "The pattern's colour, in the list and on its playlist clips") {
+            // P3(shell-w7): cw.A3
             act = Some(("pattern.set", json!({"pattern": i, "color": color})));
         }
         ui.separator();

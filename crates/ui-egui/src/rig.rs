@@ -151,4 +151,36 @@ impl Rig {
         }
         self.click(&format!("{menu}.{item}"));
     }
+
+    /// The keys on screen that start with `prefix`, over the root viewport's access tree.
+    #[allow(dead_code)] // P3(shell-w10): sh.A16
+    pub fn keys(&self, prefix: &str) -> Vec<String> {
+        let _ = prefix;
+        todo!("sh.A16")
+    }
+
+    /// The key of the control with keyboard focus.
+    #[allow(dead_code)] // P3(shell-w10): sh.A16
+    pub fn focused(&self) -> Option<String> {
+        todo!("sh.A16")
+    }
+
+    /// The value the control `key` shows.
+    #[allow(dead_code)] // P3(shell-w10): sh.A16
+    pub fn value(&self, key: &str) -> Option<String> {
+        let _ = key;
+        todo!("sh.A16")
+    }
+
+    /// How many nodes the access tree has.
+    #[allow(dead_code)] // P3(shell-w10): sh.A16
+    pub fn nodes(&self) -> usize {
+        todo!("sh.A16")
+    }
+
+    /// The scripted file service the app was given: a test queues the answer to a pick on it.
+    #[allow(dead_code)] // P3(shell-w10): sh.A16
+    pub fn files(&self) -> &craft::host::ScriptedFiles {
+        todo!("sh.A16")
+    }
 }

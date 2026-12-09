@@ -211,6 +211,21 @@ fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
     app.settings.opened = Some(opened);
 }
 
+/// Tone expiry, then once per prefs revision the autosave interval, the MIDI in and out opening
+/// and the audio apply.
+#[allow(dead_code)] // P3(settings-performance-w5): sp.A1
+pub(crate) fn follow(app: &mut LoopcraftApp) {
+    let _ = app;
+    todo!("sp.A1")
+}
+
+/// The Settings tool-window body: the tabbed preferences page and the Reset/Close footer.
+#[allow(dead_code)] // P3(settings-performance-w5): sp.A2
+pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let _ = (app, ui);
+    todo!("sp.A2")
+}
+
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
     sync(app, ctx);
     let Some(tab) = app.session.view.settings else {
@@ -218,7 +233,8 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
         app.settings.devices = None;
         return;
     };
-    if !widgets::window(app, ctx, egui::Id::new("settings"), "Settings", workspace.center() - SIZE / 2.0, workspace, frame, |app, ui| body(app, ui, tab)) {
+    if !widgets::window(app, ctx, egui::Id::new("settings"), "Settings", workspace.center() - SIZE / 2.0, workspace, frame, |app, ui| body_old(app, ui, tab)) {
+        // P3(settings-performance-w5): sp.A2
         app.session.view.settings = None;
     }
 }
@@ -736,7 +752,8 @@ fn themes(app: &mut LoopcraftApp, ui: &Ui, area: Rect) {
     }
 }
 
-fn body(app: &mut LoopcraftApp, ui: &mut Ui, tab: Tab) {
+fn body_old(app: &mut LoopcraftApp, ui: &mut Ui, tab: Tab) {
+    // P3(settings-performance-w5): sp.A2
     let (rect, _) = ui.allocate_exact_size(SIZE, Sense::hover());
     let p = ui.painter().clone();
     p.rect_filled(rect, egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, t::RACK());

@@ -40,7 +40,30 @@ fn window_id() -> egui::Id {
     egui::Id::new("export")
 }
 
-pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+/// What the export dialog's Export finishes with: the dialog and the options chosen.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // P3(browser-w6): br.A8
+pub(crate) struct Pending {
+    pub(crate) dialog: crate::FileDialog,
+    pub(crate) options: loopcraft_engine::package::RenderOptions,
+}
+
+/// Completes the suffix of the picked `path` and runs `file.export` with `background: true`.
+#[allow(dead_code)] // P3(browser-w6): br.A8
+pub(crate) fn finish(app: &mut LoopcraftApp, pending: Pending, path: std::path::PathBuf) {
+    let _ = (app, pending, path);
+    todo!("br.A8")
+}
+
+/// The export tool window: a modeless dialog with the format's rows.
+#[allow(dead_code)] // P3(browser-w6): br.A9
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let _ = (app, ui);
+    todo!("br.A9")
+}
+
+pub fn show_old(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+    // P3(browser-w6): br.A9
     let Some(mut options) = app.session.view.export else { return };
     let mut done = false;
     let open =

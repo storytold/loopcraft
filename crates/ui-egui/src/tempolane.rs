@@ -47,7 +47,16 @@ impl Place {
     }
 }
 
-pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, bars: &Bars, place: &Place) {
+/// The tempo and signature lane the playlist places in its track stack: reads the time axis from
+/// the `TimelineView` env.
+#[allow(dead_code)] // P3(editors-w16): ed.A9
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project) {
+    let _ = (app, ui, project);
+    todo!("ed.A9")
+}
+
+pub(crate) fn show_old(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, bars: &Bars, place: &Place) {
+    // P3(editors-w16): ed.A9
     let (lane, head) = (place.lane, place.head);
     let p = ui.painter().with_clip_rect(lane.union(head));
     p.rect_filled(lane, 0.0, widgets::tint(t::RULER(), -0.12));

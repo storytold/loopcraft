@@ -170,7 +170,8 @@ fn files(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
 
     let mut backup = row(&p, area, &mut y, "Backup folder");
     if widgets::text_button(app, ui, "files.backup.choose", cut(&mut backup, 64.0), "Choose…", false, "Keep the backups in another folder")
-        && let Some(path) = app.pick(FileDialog::ExportFolder)
+        && let Some(path) = app.pick_old(FileDialog::ExportFolder)
+    // P3(shell-w8): sh.A7
     {
         app.exec("options.set", json!({"backup_folder": path}));
     }
@@ -197,7 +198,8 @@ fn files(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
 
     let mut head = row(&p, area, &mut y, "Search folders");
     if widgets::text_button(app, ui, "files.folders.add", cut(&mut head, 92.0), "Add folder…", false, "Add a folder to the browser")
-        && let Some(path) = app.pick(FileDialog::ExportFolder)
+        && let Some(path) = app.pick_old(FileDialog::ExportFolder)
+    // P3(shell-w8): sh.A7
     {
         app.exec("browser.addFolder", json!({"path": path}));
     }
@@ -320,7 +322,7 @@ fn installed_plugins(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
         "Add folder…",
         false,
         "Look for installed plugins in a folder of your own too",
-    ) && let Some(folder) = app.pick(crate::FileDialog::PluginFolder)
+    ) && let Some(folder) = app.pick_old(crate::FileDialog::PluginFolder) // P3(shell-w8): sh.A7
         && app.exec("plugin.folders", json!({"add": folder})).is_some()
     {
         app.exec("plugin.rescan", json!({}));

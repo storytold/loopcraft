@@ -23,7 +23,7 @@ const GAP: f32 = 6.0;
 
 /// The tool windows, in the order they cascade.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tool {
+pub(crate) enum Tool {
     Generators,
     Effects,
     Performance,
@@ -120,7 +120,7 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, tool: Tool) {
         Tool::Performance => performance(app, ui, area),
         Tool::Toolbars => toolbars(app, ui, area),
         Tool::Log => log(app, ui, area),
-        Tool::Scripts => crate::scripts::body(app, ui, area),
+        Tool::Scripts => crate::scripts::body_old(app, ui, area), // P3(shell-w8): sh.A14
     }
 }
 

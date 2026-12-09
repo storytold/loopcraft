@@ -58,7 +58,15 @@ enum Drag {
     Line(u32, f32),
 }
 
-pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+/// The automation editor, shown in the hub's workspace pass.
+#[allow(dead_code)] // P3(editors-w10): ed.A8
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut egui::Ui) {
+    let _ = (app, ui);
+    todo!("ed.A8")
+}
+
+pub fn show_old(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+    // P3(editors-w10): ed.A8
     let project = app.session.project.clone();
     let shown = app.session.view.automation.clone();
     type Body = fn(&mut LoopcraftApp, &mut Ui, &Project, usize, &AutomationClip);

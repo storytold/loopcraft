@@ -1373,7 +1373,10 @@ mod tests {
             press(&mut rig, none, Key::ArrowRight);
         }
         press(&mut rig, none, Key::ArrowUp);
-        assert_eq!((rig.app().piano.cursor, grid(&rig).as_deref()), ((384 + 6 * TICKS, 61), Some("C#5, bar 2 beat 2 step 3")));
+        assert_eq!(
+            ((rig.app().piano.cursor.0.0 as u32, rig.app().piano.cursor.1), grid(&rig).as_deref()),
+            ((384 + 6 * TICKS, 61), Some("C#5, bar 2 beat 2 step 3"))
+        ); // P3(controls-w6): ed.A5
         press(&mut rig, ctrl, Key::ArrowDown);
         press(&mut rig, ctrl, Key::ArrowLeft);
         press(&mut rig, none, Key::ArrowUp);
@@ -1387,14 +1390,18 @@ mod tests {
         for _ in 0..6 {
             press(&mut rig, shift, Key::ArrowLeft);
         }
-        assert!(rig.app().piano.selected.len() == 2 && rig.app().piano.cursor == (0, 60));
+        assert!(rig.app().piano.selected.len() == 2 && (rig.app().piano.cursor.0.0 as u32, rig.app().piano.cursor.1) == (0, 60)); // P3(controls-w6): ed.A5
         // Alt and the arrows take the selection along (and are no shortcut here: no marker, no channel moved).
         let channels: Vec<u32> = rig.app().session.project.channels.iter().map(|c| c.id).collect();
         press(&mut rig, alt, Key::ArrowRight);
         press(&mut rig, alt, Key::ArrowUp);
         assert_eq!(notes(&rig), [(TICKS, 61, 2 * TICKS), (7 * TICKS, 51, 2 * TICKS)]);
         let project = rig.app().session.project.clone();
-        assert!(project.markers.is_empty() && project.channels.iter().map(|c| c.id).collect::<Vec<_>>() == channels && rig.app().piano.cursor == (TICKS, 61));
+        assert!(
+            project.markers.is_empty()
+                && project.channels.iter().map(|c| c.id).collect::<Vec<_>>() == channels
+                && (rig.app().piano.cursor.0.0 as u32, rig.app().piano.cursor.1) == (TICKS, 61)
+        ); // P3(controls-w6): ed.A5
         // + and − make them a step longer and shorter; Delete takes them away.
         press(&mut rig, none, Key::Plus);
         press(&mut rig, none, Key::Equals);
@@ -1437,18 +1444,25 @@ mod tests {
         press(&mut rig, none, Key::ArrowDown);
         press(&mut rig, ctrl, Key::ArrowRight);
         press(&mut rig, none, Key::ArrowRight);
-        assert_eq!((rig.app().playlist.cursor, grid(&rig).as_deref()), ((480, 1), Some("track 2, bar 2 beat 2")));
+        assert_eq!(
+            ((rig.app().playlist.cursor.0.0 as u32, rig.app().playlist.cursor.1.0 as usize), grid(&rig).as_deref()),
+            ((480, 1), Some("track 2, bar 2 beat 2"))
+        ); // P3(controls-w6): ed.A4
         press(&mut rig, none, Key::Insert);
         assert_eq!(clips(&rig), [(0, 0, 384), (1, 480, 384)]);
         // Shift and the arrows select what lies between; Alt and the arrows take the selection along.
         press(&mut rig, shift, Key::ArrowUp);
         assert_eq!(rig.app().playlist.selected, [1]);
         press(&mut rig, shift | ctrl, Key::ArrowLeft);
-        assert_eq!((rig.app().playlist.selected.len(), rig.app().playlist.cursor), (2, (96, 0)));
+        assert_eq!((rig.app().playlist.selected.len(), (rig.app().playlist.cursor.0.0 as u32, rig.app().playlist.cursor.1.0 as usize)), (2, (96, 0))); // P3(controls-w6): ed.A4
         press(&mut rig, alt, Key::ArrowRight);
         press(&mut rig, alt, Key::ArrowDown);
         assert_eq!(clips(&rig), [(1, 96, 384), (2, 576, 384)]);
-        assert!(rig.app().session.project.markers.is_empty() && rig.app().playlist.selected.len() == 2 && rig.app().playlist.cursor == (192, 1));
+        assert!(
+            rig.app().session.project.markers.is_empty()
+                && rig.app().playlist.selected.len() == 2
+                && (rig.app().playlist.cursor.0.0 as u32, rig.app().playlist.cursor.1.0 as usize) == (192, 1)
+        ); // P3(controls-w6): ed.A4
         // − and + change their length by a beat, as one step to undo; Delete takes them away.
         press(&mut rig, none, Key::Minus);
         assert_eq!(clips(&rig), [(1, 96, 288), (2, 576, 288)]);

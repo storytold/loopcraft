@@ -244,7 +244,11 @@ fn main() -> eframe::Result {
             if !nightly {
                 app.show_update_outcome_on_start();
             }
-            plugins::start(&cc.egui_ctx);
+            let wake = {
+                let ctx = cc.egui_ctx.clone();
+                craft::host::Wake::new(move || ctx.request_repaint())
+            }; // P3(shell-w5): rm.A10, sp.A5
+            plugins::start(wake.clone()); // P3(shell-w5): rm.A10
             // Plugin editors belong to the app's window, and stay in front of it.
             #[cfg(windows)]
             if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(cc)
@@ -254,7 +258,7 @@ fn main() -> eframe::Result {
             }
             #[cfg(not(target_os = "freebsd"))]
             {
-                app = app.with_midi_input(Box::new(midi_in::MidirIn::new(cc.egui_ctx.clone()))).with_midi_output(Box::new(midi_out::MidirOut::default()));
+                app = app.with_midi_input(Box::new(midi_in::MidirIn::new(wake))).with_midi_output(Box::new(midi_out::MidirOut::default()));
             }
             if chrome {
                 app = app.with_custom_chrome();

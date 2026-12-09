@@ -238,7 +238,15 @@ pub(crate) fn open(app: &mut LoopcraftApp, id: &str, given: &Value) {
     app.session.view.piano.dialog = Some(Dialog { tool: id.to_string(), params });
 }
 
-pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+/// The note tools' dialog, shown in the hub's workspace pass.
+#[allow(dead_code)] // P3(editors-w11): ed.A8
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut egui::Ui) {
+    let _ = (app, ui);
+    todo!("ed.A8")
+}
+
+pub fn show_old(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+    // P3(editors-w11): ed.A8
     let Some(shown) = app.session.view.piano.dialog.clone() else { return };
     let Some(tool) = tool(&shown.tool) else {
         app.session.view.piano.dialog = None;

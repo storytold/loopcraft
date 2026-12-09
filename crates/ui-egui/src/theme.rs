@@ -250,6 +250,28 @@ pub fn install(ctx: &egui::Context) {
     });
 }
 
+/// The root env the preferences ask for: the library theme and mode, contrast, motion, scale, no
+/// tooltips, and the app-wide looks.
+#[allow(dead_code)] // P3(controls-w4): cw.A1
+pub fn root_env(prefs: &loopcraft_engine::prefs::Prefs, base: craft::ui::runtime::env::RootEnv) -> craft::ui::runtime::env::RootEnv {
+    let _ = (prefs, base);
+    todo!("cw.A1")
+}
+
+/// The font stack with the app face and the craft faces, for `embed::install`.
+#[allow(dead_code)] // P3(controls-w4): cw.A1
+pub fn fonts<'a>(scripts: &'a dyn craft::ui::fonts::LanguageScripts) -> craft::ui::fonts::UiFonts<'a> {
+    let _ = scripts;
+    todo!("cw.A1")
+}
+
+/// The parsed def and dark flag of a theme, for the theme chips.
+#[allow(dead_code)] // P3(controls-w4): cw.A6
+pub(crate) fn def(theme: Theme) -> (&'static craft::theme::ThemeDef, bool) {
+    let _ = theme;
+    todo!("cw.A6")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

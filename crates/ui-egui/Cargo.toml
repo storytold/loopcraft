@@ -10,7 +10,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-craft = { workspace = true, features = ["keymap"] }
+# P3(shell-w4): contract types reach `craft::automation`, `craft::time` and `craft::timeline`.
+craft = { workspace = true, features = ["keymap", "automation", "time", "timeline"] }
 loopcraft-dsp = { workspace = true }
 loopcraft-project = { workspace = true }
 # The one place a channel's notes become what it plays: the rack's lights follow it.

@@ -24,8 +24,17 @@ pub(crate) const ROWS: &[usize] = &[6, 5, 2];
 /// How softly the bottom edge of a pad strikes it; its top edge strikes it in full.
 const SOFTEST: f32 = 0.25;
 
+/// The pad the window shows the sample and the settings of: the one last touched, from
+/// `app.pad_selected`.
+#[allow(dead_code)] // P3(rack-mixer-w9): rm.A8
+pub(crate) fn selected(app: &LoopcraftApp, channel: u32) -> usize {
+    let _ = (app, channel);
+    todo!("rm.A8")
+}
+
 /// The pad the window shows the sample and the settings of: the one last touched.
-pub(crate) fn selected(ui: &Ui, tag: &str) -> usize {
+pub(crate) fn selected_old(ui: &Ui, tag: &str) -> usize {
+    // P3(rack-mixer-w9): rm.A8
     ui.data(|d| d.get_temp::<usize>(egui::Id::new((tag, "pad")))).unwrap_or(0).min(dp::PADS - 1)
 }
 
@@ -87,12 +96,21 @@ fn sounding(app: &LoopcraftApp, project: &Project, channel: usize, id: u32) -> u
     lit
 }
 
+/// The pads and the selected pad's sample, laid out in the caller's container, for the kit
+/// `plugin` of channel `channel`.
+#[allow(dead_code)] // P3(rack-mixer-w9): rm.A8
+pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, channel: usize, plugin: &Plugin, tag: &str) {
+    let _ = (app, ui, channel, plugin, tag);
+    todo!("rm.A8")
+}
+
 /// The pads and the selected pad's sample, in `rect`, for the kit `plugin` of channel `channel`.
-pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: usize, plugin: &Plugin, tag: &str) {
+pub(crate) fn section_old(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: usize, plugin: &Plugin, tag: &str) {
+    // P3(rack-mixer-w9): rm.A8
     let p = ui.painter().clone();
     let project = app.session.project.clone();
     let lit = sounding(app, &project, channel, project.channels.get(channel).map_or(0, |c| c.id));
-    let (chosen, copied_at, struck_at) = (selected(ui, tag), egui::Id::new((tag, "copied")), egui::Id::new((tag, "struck")));
+    let (chosen, copied_at, struck_at) = (selected_old(ui, tag), egui::Id::new((tag, "copied")), egui::Id::new((tag, "struck"))); // P3(rack-mixer-w9): rm.A8
     let copied = ui.data(|d| d.get_temp::<usize>(copied_at));
     let names: Vec<String> = (0..dp::PADS).map(|pad| dp::label(plugin, pad)).collect();
     // What the pointer does this frame: the pad it holds down and how hard, the pad it touched, and what a menu asked for.
@@ -154,7 +172,8 @@ pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: 
                 params
             });
             if widgets::menu_item(app, ui, &menu, "load", "Load…", true)
-                && let Some(path) = app.pick(FileDialog::ImportAudio)
+                && let Some(path) = app.pick_old(FileDialog::ImportAudio)
+            // P3(rack-mixer-w9): sh.A7
             {
                 asked = Some(("pads.load", here(json!({"path": path}))));
             }
@@ -233,7 +252,8 @@ fn sample(app: &mut LoopcraftApp, ui: &mut Ui, wave: Rect, channel: usize, plugi
     let title = format!("{}  {}", pad + 1, std::path::Path::new(file).file_name().and_then(|name| name.to_str()).unwrap_or(""));
     p.with_clip_rect(inner).text(wave.left_top() + vec2(5.0, 3.0), Align2::LEFT_TOP, title, font(10.0), t::ACCENT());
     if resp.clicked()
-        && let Some(path) = app.pick(FileDialog::ImportAudio)
+        && let Some(path) = app.pick_old(FileDialog::ImportAudio)
+    // P3(rack-mixer-w9): sh.A7
     {
         app.exec("pads.load", json!({"channel": channel, "pad": pad, "path": path}));
     }

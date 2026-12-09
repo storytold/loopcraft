@@ -55,9 +55,18 @@ fn tab(lane: Rect, x: f32, wide: f32) -> Vec<egui::Pos2> {
     vec![pos2(x, top), pos2(x + wide, top), pos2(x + wide + SLANT * lane.height(), foot), pos2(x, foot)]
 }
 
+/// The marker lane the playlist places in its track stack: reads the time axis from the
+/// `TimelineView` env and snaps to the song grid.
+#[allow(dead_code)] // P3(editors-w16): ed.A9
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, marks: &[usize]) {
+    let _ = (app, ui, project, marks);
+    todo!("ed.A9")
+}
+
 /// The lane in `place.lane`, its markers' lines down to `foot`; `snap` is the grid line nearest a
 /// pointer's x.
-pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, place: &Place, marks: &[usize], foot: f32, snap: &dyn Fn(f32) -> u32) {
+pub(crate) fn show_old(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, place: &Place, marks: &[usize], foot: f32, snap: &dyn Fn(f32) -> u32) {
+    // P3(editors-w16): ed.A9
     let (lane, head) = (place.lane, place.head);
     let p = ui.painter().with_clip_rect(lane.union(head));
     p.rect_filled(lane, 0.0, widgets::tint(t::RULER(), -0.12));

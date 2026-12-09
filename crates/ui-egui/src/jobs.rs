@@ -36,7 +36,15 @@ fn file_of(result: &Value) -> Option<&str> {
     result["path"].as_str().or_else(|| result["files"][0].as_str())
 }
 
-pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
+/// Shows the render-queue strip while there is a row, over the workspace region `ui.max_rect()`.
+#[allow(dead_code)] // P3(browser-w7): br.A7
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut egui::Ui) {
+    let _ = (app, ui);
+    todo!("br.A7")
+}
+
+pub(crate) fn show_old(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
+    // P3(browser-w7): br.A7
     app.session.poll_jobs();
     let now = app.now;
     let running = if app.session.jobs.busy() { app.session.jobs() } else { Vec::new() };
