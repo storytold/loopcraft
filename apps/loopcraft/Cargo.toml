@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+craft = { workspace = true }
 loopcraft-dsp = { workspace = true }
 loopcraft-engine = { workspace = true }
 loopcraft-midi = { workspace = true }
@@ -17,8 +18,6 @@ loopcraft-audio = { workspace = true }
 loopcraft-audiofile = { workspace = true }
 loopcraft-ui-egui = { workspace = true }
 loopcraft-plugins = { workspace = true }
-# Who draws the window frame on Linux and the BSDs: the suite's shared rule.
-craft-window = { workspace = true }
 # Nightly-v1 startup protocol and profile isolation fencing.
 craft-nightly = { workspace = true }
 egui = { workspace = true }
