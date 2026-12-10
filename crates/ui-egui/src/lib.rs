@@ -112,6 +112,16 @@ pub trait AudioRecorder {
     fn input(&mut self) -> Option<InputInfo> {
         None
     }
+    /// Begins querying the chosen input's format without blocking the interface thread.
+    /// Synchronous hosts answer immediately; desktop hosts probe on a background thread and
+    /// deliver the result through [`Self::poll_input`].
+    fn start_input_probe(&mut self) -> Option<Option<InputInfo>> {
+        Some(self.input())
+    }
+    /// Finishes a background [`Self::start_input_probe`] once it has answered.
+    fn poll_input(&mut self) -> Option<Option<InputInfo>> {
+        None
+    }
     /// Input monitoring: passes the live input on (opening the device) until handed `None`.
     fn monitor(&mut self, _to: Option<Monitored>) -> Result<(), String> {
         Err("this version of LoopCraft cannot pass its input on".into())
@@ -141,6 +151,16 @@ pub trait AudioSettingsHost {
     fn outputs(&self) -> Vec<String>;
     fn inputs(&self) -> Vec<String>;
     fn apply(&mut self, prefs: &loopcraft_engine::prefs::Prefs) -> Result<String, String>;
+    /// Begins opening the output for `prefs` without blocking the interface thread. Synchronous
+    /// hosts answer immediately; desktop hosts open in the background and deliver the outcome
+    /// through [`Self::poll`].
+    fn start_apply(&mut self, prefs: &loopcraft_engine::prefs::Prefs) -> Option<Result<String, String>> {
+        Some(self.apply(prefs))
+    }
+    /// Finishes a background [`Self::start_apply`] once the device has opened or failed.
+    fn poll(&mut self) -> Option<Result<String, String>> {
+        None
+    }
     /// How late what is played is heard, as far as the open output says.
     fn latency(&self) -> Option<Latency> {
         None
@@ -1586,6 +1606,21 @@ mod tests {
         let app = rig.app();
         assert!(!rig.has("confirm.dontSave") && app.session.project.tempo == 133.0 && !app.session.dirty, "{}", app.status);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_puts_the_fonts_in_so_the_first_pass_draws_the_workspace() {
+        let ctx = egui::Context::default();
+        let _app =
+            LoopcraftApp::new(Session::default()).install_on(&ctx, Arc::new(craft::window::system::NoWindows)).expect("the runtime installs on a bare context");
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // Fonts installed before the first pass are active on pass 0 (including custom families).
+            let galley = ui.ctx().fonts_mut(|f| f.layout_no_wrap("LoopCraft".into(), theme::display(14.0), theme::TEXT()));
+            assert!(galley.size().x > 0.0);
+        });
+        assert!(!output.textures_delta.set.is_empty());
+        // No renderer to hand the font atlas to.
+        output.textures_delta.clear();
     }
 }
 

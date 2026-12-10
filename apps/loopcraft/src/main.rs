@@ -184,18 +184,20 @@ fn main() -> eframe::Result {
         app_title,
         options,
         Box::new(move |cc| {
-            let mut app = LoopcraftApp::new(session).install(cc)?.with_recovery();
-            app.attach_audio_recorder(Box::new(audio_in::CpalIn::new(input)));
-            app.attach_audio_settings(Box::new(audio));
-            app.attach_plugin_host(Box::new(plugins::Plugins));
-            if !nightly {
-                app.show_update_outcome_on_start();
-            }
-            // Threads that hear from the outside (plugin scans, MIDI ports, file choosers) wake the window.
+            // Threads that hear from the outside (audio devices opening, plugin scans, MIDI ports, file
+            // choosers) wake the window.
             let wake = {
                 let ctx = cc.egui_ctx.clone();
                 craft::host::Wake::new(move || ctx.request_repaint())
             };
+            let mut app = LoopcraftApp::new(session).install(cc)?.with_recovery();
+            let (wake_in, wake_out) = (wake.clone(), wake.clone());
+            app.attach_audio_recorder(Box::new(audio_in::CpalIn::new(input).with_waker(move || wake_in.wake())));
+            app.attach_audio_settings(Box::new(audio.with_waker(move || wake_out.wake())));
+            app.attach_plugin_host(Box::new(plugins::Plugins));
+            if !nightly {
+                app.show_update_outcome_on_start();
+            }
             // The service queues picks; the panels half shows them and is pumped by the app once per frame.
             let (files, panels) = craft::dialogs::service::FileService::new(wake.clone());
             app.attach_files(Arc::new(files));
