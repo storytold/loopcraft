@@ -66,3 +66,26 @@ pub(crate) enum Then {
 #[derive(Default)]
 #[allow(dead_code)] // P3(shell-w6): sh.A12
 pub(crate) struct Pending {}
+
+/// Runs once per root pass: the update check, the dialogs, then their results and the
+/// continuations, and answers the outstanding pick.
+#[allow(dead_code)] // P3(shell-w6): sh.A12
+pub(crate) fn show(app: &mut crate::LoopcraftApp, ui: &mut egui::Ui) {
+    let _ = (app, ui);
+    todo!("sh.A12")
+}
+
+/// Whether the window may close now, or the exit waits on a prompt.
+#[allow(dead_code)] // P3(shell-w6): sh.A12
+pub(crate) fn close_requested(app: &mut crate::LoopcraftApp) -> craft::ui::shell::embed::CloseDecision {
+    let _ = app;
+    todo!("sh.A12")
+}
+
+/// Opens the OS files the shell reports: a zip through `file.openZip`, any other through
+/// `payload::open_file`.
+#[allow(dead_code)] // P3(shell-w6): sh.A12
+pub(crate) fn dropped_files(app: &mut crate::LoopcraftApp, files: Vec<craft::ui::contract::OsFile>) {
+    let _ = (app, files);
+    todo!("sh.A12")
+}

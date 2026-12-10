@@ -26,6 +26,13 @@ pub(super) fn events(app: &mut LoopcraftApp, project: &Project, event: &TrackEve
     todo!("ed.A12")
 }
 
+/// Runs the mute and lock switch edits that the stack reports as `CollectionEvent::Toggle`.
+#[allow(dead_code)] // P3(editors-w14): ed.A12
+pub(super) fn toggled(app: &mut LoopcraftApp, project: &Project, edit: &craft::behavior::EditEvent<craft::ui::contract::ToggleEdit<craft::timeline::TrackId>>) {
+    let _ = (app, project, edit);
+    todo!("ed.A12")
+}
+
 /// The track's context menu.
 #[allow(dead_code)] // P3(editors-w14): ed.A12
 pub(super) fn menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, track: usize) {

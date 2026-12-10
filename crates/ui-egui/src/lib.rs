@@ -596,6 +596,12 @@ pub struct LoopcraftApp {
     /// The one pick the host has outstanding, and what its answer runs.
     #[allow(dead_code)] // P3(shell-w4): sh.A7
     pick: Option<(craft::host::PickId, dialogs::Then)>,
+    /// Every hosted dialog of the app.
+    #[allow(dead_code)] // P3(shell-w4): sh.A12
+    pub(crate) dialogs: craft::ui::dialog::DialogHost,
+    /// The open prompt, the confirmation and the chosen exit.
+    #[allow(dead_code)] // P3(shell-w4): sh.A12
+    pub(crate) pending: dialogs::Pending,
 }
 
 impl LoopcraftApp {
@@ -695,6 +701,8 @@ impl LoopcraftApp {
             file_settings: Default::default(),
             script_prompt: Default::default(),
             pick: None,
+            dialogs: craft::ui::dialog::DialogHost::new(),
+            pending: Default::default(),
         }
     }
 
@@ -797,7 +805,8 @@ impl LoopcraftApp {
     /// The status line text: status, notice, lead-in, the hovered hint and the clock, in that
     /// priority.
     #[allow(dead_code)] // P3(shell-w4): sh.A9
-    pub(crate) fn hint(&self) -> String {
+    pub(crate) fn hint(&self, ctx: &egui::Context) -> String {
+        let _ = ctx;
         todo!("sh.A9")
     }
 

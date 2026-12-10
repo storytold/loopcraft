@@ -96,6 +96,21 @@ pub(crate) fn editor_body(app: &mut LoopcraftApp, ui: &mut Ui, target: PluginTar
     todo!("rm.A6")
 }
 
+/// The title of the plugin's window, `"{name} ({kind})"`; `None` when the target is gone.
+#[allow(dead_code)] // P3(rack-mixer-w8): rm.A6
+pub(crate) fn title(app: &LoopcraftApp, target: PluginTarget) -> Option<String> {
+    let _ = (app, target);
+    todo!("rm.A6")
+}
+
+/// Sets one parameter of the plugin at `place`; the one way to set a plugin parameter. `drag`
+/// names the control, so a drag on it is one undo step.
+#[allow(dead_code)] // P3(rack-mixer-w8): rm.A6
+pub(crate) fn set_param(app: &mut LoopcraftApp, place: Place, param: &str, value: f32, drag: Option<String>) {
+    let _ = (app, place, param, value, drag);
+    todo!("rm.A6")
+}
+
 pub fn show_windows(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
     let project = app.session.project.clone();
     // The project changed, by whatever path: every window follows its plugin or closes with it.
@@ -172,7 +187,8 @@ fn automation_target(project: &Project, target: Place, param: usize) -> Value {
 
 /// Sets one parameter of `target` through its command; `id` names the control, so a drag on it
 /// is one undo step.
-fn set_param(app: &mut LoopcraftApp, target: Place, id: &str, param: &str, value: f32) {
+// P3(rack-mixer-w8): rm.A6
+fn set_param_old(app: &mut LoopcraftApp, target: Place, id: &str, param: &str, value: f32) {
     let (command, mut params) = param_command(target);
     params["param"] = json!(param);
     params["value"] = json!(value);
@@ -423,7 +439,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         let Some(listed) = params.get(i) else { continue };
         let (id, d) = if kit { pads::knob(&tag, i, listed) } else { (format!("{tag}.{}", listed.id), *listed) };
         if let Some(v) = control(app, ui, cell_at(column, row), &id, &d, plugin.get(i), false, Some(automation_target(project, target, i))) {
-            set_param(app, target, &id, listed.id, v);
+            set_param_old(app, target, &id, listed.id, v);
         }
     }
     // An envelope the page's knobs shape is drawn in what they leave of their last row.
@@ -676,7 +692,7 @@ pub(crate) fn wave_handles(app: &mut LoopcraftApp, ui: &Ui, id: &str, inner: Rec
             app.focus.nudge(ui, &resp).map(|nudge| nudge.of(at, d.default))
         };
         if let Some(to) = to.map(|to| to.clamp(0.0, 1.0)).filter(|to| (to - at).abs() > f32::EPSILON) {
-            set_param(app, target, &control, d.id, to);
+            set_param_old(app, target, &control, d.id, to);
         }
     }
 }
@@ -851,7 +867,7 @@ fn equalizer(app: &mut LoopcraftApp, ui: &Ui, rect: Rect, target: Place, tag: &s
 
         let mut set = |index: usize, value: f32| {
             if let Some(d) = plugin.kind.params().get(index) {
-                set_param(app, target, &id, d.id, value);
+                set_param_old(app, target, &id, d.id, value);
             }
         };
         let default = |index: usize| plugin.kind.params().get(index).map_or(0.0, |d| d.default);

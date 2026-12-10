@@ -43,6 +43,14 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut egui::Ui) {
     todo!("br.A7")
 }
 
+/// Shows `path` in the file manager as a job of the frame's host; an error comes back as
+/// `Show in file manager: {e}` in the strip's state, and under an isolated scope nothing runs.
+#[allow(dead_code)] // P3(browser-w7): br.A7
+pub(crate) fn reveal(app: &mut LoopcraftApp, ui: &egui::Ui, path: &std::path::Path) {
+    let _ = (app, ui, path);
+    todo!("br.A7")
+}
+
 pub(crate) fn show_old(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
     // P3(browser-w7): br.A7
     app.session.poll_jobs();

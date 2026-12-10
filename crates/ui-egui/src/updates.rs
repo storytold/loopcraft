@@ -235,6 +235,32 @@ impl Updates {
             eprintln!("Couldn't restart after updating: {error}");
         }
     }
+
+    /// Starts a manual check, sharing a check already running.
+    #[allow(dead_code)] // P3(shell-w6): sh.A12
+    pub fn check_now(&mut self) {
+        todo!("sh.A12")
+    }
+
+    /// Runs the update flow for one pass: its dialogs go through `dialogs`, and what the app
+    /// should do about it comes back.
+    #[allow(dead_code)] // P3(shell-w6): sh.A12
+    pub fn run(&mut self, dialogs: &mut craft::ui::dialog::DialogHost, can_start: bool) -> craft::update::updater::Action {
+        let _ = (dialogs, can_start);
+        todo!("sh.A12")
+    }
+
+    /// Whether files are being replaced, so editing and control commands pause.
+    #[allow(dead_code)] // P3(shell-w6): sh.A12
+    pub fn is_installing(&self) -> bool {
+        todo!("sh.A12")
+    }
+
+    /// Starts the prepared helper at the exit.
+    #[allow(dead_code)] // P3(shell-w6): sh.A12
+    pub fn start_pending_update(&mut self) {
+        todo!("sh.A12")
+    }
 }
 
 /// Runs the Windows installation helper before opening a normal application window.

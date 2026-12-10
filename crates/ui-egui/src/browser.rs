@@ -1049,7 +1049,7 @@ fn options(app: &mut LoopcraftApp, ui: &mut Ui, st: &State) -> Option<&'static s
     chosen
 }
 
-pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let rect = ui.max_rect(); // P3(browser-w5): br.A5
     let p = ui.painter().clone();
     p.rect_filled(rect, 0.0, t::BROWSER());
