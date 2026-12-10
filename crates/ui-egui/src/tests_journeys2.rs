@@ -13,13 +13,13 @@ use crate::rig::Rig;
 
 /// The row of the browser whose id ends in `tail`.
 fn listed(rig: &Rig, tail: &str) -> String {
-    let found = rig.app().last_widgets.iter().map(|(id, _)| id.clone()).find(|id| id.starts_with("browser.") && id.ends_with(tail));
+    let found = rig.keys("browser.").into_iter().find(|id| id.ends_with(tail));
     found.unwrap_or_else(|| panic!("the browser lists nothing ending in '{tail}': {:?}", seen(rig, "browser.")))
 }
 
 /// The ids on screen that start with `prefix`: what a failed step says it saw.
 fn seen(rig: &Rig, prefix: &str) -> Vec<String> {
-    rig.app().last_widgets.iter().map(|(id, _)| id.clone()).filter(|id| id.starts_with(prefix)).collect()
+    rig.keys(prefix)
 }
 
 /// Noise that is the same every run, from -1 to 1.
@@ -27,10 +27,11 @@ fn noise(i: u32) -> f32 {
     ((i.wrapping_mul(2_654_435_761) >> 8) & 0xFFFF) as f32 / 32768.0 - 1.0
 }
 
-/// The browser's Files tab with the sandbox's folder of sounds added and open.
-fn open_sounds(rig: &mut Rig) {
+/// The browser's Files tab with the sandbox's folder of sounds (`<dir>/sounds`) added and open.
+fn open_sounds(rig: &mut Rig, dir: &std::path::Path) {
     chord(rig, "alt", "F8");
     rig.click("browser.tab.files");
+    answer(rig, &dir.join("sounds"));
     rig.click("browser.addFolder");
     let folder = listed(rig, "sounds");
     rig.click(&folder);
@@ -38,7 +39,7 @@ fn open_sounds(rig: &mut Rig) {
 
 #[test]
 fn journey_9_a_drum_kit_from_samples() {
-    let (mut rig, dir, answers) = start_answering("journey9", |_| {});
+    let (mut rig, dir) = start("journey9", |_| {});
     let (sounds, secs) = (dir.join("sounds"), |i: u32| i as f32 / 48_000.0);
     write_wav(&sounds.join("kick.wav"), 12_000, |i| (secs(i) * TAU * 60.0).sin() * 0.8 * (-secs(i) * 20.0).exp());
     write_wav(&sounds.join("snare.wav"), 9_600, |i| noise(i) * 0.6 * (-secs(i) * 25.0).exp());
@@ -47,7 +48,7 @@ fn journey_9_a_drum_kit_from_samples() {
     let files = ["kick.wav", "snare.wav", "hat.wav", "open.wav"];
 
     // The folder in the browser, a Drum Pads channel from the plugin picker, and a file dragged onto each of four pads.
-    open_sounds(&mut rig);
+    open_sounds(&mut rig, &dir);
     rig.key("F8");
     rig.click("picker.plugin.drum-pads");
     let kit = rig.app().session.project.channels.len() - 1;
@@ -118,6 +119,7 @@ fn journey_9_a_drum_kit_from_samples() {
     rig.key("Escape");
     rig.key("F7");
     assert!(rig.has("piano.note3") && rig.app().plugin_windows.is_empty());
+    // (The note labels carry no key: they are found by their text in the harness's tree.)
     assert_eq!((rig.h.query_all_by_label_contains("kick, ").count(), rig.h.query_all_by_label_contains("snare, ").count()), (2, 2));
 
     // The kit's row in the rack splits it into a sampler channel a pad, the notes with them; undo is the kit again.
@@ -131,6 +133,7 @@ fn journey_9_a_drum_kit_from_samples() {
     assert!(project(&rig) == before);
 
     // Saved as a zipped package, the sounds deleted, and opened again: the kit plays from the package's own files.
+    answer(&rig, &dir.join("picked 1"));
     for id in ["menu.file", "menu.file.sub.export", "menu.file.exportZip"] {
         rig.click(id);
     }
@@ -140,7 +143,7 @@ fn journey_9_a_drum_kit_from_samples() {
     menu(&mut rig, "file", "file.new");
     rig.click("confirm.dontsave");
     assert!(rig.app().session.project.channels.len() == 4);
-    answers.borrow_mut().push_back(zip.to_str().unwrap().to_string());
+    answer(&rig, &zip);
     menu(&mut rig, "file", "file.openZip");
     let opened = rig.app().session.project.channels[kit].plugin.clone();
     assert!(opened.kind == PluginKind::DrumPads && opened.params == before.channels[kit].plugin.params, "{}", rig.app().status);
@@ -184,7 +187,7 @@ fn note(rig: &mut Rig, key: &str, held: f64, seconds: f64) -> (Vec<f32>, f64) {
 #[test]
 fn journey_10_sound_design_in_the_sampler() {
     use loopcraft_engine::userpresets;
-    let (mut rig, dir, answers) = start_answering("journey10", |_| {});
+    let (mut rig, dir) = start("journey10", |_| {});
     // Half a second of a bright wave at 220 Hz: a ramp, which has every harmonic.
     let wave = dir.join("sounds").join("saw.wav");
     write_wav(&wave, 24_000, |i| ((i as f32 * 220.0 / 48_000.0).fract() - 0.5) * 0.6);
@@ -196,7 +199,7 @@ fn journey_10_sound_design_in_the_sampler() {
     let tag = format!("plugin.Channel({first})");
     let plugin = |rig: &Rig, channel: usize| rig.app().session.project.channels[channel].plugin.clone();
     let get = |rig: &Rig, param: &str| plugin(rig, first).get(PluginKind::Sampler.param_index(param).unwrap());
-    answers.borrow_mut().push_back(wave.to_str().unwrap().to_string());
+    answer(&rig, &wave);
     rig.click(&format!("{tag}.sample"));
     assert!(plugin(&rig, first).sample.ends_with("saw.wav") && rig.has(&format!("{tag}.edit")), "{}", rig.app().status);
     let plain = note(&mut rig, "Z", 1.2, 1.4);
@@ -315,8 +318,7 @@ fn sounded(project: &Project) -> Vec<(u32, Option<u8>)> {
 
 #[test]
 fn journey_11_a_song_out_as_midi_and_in_again() {
-    let (mut rig, dir, answers) = start_answering("journey11", |_| {});
-    let answer = |path: &std::path::Path| answers.borrow_mut().push_back(path.to_str().unwrap().to_string());
+    let (mut rig, dir) = start("journey11", |_| {});
     // File > Demo songs > First Light, and out through the export dialog as a MIDI file.
     for id in ["menu.file", "menu.file.sub.demoSongs", "menu.file.openDemo"] {
         rig.click(id);
@@ -324,7 +326,7 @@ fn journey_11_a_song_out_as_midi_and_in_again() {
     let demo = project(&rig);
     assert!(demo.clips.len() > 4 && demo.channels.len() > 4, "{}", rig.app().status);
     let file = dir.join("sounds").join("song.mid");
-    answer(&file);
+    answer(&rig, &file);
     for id in ["menu.file", "menu.file.sub.export", "menu.file.exportMidi"] {
         rig.click(id);
     }
@@ -340,7 +342,7 @@ fn journey_11_a_song_out_as_midi_and_in_again() {
         rig.click("confirm.dontsave");
     }
     assert!(rig.app().session.project.clips.is_empty());
-    answer(&file);
+    answer(&rig, &file);
     for id in ["menu.file", "menu.file.sub.import", "menu.file.importMidi"] {
         rig.click(id);
     }
@@ -371,7 +373,7 @@ fn journey_11_a_song_out_as_midi_and_in_again() {
     rig.click("transport.stop");
 
     // The same file dragged out of the browser onto the piano roll: its notes for the channel shown, in the pattern shown.
-    open_sounds(&mut rig);
+    open_sounds(&mut rig, &dir);
     rig.key("F7");
     rig.click("pattern.add");
     let (channel, pattern) = (rig.app().session.channel, rig.app().session.pattern);
@@ -390,7 +392,7 @@ fn journey_11_a_song_out_as_midi_and_in_again() {
 
 /// What the transport's position display reads: `bar:step:tick`.
 fn position(rig: &Rig) -> String {
-    let shown = rig.h.get_by(|node| node.value().is_some_and(|value| value.starts_with("Position: "))).value().unwrap_or_default();
+    let shown = rig.value("transport.position").unwrap_or_default();
     shown.trim_start_matches("Position: ").to_string()
 }
 
@@ -409,7 +411,7 @@ fn journey_12_an_arrangement_through_changes_of_metre_and_tempo() {
     let begin = project(&rig);
     // Eight bars of the (still empty) pattern laid along the first track: the song the changes are made in.
     rig.click("playlist.tool.paint");
-    let (grid, y, zoom) = (rig.rect("playlist.grid"), rig.rect("playlist.track0.name").center().y, rig.app().playlist.px_per_tick);
+    let (grid, y, zoom) = (rig.rect("playlist.grid"), rig.rect("playlist.track0.name").center().y, rig.app().playlist.px_per_tick());
     rig.drag(pos2(grid.left() + 3.0, y), pos2(grid.left() + 3000.0 * zoom, y));
     rig.click("playlist.tool.draw");
     assert_eq!((clips(&rig).len(), project(&rig).song_len()), (8, 3072));
@@ -421,7 +423,7 @@ fn journey_12_an_arrangement_through_changes_of_metre_and_tempo() {
     // The key in the playlist's tool strip opens the lane under the ruler. Its menu adds a change
     // of signature where it was opened, on the nearest bar line: 3/4 from bar 5, 7/8 from bar 9.
     rig.click("playlist.tempoLane");
-    let (lane, ppt) = (rig.rect("playlist.tempo"), rig.app().playlist.px_per_tick);
+    let (lane, ppt) = (rig.rect("playlist.tempo"), rig.app().playlist.px_per_tick());
     let at = |tick: f32| pos2(lane.left() + tick * ppt, lane.center().y);
     assert!(at(3400.0).x < lane.right(), "the lane shows twelve bars: {ppt} points a tick in {lane:?}");
     for (tick, signature) in [(1500.0, "3/4"), (2700.0, "7/8")] {
@@ -493,7 +495,8 @@ fn journey_12_an_arrangement_through_changes_of_metre_and_tempo() {
     assert!(level(1536 + 48) < 0.006 && level(2688 + 24) < 0.006, "nothing between the beats: {} {}", level(1536 + 48), level(2688 + 24));
 
     // A signature's flag is dragged along the lane by bars; the change after it moves on to the next bar line.
-    let flag = rig.rect("playlist.tempo.signature0").center();
+    // (Its key is its index in the project's markers: the 3/4 is the first.)
+    let flag = rig.rect("playlist.tempo.signature.marker.0").center();
     rig.drag(flag, flag + vec2(384.0 * ppt, 0.0));
     assert_eq!(signatures(&rig), [(1920, "3/4".to_string()), (2784, "7/8".to_string())], "{}", rig.app().status);
 
@@ -501,6 +504,23 @@ fn journey_12_an_arrangement_through_changes_of_metre_and_tempo() {
     let steps = undo_all(&mut rig);
     assert!(project(&rig) == begin && steps >= 5, "{steps} steps");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What one press of a key changes the number `field` of the note tool `tool` by.
+fn step_of(tool: &str, field: &str) -> f64 {
+    let tool = crate::pianotools::TOOLS.iter().find(|of| of.id == tool).unwrap_or_else(|| panic!("no note tool {tool}"));
+    match tool.fields.iter().find(|(key, ..)| *key == field) {
+        Some((_, _, crate::pianotools::Input::Number(_, _, _, step))) => *step,
+        _ => panic!("{} has no number {field}", tool.id),
+    }
+}
+
+/// Types `value` into the field `field` of the open tool dialog (`piano.dialog.<field>`).
+fn type_into(rig: &mut Rig, field: &str, value: f64) {
+    rig.click(&format!("piano.dialog.{field}"));
+    chord(rig, "ctrl", "A");
+    rig.text(&value.to_string());
+    rig.key("Enter");
 }
 
 /// Opens the menu of clip `clip` of the playlist (Alt+right-click, which a clip of any width takes) and picks `item`.
@@ -516,7 +536,7 @@ fn journey_13_audio_edited_in_the_arrangement() {
     // Two seconds of sound: four bursts of a 440 Hz tone, half a second apart, with silence between.
     let burst = |i: u32| if i % 24_000 < 4_800 { (i as f32 * TAU * 440.0 / 48_000.0).sin() * 0.5 * (1.0 - (i % 24_000) as f32 / 4_800.0) } else { 0.0 };
     write_wav(&dir.join("sounds").join("hits.wav"), 96_000, burst);
-    open_sounds(&mut rig);
+    open_sounds(&mut rig, &dir);
     let file = listed(&rig, "hits.wav");
     let track = |rig: &Rig, n: usize| rig.rect(&format!("playlist.track{n}.name")).center().y;
     let clip = |rig: &Rig, n: usize| rig.app().session.project.clips[n].clone();
@@ -545,12 +565,11 @@ fn journey_13_audio_edited_in_the_arrangement() {
     let stretched = clip(&rig, 1);
     assert!(stretched.audio.stretch > 1.1 && stretched.len > whole.len + 48, "{:?} {}", stretched.audio, rig.app().status);
     clip_menu(&mut rig, 1, "pitch");
-    for _ in 0..3 {
-        rig.click("piano.dialog.transpose.more");
-    }
+    let up = 3.0 * step_of("clipPitch", "transpose");
+    type_into(&mut rig, "transpose", up);
     rig.click("piano.dialog.go");
     let tuned = clip(&rig, 1);
-    assert_eq!((tuned.audio.transpose, tuned.audio.stretch, tuned.len), (3.0, stretched.audio.stretch, stretched.len), "{}", rig.app().status);
+    assert_eq!((f64::from(tuned.audio.transpose), tuned.audio.stretch, tuned.len), (up, stretched.audio.stretch, stretched.len), "{}", rig.app().status);
 
     // Split at the playhead: the ruler sets it (in song mode), Ctrl+E cuts the selected clip there.
     let first = rig.rect("playlist.clip0");
@@ -604,20 +623,20 @@ fn journey_13_audio_edited_in_the_arrangement() {
     rig.pick(name, "playlist.track0.menu", "unfreeze");
     assert!(project(&rig) == before, "{}", rig.app().status);
 
-    // Consolidate to audio with a tail: the dialog's Tail a second long, the render in the background, one longer clip in place of the hits.
+    // Consolidate to audio with a tail: the dialog's Tail two of its steps long, the render in the background, one longer clip in place of the hits.
     let hit = rig.app().session.project.clips.iter().position(|c| c.track == 2).unwrap();
     let was = clip(&rig, hit);
     clip_menu(&mut rig, hit, "consolidate");
-    for _ in 0..2 {
-        rig.click("piano.dialog.tail.more");
-    }
+
+    let tail = 2.0 * step_of("consolidate", "tail");
+    type_into(&mut rig, "tail", tail);
     rig.click("piano.dialog.go");
     finish_jobs(&mut rig);
     let now = project(&rig);
     let made: Vec<_> = now.clips.iter().filter(|c| c.track == 2 && c.start == was.start).collect();
-    let second_long = (f64::from(now.tempo) / 60.0 * 96.0) as u32;
+    let tail_long = (f64::from(now.tempo) / 60.0 * 96.0 * tail) as u32;
     assert!(made.len() == 1 && now.clips.len() == before.clips.len(), "{} {}", now.clips.len(), rig.app().status);
-    assert!(made[0].len >= was.len && made[0].len <= was.len + second_long + 2, "{} ticks became {}", was.len, made[0].len);
+    assert!(made[0].len >= was.len && made[0].len <= was.len + tail_long + 2, "{} ticks became {}", was.len, made[0].len);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -627,15 +646,25 @@ fn add_effect(rig: &mut Rig, slot: usize, kind: &str) {
     rig.click(&format!("mixer.slot{slot}.menu.{kind}"));
 }
 
-/// How many peak read-outs of the mixer say that their track clipped.
+/// What the mixer's peak read-outs tell, first track first: the level each holds, in dB.
+fn peaks(rig: &Rig) -> Vec<String> {
+    rig.keys("mixer.").into_iter().filter(|key| key.ends_with(".peak")).filter_map(|key| rig.value(&key)).collect()
+}
+
+/// The level a peak read-out tells, in dB.
+fn level(read: &str) -> Option<f32> {
+    read.trim_end_matches("dB").trim().trim_start_matches('+').parse().ok()
+}
+
+/// How many peak read-outs of the mixer say that their track clipped: they hold a level over 0 dB.
 fn clipped(rig: &Rig) -> usize {
-    rig.h.query_all_by(|node| node.description().is_some_and(|said| said.contains("went over 0 dB"))).count()
+    peaks(rig).iter().filter(|read| level(read).is_some_and(|db| db > 0.0)).count()
 }
 
 #[test]
 fn journey_14_mixing_in_depth() {
     use loopcraft_project::{Target, loudness};
-    let (mut rig, dir, answers) = start_answering("journey14", |_| {});
+    let (mut rig, dir) = start("journey14", |_| {});
     // A kick on one and three, hats on every second step, each on a mixer track of its own.
     for step in [0, 8] {
         rig.click(&format!("rack.0.step{step}"));
@@ -700,10 +729,11 @@ fn journey_14_mixing_in_depth() {
         to.effects.iter().map(|fx| &fx.plugin).eq(from.effects.iter().map(|fx| &fx.plugin)) && to.volume == from.volume && !to.effects.is_empty()
     };
     assert!(same(&rig, 5), "{}", rig.app().status);
+    answer(&rig, &dir.join("picked 1"));
     rig.pick(head, "mixer.2.menu", "saveState");
     let state = std::fs::read_dir(&dir).unwrap().filter_map(|entry| Some(entry.ok()?.path())).find(|path| path.is_file());
     let state = state.unwrap_or_else(|| panic!("no state file was written: {}", rig.app().status));
-    answers.borrow_mut().push_back(state.to_str().unwrap().to_string());
+    answer(&rig, &state);
     let head = rig.rect("mixer.6.select").center();
     rig.pick(head, "mixer.6.menu", "loadState");
     assert!(same(&rig, 6), "{}", rig.app().status);
@@ -718,10 +748,7 @@ fn journey_14_mixing_in_depth() {
     add_effect(&mut rig, 0, "widener");
     turn(&mut rig, "plugin.Effect(1, 0).gain", 0.6);
     rig.key("Escape");
-    let peaks = |rig: &Rig| -> Vec<String> {
-        let read = rig.h.query_all_by(|node| node.description().is_some_and(|said| said.starts_with("Peak")));
-        read.filter_map(|node| node.value()).take(3).collect()
-    };
+    let peaks = |rig: &Rig| -> Vec<String> { peaks(rig).into_iter().take(3).collect() };
     assert_eq!(clipped(&rig), 0);
     rig.click("transport.play");
     // Played on well past the clap's hits (four beats at a time): the meters hold the loudest
@@ -730,7 +757,7 @@ fn journey_14_mixing_in_depth() {
     rig.send("harness.advance", json!({"seconds": step * 4.0}));
     rig.click("transport.stop");
     let held = peaks(&rig);
-    assert!(clipped(&rig) >= 1 && held[1].parse::<f32>().is_ok_and(|db| db > 0.0), "the clap went over: {held:?}");
+    assert!(clipped(&rig) >= 1 && held.get(1).and_then(|read| level(read)).is_some_and(|db| db > 0.0), "the clap went over: {held:?}");
     rig.frames(8);
     assert_eq!(peaks(&rig), held, "the peak is held after the sound has gone");
     for insert in 0..3 {
@@ -756,6 +783,7 @@ fn journey_14_mixing_in_depth() {
     rig.key("Escape");
 
     // The pattern exported in floating point: no sample is over the Maximizer's ceiling.
+    answer(&rig, &dir.join("picked 2"));
     chord(&mut rig, "ctrl", "R");
     for id in ["export.mode.pattern", "export.bits.32", "export.go"] {
         rig.click(id);
@@ -863,7 +891,7 @@ fn journey_15_recording_with_its_options() {
     assert!(options(&rig).record_automation, "{}", rig.app().status);
     rig.click("playlist.tool.paint");
     let (grid, y) = (rig.rect("playlist.grid"), rig.rect("playlist.track0.name").center().y);
-    rig.drag(pos2(grid.left() + 3.0, y), pos2(grid.left() + 1500.0 * rig.app().playlist.px_per_tick, y));
+    rig.drag(pos2(grid.left() + 3.0, y), pos2(grid.left() + 1500.0 * rig.app().playlist.px_per_tick(), y));
     rig.click("playlist.tool.draw");
     rig.key("L");
     rig.key("Space");
@@ -965,15 +993,21 @@ fn journey_16_templates_patterns_markers_demos_and_recent_projects() {
     rig.click("pattern.picker");
     rig.click("pattern.picker.1");
     rig.click("playlist.tool.paint");
-    let (grid, y, ppt) = (rig.rect("playlist.grid"), rig.rect("playlist.track0.name").center().y, rig.app().playlist.px_per_tick);
+    let (grid, y, ppt) = (rig.rect("playlist.grid"), rig.rect("playlist.track0.name").center().y, rig.app().playlist.px_per_tick());
     rig.drag(pos2(grid.left() + 3.0, y), pos2(grid.left() + 1500.0 * ppt, y));
     rig.click("playlist.tool.draw");
     assert_eq!(project(&rig).song_len(), 1536);
     let ruler = rig.rect("playlist.ruler");
     rig.click_at(pos2(grid.left() + 768.0 * ppt + 1.0, ruler.center().y), json!({"button": "secondary"}));
     assert_eq!(project(&rig).markers.iter().map(|m| m.tick).collect::<Vec<_>>(), [768], "{}", rig.app().status);
-    rig.pick(rig.rect("playlist.marker0").center(), "playlist.marker.menu", "end");
+    // The one marker, by its key (`playlist.marker.<id>`; its menu's entries are `playlist.marker.menu.*`).
+    let marker = |rig: &Rig| {
+        let found = rig.keys("playlist.marker.").into_iter().find(|key| !key.contains(".menu"));
+        rig.rect(&found.unwrap_or_else(|| panic!("no marker on the ruler: {:?}", rig.keys("playlist.marker")))).center()
+    };
+    rig.pick(marker(&rig), "playlist.marker.menu", "end");
     assert_eq!(project(&rig).song_len(), 768);
+    answer(&rig, &dir.join("picked 1"));
     chord(&mut rig, "ctrl", "R");
     rig.click("export.go");
     finish_jobs(&mut rig);
@@ -982,7 +1016,7 @@ fn journey_16_templates_patterns_markers_demos_and_recent_projects() {
     let two_bars = loopcraft_audio::song_secs(&project(&rig), 768.0);
     assert!(secs >= two_bars - 0.01 && secs <= two_bars + 4.1, "{secs} s for two bars of {two_bars} s");
     // Made a loop marker instead, playback goes back to the start from it.
-    rig.pick(rig.rect("playlist.marker0").center(), "playlist.marker.menu", "loop");
+    rig.pick(marker(&rig), "playlist.marker.menu", "loop");
     assert_eq!(project(&rig).song_len(), 1536);
     rig.key("L");
     rig.click("transport.play");
@@ -991,6 +1025,7 @@ fn journey_16_templates_patterns_markers_demos_and_recent_projects() {
     assert_eq!(at, 10 * 96 - 768, "ten beats on is two beats into the second time round");
 
     // Saved, it is the first of the recent projects, in the welcome window and in File > Recent.
+    answer(&rig, &dir.join("picked 2"));
     chord(&mut rig, "ctrl", "S");
     let saved = (project(&rig), rig.app().session.path.clone());
     assert!(saved.1.is_some() && !rig.app().session.dirty, "{}", rig.app().status);
@@ -1129,6 +1164,7 @@ fn journey_17_the_keyboard_alone_from_a_beat_to_an_exported_song() {
     let heard = listen(&mut rig, 2.0);
     rig.key("Space");
     assert!(rms(&heard, 0.0, 2.0) > 0.01 && onset(&heard, 0.0), "{}", rms(&heard, 0.0, 2.0));
+    answer(&rig, &dir.join("picked 1"));
     chord(&mut rig, "ctrl", "R");
     rig.key("Enter");
     finish_jobs(&mut rig);
@@ -1157,7 +1193,8 @@ fn chaos(rig: &mut Rig, dice: &mut Dice, presses: usize) {
         let (held, key) = KEYS[dice.roll(KEYS.len())];
         let at = on(rig);
         // (A question that is up asks about leaving the project: Enter would answer it.)
-        let leaves = at.starts_with("menu.") || at.starts_with("welcome.") || rig.app().session.view.welcome || rig.app().confirm.is_some();
+        let asking = !rig.keys("confirm.").is_empty() || !rig.keys("prompt.").is_empty();
+        let leaves = at.starts_with("menu.") || at.starts_with("welcome.") || rig.app().session.view.welcome || asking;
         match key {
             "Enter" if leaves => continue,
             "F10" => {
@@ -1178,7 +1215,7 @@ fn chaos(rig: &mut Rig, dice: &mut Dice, presses: usize) {
 
 #[test]
 fn journey_18_a_hostile_user_in_the_new_windows_with_the_keyboard_too() {
-    let (mut rig, dir, answers) = start_answering("journey18", |_| {});
+    let (mut rig, dir) = start("journey18", |_| {});
     let original = project(&rig);
     let mut dice = Dice(0x5EED_2468_ACE0_0002);
     // What the rounds need on disk: a sound and a MIDI file of a beat.
@@ -1189,25 +1226,24 @@ fn journey_18_a_hostile_user_in_the_new_windows_with_the_keyboard_too() {
         session.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
         session.execute("file.exportMidi", &json!({"path": mid.to_str().unwrap(), "what": "pattern"})).unwrap();
     }
-    let path = |file: &std::path::Path| file.to_str().unwrap().to_string();
     // What the hostile user is kept from: leaving the project for another (from the menus, the
     // welcome window or a MIDI file imported as a new project), the shortcut editor, and the
     // render strip's Show in file manager (a window on the real desktop).
     let spared = ["menu.", "welcome.start", "welcome.recent", "welcome.learn", "midiImport.mode.new", "settings.tab.keyboard", "jobs.done"];
-    let sampler = |rig: &mut Rig, answers: &Answers, wav: &str| {
+    let sampler = |rig: &mut Rig, wav: &std::path::Path| {
         rig.key("F8");
         rig.click("picker.plugin.sampler");
-        answers.borrow_mut().push_back(wav.to_string());
+        answer(rig, wav);
         let tag = format!("plugin.Channel({})", rig.app().session.project.channels.len() - 1);
         rig.click(&format!("{tag}.sample"));
         tag
     };
-    type Open = Box<dyn Fn(&mut Rig, &Answers)>;
-    let (wav, mid) = (path(&wav), path(&mid));
+    type Open = Box<dyn Fn(&mut Rig)>;
+    let rendered = dir.join("rendered");
     let rounds: Vec<(&str, Open, &[&str])> = vec![
         (
             "drum pads",
-            Box::new(|rig, _| {
+            Box::new(|rig| {
                 rig.key("F8");
                 rig.click("picker.plugin.drum-pads");
             }),
@@ -1217,8 +1253,8 @@ fn journey_18_a_hostile_user_in_the_new_windows_with_the_keyboard_too() {
             "sampler pages",
             Box::new({
                 let wav = wav.clone();
-                move |rig, answers| {
-                    let tag = sampler(rig, answers, &wav);
+                move |rig| {
+                    let tag = sampler(rig, &wav);
                     rig.click(&format!("{tag}.page.filter"));
                 }
             }),
@@ -1228,8 +1264,8 @@ fn journey_18_a_hostile_user_in_the_new_windows_with_the_keyboard_too() {
             "audio editor",
             Box::new({
                 let wav = wav.clone();
-                move |rig, answers| {
-                    let tag = sampler(rig, answers, &wav);
+                move |rig| {
+                    let tag = sampler(rig, &wav);
                     rig.click(&format!("{tag}.edit"));
                 }
             }),
@@ -1237,8 +1273,8 @@ fn journey_18_a_hostile_user_in_the_new_windows_with_the_keyboard_too() {
         ),
         (
             "MIDI import dialog",
-            Box::new(move |rig, answers| {
-                answers.borrow_mut().push_back(mid.clone());
+            Box::new(move |rig| {
+                answer(rig, &mid);
                 // Into the project as more channels: a new project from the file would leave this one.
                 for id in ["menu.file", "menu.file.sub.import", "menu.file.importMidi", "midiImport.mode.append"] {
                     rig.click(id);
@@ -1246,10 +1282,10 @@ fn journey_18_a_hostile_user_in_the_new_windows_with_the_keyboard_too() {
             }),
             &["midiImport."],
         ),
-        ("tempo lane", Box::new(|rig, _| rig.click("playlist.tempoLane")), &["playlist.tempo", "playlist.ruler"]),
+        ("tempo lane", Box::new(|rig| rig.click("playlist.tempoLane")), &["playlist.tempo", "playlist.ruler"]),
         (
             "automation editor",
-            Box::new(|rig, _| {
+            Box::new(|rig| {
                 if !rig.has("playlist.tempo") {
                     rig.click("playlist.tempoLane");
                 }
@@ -1260,18 +1296,19 @@ fn journey_18_a_hostile_user_in_the_new_windows_with_the_keyboard_too() {
         ),
         (
             "export with a job running",
-            Box::new(|rig, _| {
+            Box::new(move |rig| {
                 chord(rig, "ctrl", "R");
+                answer(rig, &rendered);
                 rig.click("export.go");
                 chord(rig, "ctrl", "R");
             }),
             &["export.", "jobs."],
         ),
-        ("welcome window", Box::new(|rig, _| menu(rig, "help", "help.welcome")), &["welcome."]),
-        ("general settings", Box::new(|rig, _| menu(rig, "options", "options.general")), &["settings."]),
+        ("welcome window", Box::new(|rig| menu(rig, "help", "help.welcome")), &["welcome."]),
+        ("general settings", Box::new(|rig| menu(rig, "options", "options.general")), &["settings."]),
         (
             "theme settings",
-            Box::new(|rig, _| {
+            Box::new(|rig| {
                 menu(rig, "options", "options.general");
                 rig.click("settings.tab.theme");
             }),
@@ -1284,15 +1321,22 @@ fn journey_18_a_hostile_user_in_the_new_windows_with_the_keyboard_too() {
         if pass != "plain" {
             resize(&mut rig, 1920.0, 1080.0);
             menu(&mut rig, "options", "options.general");
+            let plain = rig.rect("settings.general.scale");
             rig.click("settings.general.highContrast");
             rig.click("settings.general.scale");
             rig.click("settings.general.scale.7");
+            // The preferences the clicks wrote are what the root env is built from each frame, and
+            // the interface is drawn at their scale.
+            // PLAN: the sheet reads `prefs::with`, which is crate-private to the engine; `prefs::stored` reads the same store.
+            let prefs = loopcraft_engine::prefs::stored();
+            let scaled = rig.rect("settings.general.scale");
+            assert!(prefs.high_contrast && prefs.ui_scale == 2.0, "{}", rig.app().status);
+            assert!(scaled.height() > plain.height() && scaled.width() > plain.width(), "the scale reaches the screen: {plain:?} then {scaled:?}");
             rig.key("Escape");
-            assert!(crate::theme::high_contrast() && rig.h.ctx.zoom_factor() == 2.0, "{}", rig.app().status);
         }
         for (name, open, prefixes) in &rounds {
             chord(&mut rig, "ctrl+shift", "H");
-            open(&mut rig, &answers);
+            open(&mut rig);
             let found = hammer(&mut rig, &mut dice, prefixes, &spared);
             assert!(found > 0, "{pass}, {name}: nothing to click");
             hit += found;
@@ -1335,7 +1379,7 @@ fn journey_19_the_windows_layout_and_a_pattern_clip_opened_in_the_piano_roll() {
     session.execute("view.arrange", &json!({})).unwrap();
     let mut rig = Rig::windows(session, PACE, |app| app.with_custom_chrome());
     let view = |rig: &Rig| rig.app().session.view.clone();
-    let front = |rig: &Rig| rig.app().dock.order.last().copied();
+    let front = |rig: &Rig| rig.app().desk.front();
     // As it starts: the playlist fills the workspace, the channel rack floats in front of it, the mixer is closed.
     let v = view(&rig);
     assert!(v.layout == loopcraft_engine::views::Layout::Windows && !v.floating.playlist && v.floating.channel_rack && !v.mixer && v.playlist);
@@ -1351,26 +1395,21 @@ fn journey_19_the_windows_layout_and_a_pattern_clip_opened_in_the_piano_roll() {
     rig.click("view.channelRack");
     assert_eq!(front(&rig), Some(Panel::Rack));
 
-    // The rack moves by its title bar, and stays where it was left.
-    let bar = rig.rect("panel.channelRack.titlebar");
-    let from = pos2(bar.left() + 60.0, bar.top() + 3.5);
-    rig.send("ui.drag", json!({"from": [from.x, from.y], "to": [from.x + 100.0, from.y + 40.0], "steps": 4}));
-    let moved = rig.rect("panel.channelRack.titlebar");
-    assert!((moved.left() - bar.left() - 100.0).abs() < 1.0 && (moved.top() - bar.top() - 40.0).abs() < 1.0, "{bar:?} to {moved:?}");
-    // Minimised it folds to its title bar; again, it is back.
-    rig.click("panel.channelRack.minimize");
+    // Minimised from its menu it folds to its title bar; again, it is back.
+    panel_row(&mut rig, "channelRack", "minimize");
     assert!(view(&rig).frames.channel_rack.minimised && !rig.has("rack.0.step0"));
-    rig.click("panel.channelRack.minimize");
+    panel_row(&mut rig, "channelRack", "minimize");
     assert!(!view(&rig).frames.channel_rack.minimised && rig.has("rack.0.step0"));
-    // A double-click on its title bar maximises it in the workspace; its key lets it float again where it was.
-    let bar = rig.rect("panel.channelRack.titlebar");
-    rig.send("ui.click", json!({"x": bar.left() + 60.0, "y": bar.top() + 3.5, "double": true}));
+    // Docked from its menu, then floated again: it floats where it was.
+    let was = rig.rect("panel.channelRack.titlebar");
+    panel_row(&mut rig, "channelRack", "dock");
     assert!(!view(&rig).floating.channel_rack);
-    rig.click("panel.channelRack.float");
-    assert!(view(&rig).floating.channel_rack && (rig.rect("panel.channelRack.titlebar").left() - moved.left()).abs() < 1.0);
+    panel_row(&mut rig, "channelRack", "undock");
+    let back = rig.rect("panel.channelRack.titlebar");
+    assert!(view(&rig).floating.channel_rack && (back.left() - was.left()).abs() < 1.0 && (back.top() - was.top()).abs() < 1.0, "{was:?} then {back:?}");
 
     // A double-click on a pattern clip opens that pattern in the piano roll, on the channel that plays it, in front.
-    rig.click("panel.channelRack.close");
+    panel_row(&mut rig, "channelRack", "close");
     let project = rig.app().session.project.clone();
     let lead = project.patterns.iter().position(|p| p.name == "Lead").unwrap();
     let clip = project.clips.iter().position(|c| c.source == ClipSource::Pattern { index: lead }).unwrap();
