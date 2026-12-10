@@ -3,6 +3,7 @@
 //! at start-up, the last session did not end cleanly and its work can be recovered.
 
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 use loopcraft_project::Project;
 use serde_json::{Value, json};
@@ -56,6 +57,14 @@ fn path() -> Option<PathBuf> {
 /// The project left behind by a session that did not end cleanly, if any.
 pub fn recovery() -> Option<Project> {
     serde_json::from_slice(&crate::read_file(path()?).ok()?).ok()
+}
+
+/// How long ago the recovery copy was written: `None` when there is no copy, or the file system
+/// keeps no time for it, and zero when the clock is behind the copy's time.
+pub fn recovery_age() -> Option<Duration> {
+    // The clock is read only once the file has a time, so a target without files never reads it.
+    let written = std::fs::metadata(path()?).ok()?.modified().ok()?;
+    Some(SystemTime::now().duration_since(written).unwrap_or_default())
 }
 
 /// Removes the recovery copy (after a save, on a clean exit, or when the user declines it).
