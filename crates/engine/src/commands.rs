@@ -23,6 +23,9 @@ pub struct Command {
     pub params: &'static str,
     /// Whether a project change made by this command is an undo step.
     pub history: bool,
+    /// Whether a run under the drag key of the gesture in progress starts from the project as the
+    /// gesture found it, so the command's amounts are totals since the gesture began.
+    pub from_gesture_base: bool,
     pub run: fn(&mut Session, &Value) -> Result<Value>,
 }
 
@@ -34,11 +37,17 @@ pub(crate) const fn cmd(
     params: &'static str,
     run: fn(&mut Session, &Value) -> Result<Value>,
 ) -> Command {
-    Command { id, label, menu, shortcut, params, history: true, run }
+    Command { id, label, menu, shortcut, params, history: true, from_gesture_base: false, run }
 }
 
 pub(crate) const fn no_history(mut c: Command) -> Command {
     c.history = false;
+    c
+}
+
+/// Marks `c` as taking totals since its gesture began: see [`Command::from_gesture_base`].
+pub(crate) const fn gesture_relative(mut c: Command) -> Command {
+    c.from_gesture_base = true;
     c
 }
 
@@ -157,14 +166,14 @@ pub const CORE: &[Command] = &[
     cmd("note.add", "Add note", "", "", "channel?, pattern?, start (ticks), key, len? (ticks), vel? (0–1), pan? (-1–1)", note_add),
     cmd("note.set", "Change note", "", "", "channel?, pattern?, index, start?, key?, len?, vel?, pan?", note_set),
     cmd("note.remove", "Delete note", "", "", "channel?, pattern?, index", note_remove),
-    cmd(
+    gesture_relative(cmd(
         "note.edit",
         "Change notes",
         "",
         "",
-        "channel?, pattern?, indexes? (all when omitted), dstart?, dkey?, dlen? (deltas), vel?, quantize? (grid in ticks)",
+        "channel?, pattern?, indexes? (all when omitted), dstart?, dkey?, dlen? (deltas; under a drag key, totals since the drag began), vel?, quantize? (grid in ticks)",
         note_edit,
-    ),
+    )),
     cmd("note.removeMany", "Delete notes", "", "", "channel?, pattern?, indexes? (all when omitted)", note_remove_many),
     cmd("note.duplicate", "Duplicate notes", "", "Ctrl+D", "channel?, pattern?, indexes?, offset? (ticks; the notes' own span when omitted)", note_duplicate),
     cmd("edit.copy", "Copy", "Edit/Copy", "Ctrl+C", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, false)),

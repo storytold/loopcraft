@@ -623,6 +623,17 @@ impl Session {
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
         let (before, selected) = (self.project.clone(), (self.pattern, self.channel, self.insert));
+        // A gesture-relative command in the gesture in progress applies its totals to the project
+        // as the gesture found it, the start of the gesture's undo step: a total clamps once.
+        let drag = params.get("drag").and_then(Value::as_str).map(|d| format!("{id}:{d}"));
+        if cmd.from_gesture_base
+            && cmd.history
+            && drag.is_some()
+            && drag == self.last_drag
+            && let Some((began, _)) = self.undo.last()
+        {
+            self.project = began.clone();
+        }
         let result = (cmd.run)(self, params);
         if result.is_err() {
             // The selection goes back with the project: it may name what the command made before it failed.
@@ -642,7 +653,7 @@ impl Session {
         }
         if !Arc::ptr_eq(&before, &self.project) {
             if cmd.history {
-                let drag = pass.or_else(|| params.get("drag").and_then(Value::as_str).map(|d| format!("{id}:{d}")));
+                let drag = pass.or(drag);
                 if drag.is_none() || drag != self.last_drag {
                     self.undo.push((before, cmd.label));
                     if self.undo.len() > UNDO_LIMIT {

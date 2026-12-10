@@ -373,6 +373,31 @@ fn editing_several_notes_at_once() {
     }
 }
 
+/// A note drag sends `note.edit` with the total since the press on every pass: the engine applies
+/// it to the notes as the drag found them, so a total that went past a clamp edge and came back
+/// lands where the total says, not where the clamped steps would add up to.
+#[test]
+fn a_drag_of_notes_moves_by_its_total_from_where_it_began() {
+    let mut s = Session::default();
+    for (start, key) in [(48, 120), (96, 110)] {
+        run(&mut s, "note.add", json!({"start": start, "key": key, "len": 24}));
+    }
+    let original = s.project.patterns[0].notes[&1].clone();
+    let steps = s.history().0.len();
+    let drag = |s: &mut Session, dstart: i64, dkey: i64| {
+        run(s, "note.edit", json!({"indexes": [0, 1], "dstart": dstart, "dkey": dkey, "drag": "move"}));
+    };
+    // Past the top key and before the start, then back up to two keys and a step later.
+    drag(&mut s, -96, 12);
+    assert_eq!(s.project.patterns[0].notes[&1][0].key, 127, "the first pass clamps at the top key");
+    drag(&mut s, 24, 2);
+    let moved = notes_in(&s, 0);
+    assert_eq!(moved, [(72, 122, 24), (120, 112, 24)], "the total from where the drag began");
+    assert_eq!(s.history().0.len(), steps + 1, "the drag is one undo step");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.project.patterns[0].notes[&1], original, "and its undo gives the notes back as they were");
+}
+
 fn notes_in(s: &Session, pattern: usize) -> Vec<(u32, u8, u32)> {
     s.project.patterns[pattern].notes[&1].iter().map(|n| (n.start, n.key, n.len)).collect()
 }
