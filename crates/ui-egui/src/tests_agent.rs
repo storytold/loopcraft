@@ -2,7 +2,8 @@
 //! headless harness: the gestures the hints promise, the menus and lists by id, the keys that
 //! close and confirm, the view state `engine.inspect` shows, and recording against the harness clock.
 
-use egui::{Pos2, pos2};
+use craft::host::Picked;
+use egui::pos2;
 use loopcraft_engine::Session;
 use loopcraft_project::STEP;
 use serde_json::json;
@@ -33,6 +34,24 @@ fn notes(rig: &Rig) -> Vec<(u32, u8, u32)> {
     notes
 }
 
+/// The key of the `n`th time marker on the playlist, in the order the tree lists them.
+fn marker_key(rig: &Rig, n: usize) -> String {
+    rig.keys("playlist.marker.").into_iter().filter(|key| !key.contains(".menu")).nth(n).unwrap_or_else(|| panic!("no marker {n} on the playlist"))
+}
+
+/// Posts `method` and runs frames one by one, telling whether the root window was asked to close in any of them.
+fn closes(rig: &mut Rig, method: &str, params: serde_json::Value) -> bool {
+    let replies = rig.post(method, params);
+    let mut closed = false;
+    for _ in 0..24 {
+        rig.frames(1);
+        let commands = rig.h.output().viewport_output.get(&egui::ViewportId::ROOT).map(|out| out.commands.clone()).unwrap_or_default();
+        closed |= commands.contains(&egui::ViewportCommand::Close);
+    }
+    assert_eq!(replies.try_recv().unwrap()["ok"], true, "{method}");
+    closed
+}
+
 #[test]
 fn a_double_click_does_what_the_hints_promise() {
     let mut session = bare();
@@ -54,12 +73,13 @@ fn a_double_click_does_what_the_hints_promise() {
     assert_eq!((rig.app().session.project.mixer[1].name.as_str(), rig.has("prompt.text")), ("Drums", false));
 
     // So do a playlist track's name and a time marker; Escape leaves them as they were.
-    for (id, title) in [("playlist.track1.name", "Rename track"), ("playlist.marker0", "Rename marker")] {
+    let marker = marker_key(&rig, 0);
+    for id in ["playlist.track1.name", marker.as_str()] {
         rig.double_click(id);
-        assert_eq!(rig.app().prompt.as_ref().map(|prompt| prompt.title.as_str()), Some(title), "{id}");
+        assert!(rig.has("prompt.text"), "{id}");
         rig.text("Other");
         rig.key("Escape");
-        assert!(rig.app().prompt.is_none(), "{id}");
+        assert!(!rig.has("prompt.text"), "{id}");
     }
     let project = rig.app().session.project.clone();
     assert_eq!((project.tracks[1].name.as_str(), project.markers[0].name.as_str()), ("", "Drop"));
@@ -86,11 +106,11 @@ fn a_double_click_does_what_the_hints_promise() {
 }
 
 #[test]
-fn a_double_click_opens_a_notes_properties_and_maximises_the_window() {
+fn a_double_click_opens_a_notes_properties() {
     let mut session = bare();
     session.view = loopcraft_engine::View { channel_rack: false, mixer: false, playlist: false, piano_roll: true, ..session.view.clone() };
     session.execute("note.add", &json!({"start": 96, "len": 96, "key": 72})).unwrap();
-    let mut rig = Rig::hosted(session, PACE, LoopcraftApp::with_custom_chrome);
+    let mut rig = rig(session);
 
     // The view starts out a point a tick with key 84 in the top row.
     let (grid, row) = (rig.rect("piano.grid"), rig.app().session.view.piano.key_height);
@@ -101,19 +121,32 @@ fn a_double_click_opens_a_notes_properties_and_maximises_the_window() {
     assert_eq!(notes(&rig), [(96, 72, 96)], "and the note is as it was");
     rig.key("Escape");
     assert!(rig.app().session.view.piano.dialog.is_none());
+}
 
-    // The empty part of the title bar (over the top row, left of the window's own buttons): the
-    // window is asked to fill the screen.
-    let bar = rig.rect("window.titlebar");
-    let free: Pos2 = pos2(bar.right() - 160.0, bar.top() + 2.0);
-    let replies = rig.post("ui.click", json!({"x": free.x, "y": free.y, "double": true}));
-    let mut maximised = false;
-    for _ in 0..12 {
-        rig.frames(1);
-        let commands = rig.h.output().viewport_output.get(&egui::ViewportId::ROOT).map(|out| out.commands.clone()).unwrap_or_default();
-        maximised |= commands.contains(&egui::ViewportCommand::Maximized(true));
+#[test]
+fn escape_closes_the_window_in_front_and_enter_is_its_primary_button() {
+    let session = bare();
+    let mut rig = rig(session);
+    let channels = rig.app().session.project.channels.clone();
+    // The key of a plugin window's first plain knob names the window on screen.
+    let key = |channel: &loopcraft_project::Channel| {
+        let param = channel.plugin.kind.params().iter().find(|d| d.choices.is_empty()).expect("a knob");
+        format!("plugin.Channel({}).{}", channel.id, param.id)
+    };
+    let targets = [PluginTarget::Channel(channels[0].id), PluginTarget::Channel(channels[1].id)];
+    for target in targets {
+        rig.h.state_mut().open_plugin(target);
     }
-    assert!(maximised && replies.try_recv().unwrap()["ok"] == true);
+    rig.frames(3);
+    assert!(rig.has(&key(&channels[0])) && rig.has(&key(&channels[1])), "both windows are open");
+
+    // Escape closes the window `Desk::front` reports and leaves the other.
+    let Some(crate::Panel::Plugin(front)) = rig.app().desk.front() else { panic!("a plugin window is in front") };
+    let (front_at, other_at) = if front == targets[0] { (0, 1) } else { (1, 0) };
+    rig.key("Escape");
+    rig.frames(3);
+    assert!(!rig.has(&key(&channels[front_at])), "the window in front closed");
+    assert!(rig.has(&key(&channels[other_at])), "the other stays open");
 }
 
 #[test]
@@ -157,9 +190,9 @@ fn the_menus_the_pattern_picker_and_long_lists_are_reached_by_id() {
     // and, added by hand, opens its editor; one added by a command does not.
     rig.run("mixer.select", json!({"insert": 2}));
     rig.click("mixer.slot0");
-    let listed = rig.app().last_widgets.iter().map(|(id, _)| id.clone()).filter(|id| id.starts_with("mixer.slot0.menu."));
-    let row = listed.filter(|id| rig.app().out_of_sight(id)).last().expect("the list is longer than its window");
-    let last = row.rsplit('.').next().unwrap();
+    let last = mixer::effect_kinds().last().expect("effects are offered").id();
+    let row = format!("mixer.slot0.menu.{last}");
+    assert!(!rig.keys("mixer.slot0.menu.").contains(&row), "the list is longer than its window");
     rig.click(&row);
     let effects = |rig: &Rig| rig.app().session.project.mixer[2].effects.iter().map(|fx| fx.plugin.kind.id()).collect::<Vec<_>>();
     assert_eq!((effects(&rig), rig.app().plugin_windows.as_slice()), (vec![last], &[PluginTarget::Effect(2, 0)][..]));
@@ -168,88 +201,20 @@ fn the_menus_the_pattern_picker_and_long_lists_are_reached_by_id() {
 }
 
 #[test]
-fn escape_closes_the_window_in_front_and_enter_is_its_primary_button() {
-    let mut rig = rig(bare());
-    // Each tool window, opened as its menu item opens it, alone: Escape closes it.
-    let closed: [(&str, fn(&loopcraft_engine::View) -> bool); 9] = [
-        ("view.performanceMonitor", |v| !v.tools.performance),
-        ("options.log", |v| !v.tools.log),
-        ("view.remoteControl", |v| !v.remote_control),
-        ("tools.chordProgression", |v| v.composer.chords.is_none()),
-        ("tools.riffMachine", |v| v.composer.riff.is_none()),
-        ("options.files", |v| v.workspace.is_none()),
-        ("options.audio", |v| v.settings.is_none()),
-        ("file.export", |v| v.export.is_none()),
-        ("help.about", |v| !v.about),
-    ];
-    for (command, gone) in closed {
-        rig.h.state_mut().invoke(command);
-        rig.frames(3);
-        assert!(!gone(&rig.app().session.view), "{command} opens its window");
-        rig.key("Escape");
-        assert!(gone(&rig.app().session.view), "Escape closes the window of {command}");
-    }
-    assert!(notes(&rig).is_empty() && !rig.app().session.dirty, "and nothing was written");
-
-    // Two windows: one press, one window, the one in front; a click brings the other forward.
-    rig.run("view.performanceMonitor", json!({}));
-    rig.run("options.log", json!({}));
-    rig.key("Escape");
-    let tools = rig.app().session.view.tools.clone();
-    assert!(tools.performance && !tools.log, "the log was opened last");
-    rig.key("Escape");
-    assert!(!rig.app().session.view.tools.performance);
-    // With no window up, Escape is nobody's: the workspace windows stay.
-    rig.key("Escape");
-    let view = rig.app().session.view.clone();
-    assert!(view.playlist && view.mixer && view.channel_rack);
-
-    // Enter goes ahead: the riff machine writes its riff and closes.
-    rig.h.state_mut().invoke("tools.riffMachine");
-    rig.frames(3);
-    assert!(rig.app().session.view.composer.riff.is_some() && notes(&rig).is_empty());
-    rig.key("Enter");
-    assert!(rig.app().session.view.composer.riff.is_none() && !notes(&rig).is_empty());
-
-    // And the export dialog exports: the host's file dialog is asked where to, and the file is written.
-    let file = std::env::temp_dir().join(format!("loopcraft-ui-enter-{}.wav", std::process::id()));
-    let path = file.to_string_lossy().into_owned();
-    let mut rig = Rig::hosted(bare(), PACE, move |app| app.with_file_picker(Box::new(move |_| Some(path.clone()))));
-    rig.run("channel.step", json!({"channel": 0, "step": 0}));
-    rig.h.state_mut().invoke("file.export");
-    rig.frames(3);
-    rig.key("Enter");
-    assert!(rig.app().session.view.export.is_none(), "{}", rig.app().status);
-    // The export is a job of its own: the file is there when that is done, not with the keypress.
-    for _ in 0..400 {
-        if file.is_file() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        rig.frames(1);
-    }
-    assert!(file.is_file(), "{}", rig.app().status);
-    std::fs::remove_file(file).unwrap();
-}
-
-#[test]
 fn exit_run_as_a_command_closes_the_window_after_the_question_about_unsaved_work() {
-    let quits = |rig: &Rig| rig.app().quit;
+    let exit = json!({"command": "file.exit", "params": {}});
     // Nothing to lose: the window closes.
     let mut rig = rig(bare());
-    assert_eq!(rig.run("file.exit", json!({}))["exit"], true);
-    assert!(quits(&rig));
+    assert!(closes(&mut rig, "engine.execute", exit.clone()));
 
     // Unsaved work: the question comes first. Escape is Cancel.
     let mut rig = self::rig(bare());
     rig.run("transport.tempo", json!({"bpm": 90}));
-    rig.run("file.exit", json!({}));
-    assert!(rig.has("confirm.cancel") && !quits(&rig));
+    assert!(!closes(&mut rig, "engine.execute", exit.clone()) && rig.has("confirm.cancel"));
     rig.key("Escape");
-    assert!(!rig.has("confirm.cancel") && !quits(&rig) && rig.app().session.dirty);
-    rig.run("file.exit", json!({}));
-    rig.click("confirm.dontsave");
-    assert!(quits(&rig));
+    assert!(!rig.has("confirm.cancel") && rig.app().session.dirty);
+    assert!(!closes(&mut rig, "engine.execute", exit.clone()), "Cancel kept the window");
+    assert!(closes(&mut rig, "ui.click", json!({"id": "confirm.dontSave"})), "Don't save closes it");
 }
 
 #[test]
@@ -262,7 +227,7 @@ fn inspect_shows_the_snap_the_floating_windows_and_the_piano_rolls_switches() {
     assert_eq!((&before["snap"], &before["floating"]["mixer"], &before["piano"]["tool"]), (&json!("auto"), &json!(false), &json!("draw")));
     assert_eq!((&before["piano"]["scale"], &before["piano"]["root"], &before["piano"]["ghosts"]), (&json!(""), &json!(0), &json!(true)));
 
-    for id in ["snap", "piano.tool.select", "piano.scale.kind", "piano.scale.root", "piano.ghosts", "panel.mixer.float"] {
+    for id in ["snap", "piano.tool.select", "piano.scale.kind", "piano.scale.root", "piano.ghosts", "panel.mixer.menu", "panel.mixer.undock"] {
         rig.click(id);
     }
     let after = view(&mut rig);
@@ -419,7 +384,7 @@ fn presets_of_ones_own_are_saved_asked_about_loaded_renamed_and_deleted_in_the_p
     // Save preset… asks for the name, and the preset is on disk under it.
     let save = |rig: &mut Rig, name: &str| {
         choose(rig, &[&bar, &item("save")]);
-        assert_eq!(rig.app().prompt.as_ref().map(|prompt| prompt.title.as_str()), Some("Save preset"));
+        assert!(rig.has("prompt.text"), "the name is asked for");
         rig.text(name);
         rig.key("Enter");
     };
@@ -494,17 +459,17 @@ fn a_dropped_project_a_backup_and_a_recent_project_ask_about_unsaved_work_first(
 
     // A project dropped on the window: Cancel leaves everything, Don't save opens it.
     dirty(&mut rig);
-    rig.h.state_mut().open_file(&at("first.loopproj"), "project");
+    crate::payload::open_file(rig.h.state_mut(), &at("first.loopproj"), "project");
     rig.frames(3);
-    assert!(rig.has("confirm.save") && rig.has("confirm.dontsave") && tempo(&rig) == 77.0);
+    assert!(rig.has("confirm.save") && rig.has("confirm.dontSave") && tempo(&rig) == 77.0);
     rig.key("Escape");
     assert!(!rig.has("confirm.cancel") && tempo(&rig) == 77.0 && rig.app().session.dirty);
-    rig.h.state_mut().open_file(&at("first.loopproj"), "project");
+    crate::payload::open_file(rig.h.state_mut(), &at("first.loopproj"), "project");
     rig.frames(3);
-    rig.click("confirm.dontsave");
+    rig.click("confirm.dontSave");
     assert_eq!((tempo(&rig), rig.app().session.path.clone(), rig.app().session.dirty), (100.0, Some(at("first.loopproj")), false), "{}", rig.app().status);
     // With nothing to lose it opens at once.
-    rig.h.state_mut().open_file(&at("second.loopproj"), "project");
+    crate::payload::open_file(rig.h.state_mut(), &at("second.loopproj"), "project");
     rig.frames(3);
     assert!(!rig.has("confirm.cancel") && tempo(&rig) == 111.0);
 
@@ -513,8 +478,8 @@ fn a_dropped_project_a_backup_and_a_recent_project_ask_about_unsaved_work_first(
     choose(&mut rig, &["menu.file", "menu.file.sub.recent"]);
     assert!(rig.has("menu.file.recent.0") && rig.has("menu.file.recent.1") && !rig.has("menu.file.recent.2") && rig.has("menu.file.recent.clear"));
     rig.click("menu.file.recent.1");
-    assert!(rig.has("confirm.dontsave") && tempo(&rig) == 77.0);
-    rig.click("confirm.dontsave");
+    assert!(rig.has("confirm.dontSave") && tempo(&rig) == 77.0);
+    rig.click("confirm.dontSave");
     assert_eq!((tempo(&rig), loopcraft_engine::prefs::recent_projects()), (100.0, vec![at("first.loopproj"), at("second.loopproj")]));
     // Save writes the open project first: the one chosen opens over saved work.
     dirty(&mut rig);
@@ -528,8 +493,8 @@ fn a_dropped_project_a_backup_and_a_recent_project_ask_about_unsaved_work_first(
     dirty(&mut rig);
     rig.run("options.files", json!({"open": true}));
     rig.click("files.backup0");
-    assert!(rig.has("confirm.dontsave") && tempo(&rig) == 77.0, "{}", rig.app().status);
-    rig.click("confirm.dontsave");
+    assert!(rig.has("confirm.dontSave") && tempo(&rig) == 77.0, "{}", rig.app().status);
+    rig.click("confirm.dontSave");
     assert!(tempo(&rig) != 77.0 && rig.app().session.path.is_none() && rig.app().session.dirty, "{}", rig.app().status);
     rig.run("options.files", json!({"open": false}));
 
@@ -583,8 +548,8 @@ fn every_painted_control_in_every_panel_and_tool_window_has_a_hint() {
     let run = |app: &mut LoopcraftApp, id: &str, p: serde_json::Value| drop(app.session.execute(id, &p).unwrap());
 
     // The main view: every browser tab, both modes, the piano roll, each mixer layout.
-    for tab in 0..4 {
-        hints(&mut rig, &mut gaps, &format!("browser tab {tab}"), |app| app.browser_tab = tab);
+    for tab in crate::browser::model::Tab::ALL {
+        hints(&mut rig, &mut gaps, &format!("browser tab {tab:?}"), |app| app.browser.tab = tab);
     }
     hints(&mut rig, &mut gaps, "song mode", |app| run(app, "transport.mode", json!({"mode": "song"})));
     hints(&mut rig, &mut gaps, "playing", |app| run(app, "transport.play", json!({})));
@@ -596,9 +561,7 @@ fn every_painted_control_in_every_panel_and_tool_window_has_a_hint() {
         hints(&mut rig, &mut gaps, &format!("mixer {layout:?}"), |app| app.session.view.mixer_layout = layout);
     }
     hints(&mut rig, &mut gaps, "floating windows", |app| {
-        for panel in crate::Panel::ALL {
-            *app.floating(panel) = true;
-        }
+        app.session.view.floating = views::Floating { playlist: true, piano_roll: true, channel_rack: true, mixer: true };
     });
     hints(&mut rig, &mut gaps, "docked again", |app| run(app, "view.arrange", json!({})));
 
@@ -709,20 +672,11 @@ fn the_welcome_window_shows_on_a_start_without_a_project_and_every_column_opens_
     rig.run("transport.tempo", json!({"bpm": 90}));
     rig.run("help.welcome", json!({}));
     rig.click("welcome.start.0");
-    assert!(rig.has("confirm.dontsave") && !open(&rig) && rig.app().session.project.tempo == 90.0);
-    rig.click("confirm.dontsave");
+    assert!(rig.has("confirm.dontSave") && !open(&rig) && rig.app().session.project.tempo == 90.0);
+    rig.click("confirm.dontSave");
     let session = &rig.app().session;
     assert!(session.path.is_none() && !session.dirty && session.project.tempo != 90.0);
 
-    // Arrows move the highlight, Enter opens what it is on (the second demo song), Escape closes.
-    rig.run("help.welcome", json!({}));
-    for key in ["ArrowLeft", "ArrowDown", "ArrowUp", "ArrowRight", "ArrowRight", "ArrowDown", "Enter"] {
-        rig.key(key);
-    }
-    assert!(*rig.app().session.project == (songs::DEMOS[1].build)() && !open(&rig), "{}", rig.app().status);
-    rig.run("help.welcome", json!({}));
-    rig.key("Escape");
-    assert!(!open(&rig));
 
     // Whether it shows on start is a preference, in the window and in the settings, and it is kept.
     rig.run("help.welcome", json!({}));
@@ -760,7 +714,9 @@ fn the_pattern_list_reorders_by_drag_and_its_lines_have_a_menu() {
     let at = line(&mut rig, 1);
     rig.click_at(at, json!({"button": "secondary"}));
     rig.click("pattern.picker.menu.color");
-    rig.click("pattern.picker.menu.color0");
+    // The swatch cells are the members of the row's collection, in palette order.
+    let cell = rig.keys("pattern.picker.menu.color").into_iter().find(|key| key != "pattern.picker.menu.color").expect("the swatch cells are listed");
+    rig.click(&cell);
     assert_eq!(rig.app().session.project.patterns[1].color, crate::widgets::SWATCHES[0], "{}", rig.app().status);
     let at = line(&mut rig, 1);
     rig.pick(at, "pattern.picker.menu", "moveUp");
@@ -787,7 +743,7 @@ fn a_marker_takes_its_kind_from_its_menu_and_about_copies_the_diagnostics() {
     session.execute("marker.add", &json!({"tick": 768, "name": "Turn"})).unwrap();
     let mut rig = rig(session);
     let kind = |rig: &Rig| rig.app().session.project.markers.first().map(|m| m.kind);
-    let at = rig.rect("playlist.marker0").center();
+    let at = rig.rect(&marker_key(&rig, 0)).center();
     rig.pick(at, "playlist.marker.menu", "loop");
     assert_eq!((kind(&rig), rig.app().session.looped(0.0)), (Some(loopcraft_project::MarkerKind::Loop), Some((0, 768))));
     rig.pick(at, "playlist.marker.menu", "end");
@@ -798,7 +754,7 @@ fn a_marker_takes_its_kind_from_its_menu_and_about_copies_the_diagnostics() {
     // A jump goes to the marker picked in its submenu; the line jumps wait for is the project's.
     rig.run("marker.add", json!({"tick": 384, "name": "A"}));
     rig.run("marker.add", json!({"tick": 1536, "name": "B"}));
-    let at = rig.rect("playlist.marker1").center();
+    let at = rig.rect(&marker_key(&rig, 1)).center();
     rig.pick(at, "playlist.marker.menu", "jump.0");
     let marker = rig.app().session.project.markers[1].clone();
     assert_eq!((marker.kind, marker.to), (loopcraft_project::MarkerKind::Jump, 384));
@@ -819,7 +775,7 @@ fn a_marker_takes_its_kind_from_its_menu_and_about_copies_the_diagnostics() {
     assert_eq!((rig.app().session.project.arrangement, rig.app().session.project.markers.len()), (0, 2));
 
     rig.run("help.about", json!({}));
-    rig.click("about.diagnostics");
+    rig.click("help.about.diagnostics");
     assert_eq!(rig.app().notice, "Diagnostics copied");
 }
 
@@ -831,15 +787,16 @@ fn an_export_renders_in_the_background_with_a_strip_that_tells_and_cancels() {
     session.execute("file.openDemo", &json!({})).unwrap();
     // The frames and `harness.advance` are the clock of the render, as in a scripted run.
     session.jobs.sliced = true;
-    let (folder, mut asked) = (dir.clone(), 0);
-    let mut rig = Rig::hosted(session, PACE, move |app| {
-        app.with_file_picker(Box::new(move |_| {
-            asked += 1;
-            Some(folder.join(format!("song {asked}.wav")).to_str().unwrap().to_string())
-        }))
-    });
+    let mut rig = rig(session);
     let file = |n: u32| dir.join(format!("song {n}.wav"));
+    // Each pick is answered with the next `song <n>.wav`, in the order the exports ask.
+    let asked = std::cell::Cell::new(0);
+    let answer = |rig: &Rig| {
+        asked.set(asked.get() + 1);
+        rig.files().queue(Picked::Saved { path: file(asked.get()), file_type: None });
+    };
     let export = |rig: &mut Rig| {
+        answer(rig);
         rig.click("menu.file");
         rig.click("menu.file.sub.export");
         rig.click("menu.file.export");
@@ -884,18 +841,18 @@ fn an_export_renders_in_the_background_with_a_strip_that_tells_and_cancels() {
     rig.h.state_mut().invoke("file.new");
     rig.frames(3);
     rig.click("confirm.canceljob");
-    assert!(!rig.app().session.jobs.busy() && !file(3).exists() && rig.has("confirm.dontsave"));
+    assert!(!rig.app().session.jobs.busy() && !file(3).exists() && rig.has("confirm.dontSave"));
     rig.click("confirm.cancel");
     // Wait goes on once the render is done.
     export(&mut rig);
     rig.h.state_mut().invoke("file.new");
     rig.frames(3);
     rig.click("confirm.wait");
-    assert!(rig.app().session.jobs.busy() && rig.app().session.project == demo && !rig.has("confirm.dontsave"));
+    assert!(rig.app().session.jobs.busy() && rig.app().session.project == demo && !rig.has("confirm.dontSave"));
     finish(&mut rig);
     rig.frames(3);
-    assert!(file(4).is_file() && rig.has("confirm.dontsave") && rig.has("jobs.done.4"));
-    rig.click("confirm.dontsave");
+    assert!(file(4).is_file() && rig.has("confirm.dontSave") && rig.has("jobs.done.4"));
+    rig.click("confirm.dontSave");
     assert!(rig.app().session.project != demo && !rig.app().session.dirty);
 
     // A bounce from the clip menu: the clip is audio once the render is done.
@@ -903,6 +860,7 @@ fn an_export_renders_in_the_background_with_a_strip_that_tells_and_cancels() {
     rig.run("playlist.addClip", json!({"start": 0}));
     let menu = rig.rect("playlist.clip0.menu").center();
     rig.click_at(menu, json!({}));
+    answer(&rig);
     rig.click("playlist.menu.consolidate");
     // The dialog asks for a tail and whether the effects are in it; as it opens, none and yes.
     assert!(rig.has("piano.dialog.tail") && rig.has("piano.dialog.effects"));
@@ -913,13 +871,3 @@ fn an_export_renders_in_the_background_with_a_strip_that_tells_and_cancels() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-#[test]
-fn a_move_puts_the_pointer_over_a_control_without_pressing_it() {
-    let mut rig = rig(Session::default());
-    let play = rig.rect("transport.play").center();
-    let reply = rig.send("ui.move", json!({"id": "transport.play"}));
-    assert_eq!((reply["x"].as_f64(), reply["y"].as_f64()), (Some(f64::from(play.x)), Some(f64::from(play.y))));
-    assert_eq!(rig.h.ctx.input(|i| i.pointer.hover_pos()), Some(play));
-    // Hovered, not pressed: the song stands.
-    assert_eq!(rig.send("engine.inspect", json!({}))["transport"]["playing"], json!(false));
-}

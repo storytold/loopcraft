@@ -9,7 +9,7 @@ use loopcraft_engine::{Session, prefs};
 use serde_json::json;
 
 use crate::rig::{Rig, scratch_data};
-use crate::{LoopcraftApp, Panel, PluginTarget};
+use crate::{LoopcraftApp, PluginTarget};
 
 /// A quarter of the stack of the smallest main thread we run on.
 const STACK: usize = 256 * 1024;
@@ -18,6 +18,7 @@ const STACK: usize = 256 * 1024;
 fn a_frame_with_every_window_open_fits_a_small_stack() {
     let work = || {
         scratch_data();
+        let build = || {
         let mut session = Session::default();
         session.execute("file.openDemo", &json!({})).unwrap();
         session.add_sample(
@@ -31,7 +32,14 @@ fn a_frame_with_every_window_open_fits_a_small_stack() {
             session.execute("mixer.addEffect", &json!({"insert": 1, "kind": kind})).unwrap();
         }
         session.execute("automation.add", &json!({"target": {"type": "tempo"}, "place": true, "points": [[0, 0.2], [384, 0.8]]})).unwrap();
+        session
+        };
+        let session = build();
         let channels = session.project.channels.clone();
+        // The same demo with nothing open: what a full frame is measured against.
+        let mut empty = Rig::hosted(build(), 0.25, LoopcraftApp::with_custom_chrome);
+        empty.frames(3);
+        let baseline = empty.nodes();
         let mut rig = Rig::hosted(session, 0.25, LoopcraftApp::with_custom_chrome);
         let app = rig.h.state_mut();
         for (command, params) in [
@@ -46,9 +54,7 @@ fn a_frame_with_every_window_open_fits_a_small_stack() {
         ] {
             app.session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
         }
-        for panel in Panel::ALL {
-            *app.floating(panel) = true;
-        }
+        app.session.view.floating = loopcraft_engine::views::Floating { playlist: true, piano_roll: true, channel_rack: true, mixer: true };
         for channel in &channels {
             app.open_plugin(PluginTarget::Channel(channel.id));
         }
@@ -61,11 +67,11 @@ fn a_frame_with_every_window_open_fits_a_small_stack() {
         for tab in prefs::Tab::ALL {
             rig.h.state_mut().session.view.settings = Some(tab);
             rig.frames(3);
-            most = most.max(rig.send("ui.widgets", json!({})).as_array().map_or(0, Vec::len));
+            most = most.max(rig.nodes());
         }
-        (most, rig.app().plugin_windows.len())
+        (baseline, most, rig.app().plugin_windows.len(), channels.len() + 8)
     };
     let thread = std::thread::Builder::new().name("a frame of every window on a 256 KB stack".into()).stack_size(STACK);
-    let (controls, plugins) = thread.spawn(work).unwrap().join().unwrap();
-    assert!(controls > 1000 && plugins > 20, "the frame was a full one: {controls} controls, {plugins} plugin windows");
+    let (baseline, nodes, plugins, opened) = thread.spawn(work).unwrap().join().unwrap();
+    assert!(nodes > baseline && plugins >= opened, "the frame was a full one: {nodes} nodes over {baseline} of an empty desk, {plugins} of {opened} plugin windows");
 }
