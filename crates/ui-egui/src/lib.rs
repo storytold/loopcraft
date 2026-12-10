@@ -161,15 +161,59 @@ pub trait PluginHost {
 
 /// A plugin whose editor window is open, named so that the window stays on it: a channel's
 /// instrument by the channel's id, an effect by its mixer track and slot, which
-/// `plugin::follow_windows` follows as the project changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// `plugin::show_windows` follows as the project changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, craft::ui::contract::PlainData)]
 pub(crate) enum PluginTarget {
     Channel(u32),
     Effect(usize, usize),
 }
 
-/// The panels of the desk's dock: the four workspace windows, the browser and the plugin editors.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// What the tempo well keeps at its right end for the marks that it turns, and on each side of its lettering.
+const TEMPO_ARROWS: f32 = 10.0;
+const TEMPO_PAD: f32 = 5.0;
+
+/// The tempo's lettering: whole beats a minute large, then the thousandths small.
+fn tempo_lettering(ctx: &egui::Context, tempo: f32) -> (std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>) {
+    let thousandths = ((tempo.fract() * 1000.0).round() as u32).min(999);
+    let lay = |text: String, size: f32| ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text, t::display(size), t::ACCENT()));
+    (lay(format!("{}", tempo.trunc().max(0.0) as u32), 19.0), lay(format!(".{thousandths:03}"), 13.0))
+}
+
+/// The tempo well's width: the widest tempo there is (999.999), the marks and room on each side,
+/// as the lettering measures.
+fn tempo_width(ctx: &egui::Context) -> f32 {
+    let (whole, fraction) = tempo_lettering(ctx, 999.999);
+    (whole.size().x + fraction.size().x + TEMPO_ARROWS + 2.0 * TEMPO_PAD).ceil()
+}
+
+/// Where the tempo's two parts go in its `well`: right-aligned before the marks, the small one
+/// standing on the large one's foot.
+fn tempo_places(well: Rect, whole: egui::Vec2, fraction: egui::Vec2) -> (Rect, Rect) {
+    let right = well.right() - TEMPO_ARROWS - TEMPO_PAD / 2.0;
+    let large = Rect::from_min_size(pos2(right - fraction.x - whole.x, well.center().y - whole.y / 2.0), whole);
+    (large, Rect::from_min_size(pos2(right - fraction.x, large.bottom() - fraction.y - 2.0), fraction))
+}
+
+/// The main menu: each with its title, the first part of its commands' menu paths, and its id.
+const MENUS: [(&str, &str); 8] = [
+    ("File", "menu.file"),
+    ("Edit", "menu.edit"),
+    ("Add", "menu.add"),
+    ("Patterns", "menu.patterns"),
+    ("View", "menu.view"),
+    ("Options", "menu.options"),
+    ("Tools", "menu.tools"),
+    ("Help", "menu.help"),
+];
+
+/// The frame round a floating window's panel: its sides, the strip over its title bar that the
+/// window is dragged by too, and its foot.
+const FRAME: egui::Margin = egui::Margin { left: 7, right: 7, top: 5, bottom: 7 };
+/// How far outside a floating window its edges answer to the pointer.
+const GRIP: f32 = 4.0;
+
+/// The four workspace windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, craft::ui::contract::PlainData)]
 pub(crate) enum Panel {
     Playlist,
     PianoRoll,
