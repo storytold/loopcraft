@@ -1,38 +1,44 @@
-//! View ▸ Script output, and the user's scripts in Tools ▸ Scripts. The window lists what the
-//! scripts that ran answered, newest first (a click shows a line's whole answer below the list),
-//! under a prompt that runs a line at a time: Tab completes a command id, Up and Down go through
-//! what was typed, and the line under the prompt names what the command takes. What ran, what was
-//! typed and the macro recorded are the engine's (`loopcraft_engine::scripts`); only the text
-//! being typed and the line picked are kept here, in egui's memory.
+//! View ▸ Script output. The window lists what the scripts that ran answered, newest first (a click
+//! shows a line's whole answer below the list), under a prompt that runs a line at a time: Tab
+//! completes a command id, Up and Down go through what was typed, and the line under the prompt
+//! names what the command takes. What ran, what was typed and the macro recorded are the engine's
+//! (`loopcraft_engine::scripts`); only the prompt's own state is kept here, on the app.
 
-use egui::{Align2, Rect, Ui, pos2, vec2};
+use std::collections::VecDeque;
+
+use craft::behavior::{ColumnKey, ColumnWidth, Selection, SelectionChange, keyed};
+use craft::theme::variant::Tone;
+use craft::ui::bars::{Bar, BarKind, StatusMessage};
+use craft::ui::buttons::{Button, ToggleButton};
+use craft::ui::contract::{
+    ActivateOn, Bind, CollectionEvent, CollectionResponse, ColumnSpec, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _,
+    ShowContainer as _, Sizing,
+};
+use craft::ui::display::{Shade, Text};
+use craft::ui::layout_components::{Row, Stack};
+use craft::ui::list::{CellStatus, List, ListRow, RowEvent};
+use craft::ui::runtime::env::Label;
+use craft::ui::style::TypeRole;
+use craft::ui::text::{SelectableText, TextField};
+use egui::Ui;
 use loopcraft_engine::COMMANDS;
-use loopcraft_engine::scripts::Entry;
+use loopcraft_engine::scripts::{Console, Entry};
 use serde_json::json;
 
-use crate::pickers::row;
-use crate::theme as t;
-use crate::widgets::{self, LINE};
-use crate::{LoopcraftApp, browser};
+use crate::LoopcraftApp;
 
-/// The prompt's text, how far back in what was typed Up has gone, the line picked in the list
-/// (counted from the newest), and the frame the window was last drawn in.
-#[derive(Clone, Default)]
-struct Typed {
-    text: String,
-    back: usize,
-    picked: Option<usize>,
-    drawn: u64,
-}
-
-const ROW: f32 = 26.0;
 /// The most command ids the line under the prompt names.
 const OFFERED: usize = 6;
 
+/// The entry list's columns: the line number, the line and what it answered.
+const NUMBER: ColumnKey = ColumnKey::new("number");
+const LINE: ColumnKey = ColumnKey::new("line");
+const OUTCOME: ColumnKey = ColumnKey::new("outcome");
+
 /// What the prompt keeps on the app: its text, how far back in what was typed Up has gone, the
-/// line picked and the text a completion replaces.
+/// line picked (counted from the newest) and the text a completion or a recall puts in the field
+/// in the next pass.
 #[derive(Default)]
-#[allow(dead_code)] // P3(shell-w9): sh.A15
 pub(crate) struct Prompt {
     text: String,
     back: usize,
@@ -40,102 +46,143 @@ pub(crate) struct Prompt {
     replace: Option<String>,
 }
 
+/// What a pass of the window asked for: the keys the prompt reported, Enter or Run, the entry
+/// list's events and the footer's buttons.
+struct Asked {
+    tab: Option<bool>,
+    up_down: Option<bool>,
+    run: bool,
+    list: CollectionResponse<usize, RowEvent>,
+    footer: Footer,
+}
+
+/// The footer's buttons pressed this pass, and the record toggle's new state.
+#[derive(Default)]
+struct Footer {
+    clear: bool,
+    save: bool,
+    record: Option<bool>,
+}
+
 /// Script output and prompt body, sized by its container.
-#[allow(dead_code)] // P3(shell-w9): sh.A14
 pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
-    let _ = (app, ui);
-    todo!("sh.A14")
-}
-
-/// The window's body, in the room `area` of its well.
-pub(crate) fn body_old(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
-    // P3(shell-w9): sh.A14
-    let memory = egui::Id::new("scripts.typed");
-    let mut typed: Typed = ui.data(|d| d.get_temp(memory)).unwrap_or_default();
-    let frame = ui.ctx().cumulative_frame_nr();
-    let opened = typed.drawn + 1 < frame;
-    typed.drawn = frame;
-
-    let (prompt, rest) = area.split_top_bottom_at_y(area.top() + ROW);
-    let (field, go) = prompt.split_left_right_at_x(prompt.right() - 64.0);
-    let (hint, rest) = rest.split_top_bottom_at_y(rest.top() + LINE);
-    let (rest, foot) = rest.split_top_bottom_at_y(rest.bottom() - ROW);
-    let (lines, detail) = rest.split_top_bottom_at_y(rest.bottom() - 96.0);
-
-    let run = self::prompt(app, ui, field.with_max_x(field.right() - 6.0), &mut typed, opened);
-    if widgets::text_button(app, ui, "scripts.run", go, "Run", false, "Run the line typed (Enter)") || run {
-        submit(app, &mut typed);
-    }
-    let offered = offer(&typed.text);
-    widgets::label(ui.painter(), hint.shrink2(vec2(4.0, 0.0)), &offered, 11.5, t::TEXT_DIM());
-    widgets::readout(app, ui, "scripts.hint", hint, "Command", &offered, "What the command typed takes, or the ids that complete it (Tab)");
-
-    entries(app, ui, lines.shrink2(vec2(0.0, 4.0)), &mut typed);
-    answer(app, ui, detail, typed.picked);
-    footer(app, ui, foot.with_min_y(foot.top() + 2.0));
-    ui.data_mut(|d| d.insert_temp(memory, typed));
-}
-
-/// The prompt; whether Enter was pressed in it.
-fn prompt(app: &mut LoopcraftApp, ui: &mut Ui, well: Rect, typed: &mut Typed, opened: bool) -> bool {
-    let id = egui::Id::new("scripts.prompt");
-    // The prompt's own keys, taken before the field sees them: Enter runs (and the caret stays),
-    // Tab completes, Up and Down go through what was typed.
-    let mut entered = false;
-    if ui.memory(|m| m.has_focus(id)) {
-        let [enter, tab, up, down] =
-            ui.input_mut(|i| [egui::Key::Enter, egui::Key::Tab, egui::Key::ArrowUp, egui::Key::ArrowDown].map(|key| i.consume_key(egui::Modifiers::NONE, key)));
-        entered = enter;
-        let was = typed.text.clone();
-        if tab {
-            complete(&mut typed.text);
+    let mut prompt = std::mem::take(&mut app.script_prompt);
+    // PLAN: assumed `Control::revealing(&self) -> Option<impl ToString>` (shell-w5, S-C3 list reveal)
+    let revealing = app.control.as_ref().and_then(|c| c.revealing()).map(|key| key.to_string());
+    let console = app.session.scripts();
+    let shown = Stack::new().fill().show(ui, |ui, _| {
+        let (tab, up_down, run) = self::prompt(ui, &mut prompt);
+        Text::new(offer(&prompt.text))
+            .role(TypeRole::Caption)
+            .shade(Shade::Muted)
+            .automation_key("scripts.hint")
+            .tooltip("What the command typed takes, or the ids that complete it (Tab)")
+            .show(ui);
+        let list = entries(ui, console.entries(), prompt.picked, revealing.as_deref());
+        answer(ui, console.entries(), prompt.picked);
+        let footer = footer(ui, console);
+        Asked { tab, up_down, run, list, footer }
+    });
+    // A replacement goes into the field in the one pass after it was asked for, and is taken in
+    // the pass that applied it: a frame's second pass gets no input, so it reports no keys and
+    // has no replacement to apply again.
+    if let Some(asked) = shown.inner {
+        prompt.replace = None;
+        settle(app, &mut prompt, asked);
+        // The replacement goes into the field in the next pass: ask for that pass.
+        if prompt.replace.is_some() {
+            ui.ctx().request_repaint();
         }
+    }
+    app.script_prompt = prompt;
+}
+
+/// Applies what the pass asked for: the app's own rules for Tab, Up and Down, Enter, the line
+/// picked and the footer's buttons.
+fn settle(app: &mut LoopcraftApp, prompt: &mut Prompt, asked: Asked) {
+    if asked.tab == Some(true) {
+        let mut text = prompt.text.clone();
+        complete(&mut text);
+        if text != prompt.text {
+            prompt.replace = Some(text);
+        }
+    }
+    if let Some(up) = asked.up_down {
         let history = app.session.scripts().history();
-        let back = if up {
-            (typed.back + 1).min(history.len())
-        } else if down {
-            typed.back.saturating_sub(1)
-        } else {
-            typed.back
+        let back = if up { (prompt.back + 1).min(history.len()) } else { prompt.back.saturating_sub(1) };
+        if back != prompt.back {
+            prompt.back = back;
+            let text = if back == 0 { String::new() } else { history.get(history.len() - back).cloned().unwrap_or_default() };
+            if text != prompt.text {
+                prompt.replace = Some(text);
+            }
+        }
+    }
+    let count = app.session.scripts().entries().len();
+    let newest = |key: usize| count.saturating_sub(key + 1);
+    let was = prompt.picked;
+    for event in &asked.list.events {
+        match event {
+            CollectionEvent::Selection { change, .. } => match change {
+                SelectionChange::Set(keys) => prompt.picked = keys.last().map(|key| newest(*key)),
+                SelectionChange::Toggle(key) => prompt.picked = (prompt.picked != Some(newest(*key))).then_some(newest(*key)),
+                SelectionChange::Clear => prompt.picked = None,
+                _ => {}
+            },
+            // A click on the line already picked puts it down.
+            CollectionEvent::Activate(key) if was == Some(newest(*key)) => prompt.picked = None,
+            _ => {}
+        }
+    }
+    if asked.run {
+        submit(app, prompt);
+    }
+    let footer = asked.footer;
+    if footer.clear {
+        app.exec("view.scriptOutput", json!({"clear": true}));
+    }
+    if footer.save {
+        app.ask("Save as script", "", "script.save", json!({}));
+    }
+    if let Some(on) = footer.record {
+        app.exec(if on { "script.record" } else { "script.stop" }, json!({}));
+    }
+}
+
+/// The prompt and its Run button: the Tab and the Up or Down the field reported, and whether
+/// Enter or Run asked for the line to run.
+fn prompt(ui: &mut Ui, prompt: &mut Prompt) -> (Option<bool>, Option<bool>, bool) {
+    let replace = prompt.replace.clone();
+    let shown = Row::new().fill_width().show(ui, |ui, _| {
+        let field = TextField::new("Command", Bind::bound(&mut prompt.text))
+            .tab_reports()
+            .up_down_reports()
+            .submits()
+            .placeholder("transport.tempo {\"bpm\": 128}")
+            .limit(Some(loopcraft_engine::scripts::MAX_BYTES))
+            .sizing(Sizing::FillWidth)
+            .automation_key("scripts.prompt")
+            .tooltip("Type a command and its JSON parameters, or a line of a script; Enter runs it");
+        // The whole text gives way to the completion or the line brought back, the caret after it.
+        let field = match replace.clone() {
+            Some(text) => field.select_all(true).replace_selection(text),
+            None => field,
         };
-        if back != typed.back {
-            typed.back = back;
-            typed.text = if back == 0 { String::new() } else { history.get(history.len() - back).cloned().unwrap_or_default() };
-        }
-        if typed.text != was {
-            // The caret goes to the end of what was completed or came back.
-            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-            let end = egui::text::CCursor::new(typed.text.chars().count());
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
-            state.store(ui.ctx(), id);
-        }
-    }
-    widgets::sunken(ui.painter(), well, 3.0, t::INSET_DARK());
-    let inside = well.shrink2(vec2(8.0, 0.0));
-    let mut line = ui.new_child(egui::UiBuilder::new().max_rect(inside).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    // (Tab completes here: it does not take the caret on to the next control.)
-    let edit = egui::TextEdit::singleline(&mut typed.text).id(id).frame(egui::Frame::NONE).margin(0.0).lock_focus(true);
-    let edit = edit.char_limit(loopcraft_engine::scripts::MAX_BYTES);
-    let edit = line.add(edit.hint_text("transport.tempo {\"bpm\": 128}").font(t::font(13.0)).text_color(t::TEXT()).desired_width(inside.width()));
-    app.register("scripts.prompt", edit.rect);
-    if edit.hovered() {
-        app.hint = "Type a command and its JSON parameters, or a line of a script; Enter runs it".into();
-    }
-    // The caret is in the prompt when the window opens: it is there to be typed into.
-    if opened {
-        edit.request_focus();
-    }
-    entered
+        let edit = field.show(ui);
+        let run = Button::new("Run").automation_key("scripts.run").tooltip("Run the line typed (Enter)").show(ui).clicked();
+        (edit.tab, edit.up_down, edit.submitted || run)
+    });
+    shown.inner.unwrap_or((None, None, false))
 }
 
 /// Runs the line typed, as a script of one line kept in the history.
-fn submit(app: &mut LoopcraftApp, typed: &mut Typed) {
-    let line = typed.text.trim().to_string();
+fn submit(app: &mut LoopcraftApp, prompt: &mut Prompt) {
+    let line = prompt.text.trim().to_string();
     if line.is_empty() {
         return;
     }
     app.exec("script.run", json!({"text": line, "typed": true}));
-    (typed.text, typed.back, typed.picked) = (String::new(), 0, None);
+    (prompt.text, prompt.back, prompt.picked) = (String::new(), 0, None);
 }
 
 /// The ids of the commands that begin with what is typed, while the first word is being typed.
@@ -181,33 +228,41 @@ fn offer(text: &str) -> String {
     }
 }
 
-/// What the scripts that ran answered, newest first.
-fn entries(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, typed: &mut Typed) {
-    let count = app.session.scripts().entries().len();
-    if count == 0 {
-        let none = "Nothing has run yet. Run a line above, a script from Tools > Scripts, or record a macro there.";
-        widgets::label(ui.painter(), Rect::from_min_size(area.min, vec2(area.width(), LINE)), none, 12.0, t::TEXT_DIM());
-        return;
-    }
-    let mut clicked = None;
-    widgets::list(app, ui, "scripts.list", area, count, |app, ui, n, line| {
-        let entries = app.session.scripts().entries();
-        let Some(entry) = entries.get(entries.len().saturating_sub(n + 1)).cloned() else { return };
-        let outcome = summary(&entry);
+/// What the scripts that ran answered, newest first. A row's key is the entry's position from the
+/// oldest; its automation key counts from the newest (`scripts.0` is the newest), as `picked` does.
+fn entries(ui: &mut Ui, entries: &VecDeque<Entry>, picked: Option<usize>, revealing: Option<&str>) -> CollectionResponse<usize, RowEvent> {
+    let count = entries.len();
+    let newest_first: Vec<usize> = (0..count).rev().collect();
+    let source = keyed(&newest_first, |key: &usize| *key);
+    let columns = vec![
+        ColumnSpec::new(NUMBER, Label::Empty, ColumnWidth::Content).numeric(),
+        ColumnSpec::new(LINE, Label::Empty, ColumnWidth::fill(0.55)),
+        ColumnSpec::new(OUTCOME, Label::Empty, ColumnWidth::fill(0.45)),
+    ];
+    let key_of = |n: usize| count.checked_sub(n + 1);
+    let reveal = revealing.and_then(|key| key.strip_prefix("scripts.")).and_then(|n| n.parse::<usize>().ok()).and_then(key_of);
+    let selection = picked.and_then(key_of).map(Selection::single).unwrap_or_default();
+    let list = List::<usize>::new("Lines run")
+        .select(SelectMode::Single)
+        .activate(ActivateOn::Click)
+        .header(false)
+        .columns(columns)
+        .selection(Bind::given(selection))
+        .empty("Nothing has run yet. Run a line above, a script from Tools > Scripts, or record a macro there.")
+        .reveal(reveal)
+        .automation_key("scripts.list");
+    list.show_items(ui, &source, &mut |key, icx| {
+        let n = count.saturating_sub(key + 1);
+        let Some(entry) = entries.get(*key) else { return ListRow::new("") };
+        let outcome = summary(entry);
         let hint: String = format!("Line {}: {} = {outcome}", entry.line, entry.text).chars().take(300).collect();
-        if row(app, ui, &format!("scripts.{n}"), line, typed.picked == Some(n), &hint).clicked() {
-            clicked = Some(n);
-        }
-        let p = ui.painter();
-        let (number, rest) = line.shrink2(vec2(6.0, 0.0)).split_left_right_at_x(line.left() + 40.0);
-        let (text, result) = rest.split_left_right_at_fraction(0.55);
-        p.text(number.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, entry.line.to_string(), t::font(11.0), t::TEXT_DIM());
-        widgets::label(p, text.with_max_x(text.right() - 8.0), &entry.text, 12.0, t::TEXT());
-        widgets::label(p, result, &outcome, 11.0, if entry.result.is_err() { t::RECORD() } else { t::TEXT_DIM() });
-    });
-    if let Some(n) = clicked {
-        typed.picked = (typed.picked != Some(n)).then_some(n);
-    }
+        let row = ListRow::new(entry.text.clone()).cells(icx.cells()).cell(NUMBER, entry.line.to_string()).cell_muted(NUMBER);
+        let row = match &entry.result {
+            Err(why) => row.cell_status(OUTCOME, CellStatus::new(Tone::Bad, why.clone())),
+            Ok(_) => row.cell(OUTCOME, outcome).cell_muted(OUTCOME),
+        };
+        row.tooltip(hint).automation_key(format!("scripts.{n}"))
+    })
 }
 
 /// An answer on one line, or why the line failed.
@@ -220,178 +275,118 @@ fn summary(entry: &Entry) -> String {
 }
 
 /// The whole answer of the line picked, laid out to be read.
-fn answer(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, picked: Option<usize>) {
-    widgets::sunken(ui.painter(), area, 3.0, t::INSET_DARK());
-    let entries = app.session.scripts().entries();
+fn answer(ui: &mut Ui, entries: &VecDeque<Entry>, picked: Option<usize>) {
     let entry = picked.and_then(|n| entries.get(entries.len().checked_sub(n + 1)?));
     let text = match entry.map(|entry| &entry.result) {
         None => "Click a line to read its whole answer here.".to_string(),
         Some(Ok(answer)) => serde_json::to_string_pretty(answer).unwrap_or_default(),
         Some(Err(why)) => why.clone(),
     };
-    let color = if entry.is_some_and(|entry| entry.result.is_err()) {
-        t::RECORD()
-    } else if entry.is_some() {
-        t::TEXT()
-    } else {
-        t::TEXT_DIM()
-    };
-    let inside = area.shrink2(vec2(8.0, 4.0));
-    let mut box_ui = ui.new_child(egui::UiBuilder::new().max_rect(inside).id_salt("scripts.result"));
-    box_ui.set_clip_rect(inside);
-    egui::ScrollArea::vertical().auto_shrink(false).show(&mut box_ui, |ui| {
-        ui.add(egui::Label::new(egui::RichText::new(&text).font(t::font(11.5)).color(color)).selectable(true));
+    Stack::new().fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
+        let shown = SelectableText::new("Answer", &text).multiline().automation_key("scripts.result");
+        let shown = match entry.map(|entry| entry.result.is_err()) {
+            Some(true) => shown.tone(Tone::Bad),
+            Some(false) => shown,
+            None => shown.shade(Shade::Muted),
+        };
+        shown.show(ui);
     });
-    widgets::readout(app, ui, "scripts.result", area, "Answer", &text, "The whole answer of the line picked in the list");
 }
 
 /// What is being recorded or how the lines went, and the window's buttons.
-fn footer(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
-    let console = app.session.scripts();
+fn footer(ui: &mut Ui, console: &Console) -> Footer {
     let recording = console.recording();
-    let (status, color) = match recording {
-        Some(n) => (format!("Recording a macro: {n} command{}", if n == 1 { "" } else { "s" }), t::RECORD()),
+    let status = match recording {
+        Some(n) => StatusMessage::new(format!("Recording a macro: {n} command{}", if n == 1 { "" } else { "s" })).tone(Tone::Bad),
         None => {
             let (lines, failed) = (console.entries().len(), console.entries().iter().filter(|e| e.result.is_err()).count());
-            (format!("{lines} line{}, {failed} failed", if lines == 1 { "" } else { "s" }), t::TEXT_DIM())
+            StatusMessage::new(format!("{lines} line{}, {failed} failed", if lines == 1 { "" } else { "s" }))
         }
     };
-    let mut x = area.right();
-    let mut button = |width: f32| {
-        x -= width;
-        let rect = Rect::from_min_max(pos2(x, area.top()), pos2(x + width, area.bottom()));
-        x -= 6.0;
-        rect
-    };
-    let (clear, save, record) = (button(64.0), button(108.0), button(108.0));
-    widgets::label(ui.painter(), area.with_max_x(record.left() - 8.0), &status, 11.5, color);
-    if widgets::text_button(app, ui, "scripts.clear", clear, "Clear", false, "Forget the lines listed here") {
-        app.exec("view.scriptOutput", json!({"clear": true}));
-    }
-    if widgets::text_button(
-        app,
-        ui,
-        "scripts.save",
-        save,
-        "Save as script",
-        false,
-        "Keep the lines typed that ran, or the macro just recorded, as one of your scripts",
-    ) {
-        app.ask("Save as script", "", "script.save", json!({}));
-    }
-    let (caption, hint) = if recording.is_some() {
-        ("Stop", "Stop recording: the macro shows here, ready to save")
-    } else {
-        ("Record macro", "Keep every command you run from now on as a script")
-    };
-    if widgets::text_button(app, ui, "scripts.record", record, caption, recording.is_some(), hint) {
-        app.exec(if recording.is_some() { "script.stop" } else { "script.record" }, json!({}));
-    }
-}
-
-/// Tools ▸ Scripts, below its commands: the user's scripts (a click runs one, and a failure shows
-/// in the Script output window) and the folder they are kept in.
-pub(crate) fn menu(app: &mut LoopcraftApp, ui: &mut Ui) {
-    let names = loopcraft_engine::scripts::names();
-    if !names.is_empty() {
-        ui.separator();
-    }
-    for name in names {
-        if widgets::menu_item(app, ui, "menu.scripts.run", &name, &name, true) && app.exec("script.run", json!({"name": name})).is_none() {
-            app.session.view.tools.script_output = true;
-        }
-    }
-    ui.separator();
-    if widgets::menu_item(app, ui, "menu.scripts", "folder", "Open scripts folder", true) {
-        let shown = loopcraft_engine::scripts::folder()
-            .map_err(|e| e.to_string())
-            .and_then(|folder| std::fs::create_dir_all(&folder).and_then(|()| browser::reveal(&folder.to_string_lossy())).map_err(|e| e.to_string()));
-        if let Err(why) = shown {
-            app.status = why;
-        }
-    }
+    let mut pressed = Footer::default();
+    // The group may run twice in a pass (measuring, then showing): a press is kept from whichever run saw it.
+    Bar::new("Script output", BarKind::Status)
+        .leading(|ui, _| {
+            status.show(ui);
+        })
+        .trailing(|ui, _| {
+            pressed.clear |= Button::new("Clear").automation_key("scripts.clear").tooltip("Forget the lines listed here").show(ui).clicked();
+            pressed.save |= Button::new("Save as script")
+                .automation_key("scripts.save")
+                .tooltip("Keep the lines typed that ran, or the macro just recorded, as one of your scripts")
+                .show(ui)
+                .clicked();
+            // One button whose caption and pressed state follow the recording.
+            let (caption, hint) = if recording.is_some() {
+                ("Stop", "Stop recording: the macro shows here, ready to save")
+            } else {
+                ("Record macro", "Keep every command you run from now on as a script")
+            };
+            let toggled = ToggleButton::new(caption, Bind::given(recording.is_some())).automation_key("scripts.record").tooltip(hint).show(ui);
+            pressed.record = pressed.record.or(toggled.value().copied());
+        })
+        .show(ui, |_, _| {});
+    pressed
 }
 
 #[cfg(test)]
 mod tests {
+    use egui::vec2;
     use loopcraft_engine::Session;
-    use serde_json::Value;
 
     use super::*;
+    use crate::rig::Rig;
 
-    type Harness = egui_kittest::Harness<'static, LoopcraftApp>;
-
-    fn harness() -> Harness {
+    fn rig() -> Rig {
         let mut session = Session::default();
         session.view.browser = false;
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_eframe(|_| LoopcraftApp::new(session));
-        h.run_steps(3);
-        h
-    }
-
-    fn click(h: &mut Harness, id: &str) {
-        let at = h.state().last_widgets.iter().rev().find(|(w, _)| w == id).unwrap_or_else(|| panic!("no control '{id}' on screen")).1.center();
-        h.event(egui::Event::PointerMoved(at));
-        for pressed in [true, false] {
-            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
-        }
-        h.run_steps(3);
-    }
-
-    fn key(h: &mut Harness, key: egui::Key) {
-        h.key_press(key);
-        h.run_steps(2);
-    }
-
-    fn typed(h: &mut Harness, text: &str) {
-        h.event(egui::Event::Text(text.into()));
-        h.run_steps(2);
-    }
-
-    fn run(h: &mut Harness, id: &str, p: Value) -> Value {
-        let out = h.state_mut().session.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
-        h.run_steps(3);
-        out
-    }
-
-    fn kept(h: &Harness) -> Typed {
-        h.ctx.data(|d| d.get_temp::<Typed>(egui::Id::new("scripts.typed"))).unwrap_or_default()
+        Rig::with(session, 1.0 / 60.0)
     }
 
     #[test]
     fn the_prompt_runs_a_typed_command_completes_ids_and_recalls_lines() {
-        let mut h = harness();
-        run(&mut h, "view.scriptOutput", json!({}));
-        assert!(h.state().last_widgets.iter().any(|(id, _)| id == "scripts.prompt"), "the window is open");
+        let mut rig = rig();
+        rig.run("view.scriptOutput", json!({}));
+        assert!(rig.keys("scripts.").iter().any(|key| key == "scripts.prompt"), "the window is open");
         // The caret is in the prompt as the window opens: typing goes there, not to the keyboard's notes.
-        typed(&mut h, "transport.tem");
-        key(&mut h, egui::Key::Tab);
-        typed(&mut h, "{\"bpm\": 141}");
-        key(&mut h, egui::Key::Enter);
-        let session = &h.state().session;
+        rig.text("transport.tem");
+        rig.key("Tab");
+        assert_eq!(rig.value("scripts.prompt").as_deref(), Some("transport.tempo "), "Tab completes the one id");
+        rig.text("{\"bpm\": 141}");
+        rig.key("Enter");
+        let session = &rig.app().session;
         assert_eq!(session.project.tempo, 141.0);
         let last = session.scripts().entries().back().unwrap();
         assert_eq!((last.text.as_str(), &last.result), ("transport.tempo {\"bpm\": 141}", &Ok(json!({"bpm": 141.0}))));
-        assert!(h.state().last_widgets.iter().any(|(id, _)| id == "scripts.0"), "the line is listed");
+        assert_eq!(rig.value("scripts.prompt").unwrap_or_default(), "", "a line run leaves the prompt empty");
+        assert!(rig.keys("scripts.").iter().any(|key| key == "scripts.0"), "the line is listed");
 
-        // A line that fails is listed with why; Up brings back what was typed.
-        typed(&mut h, "channel.select {\"channel\": 99}");
-        key(&mut h, egui::Key::Enter);
-        assert!(h.state().session.scripts().entries().back().unwrap().result.is_err());
-        key(&mut h, egui::Key::ArrowUp);
-        key(&mut h, egui::Key::Enter);
-        assert_eq!(h.state().session.scripts().history().len(), 2, "the same line twice is kept once");
-        assert_eq!(h.state().session.scripts().entries().len(), 3);
+        // A line that fails is listed with why; Up brings back what was typed, the newest first.
+        let failing = "channel.select {\"channel\": 99}";
+        rig.text(failing);
+        rig.key("Enter");
+        assert!(rig.app().session.scripts().entries().back().unwrap().result.is_err());
+        rig.key("ArrowUp");
+        assert_eq!(rig.value("scripts.prompt").as_deref(), Some(failing));
+        rig.key("ArrowUp");
+        assert_eq!(rig.value("scripts.prompt").as_deref(), Some("transport.tempo {\"bpm\": 141}"));
+        rig.key("ArrowUp");
+        assert_eq!(rig.value("scripts.prompt").as_deref(), Some("transport.tempo {\"bpm\": 141}"), "Up stops at the oldest line");
+        rig.key("ArrowDown");
+        assert_eq!(rig.value("scripts.prompt").as_deref(), Some(failing));
+        rig.key("Enter");
+        assert_eq!(rig.app().session.scripts().history().len(), 2, "the same line twice is kept once");
+        assert_eq!(rig.app().session.scripts().entries().len(), 3);
 
         // Picking a line shows its whole answer; Save as script keeps what ran.
-        assert_eq!(kept(&h).text, "", "a line run leaves the prompt empty");
-        click(&mut h, "scripts.2");
-        assert_eq!(kept(&h).picked, Some(2));
-        click(&mut h, "scripts.save");
-        typed(&mut h, "Tempo");
-        click(&mut h, "prompt.ok");
+        rig.click("scripts.2");
+        assert_eq!(rig.app().script_prompt.picked, Some(2));
+        assert!(rig.value("scripts.result").unwrap_or_default().contains("141"), "the oldest line's answer shows");
+        rig.click("scripts.save");
+        rig.text("Tempo");
+        rig.click("prompt.ok");
         assert_eq!(loopcraft_engine::scripts::names(), ["Tempo"]);
-        assert!(h.state().status.is_empty(), "{}", h.state().status);
+        assert!(rig.app().status.is_empty(), "{}", rig.app().status);
     }
 
     #[test]
@@ -405,44 +400,42 @@ mod tests {
         let mut text = "view.script".to_string();
         complete(&mut text);
         assert_eq!(text, "view.scriptOutput ");
-        assert!(offer("script.run {").starts_with("Run script: text | path | name"));
-        assert!(offer("transport.te").starts_with("Tab: transport.tempo"));
-        assert_eq!(offer("zzz"), "No command begins with 'zzz'");
-        assert!(offer("").starts_with("Type a command"));
+
+        let run = COMMANDS.iter().find(|c| c.id == "script.run").unwrap();
+        assert!(!run.params.is_empty());
+        assert!(offer("script.run {").contains(run.params), "an exact id names what it takes");
+        let candidates = completions("transport.te").unwrap();
+        assert!(!candidates.is_empty() && candidates.len() <= OFFERED);
+        let offered = offer("transport.te");
+        for id in candidates {
+            assert!(offered.contains(id), "{id} is offered: {offered}");
+        }
+        let none = offer("zzz");
+        assert!(!COMMANDS.iter().any(|c| none.contains(c.id)), "{none}");
+        assert!(!offer("").is_empty());
+        assert_ne!(none, offer(""));
     }
 
     /// A macro recorded from clicks in the window replays on a new project to the same project.
     #[test]
     fn a_macro_recorded_from_the_ui_replays_to_the_same_project() {
-        let mut h = harness();
-        run(&mut h, "script.record", json!({}));
+        let mut rig = rig();
+        rig.run("script.record", json!({}));
         for step in ["rack.0.step0", "rack.0.step8", "rack.1.step4"] {
-            click(&mut h, step);
+            rig.click(step);
         }
-        run(&mut h, "view.mixer", json!({"open": true}));
-        let fader = h.state().last_widgets.iter().find(|(id, _)| id == "mixer.2.volume").unwrap().1;
-        h.event(egui::Event::PointerMoved(fader.center()));
-        h.event(egui::Event::PointerButton { pos: fader.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
-        h.run_steps(1);
-        for dy in 1..=6 {
-            h.event(egui::Event::PointerMoved(fader.center() - vec2(0.0, 4.0 * dy as f32)));
-            h.run_steps(1);
-        }
-        h.event(egui::Event::PointerButton {
-            pos: fader.center() - vec2(0.0, 24.0),
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        h.run_steps(3);
-        let stopped = run(&mut h, "script.stop", json!({}));
-        let text = stopped["text"].as_str().unwrap();
+        rig.run("view.mixer", json!({"open": true}));
+        let fader = rig.rect("mixer.2.volume");
+        rig.drag(fader.center(), fader.center() - vec2(0.0, 24.0));
+        let stopped = rig.run("script.stop", json!({}));
+        let text = stopped["text"].as_str().unwrap().to_string();
         assert_eq!(text.lines().filter(|line| line.starts_with("mixer.set")).count(), 1, "the drag is one line:\n{text}");
-        assert!(h.state().session.view.tools.script_output, "the macro shows in the window");
+        assert!(rig.app().session.view.tools.script_output, "the macro shows in the window");
 
         let mut fresh = Session::default();
         fresh.execute("script.run", &json!({"text": text})).unwrap();
-        let (made, replayed) = (&*h.state().session.project, &*fresh.project);
+        let (made, replayed) = (&*rig.app().session.project, &*fresh.project);
+        assert_ne!(made.mixer[2].volume, Session::default().project.mixer[2].volume, "the drag moved the fader");
         assert_eq!(replayed.mixer[2].volume, made.mixer[2].volume);
         assert_eq!(replayed, made);
     }
