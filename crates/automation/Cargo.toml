@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 loopcraft-engine = { workspace = true }
-# P3(shell-w5): sh.A17 names `craft_automation::client::ConnectError`.
-craft = { workspace = true, features = ["automation"] }
+# The bridge's client and the control-token rules, without the `ui` feature: nothing below the UI
+# layer gains egui.
+craft-automation = { workspace = true }
 serde_json = { workspace = true }

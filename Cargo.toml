@@ -28,6 +28,7 @@ loopcraft-ui-egui = { path = "crates/ui-egui" }
 # deliberately alongside the egui and winit pins declared by the framework.
 craft = { git = "https://github.com/storytold/craft-libs", rev = "81698f05077e3e9e669577697e620768a3f28f04", features = ["ui-app", "quit", "window"] }
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "81698f05077e3e9e669577697e620768a3f28f04" }
+craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "81698f05077e3e9e669577697e620768a3f28f04" }
 craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "81698f05077e3e9e669577697e620768a3f28f04" }
 craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "81698f05077e3e9e669577697e620768a3f28f04" }
 craft-midi = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "81698f05077e3e9e669577697e620768a3f28f04" }
@@ -45,7 +46,6 @@ symphonia = { version = "0.5", features = ["all"] }
 egui = "0.37"
 eframe = { version = "0.37", default-features = false }
 egui_kittest = "0.37"
-rfd = "0.17"
 cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
 # MIDI input ports (MIT); the desktop app only.
 midir = "=0.11.1"

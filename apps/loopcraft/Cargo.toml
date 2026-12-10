@@ -9,7 +9,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-craft = { workspace = true }
+# `automation`: the control channel's flags, token and server (`craft::automation::{args, server}`).
+# `dialogs`: the platform file service the app's host picks files through.
+craft = { workspace = true, features = ["automation", "dialogs"] }
 loopcraft-dsp = { workspace = true }
 loopcraft-engine = { workspace = true }
 loopcraft-midi = { workspace = true }
@@ -25,7 +27,6 @@ egui = { workspace = true }
 # every control (UI Automation, NSAccessibility, AT-SPI); the tree is built only while one listens.
 eframe = { workspace = true, features = ["accesskit", "default_fonts", "wgpu", "links", "wayland", "x11"] }
 serde_json = { workspace = true }
-rfd = { workspace = true }
 cpal = { workspace = true }
 # The app window's handle, which plugin editor windows belong to.
 raw-window-handle = "0.6"

@@ -4113,7 +4113,6 @@ dependencies = [
  "loopcraft-ui-egui",
  "midir",
  "raw-window-handle",
- "rfd",
  "serde_json",
  "winresource",
 ]
@@ -4141,7 +4140,7 @@ dependencies = [
 name = "loopcraft-automation"
 version = "0.1.1"
 dependencies = [
- "craft",
+ "craft-automation",
  "loopcraft-engine",
  "serde_json",
 ]

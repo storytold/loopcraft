@@ -102,9 +102,9 @@ Nothing here was traced, sampled or copied from another product.
 
 | Asset | Where | Notes |
 |---|---|---|
-| Toolbar and editor icons | `crates/ui-egui/src/widgets.rs` (`icon`) | Line-art glyphs drawn from rectangles, circles and triangles |
-| Knobs, LEDs, faders, meters, step buttons, piano keys | `crates/ui-egui/src/widgets.rs`, panel modules | Painted with egui primitives |
-| Colour scheme | `crates/ui-egui/src/theme.rs` | Our own palette in three themes (cool slate with a violet accent, dark, light) |
+| Toolbar and editor icons | `crates/ui-egui/src/glyphs.rs` | 45 line-art SVG documents, drawn by the LoopCraft contributors |
+| Knobs, LEDs, faders, meters, step buttons, piano keys | panel modules | Framework components drawn with the theme's tokens; LoopCraft adds no artwork of its own to them |
+| Colour scheme | `crates/ui-egui/themes/loopcraft-*.json` | Our own palette in three theme documents (Charcoal: cool slate with a violet accent; Dark; Light) |
 | Drum sounds (kick, snare, clap, hats, tom) | `crates/audio/src/voice.rs` | Synthesised from sine sweeps and filtered noise; no samples |
 | Demo song "First Light" | `crates/engine/src/demo.rs` | Original composition, written as code; plays only LoopCraft's synthesised instruments |
 | Demo songs "After Hours", "Rainy Window" and "Tide Pools" | `crates/engine/src/songs.rs` | Original compositions, written as code; they play only LoopCraft's synthesised instruments |

@@ -15,28 +15,29 @@ reads UI Automation directly, which is what the tree is published as), then NVDA
 
 ## How it is built
 
-- Every control is painted by LoopCraft and registered through `widgets::hit`
-  (`crates/ui-egui/src/widgets.rs`). That one function makes the control focusable, and describes it
-  to [AccessKit](https://accesskit.dev) through egui: a role, a name taken from the leading words of
-  its hint, the whole hint as its description, and its shortcut when the hint names one. The helpers
-  that know more say more (`knob` is a slider with a value, `led` a switch, a lit key a pressed
-  button, `dropdown` a combo box with its choice, `menu_entry` a menu item), and call sites add what
-  only they know through `widgets::access`: whose control it is ("Kick, channel 1, step 5"), a value
-  in its own units ("-6.0 dB", "30% left").
+- Every control is a framework component, and the framework's access node carries its role, name
+  and value to [AccessKit](https://accesskit.dev) through egui: a role, a name taken from the
+  leading words of its hint, the whole hint as its description, and its shortcut when the hint names
+  one. A component that knows more says more (a knob is a slider with a value, a light a switch, a
+  lit key a pressed button, a drop-down a combo box with its choice, a menu entry a menu item), and
+  the panel that places it adds what only it knows: whose control it is ("Kick, channel 1, step 5"),
+  a value in its own units ("-6.0 dB", "30% left"). The same node carries the control's automation
+  key, so agents and assistive technology read one tree.
 - The desktop app is built with eframe's `accesskit` feature: UI Automation on Windows,
   NSAccessibility on macOS, AT-SPI on Linux and FreeBSD.
 - **It costs nothing until someone listens.** egui builds the tree only while assistive technology
   is connected, and every description is written inside a closure that does not run otherwise.
-- The keyboard model is `crates/ui-egui/src/focus.rs`; its module comment is the specification.
-  Beyond egui's own Tab and arrows it has the menu bar (F10, Alt and a letter, the arrows and
+- The keyboard model is the framework's focus policy (Tab order, arrow groups, the menu bar's
+  keys); `crates/ui-egui/src/tests_keyboard.rs` holds LoopCraft's keyboard tests. Beyond Tab and
+  the arrows it has the menu bar (F10, Alt and a letter, the arrows and
   letters in a menu), grids (a rack row's steps and controls, the drum pads, the playlist's pattern
   list and all its track headers are one Tab stop each, walked by the arrows; the mixer's strips
   are walked the same way) and the cursors of the piano roll and the playlist. The Enter or Space
   that presses a control is spent on it: the list or window it opens takes the keyboard but not
   that key (tested).
-- Automation ids and `ui.widgets` are unchanged: what agents drive is what assistive technology
-  reads, and `ui.widgets` gives each control's value as a screen reader is told it (the transport's
-  position, a fader, a meter's peak, a read-out), worked out only in the frame that answers it.
+- `ui.widgets` is the projection of that access tree: what agents drive is what assistive
+  technology reads, and `ui.widgets` gives each control's value as a screen reader is told it (the
+  transport's position, a fader, a meter's peak, a read-out).
 
 Frame cost, from `cargo test --release -p loopcraft-ui-egui perf::bench -- --ignored --nocapture`
 (mean milliseconds to lay a frame out; one run on the development machine, where runs differ by a tenth or so):
@@ -57,7 +58,7 @@ An idle app asks for no frame either way (`perf::an_idle_app_stops_painting_and_
 | 1.3.1 Info and relationships | Partly | Roles, states and values are told, and a step its place in its row ("5 of 16"). The tree is flat: a rack row or a mixer strip is not a group, so each control's name leads with its owner instead |
 | 1.3.2 Meaningful sequence | Yes | Focus and reading order are the order the controls are laid out in: menus, toolbar, browser, then each window |
 | 1.4.1 Use of colour | Partly | A lit step, light or key is also told as pressed or on. On screen, a step that is on differs from one that is off by brightness alone |
-| 1.4.3 Contrast, text (4.5:1) | With **High contrast** | Tested for lettering and dim lettering on every panel token in all three themes (`theme::tests::high_contrast_meets_wcag_aa_and_the_focus_ring_shows_on_every_panel`). Without it, dim lettering in Charcoal is as low as 3.7:1 on the lighter keys |
+| 1.4.3 Contrast, text (4.5:1) | With **High contrast** | Tested for lettering and dim lettering on every panel token in all three themes (the framework theme crate's contrast cases: `non_text_contrast_min_matches_theme_values`, `strong_accent_hover_and_pressed_are_visible_and_keep_text_contrast`, and its contrast report). Without it, dim lettering in Charcoal is as low as 3.7:1 on the lighter keys |
 | 1.4.4 Resize text | Yes | **Interface scale** to 200% (250% from `options.set`). At 200% in a 1920×1080 window the toolbar leaves out the groups that do not fit, and a tool window or dialog too large for the workspace (the riff machine, the audio and automation editors, the welcome window) scrolls (tested: `tests_journeys::tool_windows_and_dialogs_fit_a_1920x1080_window_at_twice_the_interface_scale`) |
 | 1.4.11 Non-text contrast (3:1) | With **High contrast** | Control outlines, the accent and the lights, tested as above. The focus ring is at least 3:1 on every panel with or without it |
 | 1.4.13 Content on hover | Yes | Hints show in the hint bar, not in pop-ups over the content |

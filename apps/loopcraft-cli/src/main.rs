@@ -51,11 +51,14 @@ usage:
       there is an arrangement, else (or with --what pattern) its first pattern; a track for each
       channel, or with --split single one track for all. --expand writes what is heard
       (arpeggios, echoes, layers, swing) instead of the notes as they are written.
-  loopcraft-cli mcp [project | --demo] [--bridge <port>]
+  loopcraft-cli mcp [project | --demo] [--bridge <port> [--control-token <token> | --control-token-file <file>]]
       Serve the Model Context Protocol on stdio: headless, or bridged to a running
       app started with `loopcraft --control <port>` (adds the UI tools).
-  loopcraft-cli control <port> <method> [json params]
+  loopcraft-cli control <port> <method> [json params] [--control-token <token> | --control-token-file <file>]
       Send one control-channel request to a running app and print the reply.
+      A bridge signs in with the app's control token: the one `loopcraft --control` printed,
+      or the file it was started with (`--control-token-file`). LOOPCRAFT_CONTROL_TOKEN and
+      LOOPCRAFT_CONTROL_TOKEN_FILE stand in for the flags.
   loopcraft-cli --version
       Print the version.
 
@@ -106,6 +109,15 @@ impl Args {
     fn number(&self, name: &str) -> Result<Option<f64>, String> {
         self.value(name).map(|v| v.parse::<f64>().map_err(|_| format!("{name} needs a number, not '{v}'"))).transpose()
     }
+}
+
+/// The flags that give the token a bridge signs in to a running app with.
+const TOKEN: &str = "--control-token";
+const TOKEN_FILE: &str = "--control-token-file";
+
+/// The token `mcp --bridge` and `control` sign in with: the flags, else the environment.
+fn bridge_token(args: &Args) -> Result<String, String> {
+    loopcraft_automation::client_token(args.value(TOKEN).map(str::to_owned), args.value(TOKEN_FILE).map(std::path::PathBuf::from))
 }
 
 /// The session a subcommand works on: `--demo`, a project file, or a new project.
@@ -250,10 +262,10 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
             say!("{}", json!({"path": output, "sample_rate": audio.sample_rate, "channels": audio.channels.len(), "frames": audio.frames()}));
         }
         "mcp" => {
-            let args = Args::parse(argv, &["--bridge"])?;
+            let args = Args::parse(argv, &["--bridge", TOKEN, TOKEN_FILE])?;
             let mut backend: Box<dyn Backend> = match args.number("--bridge")? {
                 Some(port) => Box::new(
-                    Bridge::connect(port as u16, "") // P3(shell-w5): sh.A17
+                    Bridge::connect(port as u16, &bridge_token(&args)?)
                         .map_err(|e| format!("cannot reach the app on port {port}: {e} (start it with `loopcraft --control {port}`)"))?,
                 ),
                 None => Box::new(Headless(open(&args)?)),
@@ -261,13 +273,11 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
             serve(backend.as_mut(), BufReader::new(std::io::stdin()), std::io::stdout()).map_err(|e| e.to_string())?;
         }
         "control" => {
-            let args = Args::parse(argv, &[])?;
+            let args = Args::parse(argv, &[TOKEN, TOKEN_FILE])?;
             let [port, method, rest @ ..] = &args.positional[..] else { return Err("control needs <port> <method> [json params]".into()) };
             let port: u16 = port.parse().map_err(|_| format!("'{port}' is not a port"))?;
             let params = rest.first().map_or(Ok(json!({})), |p| serde_json::from_str(p).map_err(|e| format!("parameters are not JSON: {e}")))?;
-            let result = Bridge::connect(port, "") /* P3(shell-w5): sh.A17 */
-                .map_err(|e| format!("cannot reach the app on port {port}: {e}"))?
-                .call(method, &params)?;
+            let result = Bridge::connect(port, &bridge_token(&args)?).map_err(|e| format!("cannot reach the app on port {port}: {e}"))?.call(method, &params)?;
             say!("{result}");
         }
         "" | "help" | "-h" | "--help" => say!("{}", USAGE.trim_end()),

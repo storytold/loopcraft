@@ -1,20 +1,18 @@
 //! The LoopCraft desktop app: the egui frontend in a native window, audio out through the system
-//! device, MIDI keyboards in, native file dialogs, and (with `--control <port>`) the JSON control channel that the
-//! CLI bridge and MCP server drive.
+//! device, MIDI keyboards in, the platform's file chooser, and (with `--control <port>`) the JSON
+//! control channel that the CLI bridge and MCP server drive, signed in with the control token.
 //!
 //! ```text
-//! loopcraft [project.loopproj] [--demo [song]] [--control <port>]
+//! loopcraft [project.loopproj] [--demo [song]] [--control <port> [--control-token <token> | --control-token-file <file>]]
 //! ```
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
-use loopcraft_engine::{CHANNEL_STATE_EXTENSION, MIXER_STATE_EXTENSION, PROJECT_EXTENSION, Session};
-use loopcraft_ui_egui::{ControlRequest, FileDialog, LoopcraftApp};
-use serde_json::{Value, json};
+use craft::automation::args::{ControlOptions, EnvNames, FlagNames, Source, USAGE_EXIT_CODE, control_port};
+use loopcraft_engine::{PROJECT_EXTENSION, Session};
+use loopcraft_ui_egui::LoopcraftApp;
+use serde_json::json;
 
 mod audio_in;
 mod audio_out;
@@ -39,88 +37,11 @@ fn custom_chrome() -> bool {
     !craft::window::Choice::probe(craft::window::Prefix::new("LOOPCRAFT")).frame().decorations()
 }
 
-fn pick_file(dialog: FileDialog) -> Option<String> {
-    let audio = loopcraft_audiofile::EXTENSIONS;
-    let picked = match dialog {
-        FileDialog::Open => rfd::FileDialog::new().add_filter("LoopCraft project", &[PROJECT_EXTENSION]).pick_file(),
-        FileDialog::Save => {
-            rfd::FileDialog::new().add_filter("LoopCraft project", &[PROJECT_EXTENSION]).set_file_name(format!("untitled.{PROJECT_EXTENSION}")).save_file()
-        }
-        FileDialog::ExportWav => rfd::FileDialog::new().add_filter("WAV audio", &["wav"]).set_file_name("song.wav").save_file(),
-        FileDialog::ImportAudio => rfd::FileDialog::new().add_filter("Audio", audio).add_filter("SoundFont", &["sf2"]).pick_file(),
-        FileDialog::ImportMidi => rfd::FileDialog::new().add_filter("MIDI file", &["mid", "midi"]).pick_file(),
-        FileDialog::ExportFolder | FileDialog::PluginFolder => rfd::FileDialog::new().pick_folder(),
-        FileDialog::ExportMidi => rfd::FileDialog::new().add_filter("MIDI file", &["mid"]).set_file_name("song.mid").save_file(),
-        FileDialog::ExportFlac => rfd::FileDialog::new().add_filter("FLAC audio", &["flac"]).set_file_name("song.flac").save_file(),
-        FileDialog::ExportMp3 => rfd::FileDialog::new().add_filter("MP3 audio", &["mp3"]).set_file_name("song.mp3").save_file(),
-        FileDialog::ExportOgg => rfd::FileDialog::new().add_filter("Ogg Vorbis audio", &["ogg"]).set_file_name("song.ogg").save_file(),
-        FileDialog::ExportZip => rfd::FileDialog::new().add_filter("Zipped loop package", &["zip"]).set_file_name("song.zip").save_file(),
-        FileDialog::OpenZip => rfd::FileDialog::new().add_filter("Zipped loop package", &["zip"]).pick_file(),
-        FileDialog::SaveMixerState => {
-            rfd::FileDialog::new().add_filter("Mixer track state", &[MIXER_STATE_EXTENSION]).set_file_name(format!("track.{MIXER_STATE_EXTENSION}")).save_file()
-        }
-        FileDialog::OpenMixerState => rfd::FileDialog::new().add_filter("Mixer track state", &[MIXER_STATE_EXTENSION]).pick_file(),
-        FileDialog::SaveChannelState => rfd::FileDialog::new()
-            .add_filter("Channel state", &[CHANNEL_STATE_EXTENSION])
-            .set_file_name(format!("channel.{CHANNEL_STATE_EXTENSION}"))
-            .save_file(),
-        FileDialog::OpenChannelState => rfd::FileDialog::new().add_filter("Channel state", &[CHANNEL_STATE_EXTENSION]).pick_file(),
-    };
-    picked.map(|p| p.to_string_lossy().into_owned())
-}
-
-/// One control connection: JSON lines in, JSON lines out, each request answered by the UI thread.
-fn serve_connection(stream: TcpStream, requests: Sender<ControlRequest>, ctx: egui::Context) -> std::io::Result<()> {
-    let mut writer = stream.try_clone()?;
-    for line in BufReader::new(stream).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(message) => {
-                let (tx, rx) = mpsc::channel();
-                let request = ControlRequest {
-                    method: message["method"].as_str().unwrap_or_default().to_string(),
-                    params: message.get("params").cloned().unwrap_or(json!({})),
-                    reply: tx,
-                };
-                let answered = requests.send(request).is_ok();
-                ctx.request_repaint();
-                let mut reply = if answered {
-                    rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| json!({"ok": false, "error": "the app did not answer within 30 s"}))
-                } else {
-                    json!({"ok": false, "error": "the app is shutting down"})
-                };
-                reply["id"] = message.get("id").cloned().unwrap_or(Value::Null);
-                reply
-            }
-            Err(e) => json!({"ok": false, "error": format!("not JSON: {e}")}),
-        };
-        writeln!(writer, "{reply}")?;
-    }
-    Ok(())
-}
-
-/// Listens on localhost only: the control channel can do anything the user can.
-fn start_control(port: u16, requests: Sender<ControlRequest>, ctx: egui::Context) {
-    let listener = match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("loopcraft: control channel: cannot listen on port {port}: {e}");
-            return;
-        }
-    };
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let (requests, ctx) = (requests.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                if let Err(e) = serve_connection(stream, requests, ctx) {
-                    log::debug!("control connection ended: {e}");
-                }
-            });
-        }
-    });
+/// A bad control configuration on the command line: worded as the suite's apps word usage errors,
+/// and the exit status they give for one.
+fn usage_error(error: impl std::fmt::Display) -> ! {
+    eprintln!("error: {error}\n\nFor more information, try '--help'.");
+    std::process::exit(USAGE_EXIT_CODE);
 }
 
 /// The app icon for the window, taskbar and Dock (assets/app-icon, regenerated by
@@ -168,20 +89,30 @@ fn main() -> eframe::Result {
     if let Some(root) = launch.profile.root() {
         loopcraft_engine::autosave::set_data_dir(root.to_path_buf());
     }
-    let (mut project, mut demo, mut control) = (None, None, None);
+    let (mut project, mut demo, mut control) = (None, None, ControlOptions::default());
     let mut args = launch.passthrough_args.iter().map(|a| a.to_string_lossy().into_owned()).peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             // The name of a demo song may follow; First Light without one.
             "--demo" => demo = Some(args.next_if(|name| loopcraft_engine::songs::find(name).is_some())),
-            "--control" => control = args.next().and_then(|p| p.parse::<u16>().ok()),
+            "--control" => {
+                control.port = args.next().and_then(|p| control_port(&p).ok());
+                control.sources.port = control.port.and(Some(Source::Flag));
+            }
+            token if token.starts_with("--control-token") => match control.take_flag(token, &mut args) {
+                Ok(true) => {}
+                Ok(false) => project = Some(token.to_string()),
+                Err(e) => usage_error(e),
+            },
             // Asked by the app itself, to look inside one plugin file where a crash cannot reach it.
             "--scan-plugin" => {
                 plugins::answer(&args.next().unwrap_or_default());
                 return Ok(());
             }
             "-h" | "--help" => {
-                println!("usage: loopcraft [project.{PROJECT_EXTENSION}] [--demo [song]] [--control <port>] [--version]");
+                println!(
+                    "usage: loopcraft [project.{PROJECT_EXTENSION}] [--demo [song]] [--control <port> [--control-token <token> | --control-token-file <file>]] [--version]"
+                );
                 return Ok(());
             }
             "-V" | "--version" => {
@@ -191,6 +122,24 @@ fn main() -> eframe::Result {
             path => project = Some(path.to_string()),
         }
     }
+    // The flags over `LOOPCRAFT_CONTROL_PORT`, `_TOKEN` and `_TOKEN_FILE`; the token is settled and
+    // told before the window opens, so a script that started the app can read it at once.
+    let names = EnvNames::for_app("LOOPCRAFT");
+    let control = match ControlOptions::resolve(control, &names) {
+        Ok(control) => control,
+        Err(e) => usage_error(e),
+    };
+    if let Err(e) = control.check(&FlagNames::default(), &names) {
+        usage_error(e);
+    }
+    let control = control.port.map(|port| {
+        let token = match control.server_token() {
+            Ok(token) => token,
+            Err(e) => usage_error(e),
+        };
+        eprintln!("loopcraft: {}", control.token_notice(&token));
+        (port, token)
+    });
     plugins::install();
     let mut session = Session::default();
     // A person works here: what is opened and saved goes on the list of recent projects.
@@ -235,20 +184,23 @@ fn main() -> eframe::Result {
         app_title,
         options,
         Box::new(move |cc| {
-            let mut app = LoopcraftApp::new(session)
-                .with_file_picker(Box::new(pick_file))
-                .with_audio_recorder(Box::new(audio_in::CpalIn::new(input)))
-                .with_audio_settings(Box::new(audio))
-                .with_plugin_host(Box::new(plugins::Plugins))
-                .with_recovery();
+            let mut app = LoopcraftApp::new(session).install(cc)?.with_recovery();
+            app.attach_audio_recorder(Box::new(audio_in::CpalIn::new(input)));
+            app.attach_audio_settings(Box::new(audio));
+            app.attach_plugin_host(Box::new(plugins::Plugins));
             if !nightly {
                 app.show_update_outcome_on_start();
             }
+            // Threads that hear from the outside (plugin scans, MIDI ports, file choosers) wake the window.
             let wake = {
                 let ctx = cc.egui_ctx.clone();
                 craft::host::Wake::new(move || ctx.request_repaint())
-            }; // P3(shell-w5): rm.A10, sp.A5
-            plugins::start(wake.clone()); // P3(shell-w5): rm.A10
+            };
+            // The service queues picks; the panels half shows them and is pumped by the app once per frame.
+            let (files, panels) = craft::dialogs::service::FileService::new(wake.clone());
+            app.attach_files(Arc::new(files));
+            app.attach_file_panels(panels);
+            plugins::start(wake.clone());
             // Plugin editors belong to the app's window, and stay in front of it.
             #[cfg(windows)]
             if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(cc)
@@ -258,15 +210,22 @@ fn main() -> eframe::Result {
             }
             #[cfg(not(target_os = "freebsd"))]
             {
-                app = app.with_midi_input(Box::new(midi_in::MidirIn::new(wake))).with_midi_output(Box::new(midi_out::MidirOut::default()));
+                app.attach_midi_input(Box::new(midi_in::MidirIn::new(wake)));
+                app.attach_midi_output(Box::new(midi_out::MidirOut::default()));
             }
             if chrome {
                 app = app.with_custom_chrome();
             }
-            if let Some(port) = control {
-                let (tx, rx) = mpsc::channel();
-                start_control(port, tx, cc.egui_ctx.clone());
-                app = app.with_control(rx);
+            // Localhost only, behind the token: the control channel can do anything the user can.
+            // The window host exists once the app is installed on the context.
+            if let Some((port, token)) = control {
+                match craft::automation::server::listen(port, token, craft::ui::runtime::windows::WindowHost::of(&cc.egui_ctx)) {
+                    Ok((requests, listening)) => {
+                        eprintln!("loopcraft: control server listening on {}", listening.addr);
+                        app.attach_control(craft::automation::control::ControlChannel::new(requests), Some(listening));
+                    }
+                    Err(e) => eprintln!("loopcraft: control channel: cannot listen on port {port}: {e}"),
+                }
             }
             Ok(Box::new(app))
         }),

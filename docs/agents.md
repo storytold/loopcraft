@@ -16,12 +16,16 @@ serves the Model Context Protocol on stdio with a headless session. Tools: `exec
 To drive the real window, start the app with a control port and bridge to it:
 
 ```bash
-loopcraft --demo --control 9878
+loopcraft --demo --control 9878 --control-token-file token.txt
 ```
 
 ```bash
-loopcraft-cli mcp --bridge 9878
+loopcraft-cli mcp --bridge 9878 --control-token-file token.txt
 ```
+
+Every connection signs in with the control token. Without `--control-token-file` (or
+`--control-token`, or `LOOPCRAFT_CONTROL_TOKEN` / `LOOPCRAFT_CONTROL_TOKEN_FILE`) the app generates
+one and prints it to stderr; the bridge needs the same token.
 
 The bridge adds the UI tools: `ui_widgets`, `ui_click`, `ui_drag`, `ui_scroll`, `ui_key`, `ui_text`
 and `ui_screenshot`. (`ui_widgets` marks a painted control that shows nothing in the hint bar with
@@ -207,9 +211,11 @@ another in force from its tick on, which is always a bar line of the signature b
 After any of these, and after a change of the project's signature, the later signature markers
 keep their tick while it is still a bar line and else move on to the next one. The lane's controls
 are `playlist.tempoLane` (the key in the tool strip), `playlist.tempo` (right-click:
-`playlist.tempo.menu.signature`, `.tempo`, `.edit`), `playlist.tempo.signature` (the project's own)
-and `playlist.tempo.signature<marker>` (drag it along the lane to move it by bars, double-click it
-to type a signature, right-click: `playlist.tempo.signature.menu.edit`, `.delete`).
+`playlist.tempo.menu.signature`, `.tempo`, `.edit`), `playlist.tempo.signature` (the project's own,
+fixed at the start of the song: no drag; click it, or double-click it to type a signature) and
+`playlist.tempo.signature.marker.<i>` (the `<i>`th signature marker: drag it along the lane to move
+it by bars, double-click it to type a signature, right-click: `playlist.tempo.signature.menu.edit`,
+`.delete`).
 
 ### Performance mode
 
@@ -275,7 +281,9 @@ scripts are `menu.scripts.run.<name>` and the folder `menu.scripts.folder`.
 
 ## Control channel
 
-`loopcraft --control <port>` listens on localhost. One JSON object per line:
+`loopcraft --control <port>` listens on localhost, and a connection signs in first with the control
+token (the one the app printed, or the one `--control-token-file <file>` fixed); the framework's
+client does that handshake. Then one JSON object per line:
 
 ```json
 {"id": 1, "method": "ui.click", "params": {"id": "rack.0.step4"}}
@@ -283,15 +291,15 @@ scripts are `menu.scripts.run.<name>` and the folder `menu.scripts.folder`.
 
 answers `{"id": 1, "ok": true, "result": …}`. The methods are documented at the top of
 [`crates/ui-egui/src/control.rs`](../crates/ui-egui/src/control.rs). `loopcraft-cli control <port>
-<method> [params]` sends one request.
+<method> [params] --control-token-file <file>` sends one request.
 
-- `ui.click` takes `"double": true` for a double-click: a fader goes to 0 dB, a knob to its default,
+- `ui.click` takes `"count": 2` for a double-click: a fader goes to 0 dB, a knob to its default,
   a mixer strip's head, a playlist track's name and a time marker ask for a name, an automation
   clip opens in its editor, a note opens its properties, the title bar maximises the window.
 - `ui.move` puts the pointer over a control or a point without pressing: its hint, a tool's cursor.
   The headless snapshot example takes `--stdin` to be driven a request at a time the same way.
-- `ui.key` takes `"action": "down"` or `"up"` for a key that is held (a note of the typing keyboard,
-  Enter on a drum pad).
+- `ui.key` takes `"hold": true` for a key that is held (a note of the typing keyboard, Enter on a
+  drum pad); `ui.release` with that `key` lets it go.
 - The keyboard drives the UI as it does for a person (the manual's
   [Keyboard and screen readers](manual/interface.md#keyboard-and-screen-readers) has every key):
   `F10` puts it on the menu bar, where the arrows, `Enter` and letters walk the menus; `Ctrl+F6`
@@ -306,9 +314,8 @@ answers `{"id": 1, "ok": true, "result": …}`. The methods are documented at th
   what each measures.
 - `ui.widgets` gives each control's `value` where it has one: what a screen reader is told of it,
   in its own units (`"Position: 5:01:00"` on `transport.position`, `"+3.2 dB"` on a fader or a
-  mixer peak read-out, `"Voices: 3"` on `performance.voices`, a knob's setting). Nothing is spent
-  on that until it is asked for: the answer comes after the frame that follows the request, which
-  notes the values as it lays the controls out.
+  mixer peak read-out, `"Voices: 3"` on `performance.voices`, a knob's setting), read from the
+  window's access tree, which already holds them.
 - A tool window or dialog that is larger than the workspace (a small window, a large interface
   scale) scrolls: its controls out of sight are still listed by `ui.widgets`, and a click by id
   scrolls to them first.
@@ -392,7 +399,7 @@ and are no edits: nothing to undo.
 `view.mixer`, `snap`, `pattern.picker` (its rows are `pattern.picker.<n>`), `rack.<channel>.step<n>`, `rack.<channel>.volume`,
 `rack.<channel>.name`, `playlist.grid`, `playlist.clip<n>`, `playlist.track<n>.mute`, `playlist.track<n>.arm`, `playlist.track<n>.more` (the
 track's menu key; it and the arm light only on a track 40 points tall or more), `playlist.scroll.x` (the overview over the ruler:
-drag its window to scroll, its edges to zoom), `playlist.marker<n>` (a tab of the marker lane: click, drag, double-click), `piano.grid`,
+drag its window to scroll, its edges to zoom), `playlist.marker.<id>` (a tab of the marker lane, by the marker's id: click, drag, double-click), `piano.grid`,
 `piano.note<n>`, `piano.keys`, `piano.ruler`, `piano.tool.<tool>`, `piano.channel`, `piano.stamp`,
 `piano.tools` (its entries are `piano.menu.<item>`, a tool's dialog `piano.menu.dialog.<tool>` with
 the controls `piano.dialog.<param>`, `piano.dialog.go`), `piano.view`, `mixer.<insert>.volume`, `mixer.<insert>.mute`,
