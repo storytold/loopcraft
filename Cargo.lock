@@ -1086,6 +1086,7 @@ dependencies = [
  "craft-imaging",
  "craft-keymap",
  "craft-pages",
+ "craft-platform",
  "craft-print",
  "craft-quit",
  "craft-review",
@@ -1263,6 +1264,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-crop-geom"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "craft-develop-model"
+version = "0.1.0"
+dependencies = [
+ "craft-crop-geom",
+ "craft-metadata",
+ "miniz_oxide 0.9.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-dialogs"
 version = "0.1.0"
 dependencies = [
@@ -1437,9 +1456,11 @@ dependencies = [
  "craft-behavior",
  "craft-color",
  "craft-color-ui",
+ "craft-develop-model",
  "craft-host",
  "craft-i18n",
  "craft-keymap",
+ "craft-naming",
  "craft-theme",
  "craft-ui",
  "egui",
@@ -1477,6 +1498,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-metadata"
+version = "0.1.0"
+dependencies = [
+ "brotli-decompressor",
+ "chrono",
+ "craft-tiff",
+ "quick-xml 0.41.0",
+ "serde",
+]
+
+[[package]]
 name = "craft-midi"
 version = "0.1.0"
 dependencies = [
@@ -1490,6 +1522,13 @@ dependencies = [
  "chrono",
  "craft-codepage",
  "encoding_rs",
+]
+
+[[package]]
+name = "craft-naming"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -1748,6 +1787,14 @@ dependencies = [
  "egui",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "craft-tiff"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4213,12 +4260,11 @@ dependencies = [
  "craft",
  "craft-fonts-build",
  "craft-midi",
- "craft-update",
  "eframe",
  "egui",
  "egui_kittest",
- "image",
  "loopcraft-audio",
+ "loopcraft-audiofile",
  "loopcraft-dsp",
  "loopcraft-engine",
  "loopcraft-midi",
@@ -5824,9 +5870,6 @@ dependencies = [
  "raw-window-handle",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
  "web-sys",
  "windows-sys 0.61.2",
 ]
