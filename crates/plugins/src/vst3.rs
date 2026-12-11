@@ -535,7 +535,6 @@ pub(crate) struct Editor {
 
 /// One copy of a plugin, set up to play at one rate.
 pub struct Instance {
-    module: Arc<Module>,
     component: ComPtr<IComponent>,
     processor: ComPtr<IAudioProcessor>,
     /// Its edit controller: a class of its own, or the component itself.
@@ -555,6 +554,9 @@ pub struct Instance {
     crashed: AtomicU32,
     latency: AtomicU32,
     editor: Mutex<Option<Editor>>,
+    /// Last, so it is let go last: fields go in order, after `Drop`, and the bundle's exit and the
+    /// closing of its library must come after everything it made is released.
+    module: Arc<Module>,
 }
 
 // SAFETY: VST3 has a copy called from the main thread and the audio thread; which call is made on
