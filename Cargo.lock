@@ -939,7 +939,7 @@ dependencies = [
 [[package]]
 name = "craft-update"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=708eb89e3fd9dafa2ef19d2e032f82ce75ab03cc#708eb89e3fd9dafa2ef19d2e032f82ce75ab03cc"
+source = "git+https://github.com/storytold/craft-libs?rev=19c7739dcc45458722cb2c3767f0cf9ea3f9e568#19c7739dcc45458722cb2c3767f0cf9ea3f9e568"
 dependencies = [
  "chrono",
  "dunce",
