@@ -113,6 +113,7 @@ pub const CORE: &[Command] = &[
     }),
     cmd("transport.mode", "Pattern / song mode", "", "L", "mode? (song|pattern; toggles when omitted)", transport_mode),
     cmd("channel.add", "Add channel", "", "", "kind? (plugin id), name?, sample? (path), at? (the row it takes; the end when omitted)", channel_add),
+    cmd("channel.replace", "Replace channel", "", "", "channel?, kind? (plugin id), name?, sample? (path)", channel_replace),
     cmd("channel.remove", "Delete channel", "", "", MANY, |s, p| each(s, p, true, channel_remove)),
     cmd("channel.clone", "Clone channel", "", "", MANY, |s, p| each(s, p, true, channel_clone)),
     cmd("channel.move", "Move channel", "", "", "channel?, to", channel_move),
@@ -471,6 +472,23 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
     s.channel = i;
     let warnings = s.load_samples();
     Ok(json!({"channel": i, "id": s.project.channels.get(i).map(|c| c.id), "warnings": warnings}))
+}
+
+fn channel_replace(s: &mut Session, p: &Value) -> Result<Value> {
+    let i = index(p, "channel", s.channel)?;
+    let kind = plugin_kind(p, true)?;
+    let mut plugin = Plugin::new(kind);
+    if let Some(sample) = text(p, "sample") {
+        plugin.sample = sample.to_string();
+    }
+    let name = text(p, "name").unwrap_or(kind.label()).chars().take(64).collect();
+    let ch = s.edit().channels.get_mut(i).ok_or_else(|| missing("channel", i))?;
+    let id = ch.id;
+    ch.plugin = plugin;
+    ch.name = name;
+    s.channel = i;
+    let warnings = s.load_samples();
+    Ok(json!({"channel": i, "id": id, "warnings": warnings}))
 }
 
 fn channel_remove(s: &mut Session, p: &Value) -> Result<Value> {

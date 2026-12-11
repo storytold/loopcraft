@@ -931,6 +931,7 @@ impl LoopcraftApp {
                 // this way, and a channel made for a file is not asked to show its knobs.)
                 let added = match id {
                     "channel.add" if params.get("sample").is_none() => v["id"].as_u64().map(|id| PluginTarget::Channel(id as u32)),
+                    "channel.replace" if params.get("sample").is_none() => v["id"].as_u64().map(|id| PluginTarget::Channel(id as u32)),
                     "mixer.addEffect" => {
                         let insert = params["insert"].as_u64().map_or(self.session.insert, |insert| insert as usize);
                         v["slot"].as_u64().map(|slot| PluginTarget::Effect(insert, slot as usize))

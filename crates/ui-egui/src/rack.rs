@@ -533,6 +533,42 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 new_group = widgets::menu_item(app, ui, &menu, "newGroup", "New group…", true);
             });
             widgets::submenu(app, ui, &format!("{menu}.group"), "Move to group", &entry);
+            ui.separator();
+            let visible_generators = loopcraft_engine::workspace::visible_kinds();
+            let installed_generators: Vec<_> = loopcraft_engine::hosting::offered().into_iter().filter(|(_, f)| f.instrument).collect();
+            for (sub_id, sub_label, is_replace) in [("insert", "Insert", false), ("replace", "Replace", true)] {
+                let entry = widgets::sub_menu(ui, sub_label, |ui| {
+                    if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.picker"), "Open plugin picker", true) {
+                        action = Some(("view.pluginPicker", json!({"open": true})));
+                    }
+                    if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.more"), "More plugins…", true) {
+                        action = Some(("options.plugins", json!({})));
+                    }
+                    ui.separator();
+                    for k in visible_generators.iter().filter(|k| k.is_generator()) {
+                        if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.{}", k.id()), k.label(), true) {
+                            action = if is_replace {
+                                Some(("channel.replace", json!({"channel": i, "kind": k.id()})))
+                            } else {
+                                Some(("channel.add", json!({"kind": k.id(), "at": i})))
+                            };
+                        }
+                    }
+                    if !installed_generators.is_empty() {
+                        ui.separator();
+                        for (n, f) in &installed_generators {
+                            if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.installed.{n}"), &f.name, true) {
+                                action = if is_replace {
+                                    Some(("plugin.addInstalled", json!({"plugin": n, "replace": i})))
+                                } else {
+                                    Some(("plugin.addInstalled", json!({"plugin": n, "at": i})))
+                                };
+                            }
+                        }
+                    }
+                });
+                widgets::submenu(app, ui, &format!("{menu}.{sub_id}"), sub_label, &entry);
+            }
             for (label, command, params) in [
                 ("", "", json!(null)),
                 ("Piano roll", "view.pianoRoll", json!({"open": true})),
