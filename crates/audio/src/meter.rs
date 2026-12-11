@@ -6,13 +6,12 @@
 //! squares summed over blocks of 400 ms that start every 100 ms, and for the integrated figure the
 //! blocks under -70 LUFS and those more than 10 LU under the mean of the rest left out (here
 //! counted into bins of a tenth of an LU, so a running song costs no memory). True peak is the highest sample
-//! of the sound at four times the rate (Annex 2), from a short windowed-sinc interpolator. The
+//! of the sound at four times the rate, read through the interpolating filter Annex 2 gives. The
 //! Tuner finds the period by the YIN difference function (de Cheveigné and Kawahara, "YIN, a
 //! fundamental frequency estimator for speech and music", JASA 111, 2002) on a copy thinned to
 //! about 11 kHz, a few lags a frame so that no block pays for a whole measurement.
 
 use std::collections::VecDeque;
-use std::f32::consts::PI;
 
 use loopcraft_dsp::loudness::{GATE, Section, k_weighting, lufs};
 use loopcraft_dsp::{db_to_gain, gain_to_db, settle};
@@ -23,31 +22,22 @@ use crate::more::Ctx;
 const TAPS: usize = 12;
 const PHASES: usize = 4;
 
-/// The peak of one side between its samples: the last [`TAPS`] samples, and the weights that
-/// read them at each quarter of a sample in their middle.
+/// The interpolating filter of ITU-R BS.1770-5, Annex 2 (order 48, four phases of twelve taps),
+/// in 8192ths, which every coefficient there is a whole number of: each row reads the sound at
+/// one point between the sixth and seventh newest samples. Each row reversed is another row, so
+/// the four readings are the same whichever end the taps count from.
+const ANNEX_2: [[i16; TAPS]; PHASES] = [
+    [14, 90, -161, 272, -487, 1125, 7964, -838, 390, -218, 122, -68],
+    [-239, 240, -424, 730, -1364, 3810, 6388, -1641, 832, -477, 271, -155],
+    [-155, 271, -477, 832, -1641, 6388, 3810, -1364, 730, -424, 240, -239],
+    [-68, 122, -218, 390, -838, 7964, 1125, -487, 272, -161, 90, 14],
+];
+
+/// The peak of one side between its samples: the last [`TAPS`] samples, read through [`ANNEX_2`].
+#[derive(Default)]
 pub(crate) struct TruePeak {
-    weights: [[f32; TAPS]; PHASES],
     recent: [f32; TAPS],
     at: usize,
-}
-
-impl Default for TruePeak {
-    fn default() -> Self {
-        // A sinc under a Hann window half the taps wide either way, read between the two samples
-        // in the middle; each quarter's weights add up to one, so a steady level reads as it is.
-        let half = (TAPS / 2) as f32;
-        let weight = |phase: usize, tap: usize| {
-            let t = tap as f32 - (half - 1.0) - phase as f32 / PHASES as f32;
-            let sinc = if t.abs() < 1e-6 { 1.0 } else { (PI * t).sin() / (PI * t) };
-            if t.abs() < half { sinc * (0.5 + 0.5 * (PI * t / half).cos()) } else { 0.0 }
-        };
-        let weights = std::array::from_fn(|phase| {
-            let raw: [f32; TAPS] = std::array::from_fn(|tap| weight(phase, tap));
-            let sum = raw.iter().sum::<f32>();
-            raw.map(|w| w / sum)
-        });
-        TruePeak { weights, recent: [0.0; TAPS], at: 0 }
-    }
 }
 
 impl TruePeak {
@@ -58,7 +48,7 @@ impl TruePeak {
         }
         self.at = (self.at + 1) % TAPS;
         let oldest_first = || self.recent.iter().cycle().skip(self.at);
-        self.weights.iter().map(|phase| phase.iter().zip(oldest_first()).map(|(w, x)| w * x).sum::<f32>().abs()).fold(0.0, f32::max)
+        ANNEX_2.iter().map(|phase| phase.iter().zip(oldest_first()).map(|(w, x)| f32::from(*w) * x).sum::<f32>().abs() / 8192.0).fold(0.0, f32::max)
     }
 }
 

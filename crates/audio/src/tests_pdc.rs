@@ -2,6 +2,7 @@
 
 use super::tests_more::{plugin_with, rms, sine, through};
 use super::*;
+use loopcraft_dsp::gain_to_db;
 use loopcraft_project::{Channel, EffectSlot, Note, Plugin, PluginKind, STEP, Send, maximizer as mx, peak_controller as pk};
 
 const RATE: u32 = 44100;
@@ -168,6 +169,42 @@ fn distortion(x: &[f32], hz: f32) -> f32 {
     rms(&rest) / (sin.hypot(cos) as f32 * std::f32::consts::FRAC_1_SQRT_2)
 }
 
+/// A full-scale tone at two fifths of the rate, set so that no sample falls near a crest: the
+/// samples top out half a dB under its amplitude, 1, which is its true peak.
+fn crests_between(frames: usize) -> Vec<f32> {
+    let phase = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI / 10.0;
+    (0..frames).map(|i| (std::f32::consts::TAU * 0.4 * (i % 5) as f32 + phase).sin()).collect()
+}
+
+#[test]
+fn true_peak_reads_the_crests_a_bright_tone_hides_between_its_samples() {
+    let tone = crests_between(4410);
+    // Read once the interpolator holds nothing but the tone: it rings for its first samples.
+    let mut between = meter::TruePeak::default();
+    for s in &tone[..64] {
+        between.push(*s);
+    }
+    let read = tone[64..].iter().fold(0.0f32, |top, s| top.max(between.push(*s)));
+    let sampled = peak(&tone);
+    assert!(sampled < 0.96, "the samples miss the crests: {sampled}");
+    assert!(read > sampled * 1.03 && read < 1.05, "{read} for samples up to {sampled}");
+}
+
+#[test]
+fn a_maximizer_holds_a_bright_tone_under_its_ceiling_wherever_its_samples_fall() {
+    let tone = crests_between(88200);
+    for ceiling in [-0.3, -1.0, -6.0] {
+        for ms in [0.0, 5.0] {
+            let out = through(plugin_with(PluginKind::Maximizer, &[(mx::GAIN, 6.0), (mx::CEILING, ceiling), (mx::LOOKAHEAD, ms)]), &tone);
+            // Settled, the gain holds still and out comes the tone, whose crest is its RMS times
+            // the square root of two, measured without any interpolator.
+            let crest = rms(&out[44100..]) * std::f32::consts::SQRT_2;
+            assert!(crest <= db_to_gain(ceiling) * 1.003, "{ceiling} dB, {ms} ms: a crest at {} dB", gain_to_db(crest));
+            assert!(crest > db_to_gain(ceiling) * 0.9, "and it gets near the ceiling: {} dB", gain_to_db(crest));
+        }
+    }
+}
+
 #[test]
 fn a_maximizer_that_looks_ahead_holds_the_peaks_between_the_samples_and_distorts_less() {
     let maximizer = |ms: f32, gain: f32, ceiling: f32, input: &[f32]| {
@@ -188,7 +225,7 @@ fn a_maximizer_that_looks_ahead_holds_the_peaks_between_the_samples_and_distorts
                     let out = maximizer(ms, gain, ceiling, input);
                     assert!(out.iter().all(|s| s.is_finite()) && peak(&out) <= top, "{gain} dB into {ceiling} dB, {ms} ms: {}", peak(&out));
                     // (The gain still moves a little under the interpolator's twelve samples: two hundredths of a dB.)
-                    assert!(true_peak(&out) <= top * 1.002, "{gain} dB into {ceiling} dB, {ms} ms: a true peak of {} over {top}", true_peak(&out));
+                    assert!(true_peak(&out) <= top * db_to_gain(0.02), "{gain} dB into {ceiling} dB, {ms} ms: a true peak of {} over {top}", true_peak(&out));
                     assert!(peak(&out) > top * 0.5, "and it gets there: {}", peak(&out));
                 }
                 // Without, what it only sees six samples late has passed by then.
