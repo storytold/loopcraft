@@ -51,10 +51,11 @@ impl IComponentTrait for Stand {
         kResultOk
     }
     unsafe fn getBusCount(&self, kind: MediaType, dir: BusDirection) -> int32 {
+        // The C enums are u32 on Unix and i32 on Windows MSVC, so compare both sides as u32.
         match (kind as u32, dir as u32) {
-            (MediaTypes_::kAudio, BusDirections_::kOutput) => 1,
-            (MediaTypes_::kAudio, BusDirections_::kInput) => i32::from(!self.instrument),
-            (MediaTypes_::kEvent, BusDirections_::kInput) => i32::from(self.instrument),
+            (k, d) if k == MediaTypes_::kAudio as u32 && d == BusDirections_::kOutput as u32 => 1,
+            (k, d) if k == MediaTypes_::kAudio as u32 && d == BusDirections_::kInput as u32 => i32::from(!self.instrument),
+            (k, d) if k == MediaTypes_::kEvent as u32 && d == BusDirections_::kInput as u32 => i32::from(self.instrument),
             _ => 0,
         }
     }
