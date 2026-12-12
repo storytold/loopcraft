@@ -464,27 +464,35 @@ struct Lane {
     had: usize,
 }
 
-impl Lane {
-    fn of(play: &[Control], ccs: &[u8]) -> Lane {
-        let changes = || play.iter().filter(|c| ccs.contains(&c.1));
-        // The ticks it changes at (the last of the changes at one tick stands).
-        let ticks = changes().map(|c| c.0).fold((0usize, None), |(count, last), tick| (count + usize::from(last != Some(tick)), Some(tick))).0;
-        let every = every(ticks + 1);
-        let (mut running, mut points, mut index): (State, Vec<(u32, State)>, usize) = ([None; 4], Vec::new(), 0);
-        let mut changes = changes().peekable();
+/// Where the controllers `ccs` of `play` change what they say: at each tick (the last of the
+/// changes at one tick stands), what they are set to by then, where that differs from before (a
+/// change that sets a controller to what it already is moves nothing).
+fn states<'a>(play: &'a [Control], ccs: &'a [u8]) -> impl Iterator<Item = (u32, State)> + 'a {
+    let mut changes = play.iter().filter(|c| ccs.contains(&c.1)).peekable();
+    let (mut running, mut said): (State, State) = ([None; 4], [None; 4]);
+    std::iter::from_fn(move || {
         while let Some(&(tick, n, value)) = changes.next() {
             if let Some(at) = slot(n).and_then(|i| running.get_mut(i)) {
                 *at = Some(value);
             }
-            if changes.peek().is_some_and(|next| next.0 == tick) {
+            let tick = tick.min(MAX_TICK);
+            if changes.peek().is_some_and(|next| next.0.min(MAX_TICK) == tick) || running == said {
                 continue;
             }
-            index += 1;
-            if index % every == 0 || index == ticks {
-                points.push((tick.min(MAX_TICK), running));
-            }
+            said = running;
+            return Some((tick, running));
         }
-        Lane { points, had: ticks + 1 }
+        None
+    })
+}
+
+impl Lane {
+    fn of(play: &[Control], ccs: &[u8]) -> Lane {
+        let changes = states(play, ccs).count();
+        let every = every(changes + 1);
+        let last = changes.saturating_sub(1);
+        let points = states(play, ccs).enumerate().filter(|(i, _)| (i + 1) % every == 0 || *i == last).map(|(_, point)| point).collect();
+        Lane { points, had: changes + 1 }
     }
 }
 
@@ -498,9 +506,8 @@ struct Feed {
     /// In order of time (at one tick, in the order of the tracks), until [`Feed::prepare`] makes
     /// what the parts need of it.
     play: Vec<Control>,
-    /// How many changes of each controller the playing has, its first value of each, and its lanes.
+    /// How many changes of each controller the playing has, and its lanes.
     play_counts: [usize; 4],
-    firsts: State,
     lanes: [Lane; 3],
     /// The last setting of each controller of all the tracks.
     all: Settled,
@@ -530,12 +537,11 @@ impl Feed {
         self.settings.push(Setting { track, last, counts });
     }
 
-    /// Makes the counts, the first values and the lanes of the playing, which is let go.
+    /// Makes the counts and the lanes of the playing, which is let go.
     fn prepare(&mut self) {
-        for &(_, n, value) in &self.play {
+        for &(_, n, _) in &self.play {
             if let Some(i) = slot(n) {
                 self.play_counts.get_mut(i).into_iter().for_each(|count| *count += 1);
-                self.firsts.get_mut(i).into_iter().for_each(|first| *first = first.or(Some(value)));
             }
         }
         self.lanes = LANES.map(|ccs| Lane::of(&self.play, ccs));
@@ -573,13 +579,11 @@ impl Feed {
     }
 
     /// The curve of lane `lane` for a part that starts at `state`, in units by `units`: the level
-    /// at the start (where `state` has none, for volume and pan the playing's first value, which
-    /// is a setting; for the others none until the file sets them), then a point wherever it
-    /// changes. None when none of its controllers is set.
-    fn curve(&self, lane: usize, state: State, units: impl Fn(State) -> f32) -> Option<Curve> {
+    /// at the start (where `state` has none, what `units` makes of none: the channel's default),
+    /// then a point wherever the playing changes it, at its tick. None when none of its
+    /// controllers is set.
+    fn curve(&self, lane: usize, start: State, units: impl Fn(State) -> f32) -> Option<Curve> {
         let (ccs, lane) = (LANES.get(lane)?, self.lanes.get(lane)?);
-        let setting = |i: usize| CONTROLLERS.get(i).is_some_and(|n| matches!(*n, cc::VOLUME | cc::PAN));
-        let start: State = std::array::from_fn(|i| state.get(i).copied().flatten().or_else(|| self.firsts.get(i).copied().flatten().filter(|_| setting(i))));
         let set = |values: &State| ccs.iter().filter_map(|n| slot(*n)).any(|i| values.get(i).copied().flatten().is_some());
         if !set(&start) && lane.points.is_empty() {
             return None;
@@ -1085,9 +1089,10 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
             if let Some((_, first)) = levels.first() {
                 project.apply_automation(&target, *first);
             }
+            // (Thinning that left out changes is said, even where what is kept holds still.)
+            let name = describe_target(project, &target).map_or_else(|_| String::new(), |(name, _)| name);
+            said(&name, had, r);
             if levels.len() > 1 {
-                let name = describe_target(project, &target).map_or_else(|_| String::new(), |(name, _)| name);
-                said(&name, had, r);
                 curves.push((name, target, levels));
             }
         }

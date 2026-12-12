@@ -1418,16 +1418,22 @@ pub(crate) fn sane_rate(rate: f32) -> f32 {
 
 /// The tempo at song position `pos`: the stored one unless a tempo clip plays there.
 fn tempo_at(project: &Project, pos: f64) -> f32 {
-    let automated = automation_at(project, pos).filter(|(target, _)| **target == Target::Tempo).last();
+    // (Only tempo curves are read: the others, however many points they have, cost nothing here.)
+    let automated = automation_of(project, pos, |target| *target == Target::Tempo).last();
     sane_tempo(automated.map_or(project.tempo, |(_, value)| Target::tempo(value)))
 }
 
 /// The automation playing at song position `pos`: each target with its curve's value there.
 fn automation_at(project: &Project, pos: f64) -> impl Iterator<Item = (&Target, f32)> {
+    automation_of(project, pos, |_| true)
+}
+
+/// [`automation_at`], of the targets `of` takes (the others' curves are not read).
+fn automation_of(project: &Project, pos: f64, of: impl Fn(&Target) -> bool) -> impl Iterator<Item = (&Target, f32)> {
     project.clips.iter().filter(|c| !c.muted && !project.tracks.get(c.track).is_some_and(|t| t.muted)).filter_map(move |clip| {
         let ClipSource::Automation { index } = clip.source else { return None };
         let (start, end) = (f64::from(clip.start), f64::from(clip.end()));
-        let auto = project.automation.get(index).filter(|_| pos >= start && pos < end)?;
+        let auto = project.automation.get(index).filter(|auto| pos >= start && pos < end && of(&auto.target))?;
         Some((&auto.target, auto.value_at(pos - start + f64::from(clip.offset), project.tempo)?))
     })
 }
@@ -1440,14 +1446,15 @@ const MAX_TEMPO_STEPS: usize = 4096;
 pub fn song_secs(project: &Project, tick: f64) -> f64 {
     // Between these ticks the tempo is a straight line: where clips start and end and where their curves bend.
     let mut edges = vec![0.0, tick.max(0.0)];
+    // (Only tempo clips bend time: other automation, however dense, adds no edges.)
     for clip in &project.clips {
         let ClipSource::Automation { index } = clip.source else { continue };
+        let Some(auto) = project.automation.get(index).filter(|auto| auto.target == Target::Tempo) else { continue };
         let (start, offset) = (f64::from(clip.start), f64::from(clip.offset));
         edges.extend([start, f64::from(clip.end())]);
-        let Some(auto) = project.automation.get(index) else { continue };
         edges.extend(auto.points.iter().map(|pt| start + f64::from(pt.tick) - offset));
         // A tempo curve that bends between its points (a shape, an LFO) is cut into steps, each close to a straight line.
-        if auto.target == Target::Tempo && !auto.straight() {
+        if !auto.straight() {
             edges.extend((clip.start..clip.end()).step_by(STEP as usize).take(MAX_TEMPO_STEPS).map(f64::from));
         }
     }

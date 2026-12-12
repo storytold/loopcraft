@@ -101,8 +101,9 @@ fn a_file_of_two_tracks_and_drums_becomes_three_channels_that_play_as_it_does() 
     assert_eq!(out["channels"], json!([0, 1, 2]));
     let channels: Vec<_> = p.channels.iter().map(|c| (c.name.as_str(), c.plugin.kind)).collect();
     assert_eq!(channels, [("Bass", PluginKind::BassLine), ("Pad", PluginKind::SuperSaw), ("Drums", PluginKind::DrumMachine)]);
-    // The first volume and pan are the channel's: 100 of 127, hard left.
-    assert!((p.channels[0].volume - 100.0 / 127.0).abs() < 1e-6 && p.channels[0].pan == -1.0 && p.channels[1].volume == 1.0);
+    // The volume and pan set with the notes are the channel's: 100 of 127, hard left. The pad sets
+    // none before its notes, so it starts at the default.
+    assert!((p.channels[0].volume - 100.0 / 127.0).abs() < 1e-6 && p.channels[0].pan == -1.0 && p.channels[1].volume == Channel::default().volume);
     assert_eq!((p.channels[2].volume, p.channels[2].pan), (Channel::default().volume, 0.0));
 
     // The notes, at the project's 96 ticks a beat, with their lengths and velocities.
@@ -135,11 +136,13 @@ fn a_file_of_two_tracks_and_drums_becomes_three_channels_that_play_as_it_does() 
     // Eight beats at 120 and eight at 100 before the third tempo: 4 s and 4.8 s.
     assert!((loopcraft_audio::song_secs(p, 1536.0) - 8.8).abs() < 1e-3);
 
-    // The pad's later volume is a curve of steps from its first, which is the channel's.
+    // The pad's volume, which it first changes after its notes start, is a curve of steps from
+    // the channel's default, each change at its own tick.
     let pad = &p.automation[1];
+    let steps = vec![(0, Channel::default().volume, CurveMode::Hold), (8, 1.0, CurveMode::Hold), (10, 60.0 / 127.0, CurveMode::Hold)];
     assert_eq!(
         (pad.name.as_str(), &pad.target, pad.points.iter().map(|pt| (pt.tick, pt.value, pt.mode)).collect::<Vec<_>>()),
-        ("Pad volume", &Target::ChannelVolume { channel: p.channels[1].id }, vec![(0, 1.0, CurveMode::Hold), (10, 60.0 / 127.0, CurveMode::Hold)])
+        ("Pad volume", &Target::ChannelVolume { channel: p.channels[1].id }, steps)
     );
 
     // One clip plays the pattern from the start, for the three bars its notes take; the tempo clip
@@ -471,6 +474,46 @@ fn controllers_follow_their_midi_channel_across_tracks_and_merged_channels_keep_
     assert_eq!((p.channels.len(), curves), (2, both));
     assert!(p.channels.iter().all(|c| c.volume == volume), "{out}");
     assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+    // The same with the channel's first volume and pan: they too move it where they come, from
+    // the defaults, not from the start.
+    let mut staggered = staggered.clone();
+    staggered.tracks[1].changes = vec![control(96, 0, cc::VOLUME, 64), control(96, 0, cc::PAN, 127), control(144, 0, cc::EXPRESSION, 0)];
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "staggered2.mid", &staggered), "mode": "newProject", "split": "byTrack"}));
+    let p = &*s.project;
+    let curves: Vec<_> = p.automation.iter().map(|a| (a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
+    let both: Vec<_> = p
+        .channels
+        .iter()
+        .flat_map(|c| {
+            [
+                (Target::ChannelVolume { channel: c.id }, vec![(0, volume), (96, 64.0 / 127.0), (144, 0.0)]),
+                // (In levels: the centre is half way.)
+                (Target::ChannelPan { channel: c.id }, vec![(0, 0.5), (96, 1.0)]),
+            ]
+        })
+        .collect();
+    assert_eq!((p.channels.len(), curves), (2, both));
+    assert!(p.channels.iter().all(|c| c.volume == volume && c.pan == 0.0), "{out}");
+    assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+
+    // A dense playing that mostly says the same thing again: repeats move nothing, so they are not
+    // what is thinned, and a short dip among them is kept with no warning.
+    let repeats = MAX_POINTS as u32 * 3;
+    let dip = Smf {
+        tracks: vec![Track {
+            notes: vec![note(0, 384, 60, 100, 0)],
+            changes: (1..=repeats).map(|t| control(t, 0, cc::EXPRESSION, if t == 1000 { 10 } else { 127 })).collect(),
+            ..Track::default()
+        }],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "dip.mid", &dip), "mode": "newProject"}));
+    let p = &*s.project;
+    let curves: Vec<_> = p.automation.iter().map(|a| a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>()).collect();
+    assert_eq!(curves, [vec![(0, volume), (1000, volume * 10.0 / 127.0), (1001, volume)]], "{out}");
+    assert!(out["warnings"].as_array().is_none_or(|w| w.is_empty()), "{out}");
 
     // Into one pattern, a track of two channels and a track that plays its second: the second
     // channel's change is counted once, not once for each part that brings in its notes.

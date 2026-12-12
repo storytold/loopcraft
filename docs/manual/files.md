@@ -144,8 +144,8 @@ What becomes of what is in a MIDI file:
 | MIDI channel 10 (drums) | A Drum Machine, each General MIDI percussion key on its nearest piece (kick, snare, hats, clap, toms, rimshot, cowbell, cymbal). Sounds it has nothing like are dropped and counted |
 | Notes | Notes, with their velocity and length. Any ticks per beat is brought to LoopCraft's 96: notes that started together still do, notes that touched still touch, and none is left without length. Same-key notes that overlap are told apart oldest first |
 | Sustain pedal (controller 64) | The notes held under it are lengthened until it comes up (a key struck again under the pedal ends the note ringing on it). Not for drums |
-| Volume (controller 7) and expression (11) | The channel's level is the first volume times the expression. When either changes, a "*channel* volume" automation clip of steps follows it. Expression starts fully open and changes only where the file changes it |
-| Pan (controller 10) | The channel's pan is the first value, and later changes become a "*channel* pan" automation clip of steps |
+| Volume (controller 7) and expression (11) | The channel's level is the volume set up to the first note (else the default) times the expression. When either changes later, a "*channel* volume" automation clip of steps follows it. Expression starts fully open and changes only where the file changes it |
+| Pan (controller 10) | The channel's pan is the value set up to the first note (else the centre), and later changes become a "*channel* pan" automation clip of steps |
 | Modulation (controller 1) | An automation clip of steps on the parameter the wheel plainly moves: the Wavetable's LFO depth or the String Ensemble's vibrato depth. It starts at rest. Other instruments have no target, so it is dropped and counted |
 | Tempo changes | The project's tempo (the first) and, when there are more, a tempo automation clip of steps |
 | Time signature | The project's, in a new project; added to an existing project, the file does not change the signature it starts in. Each later change becomes a [signature change](playlist.md#tempo-and-time-signature) of the song. One that is not on a bar line counts from the next bar line; one a project cannot keep (more than 32 beats, or a 64th-note beat) is dropped and counted |
@@ -282,6 +282,9 @@ longer have any.
   with the playlist full is the curve dropped and counted. Its clip is as long
   as the imported patterns' clips, and runs on past them only to the bar of a change that comes
   after them.
+- A controller sent again at the value it already has moves nothing and makes no point. When a
+  curve still changes more often than a clip holds, every so many changes are kept, and the last,
+  and a warning says so.
 - When a merged channel holds more notes than one import brings in, the MIDI channel whose
   controllers it follows is chosen by the notes that were brought in.
 - After an import that left something of the file out or has warnings, the hint bar says so (each
