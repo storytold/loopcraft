@@ -1066,7 +1066,7 @@ mod tests {
         assert!(near(hz(&app), 440.0), "the held voice is back in the middle: {}", hz(&app));
         app.transport.tick = 48.0;
         play(&mut app, [0xB0, 64, 0]);
-        assert!(app.session.project.channels[ch].volume == 0.0 && app.pedal.is_none() && app.held.is_empty() && app.sustained.is_empty());
+        assert!(app.session.project.channels[ch].volume == 0.0 && app.pedal.is_empty() && app.held.is_empty() && app.sustained.is_empty());
         let notes: Vec<_> = app.session.project.patterns[0].notes.values().flatten().map(|n| (n.key, n.start, n.len)).collect();
         assert_eq!(notes, [(69, 0, 48)], "held until the pedal came up");
         app.recording = false;
@@ -1075,14 +1075,14 @@ mod tests {
         play(&mut app, [0x90, 60, 127]);
         assert!(near(hz(&app), 261.63), "a new note is not bent: {}", hz(&app));
         play(&mut app, [0x80, 60, 0]);
-        assert!(app.session.project.channels[ch].volume == 1.0 && app.pedal.is_none() && app.held.is_empty(), "the key was let go, not held");
+        assert!(app.session.project.channels[ch].volume == 1.0 && app.pedal.is_empty() && app.held.is_empty(), "the key was let go, not held");
 
         // In one poll, a knob that a waiting link learns does not take the unlinked pedal and wheel after it.
         app.exec("controller.learn", json!({"target": {"type": "channel-pan", "channel": ch + 1}}));
         ports.sent.borrow_mut().extend([("Keys", [0xB0, 10, 0]), ("Keys", [0xB1, 64, 127]), ("Keys", [0xE1, 0x7F, 0x7F])]);
         app.midi_input();
         assert!(app.session.project.controllers.iter().any(|l| (l.channel, l.cc) == (0, 10)));
-        assert_eq!((app.pedal, app.bent), (Some(1), Some((ch, 1))));
+        assert_eq!((app.pedal.as_slice(), app.bent), (&[1][..], Some((ch, 1))));
 
         // The linked pedal and wheel on MIDI channel 1 move their parameters, and leave the unlinked
         // ones on channel 2 holding and bending.
@@ -1091,18 +1091,36 @@ mod tests {
         play(&mut app, [0xB0, 64, 0]);
         play(&mut app, [0xE0, 0, 0x40]);
         assert!(app.session.project.channels[ch].volume == 0.0 && app.session.project.tempo < TEMPO_RANGE.1);
-        assert_eq!((app.pedal, app.sustained.as_slice(), app.bent), (Some(1), &[62][..], Some((ch, 1))));
+        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice(), app.bent), (&[1][..], &[62][..], Some((ch, 1))));
 
-        // In one poll, a knob that relearns the pedal's parameter takes its link: the pedal after it plays.
+        // The pedal learns the volume it is linked to, and with multilink on, tweaked, the volume
+        // waits for a controller again. In one poll the pedal moves it, a knob relearns it, and the
+        // pedal after the knob plays.
         app.exec("controller.learn", json!({"target": {"type": "channel-volume", "channel": ch + 1}}));
-        ports.sent.borrow_mut().extend([("Keys", [0xB0, 11, 127]), ("Keys", [0xB0, 64, 127])]);
+        play(&mut app, [0xB0, 64, 127]);
+        app.exec("options.multilink", json!({"on": true}));
+        app.exec("channel.set", json!({"channel": ch, "volume": 0.5}));
+        assert_eq!(app.session.controllers.learning.len(), 1);
+        ports.sent.borrow_mut().extend([("Keys", [0xB0, 64, 0]), ("Keys", [0xB0, 11, 127]), ("Keys", [0xB0, 64, 127])]);
         app.midi_input();
+        app.exec("options.multilink", json!({"on": false}));
         let linked: Vec<_> = app.session.project.controllers.iter().map(|l| (l.channel, l.cc)).collect();
         assert!(linked.contains(&(0, 11)) && !linked.contains(&(0, 64)), "{linked:?}");
-        assert_eq!((app.pedal, app.session.project.channels[ch].volume), (Some(0), 1.0));
+        assert_eq!((app.pedal.as_slice(), app.session.project.channels[ch].volume), (&[1, 0][..], 1.0));
+        // One pedal coming up leaves what the other still holds.
         play(&mut app, [0xB1, 64, 0]);
+        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice()), (&[0][..], &[62][..]));
+        play(&mut app, [0xB0, 64, 0]);
         play(&mut app, [0xE1, 0, 0x40]);
-        assert!(app.pedal.is_none() && app.sustained.is_empty() && app.bent.is_none());
+        assert!(app.pedal.is_empty() && app.sustained.is_empty() && app.held.is_empty() && app.bent.is_none());
+
+        // A parameter that waited but has left the project links nothing: the pedal it took still holds.
+        let gone = serde_json::from_value(json!({"type": "channel-pan", "channel": 99})).unwrap_or(loopcraft_project::Target::Tempo);
+        app.session.controllers.learning.push_back(gone);
+        play(&mut app, [0xB2, 64, 127]);
+        assert!(app.session.controllers.learning.is_empty() && !app.session.project.controllers.iter().any(|l| l.channel == 2));
+        assert_eq!(app.pedal, [2]);
+        play(&mut app, [0xB2, 64, 0]);
         // Remote control off, they play again.
         app.exec("options.midiRemote", json!({"on": false}));
         play(&mut app, [0xE0, 0x7F, 0x7F]);

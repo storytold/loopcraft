@@ -565,9 +565,9 @@ pub struct LoopcraftApp {
     /// Notes held on the typing keyboard and on MIDI inputs: the note, its channel, the tick it
     /// went down and how hard (see [`LoopcraftApp::play`]).
     held: Vec<(u8, usize, f64, Option<f32>)>,
-    /// The MIDI channel of a keyboard's sustain pedal that is down, and the keys let go while it
-    /// is, still sounding.
-    pedal: Option<u8>,
+    /// The MIDI channels whose sustain pedal is down, and the keys let go while one is, still
+    /// sounding.
+    pedal: Vec<u8>,
     sustained: Vec<u8>,
     /// The channel a MIDI keyboard's pitch wheel bent, while it is off its middle, and the MIDI
     /// channel of that wheel.
@@ -668,7 +668,7 @@ impl LoopcraftApp {
             lead: LeadIn::None,
             pass: (false, 0.0),
             held: Vec::new(),
-            pedal: None,
+            pedal: Vec::new(),
             sustained: Vec::new(),
             bent: None,
             bound: (None, Vec::new()),
@@ -1416,17 +1416,20 @@ impl LoopcraftApp {
         let sustained = self.sustained.iter().position(|key| *key == note).map(|at| self.sustained.swap_remove(at));
         if on && sustained.is_some() {
             self.sound(note, false, None);
-        } else if !on && self.pedal.is_some() && self.held.iter().any(|held| held.0 == note) {
+        } else if !on && !self.pedal.is_empty() && self.held.iter().any(|held| held.0 == note) {
             self.sustained.push(note);
             return;
         }
         self.sound(note, on, vel);
     }
 
-    /// The sustain pedal of a MIDI channel went down (`Some`), or came up and ended the keys it held.
-    fn pedal(&mut self, down: Option<u8>) {
-        self.pedal = down;
-        if down.is_none() {
+    /// The sustain pedal of MIDI channel `channel` went down, or came up: with no pedal down any
+    /// more, the keys they held end.
+    fn pedal(&mut self, channel: u8, down: bool) {
+        self.pedal.retain(|c| *c != channel);
+        if down {
+            self.pedal.push(channel);
+        } else if self.pedal.is_empty() {
             for key in std::mem::take(&mut self.sustained) {
                 self.sound(key, false, None);
             }
@@ -1479,7 +1482,7 @@ impl LoopcraftApp {
         }
         // shortcut: notes are taken once a frame, so they sound up to a frame late; hand them to
         // the renderer from the MIDI thread when that is too loose.
-        let (mut moved, mut pressed, mut bend) = (Vec::<midi::MidiControl>::new(), Vec::<(Option<u8>, f32)>::new(), None);
+        let (mut moved, mut pressed, mut bend) = (Vec::<(midi::MidiControl, usize)>::new(), Vec::<(Option<u8>, f32)>::new(), None);
         let mut routing = None;
         for (port, event) in self.settings.midi_events() {
             match event {
@@ -1489,24 +1492,27 @@ impl LoopcraftApp {
                     self.play(note.key, vel > 0, Some(f32::from(vel) / 127.0));
                 }
                 midi::MidiEvent::Control(control) => {
-                    // A sweep is many messages: only where each controller stands by now is acted
-                    // on, in the order they first moved, as the routing learned them.
-                    if let Some(m) = moved.iter_mut().find(|m| (m.channel, m.cc) == (control.channel, control.cc)) {
-                        *m = control;
-                    } else if routing.get_or_insert_with(|| controllers::Routing::new(self)).takes(&self.session.project, &control) {
-                        moved.push(control);
-                    } else {
-                        match control.pedal() {
-                            Some(down) => self.pedal(down.then_some(control.channel)),
-                            None => bend = control.bend().map(|amount| (amount, control.channel)).or(bend),
+                    let routing = routing.get_or_insert_with(|| controllers::Routing::new(self));
+                    let route = routing.route(&self.session.project, &control);
+                    if route.sent {
+                        // A sweep is many messages: only where each controller stands by now is
+                        // acted on, in the order they first moved, as long as nothing is learned
+                        // in between (that can change what the rest of the sweep moves).
+                        let at = (control.channel, control.cc, routing.learned);
+                        match moved.iter_mut().find(|(m, learned)| (m.channel, m.cc, *learned) == at) {
+                            Some(m) => m.0 = control,
+                            None => moved.push((control, routing.learned)),
                         }
-                        continue;
                     }
-                    // Taken by a link, the pedal lets go of what it held and the wheel of its bend.
-                    if control.pedal().is_some() && self.pedal == Some(control.channel) {
-                        self.pedal(None);
-                    } else if control.bend().is_some() && self.bent.is_some_and(|(_, wheel)| wheel == control.channel) {
-                        bend = bend.or(Some((0.0, control.channel)));
+                    match (route.linked, control.pedal()) {
+                        (false, Some(down)) => self.pedal(control.channel, down),
+                        (false, None) => bend = control.bend().map(|amount| (amount, control.channel)).or(bend),
+                        // Taken by a link, the pedal lets go of what it held and the wheel of its bend.
+                        (true, Some(_)) if self.pedal.contains(&control.channel) => self.pedal(control.channel, false),
+                        (true, None) if control.bend().is_some() && self.bent.is_some_and(|(_, wheel)| wheel == control.channel) => {
+                            bend = bend.or(Some((0.0, control.channel)));
+                        }
+                        (true, _) => {}
                     }
                 }
                 midi::MidiEvent::Pressure { key, value, .. } => {
@@ -1524,7 +1530,7 @@ impl LoopcraftApp {
         for (key, amount) in pressed {
             self.exec("channel.pressure", json!({"channel": self.session.channel, "key": key, "amount": amount, "drag": "pressure"}));
         }
-        controllers::moved(self, &moved);
+        controllers::moved(self, &moved.into_iter().map(|(control, _)| control).collect::<Vec<_>>());
     }
 
     /// What the keyboards do this frame. A shortcut cell that is waiting for its combination

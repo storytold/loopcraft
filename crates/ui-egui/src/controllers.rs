@@ -165,33 +165,45 @@ pub(crate) fn moved(app: &mut LoopcraftApp, controls: &[MidiControl]) {
 }
 
 /// Which controllers of one poll of the MIDI inputs remote control takes. The engine's learning
-/// runs on copies of its queue and links, controller by controller as [`moved`] hands them to
-/// `controller.input` (each once, in the order they first moved), so a link learned or replaced
-/// earlier in the poll counts. Taken, the pitch wheel and the sustain pedal move what they are
-/// linked to instead of bending or holding the notes.
+/// runs on copies of its queue and links, message by message as [`moved`] hands them to
+/// `controller.input`, so a link learned or replaced earlier in the poll counts. Taken, the pitch
+/// wheel and the sustain pedal move what they are linked to instead of bending or holding the notes.
 pub(crate) struct Routing {
     controllers: Controllers,
     links: Vec<ControllerLink>,
+    /// How many parameters the poll has learned so far: the links only change when it grows.
+    pub(crate) learned: usize,
+}
+
+/// What `controller.input` does with one message, as [`Routing::route`] works it out.
+pub(crate) struct Route {
+    /// It goes to the engine: it moves a link, or a parameter waiting for a controller is learned
+    /// from it (even one that is then not linked).
+    pub(crate) sent: bool,
+    /// It moves a link, and so neither bends nor holds.
+    pub(crate) linked: bool,
 }
 
 impl Routing {
     pub(crate) fn new(app: &LoopcraftApp) -> Self {
-        Routing { controllers: app.session.controllers.clone(), links: app.session.project.controllers.clone() }
+        Routing { controllers: app.session.controllers.clone(), links: app.session.project.controllers.clone(), learned: 0 }
     }
 
-    /// Whether `controller.input` takes the first move of `control` in the poll: it is linked, or
-    /// a parameter waiting for a controller goes to it.
-    pub(crate) fn takes(&mut self, project: &Project, control: &MidiControl) -> bool {
+    /// What `controller.input` does with `control`, after the messages routed before it.
+    pub(crate) fn route(&mut self, project: &Project, control: &MidiControl) -> Route {
         let source = (control.channel, control.cc);
         if !self.controllers.switches.midi_remote {
-            return false;
+            return Route { sent: false, linked: false };
         }
         let waiting = self.controllers.learning.len();
         if let Some(link) = self.controllers.learn(project, source) {
             // A link the engine refuses (too many) is refused here too.
             let _ = relink(&mut self.links, link);
         }
-        waiting != self.controllers.learning.len() || self.links.iter().any(|l| (l.channel, l.cc) == source)
+        let learned = waiting != self.controllers.learning.len();
+        self.learned += usize::from(learned);
+        let linked = self.links.iter().any(|l| (l.channel, l.cc) == source);
+        Route { sent: learned || linked, linked }
     }
 }
 
