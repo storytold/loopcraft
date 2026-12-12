@@ -24,13 +24,15 @@ pub const COMMANDS: &[Command] = &[
         "Favourite a browser item",
         "",
         "",
-        "path (a file) | item (a browser row's id, for what is no file), on? (toggles when omitted)",
+        "path (a file) | item (a browser row's id, for what is no file; an automation clip is starred with automation.favorite), on? (toggles when omitted)",
         favorite,
     ),
     cmd("browser.favorites", "List favourites", "", "", "", |s, _| {
-        // Then the open project's own: its starred automation clips, by their rows' ids.
-        let clips = s.project.automation.iter().enumerate().filter(|(_, clip)| clip.favorite).map(|(i, _)| format!("browser.automation{i}"));
-        Ok(json!([favorites(), favorite_items(), clips.collect()].concat()))
+        // The user's own (no automation row: those are the project's), then the open project's:
+        // its starred automation clips, by their rows' ids.
+        let items = favorite_items().into_iter().filter(|item| !automation_row(item)).collect();
+        let clips = s.project.automation.iter().enumerate().filter(|(_, clip)| clip.favorite).map(|(i, _)| format!("{AUTOMATION_ROW}{i}"));
+        Ok(json!([favorites(), items, clips.collect()].concat()))
     }),
     cmd(
         "browser.tag",
@@ -155,8 +157,19 @@ fn remove_folder(_: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(folders()))
 }
 
+/// The id of an automation clip's browser row (`browser.automation<i>`). Such a row's star is the
+/// clip's own, in the project (`automation.favorite`), never in the user's list.
+fn automation_row(item: &str) -> bool {
+    item.starts_with(AUTOMATION_ROW)
+}
+
+const AUTOMATION_ROW: &str = "browser.automation";
+
 fn favorite(_: &mut Session, p: &Value) -> Result<Value> {
     if let Some(item) = text(p, "item").filter(|item| !item.is_empty()) {
+        if automation_row(item) {
+            return Err(Error::BadParam(format!("{item} is an automation clip: star it with automation.favorite, which keeps the star in the project")));
+        }
         let on = flag(p, "on").unwrap_or(!favorite_items().iter().any(|f| f == item));
         edit(|l| keep(&mut l.items, item, on))?;
         return Ok(json!(favorite_items()));
@@ -444,6 +457,19 @@ mod tests {
         assert_eq!(clips(&mut s), ["browser.automation1"]);
         s.execute("automation.remove", &json!({"automation": 0})).unwrap();
         assert_eq!(clips(&mut s), ["browser.automation0"], "the star went where the clip went");
+        // An automation row is no item of the user's list: it is starred in the project only, and
+        // listed once.
+        let before = favorite_items();
+        let refused = s.execute("browser.favorite", &json!({"item": "browser.automation0", "on": true})).unwrap_err().to_string();
+        assert!(refused.contains("automation.favorite"), "{refused}");
+        assert_eq!(favorite_items(), before, "the user's list is left as it was");
+        assert_eq!(clips(&mut s), ["browser.automation0"], "once");
+        // Another project's clip in the same place is no favourite.
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("automation.add", &json!({"target": {"type": "tempo"}, "name": "Other"})).unwrap();
+        assert!(clips(&mut s).is_empty());
+        s.execute("automation.favorite", &json!({"automation": 0})).unwrap();
+        assert_eq!(clips(&mut s), ["browser.automation0"]);
         s.execute("automation.favorite", &json!({"automation": 0})).unwrap();
         assert!(clips(&mut s).is_empty());
     }

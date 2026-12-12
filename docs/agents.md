@@ -378,13 +378,16 @@ its tests hand the app scripted devices. What an agent can drive anywhere:
 |---|---|
 | `playlist.trackHeight` | `height` (points, 16 to 280, or `small`, `normal`, `large`), `track?` (every track when left out). Answers `height`. Pass `drag` to make a run of them one undo step, as the Alt+wheel does |
 | `playlist.track` | `height` takes the same as above |
-| `browser.favorite` | `path` (a file) or `item` (a browser row's id, for an instrument, an effect or a preset), `on?` (toggles when left out). Answers the favourites of that kind |
-| `browser.favorites` | The favourite files, then the favourite items |
+| `browser.favorite` | `path` (a file) or `item` (a browser row's id, for an instrument, an effect or a preset), `on?` (toggles when left out). Answers the favourites of that kind. An automation clip's row (`browser.automation<i>`) is refused: use `automation.favorite` |
+| `automation.favorite` | `automation` (the clip's index), `on?` (`true` or `false`; toggles when left out). Stars the automation clip for the browser's Favourites, or takes its star off. Answers `automation` and `on` |
+| `browser.favorites` | The favourite files, then the favourite items, then the open project's starred automation clips as their rows' ids (`browser.automation<i>`) |
 | `browser.tag` | `key` (a file's path or a browser row's id), `tag` (or `name`), `on?` (toggles when left out). Answers the key's tags |
 | `browser.tags` | Every key with its tags |
 
 Favourites and tags are kept per user (in the library file of the data folder), not per project,
-and are no edits: nothing to undo.
+and are no edits: nothing to undo. An automation clip's star is the exception: it is saved with
+the project, on the clip itself (it follows the clip when an earlier one is deleted, and another
+project's clip in the same place is not starred), and starring it is an edit that undoes.
 
 ## Automation ids
 
