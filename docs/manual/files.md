@@ -266,8 +266,8 @@ longer have any.
   exports, not on files from other programs. Pitch bend is not imported.
 - Controllers belong to a MIDI channel: every channel of the project that plays a MIDI channel's
   notes follows its controllers, wherever they are in the file (on a mixing track, say, or on
-  another track that plays it too). What a track sets up to its first note on the channel is its
-  own setting: a channel of the project starts at its track's own settings (at the MIDI channel's,
+  another track that plays it too). What a track sets up to the MIDI channel's first note (on any
+  track) is its own setting: a channel of the project starts at its track's own settings (at the MIDI channel's,
   for one its track does not set), so tracks that share a MIDI channel keep their own. Every change
   after that, on any track, moves every channel that plays the MIDI channel. When every such track
   sets a controller itself, other tracks' settings of it are counted as dropped. (In a format 2 file each track is a
@@ -275,7 +275,7 @@ longer have any.
   channels (one track of several, or Merged) follows the controllers of the one that plays most of
   its notes, even when that one has none; the others' are counted as dropped.
 - **Into pattern** brings in notes only: every volume, pan, expression and modulation change of the
-  part, its first settings included, is counted as dropped.
+  part, its first settings included, is counted as dropped, once however many parts it goes to.
 - A controller curve goes on a playlist track that is neither locked nor muted (automation on a
   muted track does not play) and has no other clip where the curve's clip goes, so every curve
   can be seen and picked on its own. When there is no such track, one is added at the end; only

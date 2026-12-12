@@ -453,17 +453,65 @@ fn controllers_follow_their_midi_channel_across_tracks_and_merged_channels_keep_
     let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "both_set.mid", &both_set), "mode": "intoPattern"}));
     assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 3}));
 
-    // A dense playing shared by many tracks: each curve is made once, held to the points a clip
-    // holds, and ends where the file leaves it (silent).
+    // Staggered first notes: the channel plays from the first track's note, so the second track's
+    // expression change before its own first note moves the channel (both parts), not sets it up.
+    let staggered = Smf {
+        format: 1,
+        tracks: vec![
+            Track { name: "Pad".into(), notes: vec![note(0, 384, 60, 100, 0)], ..Track::default() },
+            Track { name: "Lead".into(), notes: vec![note(192, 96, 72, 100, 0)], changes: vec![control(96, 0, cc::EXPRESSION, 0)], ..Track::default() },
+        ],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "staggered.mid", &staggered), "mode": "newProject", "split": "byTrack"}));
+    let p = &*s.project;
+    let curves: Vec<_> = p.automation.iter().map(|a| (a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
+    let both: Vec<_> = p.channels.iter().map(|c| (Target::ChannelVolume { channel: c.id }, vec![(0, volume), (96, 0.0)])).collect();
+    assert_eq!((p.channels.len(), curves), (2, both));
+    assert!(p.channels.iter().all(|c| c.volume == volume), "{out}");
+    assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+
+    // Into one pattern, a track of two channels and a track that plays its second: the second
+    // channel's change is counted once, not once for each part that brings in its notes.
+    let multi = Smf {
+        format: 1,
+        tracks: vec![
+            Track {
+                name: "Both".into(),
+                notes: vec![note(0, 384, 60, 100, 0), note(0, 384, 64, 100, 1)],
+                changes: vec![control(96, 1, cc::VOLUME, 30)],
+                ..Track::default()
+            },
+            Track { name: "Second".into(), notes: vec![note(0, 384, 67, 100, 1)], ..Track::default() },
+        ],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "multi.mid", &multi), "mode": "intoPattern", "split": "byTrack"}));
+    assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 1}));
+
+    // A dense playing shared by many tracks that each start at their own volume: the playing is
+    // made into lanes once, each part's curve starts at its own setting, is held to the points a
+    // clip holds, and ends where the file leaves it (silent). The modulation, which the instrument
+    // has nothing for, is counted for each part.
+    let changes = MAX_POINTS as u32 * 2 + 3;
     let dense = Smf {
         tracks: std::iter::once(Track {
             name: "Mix".into(),
-            changes: (0..MAX_POINTS as u32 * 2 + 3)
-                .map(|i| control(i + 1, 0, cc::EXPRESSION, if i == MAX_POINTS as u32 * 2 + 2 { 0 } else { (i % 100) as i16 + 20 }))
+            changes: (0..changes)
+                .flat_map(|i| {
+                    let expression = if i == changes - 1 { 0 } else { (i % 100) as i16 + 20 };
+                    [control(i + 1, 0, cc::EXPRESSION, expression), control(i + 1, 0, cc::MODULATION, (i % 50) as i16)]
+                })
                 .collect(),
             ..Track::default()
         })
-        .chain((0..40).map(|i| Track { notes: vec![note(0, 384, 60 + i, 100, 0)], ..Track::default() }))
+        .chain((0..40u8).map(|i| Track {
+            notes: vec![note(0, 384, 60 + i, 100, 0)],
+            changes: vec![control(0, 0, cc::VOLUME, i16::from(i) + 20)],
+            ..Track::default()
+        }))
         .collect(),
         ..Smf::default()
     };
@@ -471,11 +519,16 @@ fn controllers_follow_their_midi_channel_across_tracks_and_merged_channels_keep_
     let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "dense.mid", &dense), "mode": "newProject", "split": "byTrack"}));
     let p = &*s.project;
     assert_eq!(p.automation.len(), 40, "{out}");
+    let mut starts = Vec::new();
     for auto in &p.automation {
         let last = auto.points.last().map(|pt| (pt.tick, pt.value));
-        assert!(auto.points.len() <= MAX_POINTS && last == Some((MAX_POINTS as u32 * 2 + 3, 0.0)), "{} {last:?}", auto.points.len());
+        assert!(auto.points.len() <= MAX_POINTS && last == Some((changes, 0.0)), "{} {last:?}", auto.points.len());
+        starts.push(auto.points.first().map(|pt| pt.value));
     }
+    let own: Vec<_> = (0..40u8).map(|i| Some(f32::from(i + 20) / 127.0)).collect();
+    assert_eq!(starts, own);
     assert!(out["warnings"].to_string().contains("and the last"), "{out}");
+    assert_eq!(out["dropped"], json!({"modulation (CC 1)": 40 * changes}));
 
     // More curves than the playlist has empty tracks: each still gets a track of its own, where it
     // covers no other clip, the playlist growing for them.
