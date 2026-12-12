@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::midi::{MidiEvent, MidiInputHost, MidiOutputHost};
 use crate::theme as t;
 use crate::widgets::{self, Icon, LINE, list, text_button};
-use crate::{AudioSettingsHost, LoopcraftApp, control};
+use crate::{AudioSettingsHost, Bound, LoopcraftApp, control};
 
 const SIZE: egui::Vec2 = vec2(480.0, 450.0);
 const PAD: f32 = 12.0;
@@ -42,8 +42,8 @@ pub(crate) struct State {
     midi_out_applied: Option<String>,
     /// Audio output, audio input, MIDI input and MIDI output names, listed when a device tab opens and on Rescan.
     devices: Option<[Vec<String>; 4]>,
-    /// The command whose shortcut cell is waiting for a key combination.
-    capture: Option<&'static str>,
+    /// The command or script whose shortcut cell is waiting for a key combination.
+    capture: Option<Bound>,
     /// What the Keyboard tab's list is narrowed to.
     search: String,
     /// Seconds between recovery copies.
@@ -131,14 +131,16 @@ impl State {
 }
 
 /// While a shortcut cell waits, the computer keyboard is its alone: the next combination is
-/// bound, Esc backs out, Backspace or Delete leaves the command without a shortcut. Returns
-/// whether a cell was waiting, so that nothing else acts on what was pressed.
+/// bound, Esc backs out, Backspace or Delete leaves the command (or script) without a shortcut.
+/// Returns whether a cell was waiting, so that nothing else acts on what was pressed.
 pub fn capture(app: &mut LoopcraftApp, ctx: &egui::Context) -> bool {
     use egui::{Event, Key};
     if app.session.view.settings != Some(Tab::Keyboard) {
         app.settings.capture = None;
     }
-    let Some(command) = app.settings.capture else { return false };
+    if app.settings.capture.is_none() {
+        return false;
+    }
     let pressed = ctx.input_mut(|i| {
         let pressed = i.events.iter().find_map(|e| match e {
             // macOS's Control key has no spelling here (Ctrl is its Command key): wait for another.
@@ -149,19 +151,34 @@ pub fn capture(app: &mut LoopcraftApp, ctx: &egui::Context) -> bool {
         pressed
     });
     let Some((key, modifiers)) = pressed else { return true };
-    app.settings.capture = None;
+    let Some(target) = app.settings.capture.take() else { return true };
     let keys = match key {
         Key::Escape if !modifiers.any() => return true,
         Key::Backspace | Key::Delete if !modifiers.any() => String::new(),
         _ => control::format_shortcut(modifiers, key),
     };
-    let taken = app.exec("options.shortcut", json!({"command": command, "shortcut": keys})).map(|out| out["unbound"].clone());
-    let labels: Vec<&str> =
-        taken.iter().filter_map(Value::as_array).flatten().filter_map(|id| COMMANDS.iter().find(|c| Some(c.id) == id.as_str())).map(|c| c.label).collect();
+    let taken = app.exec("options.shortcut", shortcut_params(&target, Some(&keys)));
+    let commands = taken.iter().filter_map(|out| out["unbound"].as_array()).flatten();
+    let commands = commands.filter_map(|id| COMMANDS.iter().find(|c| Some(c.id) == id.as_str())).map(|c| c.label.to_string());
+    let scripts = taken.iter().filter_map(|out| out["unbound_scripts"].as_array()).flatten().filter_map(Value::as_str).map(|name| format!("the script {name}"));
+    let labels: Vec<String> = commands.chain(scripts).collect();
     if !labels.is_empty() {
         app.notice = format!("{keys} was the shortcut of {}: it has none now", labels.join(", "));
     }
     true
+}
+
+/// What `options.shortcut` is given to bind `keys` to `target`; left out, it gets its own back
+/// (a script: none).
+fn shortcut_params(target: &Bound, keys: Option<&str>) -> Value {
+    let mut p = match target {
+        Bound::Command(id) => json!({"command": id}),
+        Bound::Script(name) => json!({"script": name}),
+    };
+    if let Some(keys) = keys {
+        p["shortcut"] = json!(keys);
+    }
+    p
 }
 
 /// Applies the preferences when they have changed, and ends a test tone that has run its time.
@@ -626,35 +643,71 @@ fn curves() -> [(String, Value); 4] {
     [("Linear", Linear), ("Soft", Soft), ("Hard", Hard), ("Fixed", Fixed)].map(|(name, curve)| (name.to_string(), json!(curve)))
 }
 
-/// Every command with its shortcut. Clicking a shortcut makes it wait for the next combination
-/// pressed (see [`capture`]).
+/// A line of the Keyboard tab: a command, or one of the user's scripts.
+struct Binding {
+    target: Bound,
+    label: String,
+    /// Where it is found: its menu, or a command's id when it has none.
+    place: String,
+    /// What it is bound to now, and when nobody changed it.
+    keys: String,
+    own: &'static str,
+    /// Its controls are `settings.keyboard.<id>`.
+    id: String,
+}
+
+/// Every command, then the user's scripts, as the search has them.
+fn bindings(query: &str) -> Vec<Binding> {
+    let has = |text: &str| query.is_empty() || text.as_bytes().windows(query.len()).any(|part| part.eq_ignore_ascii_case(query.as_bytes()));
+    let commands = COMMANDS.iter().filter(|c| has(c.label) || has(c.menu) || has(c.id)).map(|c| Binding {
+        target: Bound::Command(c.id),
+        label: c.label.to_string(),
+        // Commands without a menu item are told apart by their id.
+        place: if c.menu.is_empty() { c.id.to_string() } else { c.menu.replace('/', " > ") },
+        keys: prefs::shortcut_of(c.id),
+        own: c.shortcut,
+        id: c.id.to_string(),
+    });
+    let bound = prefs::script_shortcuts();
+    let place = "Tools > Scripts";
+    let scripts = loopcraft_engine::scripts::names().into_iter().filter(|name| has(name) || has(place)).map(|name| Binding {
+        keys: bound.get(&name).cloned().unwrap_or_default(),
+        // (No command's id starts with `scripts.`.)
+        id: format!("scripts.{name}"),
+        label: name.clone(),
+        target: Bound::Script(name),
+        place: place.to_string(),
+        own: "",
+    });
+    commands.chain(scripts).collect()
+}
+
+/// Every command and every script of the user's with its shortcut. Clicking a shortcut makes it
+/// wait for the next combination pressed (see [`capture`]).
 fn keyboard(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
     let (head, rest) = area.split_top_bottom_at_y(area.top() + 24.0);
     let (field, all) = head.split_left_right_at_x(head.right() - 96.0);
-    let edit = ui.put(field, egui::TextEdit::singleline(&mut app.settings.search).hint_text("Search commands").desired_width(field.width()));
+    let edit = ui.put(field, egui::TextEdit::singleline(&mut app.settings.search).hint_text("Search commands and scripts").desired_width(field.width()));
     app.register("settings.keyboard.search", edit.rect);
-    if text_button(app, ui, "settings.keyboard.resetAll", all.with_min_x(all.left() + 6.0), "Reset all", false, "Every command gets its own shortcut back") {
+    let hint = "Every command gets its own shortcut back, and your scripts none";
+    if text_button(app, ui, "settings.keyboard.resetAll", all.with_min_x(all.left() + 6.0), "Reset all", false, hint) {
         app.exec("options.resetShortcuts", json!({}));
     }
-    let query = app.settings.search.trim().to_string();
-    let has = |text: &str| text.as_bytes().windows(query.len()).any(|part| part.eq_ignore_ascii_case(query.as_bytes()));
-    let found: Vec<_> = COMMANDS.iter().filter(|c| query.is_empty() || has(c.label) || has(c.menu) || has(c.id)).collect();
+    let found = bindings(app.settings.search.trim());
     list(app, ui, "settings.keyboard.list", rest.with_min_y(rest.top() + 6.0), found.len(), |app, ui, n, line| {
         let Some(c) = found.get(n) else { return };
         let p = ui.painter();
         let (text, right) = line.shrink2(vec2(0.0, 1.0)).split_left_right_at_x(line.right() - 142.0);
         let (name, path) = text.split_left_right_at_fraction(0.46);
-        widgets::label(p, name.with_min_x(name.left() + 4.0).with_max_x(name.right() - 6.0), c.label, 12.0, t::TEXT());
-        // Commands without a menu item are told apart by their id.
-        let place = if c.menu.is_empty() { c.id.to_string() } else { c.menu.replace('/', " > ") };
-        widgets::label(p, path.with_max_x(path.right() - 6.0), &place, 11.0, t::TEXT_DIM());
+        widgets::label(p, name.with_min_x(name.left() + 4.0).with_max_x(name.right() - 6.0), &c.label, 12.0, t::TEXT());
+        widgets::label(p, path.with_max_x(path.right() - 6.0), &c.place, 11.0, t::TEXT_DIM());
 
         let (cell, reset) = right.split_left_right_at_x(right.right() - 34.0);
-        let keys = prefs::shortcut_of(c.id);
-        let waiting = app.settings.capture == Some(c.id);
+        let keys = &c.keys;
+        let waiting = app.settings.capture.as_ref() == Some(&c.target);
         let hint = "Click, then press the new keys. Esc cancels, Delete clears";
         let resp = widgets::hit(app, ui, &format!("settings.keyboard.{}", c.id), cell, Sense::click(), hint);
-        let (shown, color) = match (waiting, control::parse_shortcut(&keys)) {
+        let (shown, color) = match (waiting, control::parse_shortcut(keys)) {
             (true, _) => ("Press the keys…", t::ACCENT()),
             (_, Some(_)) => (keys.as_str(), t::TEXT()),
             // Set from outside with a key this keyboard does not know.
@@ -662,23 +715,15 @@ fn keyboard(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
         };
         widgets::lcd(p, cell, shown, 11.5, color, Align2::CENTER_CENTER);
         if resp.clicked() {
-            app.settings.capture = (!waiting).then_some(c.id);
+            app.settings.capture = (!waiting).then(|| c.target.clone());
         }
         let reset = Rect::from_center_size(reset.center(), vec2(22.0, 20.0));
-        if keys != c.shortcut
-            && widgets::icon_button(
-                app,
-                ui,
-                &format!("settings.keyboard.{}.reset", c.id),
-                reset,
-                Icon::Undo,
-                false,
-                t::TEXT(),
-                "Back to this command's own shortcut",
-            )
-            .clicked()
-        {
-            app.exec("options.shortcut", json!({"command": c.id}));
+        let hint = match c.target {
+            Bound::Command(_) => "Back to this command's own shortcut",
+            Bound::Script(_) => "Leave this script without a shortcut",
+        };
+        if *keys != c.own && widgets::icon_button(app, ui, &format!("settings.keyboard.{}.reset", c.id), reset, Icon::Undo, false, t::TEXT(), hint).clicked() {
+            app.exec("options.shortcut", shortcut_params(&c.target, None));
         }
     });
 }
@@ -811,9 +856,11 @@ mod tests {
     use super::*;
     use crate::rig::sandbox;
 
-    /// One frame of the keyboards in which `key` goes down.
+    /// One frame of the keyboards in which `key` goes down and comes up again (else pressed once
+    /// more it would be a repeat, which a shortcut cell does not take).
     fn press(app: &mut LoopcraftApp, ctx: &egui::Context, key: Key, modifiers: Modifiers) {
-        let events = vec![Event::ModifiersChanged(modifiers), Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+        let stroke = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        let events = vec![Event::ModifiersChanged(modifiers), stroke(true), stroke(false)];
         ctx.begin_pass(egui::RawInput { events, ..Default::default() });
         app.keyboards(ctx);
         // No renderer to hand the font atlas to.
@@ -835,7 +882,7 @@ mod tests {
         // Ctrl+T is the typing keyboard's: pressed into the metronome's cell it moves there, and
         // neither command runs.
         app.exec("options.keyboard", json!({}));
-        app.settings.capture = Some("options.metronome");
+        app.settings.capture = Some(Bound::Command("options.metronome"));
         press(&mut app, &ctx, Key::T, ctrl);
         assert_eq!((prefs::shortcut_of("options.metronome"), prefs::shortcut_of("options.typingKeyboard")), ("Ctrl+T".into(), String::new()));
         assert!(app.settings.capture.is_none() && app.session.typing_keyboard && !app.session.metronome);
@@ -847,24 +894,49 @@ mod tests {
         assert!(app.session.metronome);
 
         // A bare key is a shortcut too, and does not play the typing keyboard on its way in.
-        app.settings.capture = Some("transport.panic");
+        let panic = || Some(Bound::Command("transport.panic"));
+        app.settings.capture = panic();
         press(&mut app, &ctx, Key::Z, Modifiers::NONE);
         assert_eq!(prefs::shortcut_of("transport.panic"), "Z");
         assert!(app.held.is_empty() && app.session.with_renderer(|r| r.voice_count()) == 0);
 
         // Esc backs out; Backspace and Delete leave the command without a shortcut.
-        app.settings.capture = Some("transport.panic");
+        app.settings.capture = panic();
         press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
-        assert_eq!((app.settings.capture, prefs::shortcut_of("transport.panic")), (None, "Z".into()));
+        assert_eq!((app.settings.capture.clone(), prefs::shortcut_of("transport.panic")), (None, "Z".into()));
         for key in [Key::Backspace, Key::Delete] {
             app.exec("options.shortcut", json!({"command": "transport.panic"}));
-            app.settings.capture = Some("transport.panic");
+            app.settings.capture = panic();
             press(&mut app, &ctx, key, Modifiers::NONE);
-            assert_eq!((app.settings.capture, prefs::shortcut_of("transport.panic")), (None, String::new()));
+            assert_eq!((app.settings.capture.clone(), prefs::shortcut_of("transport.panic")), (None, String::new()));
         }
 
+        // A script's cell takes a combination the same way, from the command that had it, and
+        // gives it up to a command the same way.
+        let saved = app.exec("script.save", json!({"name": "Faster", "text": "transport.tempo {\"bpm\": 150}"}));
+        assert!(saved.is_some(), "{}", app.status);
+        app.settings.capture = Some(Bound::Script("Faster".into()));
+        press(&mut app, &ctx, Key::T, ctrl);
+        assert!(app.status.is_empty(), "{}", app.status);
+        assert_eq!((prefs::script_shortcuts().get("Faster").cloned(), prefs::shortcut_of("options.metronome")), (Some("Ctrl+T".into()), String::new()));
+        assert!(app.notice.contains("Ctrl+T was the shortcut of Metronome"), "{}", app.notice);
+        assert!(app.session.metronome && app.session.project.tempo != 150.0, "nothing ran on the way in");
+        app.settings.capture = Some(Bound::Command("options.metronome"));
+        press(&mut app, &ctx, Key::T, ctrl);
+        assert!(prefs::script_shortcuts().is_empty() && app.notice.contains("the script Faster"), "{}", app.notice);
+        app.exec("options.shortcut", json!({"script": "Faster", "shortcut": "Ctrl+Shift+Y"}));
+        // The Keyboard tab lists it; its reset leaves it without one.
+        let found = bindings("faster");
+        assert_eq!(
+            found.iter().map(|b| (b.id.as_str(), b.keys.as_str(), b.place.as_str())).collect::<Vec<_>>(),
+            [("scripts.Faster", "Ctrl+Shift+Y", "Tools > Scripts")]
+        );
+        assert_eq!(bindings("Tools > Scripts").iter().filter(|b| b.target == Bound::Script("Faster".into())).count(), 1);
+        app.exec("options.shortcut", shortcut_params(&Bound::Script("Faster".into()), None));
+        assert!(prefs::script_shortcuts().is_empty());
+
         // Closing the window ends the wait: the keys are the app's again.
-        app.settings.capture = Some("file.new");
+        app.settings.capture = Some(Bound::Command("file.new"));
         app.session.view.settings = None;
         press(&mut app, &ctx, Key::T, ctrl);
         assert!(app.settings.capture.is_none() && !app.session.metronome && prefs::shortcut_of("file.new") == "Ctrl+N");

@@ -487,6 +487,13 @@ pub(crate) struct Drag {
     drop: Option<(&'static str, Value)>,
 }
 
+/// What a keyboard shortcut runs: a command, by id, or one of the user's scripts, by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Bound {
+    Command(&'static str),
+    Script(String),
+}
+
 pub struct LoopcraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     updates: updates::Updates,
@@ -572,7 +579,7 @@ pub struct LoopcraftApp {
     bent: Option<usize>,
     /// The shortcuts as the preferences have them, most modifiers first, and the preferences
     /// revision they were read at.
-    bound: (Option<u64>, Vec<(egui::KeyboardShortcut, &'static str)>),
+    bound: (Option<u64>, Vec<(egui::KeyboardShortcut, Bound)>),
     recorder: Option<Box<dyn AudioRecorder>>,
     pub(crate) plugin_host: Option<Box<dyn PluginHost>>,
     /// Last frame's answer to "should the audio input be captured now?".
@@ -1362,16 +1369,21 @@ impl LoopcraftApp {
         let (typing, focused) = (ctx.text_edit_focused(), ctx.egui_wants_keyboard_input());
         let revision = prefs::revision();
         if self.bound.0 != Some(revision) {
-            let mut bound: Vec<_> = COMMANDS.iter().filter_map(|c| Some((control::parse_shortcut(&prefs::shortcut_of(c.id))?, c.id))).collect();
+            let commands = COMMANDS.iter().filter_map(|c| Some((control::parse_shortcut(&prefs::shortcut_of(c.id))?, Bound::Command(c.id))));
+            let scripts = prefs::script_shortcuts().into_iter().filter_map(|(name, keys)| Some((control::parse_shortcut(&keys)?, Bound::Script(name))));
+            let mut bound: Vec<_> = commands.chain(scripts).collect();
             // Most modifiers first: Ctrl+Shift+Z must win over Ctrl+Z.
             bound.sort_by_key(|(s, _)| std::cmp::Reverse(u8::from(s.modifiers.shift) + u8::from(s.modifiers.alt) + u8::from(s.modifiers.command)));
             self.bound = (Some(revision), bound);
         }
         // Lent out while the commands run: they borrow the whole app.
         let bound = std::mem::take(&mut self.bound.1);
-        for &(shortcut, id) in &bound {
+        for (shortcut, target) in &bound {
+            let shortcut = *shortcut;
             // Over the playlist, cut, copy, paste and duplicate are the playlist's; over the audio editor, its own.
-            if self.playlist.claims(ctx, id) || audioedit::claims(ctx, id) {
+            if let Bound::Command(id) = target
+                && (self.playlist.claims(ctx, id) || audioedit::claims(ctx, id))
+            {
                 continue;
             }
             // (A canvas has nothing for Space to press: there it plays, as it does with nothing focused.)
@@ -1380,7 +1392,10 @@ impl LoopcraftApp {
             if kept || !ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
                 continue;
             }
-            self.invoke(id);
+            match target {
+                Bound::Command(id) => self.invoke(id),
+                Bound::Script(name) => scripts::run(self, name),
+            }
         }
         self.bound.1 = bound;
     }

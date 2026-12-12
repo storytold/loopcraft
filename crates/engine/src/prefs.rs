@@ -30,7 +30,7 @@ pub const COMMANDS: &[Command] = &[
          mono_files (one channel is kept as a mono file), record_offset_ms (-500–500: takes are moved this much earlier on top of the reported latency), \
          monitor_track (the mixer track Options > Monitor input plays through; 0 = master), \
          buffer_size (frames, 0 = device default), sample_rate (Hz, 0 = device default), ui_scale (0.5–2.5), autosave_secs (5–3600), default_tempo (10–522), \
-         midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling)",
+         midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), shortcuts, script_shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling)",
         set,
     ),
     no_history(cmd(
@@ -48,11 +48,12 @@ pub const COMMANDS: &[Command] = &[
         "Change a keyboard shortcut",
         "",
         "",
-        "command (its id), shortcut? (like Ctrl+Shift+K, keys by their egui names; '' = none; left out = the command's own)",
+        "command (its id) | script (one of yours, by name: see script.list), shortcut? (like Ctrl+Shift+K, keys by their egui names; '' = none; \
+         left out = the command's own, and none for a script). A combination another command or script had is taken from it: unbound and unbound_scripts name them",
         shortcut,
     ),
     cmd("options.resetShortcuts", "Reset keyboard shortcuts", "", "", "", |s, _| {
-        let prefs = Prefs { shortcuts: BTreeMap::new(), ..s.prefs() };
+        let prefs = Prefs { shortcuts: BTreeMap::new(), script_shortcuts: BTreeMap::new(), ..s.prefs() };
         commit(s, prefs)
     }),
     cmd(
@@ -168,6 +169,9 @@ pub struct Prefs {
     pub controllers: Switches,
     /// Keyboard shortcuts that differ from the commands' own: command id to shortcut; empty is none.
     pub shortcuts: BTreeMap<String, String>,
+    /// Keyboard shortcuts of the user's scripts (Tools ▸ Scripts): script name to shortcut. A
+    /// script has none of its own, so only the bound ones are kept.
+    pub script_shortcuts: BTreeMap<String, String>,
     /// The toolbar groups that are not shown, by id (see [`views::TOOLBARS`]).
     pub hidden_toolbars: BTreeSet<String>,
     /// Backups, the plugins on offer, the desk and clip groups.
@@ -212,6 +216,7 @@ impl Default for Prefs {
             midi_output_port: String::new(),
             controllers: Switches::default(),
             shortcuts: BTreeMap::new(),
+            script_shortcuts: BTreeMap::new(),
             hidden_toolbars: BTreeSet::new(),
             workspace: workspace::Options::default(),
             recent_projects: Vec::new(),
@@ -358,6 +363,14 @@ impl Prefs {
             .into_iter()
             .filter_map(|(id, keys)| Some((own_shortcut(&id).map(|_| id)?, if keys.is_empty() { keys } else { spelled(&keys)? })))
             .collect();
+        // And of the scripts, only the ones still there, each bound to a well-formed shortcut.
+        if !self.script_shortcuts.is_empty() {
+            let present: BTreeSet<String> = crate::scripts::names().into_iter().collect();
+            self.script_shortcuts = std::mem::take(&mut self.script_shortcuts)
+                .into_iter()
+                .filter_map(|(name, keys)| Some((present.contains(&name).then_some(name)?, spelled(&keys)?)))
+                .collect();
+        }
         self.hidden_toolbars.retain(|id| views::TOOLBARS.iter().any(|group| group.0 == id));
         self.workspace = self.workspace.clamped();
         // Each project once, where it was first named.
@@ -370,6 +383,11 @@ impl Prefs {
     /// The shortcut of the command `id`: the user's, else the command's own. Empty is none.
     pub fn shortcut_of(&self, id: &str) -> &str {
         self.shortcuts.get(id).map(String::as_str).or_else(|| own_shortcut(id)).unwrap_or_default()
+    }
+
+    /// The shortcut of the user's script `name`. Empty is none.
+    pub fn script_shortcut(&self, name: &str) -> &str {
+        self.script_shortcuts.get(name).map(String::as_str).unwrap_or_default()
     }
 }
 
@@ -409,6 +427,18 @@ pub fn stored() -> Prefs {
 /// the menus both ask here, so what a menu shows is what the keyboard does.
 pub fn shortcut_of(id: &str) -> String {
     with(|prefs| prefs.shortcut_of(id).to_string())
+}
+
+/// The shortcuts of the user's scripts, by script name: what the key dispatcher runs them by, and
+/// what Tools ▸ Scripts shows.
+pub fn script_shortcuts() -> BTreeMap<String, String> {
+    with(|prefs| prefs.script_shortcuts.clone())
+}
+
+/// Forgets the preferences as last read: the next ask reads them from the data folder again, as a
+/// new start of the app would.
+pub fn reload() {
+    store(None);
 }
 
 /// Whether the toolbar shows the group `id` (View ▸ Toolbars).
@@ -518,18 +548,39 @@ pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     commit(s, prefs.clamped())
 }
 
-/// Binds a combination to a command, taking it from whichever command had it.
+/// Binds a combination to a command or one of the user's scripts, taking it from whichever
+/// command or script had it.
 fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
-    let id = text(p, "command").ok_or_else(|| Error::BadParam("'command' (a command id) is required".into()))?;
-    let own = own_shortcut(id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
+    let (id, script) = match (text(p, "command"), text(p, "script")) {
+        (Some(id), _) => (Some(id), None),
+        (None, Some(name)) => {
+            let name = name.trim();
+            if !crate::scripts::names().iter().any(|script| script == name) {
+                return Err(Error::NotFound(format!("you have no script called '{name}' (see script.list)")));
+            }
+            (None, Some(name))
+        }
+        (None, None) => return Err(Error::BadParam("'command' (a command id) or 'script' (one of your scripts) is required".into())),
+    };
+    let own = match id {
+        Some(id) => own_shortcut(id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?,
+        None => "",
+    };
     let wanted = match p.get("shortcut").map(Value::as_str) {
         None => own.to_string(),
         Some(Some("")) => String::new(),
         Some(given) => given.and_then(spelled).ok_or_else(|| Error::BadParam(format!("{} is not a shortcut: write it like Ctrl+Shift+K", p["shortcut"])))?,
     };
     let mut prefs = s.prefs();
-    let unbound: Vec<&str> = ALL.iter().map(|c| c.id).filter(|other| !wanted.is_empty() && *other != id && prefs.shortcut_of(other) == wanted).collect();
-    for (id, keys) in unbound.iter().map(|other| (*other, String::new())).chain([(id, wanted)]) {
+    let taken = |keys: &str| !wanted.is_empty() && keys == wanted;
+    let unbound: Vec<&str> = ALL.iter().map(|c| c.id).filter(|other| Some(*other) != id && taken(prefs.shortcut_of(other))).collect();
+    let unbound_scripts: Vec<String> =
+        prefs.script_shortcuts.iter().filter(|(other, keys)| Some(other.as_str()) != script && taken(keys)).map(|(other, _)| other.clone()).collect();
+    for other in &unbound_scripts {
+        prefs.script_shortcuts.remove(other);
+    }
+    let bound = id.map(|id| (id, wanted.clone()));
+    for (id, keys) in unbound.iter().map(|other| (*other, String::new())).chain(bound) {
         // Only what differs from the command's own is kept.
         if own_shortcut(id) == Some(keys.as_str()) {
             prefs.shortcuts.remove(id);
@@ -537,8 +588,16 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
             prefs.shortcuts.insert(id.to_string(), keys);
         }
     }
+    if let Some(name) = script {
+        if wanted.is_empty() {
+            prefs.script_shortcuts.remove(name);
+        } else {
+            prefs.script_shortcuts.insert(name.to_string(), wanted);
+        }
+    }
     let mut out = commit(s, prefs)?;
     out["unbound"] = json!(unbound);
+    out["unbound_scripts"] = json!(unbound_scripts);
     Ok(out)
 }
 
@@ -610,7 +669,45 @@ pub(crate) mod tests {
         assert!(bind(s, json!({"shortcut": "Ctrl+K"})).is_err());
         assert_eq!(s.prefs(), kept);
 
-        assert_eq!(s.execute("options.resetShortcuts", &json!({})).unwrap()["shortcuts"], json!({}));
+        // The user's scripts are bound by name, and share the combinations with the commands.
+        for name in ["Faster", "Slower"] {
+            s.execute("script.save", &json!({"name": name, "text": "transport.tempo {\"bpm\": 150}"})).unwrap();
+        }
+        let out = bind(s, json!({"script": " Faster ", "shortcut": "Shift+Ctrl+Y"})).unwrap();
+        assert_eq!((&out["script_shortcuts"], &out["unbound"], &out["unbound_scripts"]), (&json!({"Faster": "Ctrl+Shift+Y"}), &json!([]), &json!([])));
+        store(None);
+        assert_eq!((stored().script_shortcut("Faster"), stored().script_shortcut("Slower")), ("Ctrl+Shift+Y", ""), "a later run finds it on disk");
+        // Taken by another script, it moves; taken by a command, the script loses it, and the other way round.
+        let out = bind(s, json!({"script": "Slower", "shortcut": "Ctrl+Shift+Y"})).unwrap();
+        assert_eq!((&out["unbound_scripts"], &out["script_shortcuts"]), (&json!(["Faster"]), &json!({"Slower": "Ctrl+Shift+Y"})));
+        let out = bind(s, json!({"command": "file.open", "shortcut": "Ctrl+Shift+Y"})).unwrap();
+        assert_eq!((&out["unbound_scripts"], &out["script_shortcuts"], shortcut_of("file.open")), (&json!(["Slower"]), &json!({}), "Ctrl+Shift+Y".into()));
+        let out = bind(s, json!({"script": "Slower", "shortcut": "Ctrl+Shift+Y"})).unwrap();
+        assert_eq!((&out["unbound"], shortcut_of("file.open")), (&json!(["file.open"]), String::new()));
+        // A script has no shortcut of its own: left out or '' it has none.
+        bind(s, json!({"script": "Faster", "shortcut": "Alt+Y"})).unwrap();
+        assert_eq!(bind(s, json!({"script": "Faster"})).unwrap()["script_shortcuts"], json!({"Slower": "Ctrl+Shift+Y"}));
+        // A script that does not exist, or a string that is no shortcut, is an error that changes nothing.
+        let kept = s.prefs();
+        assert!(matches!(bind(s, json!({"script": "None such", "shortcut": "Ctrl+K"})), Err(Error::NotFound(_))));
+        assert!(matches!(bind(s, json!({"script": "Faster", "shortcut": "Ctrl+"})), Err(Error::BadParam(_))));
+        assert_eq!(s.prefs(), kept);
+        // A binding to a script that is gone, or to no shortcut, is dropped when the file is read.
+        bind(s, json!({"script": "Faster", "shortcut": "Alt+Y"})).unwrap();
+        std::fs::remove_file(crate::scripts::folder().unwrap().join("Faster.loopscript")).unwrap();
+        let path = file().unwrap();
+        let mut on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        on_disk["script_shortcuts"]["Slower "] = json!("Ctrl+J");
+        std::fs::write(&path, on_disk.to_string()).unwrap();
+        store(None);
+        assert_eq!(json!(stored().script_shortcuts), json!({"Slower": "Ctrl+Shift+Y"}));
+        std::fs::write(&path, br#"{"script_shortcuts": {"Slower": "Ctrl+", "Faster": "Ctrl+K"}}"#).unwrap();
+        store(None);
+        assert!(stored().script_shortcuts.is_empty());
+        bind(s, json!({"script": "Slower", "shortcut": "Ctrl+Shift+Y"})).unwrap();
+
+        let out = s.execute("options.resetShortcuts", &json!({})).unwrap();
+        assert_eq!((&out["shortcuts"], &out["script_shortcuts"]), (&json!({}), &json!({})));
         assert_eq!((shortcut_of("edit.undo"), shortcut_of("file.open")), ("Ctrl+Z".into(), "Ctrl+O".into()));
         store(None);
         assert!(stored().shortcuts.is_empty(), "the reset is on disk too");
@@ -742,7 +839,7 @@ pub(crate) mod tests {
             "theme": "light", "layout": "windows", "metronome": true, "typing_keyboard": false, "record_audio": true, "output_device": "Speakers", "input_device": "Mic",
             "precount": true, "start_on_input": true, "blend_notes": false, "loop_record": false, "step_edit": true, "auto_scroll": false, "record_automation": true,
             "buffer_size": 256, "sample_rate": 44100, "ui_scale": 1.25, "autosave_secs": 60, "default_tempo": 96.0,
-            "midi_inputs": ["Keys", "Pads"], "midi_velocity": {"Keys": {"curve": "soft", "amount": 0.25}}, "shortcuts": {"file.save": "Ctrl+K"}, "hidden_toolbars": ["snap"],
+            "midi_inputs": ["Keys", "Pads"], "midi_velocity": {"Keys": {"curve": "soft", "amount": 0.25}}, "shortcuts": {"file.save": "Ctrl+K"}, "script_shortcuts": {}, "hidden_toolbars": ["snap"],
             "backups_keep": 3, "backup_folder": "", "favorite_plugins": ["pluck"], "hidden_plugins": ["delay"],
             "background": "grid", "background_tone": "mint", "groups": true,
             "midi_output_port": "Synth", "midi_remote": true, "midi_output": true, "midi_sync": false,

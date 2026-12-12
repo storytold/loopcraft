@@ -197,17 +197,23 @@ plugins you do not use and stars the ones you want listed first.
 
 ## Keyboard shortcuts
 
-**Options ▸ Keyboard shortcuts** lists every command with its menu path and key.
+**Options ▸ Keyboard shortcuts** lists every command with its menu path and key, and after them
+each of [your scripts](scripts.md#your-scripts), under **Tools > Scripts**.
 
 ![The Keyboard tab of the settings window: a search field and a list of commands with their shortcuts](images/settings-keyboard.png)
 
-1. Type in **Search commands** to narrow the list.
-2. Click the key box of a command.
+1. Type in **Search commands and scripts** to narrow the list.
+2. Click the key box of a command or a script.
 3. Press the new keys. <kbd>Esc</kbd> cancels, <kbd>Delete</kbd> clears the shortcut.
 
-If another command had those keys, it loses them and the hint bar says which one. The small button
-beside a changed shortcut gives the command its own key back; **Reset all** does that for every
-command. The defaults are in [Shortcuts](shortcuts.md).
+If another command or script had those keys, it loses them and the hint bar says which one. The
+small button beside a changed shortcut gives the command its own key back, or leaves the script
+without one; **Reset all** does that for every command and script. The defaults are in
+[Shortcuts](shortcuts.md).
+
+A script's key runs it just as **Tools ▸ Scripts** does, as one undo step, and the menu shows the
+key beside the script. A key stays with the script's name: rename or delete the script and the key
+is dropped (at the latest when LoopCraft next starts).
 
 ## Keyboard and screen readers
 
