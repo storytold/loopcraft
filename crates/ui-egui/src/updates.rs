@@ -156,7 +156,7 @@ impl Updates {
             let mut open = true;
             let mut install = false;
             let mut again = false;
-            egui::Window::new("Check for Updates")
+            egui::Window::new(crate::i18n::display(crate::i18n::tl!("Check for Updates")).as_ref())
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -164,27 +164,35 @@ impl Updates {
                 .default_width(440.0)
                 .max_width((ctx.content_rect().width() - 32.0).max(160.0))
                 .show(ctx, |ui| {
-                    ui.label(format!("LoopCraft {VERSION}"));
-                    ui.label(&self.message);
-                    if !safe_to_install && self.release.is_some() {
-                        ui.label("Save your work and stop running tasks before installing an update.");
-                    }
-                    if self.release.is_some() && !self.installable {
-                        ui.label("Use Releases or your package manager to update this installation.");
-                    }
-                    ui.horizontal(|ui| {
-                        if let Some(release) = &self.release {
-                            ui.hyperlink_to("Releases", &release.html_url);
-                            install = ui
-                                .add_enabled(
+                    let layout = if crate::i18n::is_rtl() { egui::Layout::top_down(egui::Align::Max) } else { egui::Layout::top_down(egui::Align::Min) };
+                    ui.with_layout(layout, |ui| {
+                        crate::i18n::label(ui, &format!("LoopCraft {VERSION}"));
+                        crate::i18n::label(ui, &self.message);
+                        if !safe_to_install && self.release.is_some() {
+                            crate::i18n::label(ui, crate::i18n::tl!("Save your work and stop running tasks before installing an update."));
+                        }
+                        if self.release.is_some() && !self.installable {
+                            crate::i18n::label(ui, crate::i18n::tl!("Use Releases or your package manager to update this installation."));
+                        }
+                        let h_layout = if crate::i18n::is_rtl() {
+                            egui::Layout::right_to_left(egui::Align::Center)
+                        } else {
+                            egui::Layout::left_to_right(egui::Align::Center)
+                        };
+                        ui.with_layout(h_layout, |ui| {
+                            if let Some(release) = &self.release {
+                                ui.hyperlink_to(crate::i18n::display(crate::i18n::tl!("Releases")).as_ref(), &release.html_url);
+                                install = crate::i18n::enabled_button(
+                                    ui,
                                     safe_to_install && self.installable && self.worker.is_none() && self.restart.is_none(),
-                                    egui::Button::new("Update and restart"),
+                                    crate::i18n::tl!("Update and restart"),
                                 )
                                 .clicked();
-                        } else {
-                            ui.hyperlink_to("Releases", APP.releases_url());
-                        }
-                        again = ui.add_enabled(self.worker.is_none() && !self.installing, egui::Button::new("Check again")).clicked();
+                            } else {
+                                ui.hyperlink_to(crate::i18n::display(crate::i18n::tl!("Releases")).as_ref(), APP.releases_url());
+                            }
+                            again = crate::i18n::enabled_button(ui, self.worker.is_none() && !self.installing, crate::i18n::tl!("Check again")).clicked();
+                        });
                     });
                 });
             self.open = open || self.installing;

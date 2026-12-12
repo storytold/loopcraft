@@ -280,20 +280,28 @@ pub fn tools(app: &mut LoopcraftApp, ui: &mut Ui) {
     let (bar, title_min) = (app.dock.bar, app.dock.title_min);
     let p = ui.painter().clone();
     let groups = steps::groups(&project);
-    let options: Vec<&str> = ["All", "Unsorted"].into_iter().chain(groups.iter().copied()).collect();
+    let options: Vec<&str> = [crate::i18n::tl!("All"), crate::i18n::tl!("Unsorted")].into_iter().chain(groups.iter().copied()).collect();
     let current = match app.session.view.rack.filter.as_deref() {
         None => 0,
         Some("") => 1,
         Some(group) => groups.iter().position(|name| *name == group).map_or(0, |n| n + 2),
     };
-    let filter = Rect::from_min_size(pos2(bar.left(), bar.center().y - 11.0), vec2(96.0, 22.0));
+    let rtl = crate::i18n::is_rtl();
+    let filter = if rtl {
+        Rect::from_min_size(pos2(bar.right() - 96.0, bar.center().y - 11.0), vec2(96.0, 22.0))
+    } else {
+        Rect::from_min_size(pos2(bar.left(), bar.center().y - 11.0), vec2(96.0, 22.0))
+    };
     let shown_as = options.get(current).copied().unwrap_or_default();
     // (How many of the channels it shows, when not all, is in its hint.)
     let shown = shown(&app.session).len();
     let hint = if shown < project.channels.len() {
-        format!("Channel group: the channels the rack shows ({shown} of {} channels)", project.channels.len())
+        crate::i18n::fmt(
+            "Channel group: the channels the rack shows ({shown} of {total} channels)",
+            &[("shown", &shown.to_string()), ("total", &project.channels.len().to_string())],
+        )
     } else {
-        "Channel group: the channels the rack shows".to_string()
+        crate::i18n::tl!("Channel group: the channels the rack shows").to_string()
     };
     if let Some(n) = widgets::dropdown(app, ui, "rack.filter", filter, shown_as, &options, Some(current), &hint) {
         let group = match n {
@@ -303,30 +311,36 @@ pub fn tools(app: &mut LoopcraftApp, ui: &mut Ui) {
         };
         app.exec("channel.filter", group);
     }
-    let left = filter.right() + 4.0;
-    // From the right: the graph editor's switch, the length, the swing.
+    // From the trailing edge: the graph editor's switch, the length, the swing.
     const RIGHT: f32 = 26.0 + 50.0 + 30.0;
-    if bar.right() - left - RIGHT < title_min {
-        app.dock.tools_end(left, bar.right());
+    let fits = if rtl { filter.left() - 4.0 - bar.left() - RIGHT >= title_min } else { bar.right() - (filter.right() + 4.0) - RIGHT >= title_min };
+    if !fits {
+        if rtl {
+            app.dock.tools_end(bar.left(), filter.left() - 4.0);
+        } else {
+            app.dock.tools_end(filter.right() + 4.0, bar.right());
+        }
         return;
     }
-    let graph = Rect::from_center_size(pos2(bar.right() - 13.0, bar.center().y), egui::Vec2::splat(22.0));
+    let graph_x = if rtl { bar.left() + 13.0 } else { bar.right() - 13.0 };
+    let graph = Rect::from_center_size(pos2(graph_x, bar.center().y), egui::Vec2::splat(22.0));
     let open = ui.data(|d| d.get_temp::<bool>(egui::Id::new("rack.graph")).unwrap_or(false));
-    let hint = "Graph editor: velocity, pan, pitch and shift of the selected channel's steps";
+    let hint = crate::i18n::tl!("Graph editor: velocity, pan, pitch and shift of the selected channel's steps");
     widgets::bare_button(app, ui, "rack.graph", graph, Icon::Mixer, open, t::TEXT(), hint);
     let bars = project.pattern_len(pattern) / project.bar_ticks().max(1);
     let set = project.patterns.get(pattern).map_or(0, |pat| pat.bars);
-    let bars_label = |bars: u32| format!("{bars} bar{}", if bars == 1 { "" } else { "s" });
-    let length = Rect::from_center_size(pos2(graph.left() - 27.0, bar.center().y), vec2(46.0, 22.0));
-    let hint = "Pattern length: click for the next of auto, 1, 2, 4 and 8 bars; right-click to choose. Auto follows the notes";
+    let bars_label = |bars: u32| crate::i18n::trn(u64::from(bars), "{n} bar", "{n} bars");
+    let length_x = if rtl { graph.right() + 27.0 } else { graph.left() - 27.0 };
+    let length = Rect::from_center_size(pos2(length_x, bar.center().y), vec2(46.0, 22.0));
+    let hint = crate::i18n::tl!("Pattern length: click for the next of auto, 1, 2, 4 and 8 bars; right-click to choose. Auto follows the notes");
     let resp = widgets::hit(app, ui, "rack.length", length, Sense::click(), hint);
-    let shown_as = if set == 0 { format!("Auto {bars}") } else { bars_label(bars) };
+    let shown_as = if set == 0 { crate::i18n::fmt("Auto {bars}", &[("bars", &bars.to_string())]) } else { bars_label(bars) };
     widgets::lcd(&p, length, &shown_as, 11.0, widgets::mix(t::TEXT_DIM(), t::TEXT(), widgets::hover(&p, &resp)), Align2::CENTER_CENTER);
     // A length that is none of the steps (set by a command) goes back to auto.
     let mut wanted = resp.clicked().then(|| LENGTHS.iter().position(|len| *len == set).and_then(|at| LENGTHS.get(at + 1)).copied().unwrap_or(0));
     resp.context_menu(|ui| {
         for len in LENGTHS {
-            let label = if len == 0 { "Auto: follow the notes".to_string() } else { bars_label(len) };
+            let label = if len == 0 { crate::i18n::tl!("Auto: follow the notes").to_string() } else { bars_label(len) };
             if widgets::menu_item(app, ui, "rack.length.menu", &len.to_string(), &label, len != set) {
                 wanted = Some(len);
             }
@@ -335,12 +349,17 @@ pub fn tools(app: &mut LoopcraftApp, ui: &mut Ui) {
     if let Some(len) = wanted {
         app.exec("pattern.length", json!({"pattern": pattern, "bars": len}));
     }
-    let swing = Rect::from_center_size(pos2(length.left() - 16.0, bar.center().y), egui::Vec2::splat(24.0));
-    if let Some(v) = widgets::knob(app, ui, "rack.swing", swing, project.swing, 0.0, "Swing: how late every second step plays") {
+    let swing_x = if rtl { length.right() + 16.0 } else { length.left() - 16.0 };
+    let swing = Rect::from_center_size(pos2(swing_x, bar.center().y), egui::Vec2::splat(24.0));
+    if let Some(v) = widgets::knob(app, ui, "rack.swing", swing, project.swing, 0.0, crate::i18n::tl!("Swing: how late every second step plays")) {
         let key = app.drag_key("swing");
         app.exec("transport.swing", json!({"amount": v, "drag": key}));
     }
-    app.dock.tools_end(left, swing.left() - 4.0);
+    if rtl {
+        app.dock.tools_end(swing.right() + 4.0, filter.left() - 4.0);
+    } else {
+        app.dock.tools_end(filter.right() + 4.0, swing.left() - 4.0);
+    }
 }
 
 pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
@@ -413,10 +432,17 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let cell = |x: f32, w: f32, h: f32| Rect::from_min_size(pos2(rect.left() + x, cy - h / 2.0), vec2(w, h));
         let id = |what: &str| format!("rack.{i}.{what}");
 
-        let resp = widgets::led(app, ui, &id("mute"), cell(10.0, 15.0, 15.0), project.channel_audible(i), "Mute / solo: click to mute, right-click to solo");
+        let resp = widgets::led(
+            app,
+            ui,
+            &id("mute"),
+            cell(10.0, 15.0, 15.0),
+            project.channel_audible(i),
+            crate::i18n::tl!("Mute / solo: click to mute, right-click to solo"),
+        );
         // To a screen reader every control of a row leads with the channel's name.
-        let named = |what: &str| format!("{}, {what}", ch.name);
-        widgets::access(app, ui, resp.id, |node| node.set_label(named("audible")));
+        let named = |what: &str| crate::i18n::fmt("{channel}, {what}", &[("channel", &ch.name), ("what", what)]);
+        widgets::access(app, ui, resp.id, |node| node.set_label(named(crate::i18n::tl!("audible"))));
         app.focus.cell(ui, resp.id, control(0));
         if resp.clicked() {
             app.exec("channel.set", json!({"channels": targets(i), "muted": !ch.muted}));
@@ -424,30 +450,30 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         if resp.secondary_clicked() {
             app.exec("channel.set", json!({"channels": targets(i), "solo": !ch.solo}));
         }
-        if let Some(v) = widgets::knob(app, ui, &id("pan"), cell(28.0, 17.0, 17.0), (ch.pan + 1.0) / 2.0, 0.5, "Channel panning") {
+        if let Some(v) = widgets::knob(app, ui, &id("pan"), cell(28.0, 17.0, 17.0), (ch.pan + 1.0) / 2.0, 0.5, crate::i18n::tl!("Channel panning")) {
             let key = app.drag_key(&id("pan"));
             app.exec("channel.set", json!({"channel": i, "pan": v * 2.0 - 1.0, "drag": key}));
         }
         app.focus.cell(ui, egui::Id::new(id("pan")), control(1).slider());
         widgets::access(app, ui, egui::Id::new(id("pan")), |node| {
-            node.set_label(named("panning"));
+            node.set_label(named(crate::i18n::tl!("panning")));
             node.set_value(mixer::pan_reading(ch.pan));
         });
         mixer::target_menu(app, ui, &id("pan"), json!({"type": "channel-pan", "channel": ch.id}));
-        if let Some(v) = widgets::knob(app, ui, &id("volume"), cell(46.0, 17.0, 17.0), ch.volume, 0.78, "Channel volume") {
+        if let Some(v) = widgets::knob(app, ui, &id("volume"), cell(46.0, 17.0, 17.0), ch.volume, 0.78, crate::i18n::tl!("Channel volume")) {
             let key = app.drag_key(&id("volume"));
             app.exec("channel.set", json!({"channel": i, "volume": v, "drag": key}));
         }
         app.focus.cell(ui, egui::Id::new(id("volume")), control(2).slider());
         widgets::access(app, ui, egui::Id::new(id("volume")), |node| {
-            node.set_label(named("volume"));
+            node.set_label(named(crate::i18n::tl!("volume")));
             node.set_value(format!("{:.0}%", ch.volume * 100.0));
         });
         mixer::target_menu(app, ui, &id("volume"), json!({"type": "channel-volume", "channel": ch.id}));
 
         let route = cell(66.0, 33.0, 24.0);
         // (The box answers a little beyond its drawing: there is that much room around it.)
-        let hint = "Target mixer track: drag up or down, or turn the wheel; — is the master";
+        let hint = crate::i18n::tl!("Target mixer track: drag up or down, or turn the wheel; — is the master");
         let resp = widgets::hit(app, ui, &id("insert"), route.expand(1.0), Sense::click_and_drag(), hint);
         app.focus.cell(ui, resp.id, control(3));
         widgets::lcd(&p, route, &if ch.insert == 0 { "—".to_string() } else { ch.insert.to_string() }, 17.0, t::TEXT(), Align2::RIGHT_CENTER);
@@ -476,10 +502,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
 
         let name = cell(108.0, 112.0, 26.0);
-        let hint = "Channel: click to open the instrument, drag up or down to move it, right-click for more";
+        let hint = crate::i18n::tl!("Channel: click to open the instrument, drag up or down to move it, right-click for more");
         let resp = widgets::hit(app, ui, &id("name"), name, Sense::click_and_drag(), hint);
         app.focus.cell(ui, resp.id, control(4));
-        widgets::access(app, ui, resp.id, |node| node.set_label(format!("{}, channel {}", ch.name, i + 1)));
+        widgets::access(app, ui, resp.id, |node| {
+            node.set_label(crate::i18n::fmt("{name}, channel {index}", &[("name", &ch.name), ("index", &(i + 1).to_string())]));
+        });
         // The lettering leaves the right end to the light that shows the channel playing.
         let lettering = p.with_clip_rect(Rect::from_min_max(name.min + vec2(2.0, 2.0), name.max - vec2(14.0, 2.0)));
         let sink = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
@@ -493,7 +521,13 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             p.rect_stroke(name, t::RADIUS, egui::Stroke::new(1.0, t::ACCENT()), egui::StrokeKind::Inside);
         }
         p.rect_filled(Rect::from_min_size(name.min + vec2(3.0, 5.0), vec2(3.0, name.height() - 10.0)), 1.5, widgets::tint(t::rgb_of(ch.color), 0.25));
-        lettering.text(name.left_center() + vec2(9.0, sink), Align2::LEFT_CENTER, &ch.name, t::font(t::BODY), widgets::ink(face));
+        lettering.text(
+            name.left_center() + vec2(9.0, sink),
+            Align2::LEFT_CENTER,
+            crate::i18n::display(&ch.name).as_ref(),
+            t::font(t::BODY),
+            widgets::ink(face),
+        );
         widgets::lamp(&p, pos2(name.right() - 8.0, cy + sink), 2.0, t::LED(), glow(ui, ch.id, lit.contains(&ch.id)));
         if resp.clicked() {
             app.exec("channel.select", json!({"channel": i}));
@@ -519,56 +553,64 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             // The channels layered under this one, by index, and with the selected ones added.
             let layer: Vec<usize> = ch.settings.layer.iter().filter_map(|child| project.channels.iter().position(|c| c.id == *child)).collect();
             let layered: Vec<usize> = layer.iter().chain(&selected).copied().filter(|child| *child != i).collect();
-            rename = widgets::menu_item(app, ui, &menu, "rename", "Rename…", true);
-            if let Some(color) = widgets::color_menu(app, ui, &menu, ch.color, "Channel colour") {
+            rename = widgets::menu_item(app, ui, &menu, "rename", crate::i18n::tl!("Rename…"), true);
+            if let Some(color) = widgets::color_menu(app, ui, &menu, ch.color, crate::i18n::tl!("Channel colour")) {
                 action = Some(("channel.set", json!({"channels": targets(i), "color": color})));
             }
-            let entry = widgets::sub_menu(ui, "Move to group", |ui| {
-                for (n, group) in ["Unsorted"].into_iter().chain(groups.iter().copied()).enumerate() {
+            let move_group = crate::i18n::tl!("Move to group");
+            let entry = widgets::sub_menu(ui, move_group, |ui| {
+                for (n, group) in [crate::i18n::tl!("Unsorted")].into_iter().chain(groups.iter().copied()).enumerate() {
                     if widgets::menu_item(app, ui, &menu, &format!("group{n}"), group, true) {
                         action = Some(("channel.group", json!({"channels": targets(i), "group": if n == 0 { "" } else { group }})));
                     }
                 }
                 ui.separator();
-                new_group = widgets::menu_item(app, ui, &menu, "newGroup", "New group…", true);
+                new_group = widgets::menu_item(app, ui, &menu, "newGroup", crate::i18n::tl!("New group…"), true);
             });
-            widgets::submenu(app, ui, &format!("{menu}.group"), "Move to group", &entry);
-            for (label, command, params) in [
-                ("", "", json!(null)),
-                ("Piano roll", "view.pianoRoll", json!({"open": true})),
-                ("", "", json!(null)),
-                ("Fill each 2 steps", "channel.fillSteps", json!({"channel": i, "every": 2})),
-                ("Fill each 4 steps", "channel.fillSteps", json!({"channel": i, "every": 4})),
-                ("Rotate left", "step.rotate", json!({"channel": i, "by": -1})),
-                ("Rotate right", "step.rotate", json!({"channel": i, "by": 1})),
-                ("Randomize", "step.randomize", json!({"channel": i, "density": 0.4})),
-                ("", "", json!(null)),
-                ("Copy steps", "step.copyRow", json!({"channel": i})),
-                ("Paste steps", "step.pasteRow", json!({"channel": i})),
-                ("Clear steps", "step.clear", json!({"channel": i})),
-                ("Clear notes in this pattern", "note.clear", json!({"channel": i})),
-                ("", "", json!(null)),
-                ("Layer selected channels under this one", "channel.layer", json!({"channel": i, "children": layered})),
-                ("Clear layer", "channel.layer", json!({"channel": i, "children": []})),
-                ("", "", json!(null)),
+            widgets::submenu(app, ui, &format!("{menu}.group"), move_group, &entry);
+            for (item_id, label, command, params) in [
+                ("", "", "", json!(null)),
+                ("Piano roll", crate::i18n::tl!("Piano roll"), "view.pianoRoll", json!({"open": true})),
+                ("", "", "", json!(null)),
+                ("Fill each 2 steps", crate::i18n::tl!("Fill each 2 steps"), "channel.fillSteps", json!({"channel": i, "every": 2})),
+                ("Fill each 4 steps", crate::i18n::tl!("Fill each 4 steps"), "channel.fillSteps", json!({"channel": i, "every": 4})),
+                ("Rotate left", crate::i18n::tl!("Rotate left"), "step.rotate", json!({"channel": i, "by": -1})),
+                ("Rotate right", crate::i18n::tl!("Rotate right"), "step.rotate", json!({"channel": i, "by": 1})),
+                ("Randomize", crate::i18n::tl!("Randomize"), "step.randomize", json!({"channel": i, "density": 0.4})),
+                ("", "", "", json!(null)),
+                ("Copy steps", crate::i18n::tl!("Copy steps"), "step.copyRow", json!({"channel": i})),
+                ("Paste steps", crate::i18n::tl!("Paste steps"), "step.pasteRow", json!({"channel": i})),
+                ("Clear steps", crate::i18n::tl!("Clear steps"), "step.clear", json!({"channel": i})),
+                ("Clear notes in this pattern", crate::i18n::tl!("Clear notes in this pattern"), "note.clear", json!({"channel": i})),
+                ("", "", "", json!(null)),
+                (
+                    "Layer selected channels under this one",
+                    crate::i18n::tl!("Layer selected channels under this one"),
+                    "channel.layer",
+                    json!({"channel": i, "children": layered}),
+                ),
+                ("Clear layer", crate::i18n::tl!("Clear layer"), "channel.layer", json!({"channel": i, "children": []})),
+                ("", "", "", json!(null)),
                 // With the row among several selected ones, these work on them all.
-                ("Route to free mixer track", "channel.routeToFree", json!({"channels": targets(i)})),
-                ("Move up", "channel.moveUp", json!({"channels": targets(i)})),
-                ("Move down", "channel.moveDown", json!({"channels": targets(i)})),
-                ("Clone", "channel.clone", json!({"channels": targets(i)})),
-                ("Delete", "channel.remove", json!({"channels": targets(i)})),
-                ("", "", json!(null)),
-                ("Save state…", "channel.saveState", json!({"channel": i})),
-                ("Load state…", "channel.loadState", json!({"channel": i})),
+                ("Route to free mixer track", crate::i18n::tl!("Route to free mixer track"), "channel.routeToFree", json!({"channels": targets(i)})),
+                ("Move up", crate::i18n::tl!("Move up"), "channel.moveUp", json!({"channels": targets(i)})),
+                ("Move down", crate::i18n::tl!("Move down"), "channel.moveDown", json!({"channels": targets(i)})),
+                ("Clone", crate::i18n::tl!("Clone"), "channel.clone", json!({"channels": targets(i)})),
+                ("Delete", crate::i18n::tl!("Delete"), "channel.remove", json!({"channels": targets(i)})),
+                ("", "", "", json!(null)),
+                ("Save state…", crate::i18n::tl!("Save state…"), "channel.saveState", json!({"channel": i})),
+                ("Load state…", crate::i18n::tl!("Load state…"), "channel.loadState", json!({"channel": i})),
             ] {
                 if label.is_empty() {
                     ui.separator();
-                } else if widgets::menu_item(app, ui, &menu, &widgets::menu_id(label), label, true) {
+                } else if widgets::menu_item(app, ui, &menu, &widgets::menu_id(item_id), label, true) {
                     action = Some((command, params));
                 }
             }
             // A kit comes apart into a sampler channel a pad.
-            if ch.plugin.kind == PluginKind::DrumPads && widgets::menu_item(app, ui, &menu, "splitKitIntoChannels", "Split kit into channels", true) {
+            if ch.plugin.kind == PluginKind::DrumPads
+                && widgets::menu_item(app, ui, &menu, "splitKitIntoChannels", crate::i18n::tl!("Split kit into channels"), true)
+            {
                 action = Some(("pads.toChannels", json!({"channel": i})));
             }
             // Several samplers with a sample, selected together, go into one kit, a pad each.
@@ -577,16 +619,16 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 kit.iter().all(|c| project.channels.get(*c).is_some_and(|ch| ch.plugin.kind == PluginKind::Sampler && !ch.plugin.sample.is_empty()));
             if (2..=drum_pads::PADS).contains(&kit.len())
                 && one_shots
-                && widgets::menu_item(app, ui, &menu, "makeADrumKitOfTheSelected", "Make a drum kit of the selected", true)
+                && widgets::menu_item(app, ui, &menu, "makeADrumKitOfTheSelected", crate::i18n::tl!("Make a drum kit of the selected"), true)
             {
                 action = Some(("pads.fromChannels", json!({"channels": kit})));
             }
         });
         if rename {
-            app.ask("Rename channel", &ch.name, "channel.set", json!({"channel": i}));
+            app.ask(crate::i18n::tl!("Rename channel"), &ch.name, "channel.set", json!({"channel": i}));
         }
         if new_group {
-            app.ask("New channel group", "", "channel.group", json!({"channels": targets(i)}));
+            app.ask(crate::i18n::tl!("New channel group"), "", "channel.group", json!({"channels": targets(i)}));
         }
         if let Some((command, mut params)) = action {
             app.exec("channel.select", json!({"channel": i}));
@@ -604,12 +646,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
 
         let select = cell(228.0, 6.0, 22.0);
-        let hint = "Channel selector: click to select, Ctrl+click to add or take away, Shift+click up to here, right-click for all";
+        let hint = crate::i18n::tl!("Channel selector: click to select, Ctrl+click to add or take away, Shift+click up to here, right-click for all");
         // The light is narrow; what answers is all the room between the name and the steps.
         let resp = widgets::hit(app, ui, &id("select"), cell(222.0, STEPS_X - 222.0, 22.0), Sense::click(), hint);
         app.focus.cell(ui, resp.id, control(5));
         widgets::access(app, ui, resp.id, |node| {
-            node.set_label(named("selected"));
+            node.set_label(named(crate::i18n::tl!("selected")));
             node.set_toggled(selected.contains(&i).into());
         });
         let picked: Option<Vec<usize>> = if resp.secondary_clicked() {
@@ -652,12 +694,15 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     &id(&format!("step{step}")),
                     r,
                     Sense::click(),
-                    "Step: click or drag across to switch on, with the right button to switch off",
+                    crate::i18n::tl!("Step: click or drag across to switch on, with the right button to switch off"),
                 );
                 app.focus.cell(ui, resp.id, Cell::at(stepped, step as usize, row).stop(stepped.with(row)).stride(beats.beat));
                 // "Kick, channel 1, step 5", of 16, on or off.
                 widgets::access(app, ui, resp.id, |node| {
-                    node.set_label(format!("{}, channel {}, step {}", ch.name, i + 1, step + 1));
+                    node.set_label(crate::i18n::fmt(
+                        "{name}, channel {channel}, step {step}",
+                        &[("name", &ch.name), ("channel", &(i + 1).to_string()), ("step", &(step + 1).to_string())],
+                    ));
                     node.set_position_in_set(step as usize + 1);
                     node.set_size_of_set(steps as usize);
                     node.set_toggled(on.into());
@@ -683,7 +728,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             }
         } else {
             let r = Rect::from_min_max(cell(STEPS_X, 0.0, 22.0).min, pos2(rect.right() - 8.0, cy + 11.0));
-            let resp = widgets::hit(app, ui, &id("notes"), r, Sense::click(), "Click to edit these notes in the piano roll");
+            let resp = widgets::hit(app, ui, &id("notes"), r, Sense::click(), crate::i18n::tl!("Click to edit these notes in the piano roll"));
             app.focus.cell(ui, resp.id, Cell::at(stepped, 0, row).stop(stepped.with(row)));
             widgets::sunken(&p, r, 2.0, t::INSET());
             mini_notes(&p, r.shrink(2.0), &project, pattern, Some(ch.id), t::rgb_of(ch.color).gamma_multiply(1.4));
@@ -698,12 +743,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let strip = Rect::from_min_max(pos2(rect.left() + 8.0, top + 10.0 + rows_h), pos2(rect.right() - 8.0, top + rows_h + GRAPH_H));
         let (label, param) = graph_kind.names();
         let kind = Rect::from_min_size(pos2(rect.left() + 108.0, strip.top()), vec2(112.0, 22.0));
-        widgets::text_button(app, ui, "rack.graph.kind", kind, label, false, "What the graph's bars edit");
+        widgets::text_button(app, ui, "rack.graph.kind", kind, crate::i18n::t(label), false, crate::i18n::tl!("What the graph's bars edit"));
         if let Some(resp) = ui.ctx().read_response(egui::Id::new("rack.graph.kind")) {
             egui::Popup::menu(&resp).show(|ui| {
                 for g in Graph::ALL {
                     let (label, param) = g.names();
-                    if widgets::menu_item(app, ui, "rack.graph.kind.menu", param, label, true) {
+                    if widgets::menu_item(app, ui, "rack.graph.kind.menu", param, crate::i18n::t(label), true) {
                         graph_kind = g;
                     }
                 }
@@ -717,8 +762,14 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let notes = ch.map_or(&no_notes, |ch| notes_of(ch.id));
         for step in 0..steps {
             let r = Rect::from_min_max(pos2(rect.left() + beats.x(step), strip.top()), pos2(rect.left() + beats.x(step) + 13.0, strip.bottom()));
-            let resp =
-                widgets::hit(app, ui, &format!("rack.graph.bar{step}"), r, Sense::click(), "Graph: click or drag across the bars to set each step's value");
+            let resp = widgets::hit(
+                app,
+                ui,
+                &format!("rack.graph.bar{step}"),
+                r,
+                Sense::click(),
+                crate::i18n::tl!("Graph: click or drag across the bars to set each step's value"),
+            );
             widgets::sunken(&p, r, 2.0, t::INSET_DARK());
             let inner = r.shrink(2.0);
             if graph_kind.bipolar() {
@@ -775,11 +826,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     }
 
     let add = Rect::from_min_max(pos2(rect.left() + 108.0, rect.bottom() - 30.0), pos2(rect.left() + 220.0, rect.bottom() - 9.0));
-    let resp = widgets::icon_button(app, ui, "rack.add", add, Icon::Plus, false, t::TEXT(), "Add a channel");
+    let resp = widgets::icon_button(app, ui, "rack.add", add, Icon::Plus, false, t::TEXT(), crate::i18n::tl!("Add a channel"));
     let mut kind = None;
     egui::Popup::menu(&resp).show(|ui| {
         for k in loopcraft_engine::workspace::visible_kinds().iter().filter(|k| k.is_generator()) {
-            if widgets::menu_item(app, ui, "rack.add.menu", k.id(), k.label(), true) {
+            if widgets::menu_item(app, ui, "rack.add.menu", k.id(), crate::i18n::t(k.label()), true) {
                 kind = Some(*k);
             }
         }

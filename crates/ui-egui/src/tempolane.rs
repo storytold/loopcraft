@@ -61,24 +61,24 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, bars:
     widgets::label(&p, head.shrink2(vec2(6.0, 0.0)), &read_out, 10.0, t::TEXT());
 
     // The lane itself: a right-click opens its menu at that place.
-    let hint = "Tempo and time signature: right-click to add a signature or a tempo change here, or to edit the tempo curve";
+    let hint = crate::i18n::tl!("Tempo and time signature: right-click to add a signature or a tempo change here, or to edit the tempo curve");
     let resp = widgets::hit(app, ui, "playlist.tempo", lane, Sense::click(), hint);
     if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked()) {
         app.playlist.tempo.menu_at = place.tick_of(pos.x) as Tick;
     }
     let at = app.playlist.tempo.menu_at;
     resp.context_menu(|ui| {
-        if widgets::menu_item(app, ui, "playlist.tempo.menu", "signature", "Add signature change here…", true) {
+        if widgets::menu_item(app, ui, "playlist.tempo.menu", "signature", crate::i18n::tl!("Add signature change here…"), true) {
             let s = bars.at(at);
-            app.ask("Time signature", &format!("{}/{}", s.beats, s.unit), "marker.signature", json!({"tick": at}));
+            app.ask(crate::i18n::tl!("Time signature"), &format!("{}/{}", s.beats, s.unit), "marker.signature", json!({"tick": at}));
         }
-        if widgets::menu_item(app, ui, "playlist.tempo.menu", "tempo", "Add tempo change here", true) {
+        if widgets::menu_item(app, ui, "playlist.tempo.menu", "tempo", crate::i18n::tl!("Add tempo change here"), true) {
             // On the beat it was opened in.
             let s = bars.at(at);
             app.exec("playlist.tempoChange", json!({"tick": at - s.offset(at) % s.beat}));
         }
         ui.separator();
-        if widgets::menu_item(app, ui, "playlist.tempo.menu", "edit", "Edit tempo curve…", true) {
+        if widgets::menu_item(app, ui, "playlist.tempo.menu", "edit", crate::i18n::tl!("Edit tempo curve…"), true) {
             app.exec("playlist.editTempo", json!({}));
         }
     });
@@ -106,12 +106,14 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, bars:
         }
         let flag = flag.intersect(lane);
         let (id, hint) = match marker {
-            Some(i) => {
-                (format!("playlist.tempo.signature{i}"), "Time signature change: drag to move it by bars, double-click to type another, right-click for more")
-            }
-            None => {
-                ("playlist.tempo.signature".to_string(), "The time signature the song starts in, which patterns are written in: double-click to type another")
-            }
+            Some(i) => (
+                format!("playlist.tempo.signature{i}"),
+                crate::i18n::tl!("Time signature change: drag to move it by bars, double-click to type another, right-click for more"),
+            ),
+            None => (
+                "playlist.tempo.signature".to_string(),
+                crate::i18n::tl!("The time signature the song starts in, which patterns are written in: double-click to type another"),
+            ),
         };
         let resp = widgets::hit(app, ui, &id, flag, if marker.is_some() { Sense::click_and_drag() } else { Sense::click() }, hint);
         let lit = widgets::hover(&p, &resp);
@@ -119,8 +121,8 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, bars:
         curve.line_segment([pos2(x, lane.top()), pos2(x, lane.bottom())], Stroke::new(1.0, t::STEP_B_ON()));
         curve.with_clip_rect(flag).text(flag.left_center() + vec2(5.0, 0.0), Align2::LEFT_CENTER, &name, font(9.5), t::TEXT_DARK());
         let edit = |app: &mut LoopcraftApp| match marker {
-            Some(i) => app.ask("Time signature", &name, "marker.set", json!({"marker": i})),
-            None => app.ask("Time signature", &name, "pattern.timeSignature", json!({})),
+            Some(i) => app.ask(crate::i18n::tl!("Time signature"), &name, "marker.set", json!({"marker": i})),
+            None => app.ask(crate::i18n::tl!("Time signature"), &name, "pattern.timeSignature", json!({})),
         };
         if resp.double_clicked() {
             edit(app);
@@ -129,11 +131,11 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, bars:
             app.playlist.tempo.drag = marker;
         }
         resp.context_menu(|ui| {
-            if widgets::menu_item(app, ui, "playlist.tempo.signature.menu", "edit", "Change…", true) {
+            if widgets::menu_item(app, ui, "playlist.tempo.signature.menu", "edit", crate::i18n::tl!("Change…"), true) {
                 edit(app);
             }
             if let Some(i) = marker
-                && widgets::menu_item(app, ui, "playlist.tempo.signature.menu", "delete", "Delete", true)
+                && widgets::menu_item(app, ui, "playlist.tempo.signature.menu", "delete", crate::i18n::tl!("Delete"), true)
             {
                 app.exec("marker.remove", json!({"marker": i}));
             }

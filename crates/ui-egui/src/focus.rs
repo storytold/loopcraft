@@ -916,11 +916,11 @@ pub fn bounds(rect: Rect) -> accesskit::Rect {
 pub fn beat_place(tick: u32, beat: u32, bar: u32) -> String {
     let (bar, beat) = (bar.max(1), beat.max(1));
     let (within, step) = (tick % bar, loopcraft_project::STEP);
-    let said = format!("bar {} beat {}", tick / bar + 1, within / beat + 1);
+    let said = crate::i18n::fmt("bar {bar} beat {beat}", &[("bar", &(tick / bar + 1).to_string()), ("beat", &(within / beat + 1).to_string())]);
     match within % beat {
         0 => said,
-        rest if rest % step == 0 => format!("{said} step {}", rest / step + 1),
-        rest => format!("{said} and {rest} ticks"),
+        rest if rest % step == 0 => crate::i18n::fmt("{said} step {step}", &[("said", &said), ("step", &(rest / step + 1).to_string())]),
+        rest => crate::i18n::fmt("{said} and {ticks} ticks", &[("said", &said), ("ticks", &rest.to_string())]),
     }
 }
 
@@ -928,11 +928,20 @@ pub fn beat_place(tick: u32, beat: u32, bar: u32) -> String {
 pub fn place(tick: u32, len: u32, bar: u32) -> String {
     let (bar, step) = (bar.max(1), loopcraft_project::STEP);
     let long = match len {
-        len if len % bar == 0 => format!("{} bars", len / bar),
-        len if len % step == 0 => format!("{} steps", len / step),
-        len => format!("{len} ticks"),
+        len if len % bar == 0 => {
+            let n = len / bar;
+            crate::i18n::fmt("{n} bars", &[("n", &n.to_string())])
+        }
+        len if len % step == 0 => {
+            let n = len / step;
+            crate::i18n::fmt("{n} steps", &[("n", &n.to_string())])
+        }
+        len => crate::i18n::fmt("{n} ticks", &[("n", &len.to_string())]),
     };
-    format!("bar {} step {}, {long}", tick / bar + 1, tick % bar / step + 1)
+    crate::i18n::fmt(
+        "bar {bar} step {step}, {long}",
+        &[("bar", &(tick / bar + 1).to_string()), ("step", &(tick % bar / step + 1).to_string()), ("long", &long)],
+    )
 }
 
 #[cfg(test)]

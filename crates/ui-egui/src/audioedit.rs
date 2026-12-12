@@ -88,9 +88,18 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
     };
     let pending = app.session.editor_pending();
     let (mut state, mut asked) = (shown.clone(), None);
-    let open = widgets::window(app, ctx, egui::Id::new("audioedit"), "Audio editor", workspace.center() - SIZE / 2.0, workspace, frame, |app, ui| {
-        asked = body(app, ui, &mut state, &project, (index, channel), &buf, pending);
-    });
+    let open = widgets::window(
+        app,
+        ctx,
+        egui::Id::new("audioedit"),
+        crate::i18n::tl!("Audio editor"),
+        workspace.center() - SIZE / 2.0,
+        workspace,
+        frame,
+        |app, ui| {
+            asked = body(app, ui, &mut state, &project, (index, channel), &buf, pending);
+        },
+    );
     if state != shown {
         app.session.view.audio_editor = state;
     }
@@ -175,7 +184,7 @@ fn pick<T: Copy + PartialEq>(
     hint: &str,
 ) -> Option<T> {
     let p = ui.painter();
-    let text = p.text(pos2(row.x, row.top + ROW / 2.0), Align2::LEFT_CENTER, caption, font(12.0), t::TEXT_DIM());
+    let text = p.text(pos2(row.x, row.top + ROW / 2.0), Align2::LEFT_CENTER, crate::i18n::display(caption), font(12.0), t::TEXT_DIM());
     row.x = text.right() + 5.0;
     let drop = row.take(width);
     row.x += 8.0;
@@ -191,15 +200,19 @@ fn effects(project: &Project) -> Vec<(Option<(usize, usize)>, PluginKind, String
         if !name.is_empty() {
             name.to_string()
         } else if i == 0 {
-            "Master".into()
+            crate::i18n::t("Master").to_string()
         } else {
-            format!("Track {i}")
+            crate::i18n::fmt("Track {n}", &[("n", &i.to_string())])
         }
     };
     let slots = project.mixer.iter().enumerate().flat_map(|(i, insert)| {
-        insert.effects.iter().enumerate().map(move |(n, fx)| (Some((i, n)), fx.plugin.kind, format!("{} · {}", track(i, &insert.name), fx.plugin.kind.label())))
+        insert
+            .effects
+            .iter()
+            .enumerate()
+            .map(move |(n, fx)| (Some((i, n)), fx.plugin.kind, format!("{} · {}", track(i, &insert.name), crate::i18n::t(fx.plugin.kind.label()))))
     });
-    let kinds = PluginKind::ALL.iter().filter(|k| !k.is_generator()).map(|k| (None, *k, k.label().to_string()));
+    let kinds = PluginKind::ALL.iter().filter(|k| !k.is_generator()).map(|k| (None, *k, crate::i18n::t(k.label()).to_string()));
     slots.chain(kinds).collect()
 }
 
@@ -271,33 +284,47 @@ fn body(
     // The bar: audition, zoom, the editor's own undo, how it shows and what is done with the edits.
     let playing = app.session.with_renderer(|r| r.preview_pos());
     let mut row = Row { x: bar.left(), top: bar.top() };
-    if widgets::icon_button(app, ui, "audioedit.play", row.take(30.0), Icon::Play, playing.is_some(), t::TEXT(), "Play the selection, or from the cursor on")
-        .clicked()
+    if widgets::icon_button(
+        app,
+        ui,
+        "audioedit.play",
+        row.take(30.0),
+        Icon::Play,
+        playing.is_some(),
+        t::TEXT(),
+        crate::i18n::tl!("Play the selection, or from the cursor on"),
+    )
+    .clicked()
     {
         // Its own range: the selection as the window has it, not as the session last saw it.
         let (from, to) = state.selection.unwrap_or((state.cursor, frames));
         asked = Some(("audio.preview", here(json!({"from": from, "to": to}))));
     }
-    if widgets::icon_button(app, ui, "audioedit.stop", row.take(30.0), Icon::Stop, false, t::TEXT(), "Stop playing").clicked() {
+    if widgets::icon_button(app, ui, "audioedit.stop", row.take(30.0), Icon::Stop, false, t::TEXT(), crate::i18n::tl!("Stop playing")).clicked() {
         asked = Some(("audio.preview", json!({"stop": true})));
     }
     row.x += 8.0;
     let centre = scroll + width * fpp / 2.0;
-    for (id, caption, hint, to) in
-        [("zoomOut", "−", "Zoom out", fpp * 2.0), ("zoomIn", "+", "Zoom in", fpp / 2.0), ("fit", "Fit", "Show the whole sample", fit)]
-    {
+    for (id, caption, hint, to) in [
+        ("zoomOut", crate::i18n::tl!("−"), crate::i18n::tl!("Zoom out"), fpp * 2.0),
+        ("zoomIn", crate::i18n::tl!("+"), crate::i18n::tl!("Zoom in"), fpp / 2.0),
+        ("fit", crate::i18n::tl!("Fit"), crate::i18n::tl!("Show the whole sample"), fit),
+    ] {
         if widgets::text_button(app, ui, &format!("audioedit.{id}"), row.take(30.0), caption, false, hint) {
             zoom(state, to, fit, centre, width / 2.0);
         }
     }
     row.x += 8.0;
     let dim = |some: bool| if some { t::TEXT() } else { t::TEXT_DIM() };
-    let (undo, redo) = (state.edits.last().map(|e| format!("Undo {e} (Ctrl+Z)")), state.undone.first().map(|e| format!("Redo {e} (Ctrl+Shift+Z)")));
-    let undo_hint = undo.clone().unwrap_or_else(|| "Undo: no edit in the editor yet".into());
+    let (undo, redo) = (
+        state.edits.last().map(|e| crate::i18n::fmt("Undo {edit} (Ctrl+Z)", &[("edit", crate::i18n::t(e))])),
+        state.undone.first().map(|e| crate::i18n::fmt("Redo {edit} (Ctrl+Shift+Z)", &[("edit", crate::i18n::t(e))])),
+    );
+    let undo_hint = undo.clone().unwrap_or_else(|| crate::i18n::t("Undo: no edit in the editor yet").to_string());
     if widgets::icon_button(app, ui, "audioedit.undo", row.take(30.0), Icon::Undo, false, dim(undo.is_some()), &undo_hint).clicked() {
         asked = Some(("audio.undo", json!({})));
     }
-    let redo_hint = redo.clone().unwrap_or_else(|| "Redo: nothing undone".into());
+    let redo_hint = redo.clone().unwrap_or_else(|| crate::i18n::t("Redo: nothing undone").to_string());
     if widgets::icon_button(app, ui, "audioedit.redo", row.take(30.0), Icon::Redo, false, dim(redo.is_some()), &redo_hint).clicked() {
         asked = Some(("audio.redo", json!({})));
     }
@@ -305,20 +332,32 @@ fn body(
     let toggles: [(&str, &str, f32, &mut bool, &str); 5] = [
         (
             "spectrogram",
-            "Spectrum",
+            crate::i18n::tl!("Spectrum"),
             70.0,
             &mut state.spectrogram,
-            "Show the spectrum over time instead of the waveform: low notes at the bottom, high at the top",
+            crate::i18n::tl!("Show the spectrum over time instead of the waveform: low notes at the bottom, high at the top"),
         ),
-        ("summed", "Sum", 42.0, &mut state.summed, "Show the channels summed into one"),
-        ("bars", "Bars", 42.0, &mut state.bars, "Number the ruler in bars and beats at the song's tempo instead of seconds"),
-        ("snap", "Snap", 46.0, &mut state.snap, "Put the selection's edges on the nearest zero crossings, where a cut makes no click"),
+        ("summed", crate::i18n::tl!("Sum"), 42.0, &mut state.summed, crate::i18n::tl!("Show the channels summed into one")),
+        (
+            "bars",
+            crate::i18n::tl!("Bars"),
+            42.0,
+            &mut state.bars,
+            crate::i18n::tl!("Number the ruler in bars and beats at the song's tempo instead of seconds"),
+        ),
+        (
+            "snap",
+            crate::i18n::tl!("Snap"),
+            46.0,
+            &mut state.snap,
+            crate::i18n::tl!("Put the selection's edges on the nearest zero crossings, where a cut makes no click"),
+        ),
         (
             "envelope",
-            "Envelope",
+            crate::i18n::tl!("Envelope"),
             66.0,
             &mut state.show_envelope,
-            "Draw a gain envelope over the sample: click to add a point, drag one to move it, right-click to remove it",
+            crate::i18n::tl!("Draw a gain envelope over the sample: click to add a point, drag one to move it, right-click to remove it"),
         ),
     ];
     for (id, caption, w, on, hint) in toggles {
@@ -326,7 +365,7 @@ fn body(
             *on = !*on;
         }
     }
-    let pencil_hint = "The pencil: zoomed in until the samples show, drag over the waveform to draw them; Repair smooths a short selection";
+    let pencil_hint = crate::i18n::tl!("The pencil: zoomed in until the samples show, drag over the waveform to draw them; Repair smooths a short selection");
     if widgets::icon_button(app, ui, "audioedit.pencil", row.take(30.0), Icon::Draw, state.pencil, t::TEXT(), pencil_hint).clicked() {
         state.pencil = !state.pencil;
     }
@@ -335,9 +374,9 @@ fn body(
         ui,
         "audioedit.marker",
         row.take(58.0),
-        "Marker",
+        crate::i18n::tl!("Marker"),
         false,
-        "Put a marker at the cursor; right-click one in the ruler to remove it",
+        crate::i18n::tl!("Put a marker at the cursor; right-click one in the ruler to remove it"),
     ) {
         asked = Some(("audio.marker", json!({"at": state.cursor})));
     }
@@ -347,14 +386,21 @@ fn body(
         ui,
         "audioedit.apply",
         end(64.0, 64.0),
-        "Apply",
+        crate::i18n::tl!("Apply"),
         pending,
-        "Write the edits, under the gain envelope, as one new file the channel plays: one step to undo",
+        crate::i18n::tl!("Write the edits, under the gain envelope, as one new file the channel plays: one step to undo"),
     ) {
         asked = Some(("audio.commit", json!({})));
     }
-    if widgets::text_button(app, ui, "audioedit.revert", end(64.0, 132.0), "Revert", false, "Drop the edits and the gain envelope: the sample as it was opened")
-    {
+    if widgets::text_button(
+        app,
+        ui,
+        "audioedit.revert",
+        end(64.0, 132.0),
+        crate::i18n::tl!("Revert"),
+        false,
+        crate::i18n::tl!("Drop the edits and the gain envelope: the sample as it was opened"),
+    ) {
         asked = Some(("audio.revert", json!({})));
     }
 
@@ -362,13 +408,16 @@ fn body(
     let file = file_of(&channel.plugin, state.pad).unwrap_or("");
     let file = std::path::Path::new(file).file_name().and_then(|f| f.to_str()).unwrap_or("");
     let layout = match buf.channels.len() {
-        1 => "mono".to_string(),
-        2 => "stereo".to_string(),
-        n => format!("{n} channels"),
+        1 => crate::i18n::t("mono").to_string(),
+        2 => crate::i18n::t("stereo").to_string(),
+        n => crate::i18n::fmt("{n} channels", &[("n", &n.to_string())]),
     };
-    let chosen = state
-        .selection
-        .map_or(String::new(), |(from, to)| format!("  ·  selected {} – {} ({})", secs_label(from, rate), secs_label(to, rate), secs_label(to - from, rate)));
+    let chosen = state.selection.map_or(String::new(), |(from, to)| {
+        crate::i18n::fmt(
+            "  ·  selected {from} – {to} ({len})",
+            &[("from", &secs_label(from, rate)), ("to", &secs_label(to, rate)), ("len", &secs_label(to - from, rate))],
+        )
+    });
     // Measured once the selection is made, not while it is dragged, and only as much as a frame
     // can measure without a stall.
     let dragging = ui.input(|i| i.pointer.any_down());
@@ -379,23 +428,30 @@ fn body(
     });
     let levels = match (levels, state.selection) {
         (Some(Levels { peak, rms, lufs }), _) => {
-            let lufs = if lufs.is_finite() { format!("{lufs:.1} LUFS") } else { "silent".into() };
-            format!("  ·  peak {peak:.1} dB, RMS {rms:.1} dB, {lufs}")
+            let lufs = if lufs.is_finite() { format!("{lufs:.1} LUFS") } else { crate::i18n::t("silent").to_string() };
+            crate::i18n::fmt("  ·  peak {peak} dB, RMS {rms} dB, {lufs}", &[("peak", &format!("{peak:.1}")), ("rms", &format!("{rms:.1}")), ("lufs", &lufs)])
         }
-        (None, Some(chosen)) if !measured(&chosen) => "  ·  levels: select a minute or less".into(),
+        (None, Some(chosen)) if !measured(&chosen) => crate::i18n::t("  ·  levels: select a minute or less").to_string(),
         _ => String::new(),
     };
     let edits = match state.edits.len() {
         0 => String::new(),
-        1 => "  ·  1 edit to apply".into(),
-        n => format!("  ·  {n} edits to apply"),
+        n => format!("  ·  {}", crate::i18n::trn(n as u64, "{n} edit to apply", "{n} edits to apply")),
     };
     let tempo = state.tempo.map_or(String::new(), |bpm| format!("  ·  {bpm:.1} BPM"));
     let sampler = channel.plugin.kind == PluginKind::Sampler;
     let room = if state.tempo.is_some() && sampler { 150.0 } else { 0.0 };
     let text = format!("{}  ·  {file}  ·  {} Hz  ·  {layout}  ·  {}{chosen}{levels}{edits}{tempo}", channel.name, buf.sample_rate, secs_label(frames, rate));
     let about = Rect::from_min_max(info.min, pos2(info.right() - room, info.bottom()));
-    widgets::readout(app, ui, "audioedit.info", about, "Sample", &text, "The sample, the selection and how loud it is, and the edits not yet applied");
+    widgets::readout(
+        app,
+        ui,
+        "audioedit.info",
+        about,
+        crate::i18n::tl!("Sample"),
+        &text,
+        crate::i18n::tl!("The sample, the selection and how loud it is, and the edits not yet applied"),
+    );
     widgets::label(&p, about, &text, 12.0, if state.edits.is_empty() { t::TEXT() } else { t::ACCENT() });
     if room > 0.0 {
         let set = Rect::from_min_size(pos2(info.right() - room + 6.0, info.top() - 4.0), vec2(room - 6.0, INFO_H + 8.0));
@@ -404,9 +460,9 @@ fn body(
             ui,
             "audioedit.setTempo",
             set,
-            "Use as stretch tempo",
+            crate::i18n::tl!("Use as stretch tempo"),
             false,
-            "Make the tempo found the sampler's own: with stretch on, it follows the song's",
+            crate::i18n::tl!("Make the tempo found the sampler's own: with stretch on, it follows the song's"),
         ) {
             asked = Some(("audio.tempo", here(json!({"set": true}))));
         }
@@ -454,7 +510,13 @@ fn body(
             }
             w.vline(x, wave.y_range(), line(t::GRID_LINE()));
             if bar_px >= BAR_PX.1 && !state.bars {
-                w.text(pos2(x + 3.0, wave.top() + 2.0), Align2::LEFT_TOP, format!("bar {}", n + 1), font(9.0), t::TEXT_DIM());
+                w.text(
+                    pos2(x + 3.0, wave.top() + 2.0),
+                    Align2::LEFT_TOP,
+                    crate::i18n::display(&crate::i18n::fmt("bar {n}", &[("n", &(n + 1).to_string())])),
+                    font(9.0),
+                    t::TEXT_DIM(),
+                );
             }
         }
     }
@@ -547,7 +609,7 @@ fn body(
         "audioedit.ruler",
         ruler,
         Sense::click_and_drag(),
-        "Click to put the cursor there, drag to scrub; right-click a marker to remove it",
+        crate::i18n::tl!("Click to put the cursor there, drag to scrub; right-click a marker to remove it"),
     );
     if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.clicked() || resp.dragged()) {
         let frame = frame_of(pos.x) as usize;
@@ -569,13 +631,13 @@ fn body(
     // The waveform: select, draw, or shape the envelope.
     let drawing = state.pencil && fpp <= 1.0;
     let hint = if drawing {
-        "Drag to draw the samples (over one channel, or every one when they are summed)"
+        crate::i18n::tl!("Drag to draw the samples (over one channel, or every one when they are summed)")
     } else if state.show_envelope {
-        "Click to add an envelope point, drag one to move it, right-click one to remove it"
+        crate::i18n::tl!("Click to add an envelope point, drag one to move it, right-click one to remove it")
     } else if state.pencil {
-        "Zoom in until the samples show to draw them; select a short stretch and Repair to smooth a click"
+        crate::i18n::tl!("Zoom in until the samples show to draw them; select a short stretch and Repair to smooth a click")
     } else {
-        "Drag to select, click to put the cursor there, double-click to select everything. Scroll to move along, Ctrl+scroll to zoom"
+        crate::i18n::tl!("Drag to select, click to put the cursor there, double-click to select everything. Scroll to move along, Ctrl+scroll to zoom")
     };
     let resp = widgets::hit(app, ui, "audioedit.wave", wave, Sense::click_and_drag(), hint);
     if drawing {
@@ -629,11 +691,12 @@ fn body(
         let pitch = (keys.width() + 4.0) / ops.len().max(1) as f32;
         for (n, (op, caption, hint)) in ops.into_iter().enumerate() {
             let key = Rect::from_min_size(keys.min + vec2(pitch * n as f32, 0.0), vec2(pitch - 4.0, ROW));
-            if !widgets::text_button(app, ui, &format!("audioedit.op.{op}"), key, caption, false, hint) {
+            let caption_tr = crate::i18n::t(caption);
+            if !widgets::text_button(app, ui, &format!("audioedit.op.{op}"), key, caption_tr, false, crate::i18n::t(hint)) {
                 continue;
             }
             if state.selection.is_none() && matches!(op, "trim" | "delete" | "cut" | "copy" | "repair") {
-                app.status = format!("{caption}: drag over the waveform first to select what to {}", caption.to_lowercase());
+                app.status = crate::i18n::fmt("{caption}: drag over the waveform first to select what to act on", &[("caption", caption_tr)]);
                 continue;
             }
             let mut params = here(edit_params(state, op));
@@ -652,17 +715,46 @@ fn body(
     let mut row = Row { x: settings1.left(), top: settings1.top() };
     let curves: Vec<usize> = (0..CURVES.len()).collect();
     let current = CURVES.iter().position(|c| c.1 == state.curve).unwrap_or(0);
-    let caption = |n: usize| CURVES.get(n).map_or("", |c| c.2).to_string();
-    if let Some(n) = pick(app, ui, &mut row, "curve", "Fades", 96.0, current, &curves, caption, "The shape the fade keys fade along")
+    let caption = |n: usize| CURVES.get(n).map_or_else(String::new, |c| crate::i18n::t(c.2).to_string());
+    if let Some(n) =
+        pick(app, ui, &mut row, "curve", crate::i18n::tl!("Fades"), 96.0, current, &curves, caption, crate::i18n::tl!("The shape the fade keys fade along"))
         && let Some(curve) = CURVES.get(n)
     {
         state.curve = curve.1.to_string();
     }
     let dbs: [(&str, &str, &[f32], &mut f32, fn(f32) -> String, &str); 4] = [
-        ("peak", "Normalise to", &PEAKS_DB, &mut state.normalize_db, db_label, "The peak the Normalise key brings the selection to"),
-        ("lufs", "Loudness", &LUFS, &mut state.lufs, |v| format!("{v} LUFS"), "The integrated loudness the Loudness key brings the selection to"),
-        ("gain", "Gain", &GAINS_DB, &mut state.gain_db, db_label, "How much louder or quieter the Gain key makes the selection"),
-        ("threshold", "Threshold", &THRESHOLDS_DB, &mut state.gate_db, db_label, "What the Gate and Trim silence keys take for silence"),
+        (
+            "peak",
+            crate::i18n::tl!("Normalise to"),
+            &PEAKS_DB,
+            &mut state.normalize_db,
+            db_label,
+            crate::i18n::tl!("The peak the Normalise key brings the selection to"),
+        ),
+        (
+            "lufs",
+            crate::i18n::tl!("Loudness"),
+            &LUFS,
+            &mut state.lufs,
+            |v| format!("{v} LUFS"),
+            crate::i18n::tl!("The integrated loudness the Loudness key brings the selection to"),
+        ),
+        (
+            "gain",
+            crate::i18n::tl!("Gain"),
+            &GAINS_DB,
+            &mut state.gain_db,
+            db_label,
+            crate::i18n::tl!("How much louder or quieter the Gain key makes the selection"),
+        ),
+        (
+            "threshold",
+            crate::i18n::tl!("Threshold"),
+            &THRESHOLDS_DB,
+            &mut state.gate_db,
+            db_label,
+            crate::i18n::tl!("What the Gate and Trim silence keys take for silence"),
+        ),
     ];
     for (key, caption, levels, level, label, hint) in dbs {
         if let Some(v) = pick(app, ui, &mut row, key, caption, 84.0, *level, levels, label, hint) {
@@ -670,8 +762,18 @@ fn body(
         }
     }
     let secs = |v: f32| format!("{v} s");
-    if let Some(v) = pick(app, ui, &mut row, "silence", "Silence", 70.0, state.silence_secs, &SILENCES, secs, "How much silence the Insert silence key puts in")
-    {
+    if let Some(v) = pick(
+        app,
+        ui,
+        &mut row,
+        "silence",
+        crate::i18n::tl!("Silence"),
+        70.0,
+        state.silence_secs,
+        &SILENCES,
+        secs,
+        crate::i18n::tl!("How much silence the Insert silence key puts in"),
+    ) {
         state.silence_secs = v;
     }
 
@@ -681,12 +783,12 @@ fn body(
         ui,
         &mut row,
         "ratio",
-        "Stretch",
+        crate::i18n::tl!("Stretch"),
         62.0,
         state.ratio,
         &RATIOS,
         |v| format!("× {v}"),
-        "How many times as long the Stretch key makes the selection",
+        crate::i18n::tl!("How many times as long the Stretch key makes the selection"),
     ) {
         state.ratio = v;
     }
@@ -695,33 +797,42 @@ fn body(
         ui,
         &mut row,
         "semitones",
-        "Pitch",
+        crate::i18n::tl!("Pitch"),
         62.0,
         state.semitones,
         &SEMITONES,
         |v| format!("{v:+} st"),
-        "How far the Pitch key moves the selection, in semitones",
+        crate::i18n::tl!("How far the Pitch key moves the selection, in semitones"),
     ) {
         state.semitones = v;
     }
-    let quality = |rhythmic: bool| if rhythmic { "Rhythmic".to_string() } else { "Tonal".to_string() };
+    let quality = |rhythmic: bool| if rhythmic { crate::i18n::t("Rhythmic").to_string() } else { crate::i18n::t("Tonal").to_string() };
     if let Some(v) = pick(
         app,
         ui,
         &mut row,
         "quality",
-        "Quality",
+        crate::i18n::tl!("Quality"),
         80.0,
         state.rhythmic,
         &[false, true],
         quality,
-        "Tonal keeps notes whole; Rhythmic keeps the attack of every hit",
+        crate::i18n::tl!("Tonal keeps notes whole; Rhythmic keeps the attack of every hit"),
     ) {
         state.rhythmic = v;
     }
-    if let Some(v) =
-        pick(app, ui, &mut row, "rate", "Rate", 74.0, state.rate, &RATES, |v| format!("{v} Hz"), "The sample rate the Resample key converts the sample to")
-    {
+    if let Some(v) = pick(
+        app,
+        ui,
+        &mut row,
+        "rate",
+        crate::i18n::tl!("Rate"),
+        74.0,
+        state.rate,
+        &RATES,
+        |v| format!("{v} Hz"),
+        crate::i18n::tl!("The sample rate the Resample key converts the sample to"),
+    ) {
         state.rate = v;
     }
     let choices = effects(project);
@@ -730,9 +841,9 @@ fn body(
         None => slot.is_none() && kind.id() == state.effect_kind,
     });
     let numbers: Vec<usize> = (0..choices.len()).collect();
-    let name = |n: usize| choices.get(n).map_or_else(|| "Choose".to_string(), |c| c.2.clone());
-    let effect_hint = "The effect the Effect key runs: a mixer slot's as it is set, or an effect with a preset";
-    if let Some(n) = pick(app, ui, &mut row, "effect", "Effect", 132.0, chosen.unwrap_or(usize::MAX), &numbers, name, effect_hint)
+    let name = |n: usize| choices.get(n).map_or_else(|| crate::i18n::t("Choose").to_string(), |c| c.2.clone());
+    let effect_hint = crate::i18n::tl!("The effect the Effect key runs: a mixer slot's as it is set, or an effect with a preset");
+    if let Some(n) = pick(app, ui, &mut row, "effect", crate::i18n::tl!("Effect"), 132.0, chosen.unwrap_or(usize::MAX), &numbers, name, effect_hint)
         && let Some((slot, kind, _)) = choices.get(n)
     {
         (state.effect_slot, state.effect_kind, state.effect_preset) = (*slot, kind.id().to_string(), String::new());
@@ -744,23 +855,34 @@ fn body(
     let mixer = state.effect_slot.is_some();
     let named = |name: &str| {
         if mixer {
-            "As set".to_string()
+            crate::i18n::t("As set").to_string()
         } else if name.is_empty() {
-            "Default".to_string()
+            crate::i18n::t("Default").to_string()
         } else {
             name.to_string()
         }
     };
     let current = presets.iter().position(|p| *p == state.effect_preset).unwrap_or(0);
     let numbers: Vec<usize> = (0..presets.len()).collect();
-    let preset_hint = "The preset the effect runs with (a mixer slot's runs as it is set)";
-    if let Some(n) = pick(app, ui, &mut row, "preset", "Preset", 96.0, current, &numbers, |n| named(presets.get(n).copied().unwrap_or("")), preset_hint) {
+    let preset_hint = crate::i18n::tl!("The preset the effect runs with (a mixer slot's runs as it is set)");
+    if let Some(n) =
+        pick(app, ui, &mut row, "preset", crate::i18n::tl!("Preset"), 96.0, current, &numbers, |n| named(presets.get(n).copied().unwrap_or("")), preset_hint)
+    {
         state.effect_preset = presets.get(n).copied().unwrap_or("").to_string();
     }
-    let tail = |v: f32| if v == 0.0 { "None".to_string() } else { format!("{v} s") };
-    if let Some(v) =
-        pick(app, ui, &mut row, "tail", "Tail", 60.0, state.tail_secs, &TAILS, tail, "How long the effect may ring on past the selection, over what follows")
-    {
+    let tail = |v: f32| if v == 0.0 { crate::i18n::t("None").to_string() } else { format!("{v} s") };
+    if let Some(v) = pick(
+        app,
+        ui,
+        &mut row,
+        "tail",
+        crate::i18n::tl!("Tail"),
+        60.0,
+        state.tail_secs,
+        &TAILS,
+        tail,
+        crate::i18n::tl!("How long the effect may ring on past the selection, over what follows"),
+    ) {
         state.tail_secs = v;
     }
     asked
@@ -964,63 +1086,112 @@ fn batch_window(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, fr
     let Some(shown) = app.session.view.audio_editor.batch.clone() else { return };
     const BATCH: egui::Vec2 = vec2(560.0, 196.0);
     let (mut batch, mut go) = (shown.clone(), false);
-    let open = widgets::window(app, ctx, egui::Id::new("audiobatch"), "Process folder", workspace.center() - BATCH / 2.0, workspace, frame, |app, ui| {
-        let (rect, _) = ui.allocate_exact_size(BATCH, Sense::hover());
-        let p = ui.painter().clone();
-        p.rect_filled(rect, egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, t::RACK());
-        let inner = rect.shrink(PAD + 2.0);
-        let line_at = |n: f32| Rect::from_min_size(pos2(inner.left(), inner.top() + n * (ROW + 8.0)), vec2(inner.width(), ROW));
-        let text = |rect: Rect, caption: &str, value: &str| {
-            let at = p.text(rect.left_center(), Align2::LEFT_CENTER, caption, font(12.0), t::TEXT_DIM());
-            widgets::label(&p, Rect::from_min_max(pos2(at.right() + 8.0, rect.top()), rect.max), value, 12.0, t::TEXT());
-        };
-        text(line_at(0.0), "Every audio file of", &batch.folder);
-        let into = line_at(1.0);
-        text(Rect::from_min_max(into.min, pos2(into.right() - 96.0, into.bottom())), "Written into", &batch.out);
-        let choose = Rect::from_min_max(pos2(into.right() - 88.0, into.top()), into.max);
-        if widgets::text_button(
-            app,
-            ui,
-            "audiobatch.out",
-            choose,
-            "Choose…",
-            false,
-            "Choose the folder the processed files go into: never the folder they come from",
-        ) && let Some(path) = app.pick(FileDialog::ExportFolder)
-        {
-            batch.out = path;
-        }
-        let mut row = Row { x: inner.left(), top: line_at(2.0).top() };
-        for (id, caption, on, hint) in [
-            ("trim", "Trim silence", &mut batch.trim, "Drop the silence at both ends of each file"),
-            ("mono", "To mono", &mut batch.mono, "Mix each file's channels into one"),
-            ("normalize", "Normalise", &mut batch.normalize, "Bring each file's peak to the audio editor's Normalise level"),
-        ] {
-            if widgets::text_button(app, ui, &format!("audiobatch.{id}"), row.take(96.0), caption, *on, hint) {
-                *on = !*on;
+    let open = widgets::window(
+        app,
+        ctx,
+        egui::Id::new("audiobatch"),
+        crate::i18n::tl!("Process folder"),
+        workspace.center() - BATCH / 2.0,
+        workspace,
+        frame,
+        |app, ui| {
+            let (rect, _) = ui.allocate_exact_size(BATCH, Sense::hover());
+            let p = ui.painter().clone();
+            p.rect_filled(rect, egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, t::RACK());
+            let inner = rect.shrink(PAD + 2.0);
+            let rtl = crate::i18n::is_rtl();
+            let line_at = |n: f32| Rect::from_min_size(pos2(inner.left(), inner.top() + n * (ROW + 8.0)), vec2(inner.width(), ROW));
+            let text = |rect: Rect, caption: &str, value: &str| {
+                if rtl {
+                    let at = p.text(rect.right_center(), Align2::RIGHT_CENTER, crate::i18n::display(caption), font(12.0), t::TEXT_DIM());
+                    widgets::label(&p, Rect::from_min_max(rect.min, pos2(at.left() - 8.0, rect.bottom())), value, 12.0, t::TEXT());
+                } else {
+                    let at = p.text(rect.left_center(), Align2::LEFT_CENTER, crate::i18n::display(caption), font(12.0), t::TEXT_DIM());
+                    widgets::label(&p, Rect::from_min_max(pos2(at.right() + 8.0, rect.top()), rect.max), value, 12.0, t::TEXT());
+                }
+            };
+            text(line_at(0.0), crate::i18n::tl!("Every audio file of"), &batch.folder);
+            let into = line_at(1.0);
+            let (into_rect, choose) = if rtl {
+                (Rect::from_min_max(pos2(into.left() + 96.0, into.top()), into.max), Rect::from_min_size(into.min, vec2(88.0, into.height())))
+            } else {
+                (Rect::from_min_max(into.min, pos2(into.right() - 96.0, into.bottom())), Rect::from_min_max(pos2(into.right() - 88.0, into.top()), into.max))
+            };
+            text(into_rect, crate::i18n::tl!("Written into"), &batch.out);
+            if widgets::text_button(
+                app,
+                ui,
+                "audiobatch.out",
+                choose,
+                crate::i18n::tl!("Choose…"),
+                false,
+                crate::i18n::tl!("Choose the folder the processed files go into: never the folder they come from"),
+            ) && let Some(path) = app.pick(FileDialog::ExportFolder)
+            {
+                batch.out = path;
             }
-        }
-        row.x += 8.0;
-        let rates: Vec<u32> = std::iter::once(0).chain(RATES).collect();
-        let rate = |v: u32| if v == 0 { "Keep the rate".to_string() } else { format!("{v} Hz") };
-        if let Some(v) = pick(app, ui, &mut row, "batchRate", "Rate", 112.0, batch.rate, &rates, rate, "The sample rate each file is converted to") {
-            batch.rate = v;
-        }
-        let last = line_at(3.0);
-        let go_rect = Rect::from_min_max(pos2(last.right() - 96.0, last.top()), last.max);
-        go = widgets::text_button(
-            app,
-            ui,
-            "audiobatch.go",
-            go_rect,
-            "Process",
-            true,
-            "Process every file, in the background: the originals are never written over",
-        );
-        if widgets::text_button(app, ui, "audiobatch.cancel", go_rect.translate(vec2(-104.0, 0.0)), "Cancel", false, "Close without processing anything") {
-            app.session.view.audio_editor.batch = None;
-        }
-    });
+            let mut row = Row { x: inner.left(), top: line_at(2.0).top() };
+            for (id, caption, on, hint) in [
+                ("trim", crate::i18n::tl!("Trim silence"), &mut batch.trim, crate::i18n::tl!("Drop the silence at both ends of each file")),
+                ("mono", crate::i18n::tl!("To mono"), &mut batch.mono, crate::i18n::tl!("Mix each file's channels into one")),
+                (
+                    "normalize",
+                    crate::i18n::tl!("Normalise"),
+                    &mut batch.normalize,
+                    crate::i18n::tl!("Bring each file's peak to the audio editor's Normalise level"),
+                ),
+            ] {
+                if widgets::text_button(app, ui, &format!("audiobatch.{id}"), row.take(96.0), caption, *on, hint) {
+                    *on = !*on;
+                }
+            }
+            row.x += 8.0;
+            let rates: Vec<u32> = std::iter::once(0).chain(RATES).collect();
+            let rate = |v: u32| if v == 0 { crate::i18n::t("Keep the rate").to_string() } else { format!("{v} Hz") };
+            if let Some(v) = pick(
+                app,
+                ui,
+                &mut row,
+                "batchRate",
+                crate::i18n::tl!("Rate"),
+                112.0,
+                batch.rate,
+                &rates,
+                rate,
+                crate::i18n::tl!("The sample rate each file is converted to"),
+            ) {
+                batch.rate = v;
+            }
+            let last = line_at(3.0);
+            let (go_rect, cancel_rect) = if rtl {
+                let go = Rect::from_min_size(last.min, vec2(96.0, last.height()));
+                (go, go.translate(vec2(104.0, 0.0)))
+            } else {
+                let go = Rect::from_min_max(pos2(last.right() - 96.0, last.top()), last.max);
+                (go, go.translate(vec2(-104.0, 0.0)))
+            };
+            go = widgets::text_button(
+                app,
+                ui,
+                "audiobatch.go",
+                go_rect,
+                crate::i18n::tl!("Process"),
+                true,
+                crate::i18n::tl!("Process every file, in the background: the originals are never written over"),
+            );
+            if widgets::text_button(
+                app,
+                ui,
+                "audiobatch.cancel",
+                cancel_rect,
+                crate::i18n::tl!("Cancel"),
+                false,
+                crate::i18n::tl!("Close without processing anything"),
+            ) {
+                app.session.view.audio_editor.batch = None;
+            }
+        },
+    );
     if app.session.view.audio_editor.batch.is_none() {
         return;
     }

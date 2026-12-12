@@ -105,7 +105,7 @@ pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: 
         let at = vec2((pad % 4) as f32 * (PAD.x + GAP), (3 - pad / 4) as f32 * (PAD.y + GAP));
         let (face, base, id) = (Rect::from_min_size(rect.min + at, PAD), pad * dp::STRIDE, format!("{tag}.pad{pad}"));
         let loaded = plugin.samples.get(pad).is_some_and(|file| !file.is_empty());
-        let hint = format!("{name}: press to play it (the higher, the harder), right-click for its menu, drop a file on it to load");
+        let hint = crate::i18n::fmt("{pad}: press to play it (the higher, the harder), right-click for its menu, drop a file on it to load", &[("pad", name)]);
         let resp = widgets::hit(app, ui, &id, face, Sense::click(), &hint);
         app.focus.cell(ui, resp.id, crate::focus::Cell::at(grid, pad % 4, 3 - pad / 4).stop(grid));
         let pointed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
@@ -153,32 +153,33 @@ pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: 
                 }
                 params
             });
-            if widgets::menu_item(app, ui, &menu, "load", "Load…", true)
+            if widgets::menu_item(app, ui, &menu, "load", crate::i18n::tl!("Load…"), true)
                 && let Some(path) = app.pick(FileDialog::ImportAudio)
             {
                 asked = Some(("pads.load", here(json!({"path": path}))));
             }
-            if widgets::menu_item(app, ui, &menu, "clear", "Clear", true) {
+            if widgets::menu_item(app, ui, &menu, "clear", crate::i18n::tl!("Clear"), true) {
                 asked = Some(("pads.clear", here(json!({}))));
             }
-            if widgets::menu_item(app, ui, &menu, "edit", "Edit sample…", loaded) {
+            if widgets::menu_item(app, ui, &menu, "edit", crate::i18n::tl!("Edit sample…"), loaded) {
                 asked = Some(("audio.edit", here(json!({}))));
             }
             ui.separator();
-            if widgets::menu_item(app, ui, &menu, "copy", "Copy pad", true) {
+            if widgets::menu_item(app, ui, &menu, "copy", crate::i18n::tl!("Copy pad"), true) {
                 ui.data_mut(|d| d.insert_temp(copied_at, pad));
             }
-            if widgets::menu_item(app, ui, &menu, "paste", "Paste pad", copied.is_some()) {
+            if widgets::menu_item(app, ui, &menu, "paste", crate::i18n::tl!("Paste pad"), copied.is_some()) {
                 asked = Some(("pads.copy", json!({"channel": channel, "from": copied, "to": pad})));
             }
-            let swap = widgets::sub_menu(ui, "Swap with", |ui| {
+            let swap_label = crate::i18n::tl!("Swap with");
+            let swap = widgets::sub_menu(ui, swap_label, |ui| {
                 for (other, name) in names.iter().enumerate().filter(|(other, _)| *other != pad) {
                     if widgets::menu_item(app, ui, &menu, &format!("swap.{other}"), &format!("{}  {name}", other + 1), true) {
                         asked = Some(("pads.swap", json!({"channel": channel, "a": pad, "b": other})));
                     }
                 }
             });
-            widgets::submenu(app, ui, &format!("{menu}.swap"), "Swap with", &swap);
+            widgets::submenu(app, ui, &format!("{menu}.swap"), swap_label, &swap);
         });
     }
     if let Some(pad) = touched {
@@ -212,7 +213,8 @@ pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: 
 fn sample(app: &mut LoopcraftApp, ui: &mut Ui, wave: Rect, channel: usize, plugin: &Plugin, (pad, tag): (usize, &str)) {
     let (p, base, id) = (ui.painter().clone(), pad * dp::STRIDE, format!("{tag}.pad{pad}.wave"));
     let file = plugin.samples.get(pad).map_or("", String::as_str);
-    let resp = widgets::hit(app, ui, &id, wave, Sense::click(), "The pad's sample: drag its start (S) or its end (E); click to load an audio file");
+    let resp =
+        widgets::hit(app, ui, &id, wave, Sense::click(), crate::i18n::tl!("The pad's sample: drag its start (S) or its end (E); click to load an audio file"));
     widgets::lcd(&p, wave, "", 10.0, t::TEXT(), Align2::LEFT_TOP);
     let inner = wave.shrink(3.0);
     let (a, b) = (plugin.get(base + dp::START), plugin.get(base + dp::END));
@@ -226,8 +228,12 @@ fn sample(app: &mut LoopcraftApp, ui: &mut Ui, wave: Rect, channel: usize, plugi
             }
         }
         None => {
-            let hint = if file.is_empty() { "Click to load a sample,\nor drop one on a pad" } else { "Sample not found:\nclick to replace" };
-            p.text(wave.center(), Align2::CENTER_CENTER, hint, font(11.0), t::TEXT_DIM());
+            let hint = if file.is_empty() {
+                crate::i18n::tl!("Click to load a sample,\nor drop one on a pad")
+            } else {
+                crate::i18n::tl!("Sample not found:\nclick to replace")
+            };
+            p.text(wave.center(), Align2::CENTER_CENTER, crate::i18n::display(hint).as_ref(), font(11.0), t::TEXT_DIM());
         }
     }
     let title = format!("{}  {}", pad + 1, std::path::Path::new(file).file_name().and_then(|name| name.to_str()).unwrap_or(""));
@@ -246,8 +252,8 @@ fn sample(app: &mut LoopcraftApp, ui: &mut Ui, wave: Rect, channel: usize, plugi
     }
     // A pad's sample opens in the audio editor, as a sampler's does.
     let edit = Rect::from_min_size(wave.right_top() + vec2(-46.0, 4.0), vec2(42.0, 18.0));
-    let hint = "Open the pad's sample in the audio editor: trim, fade, reverse, normalise…";
-    if buf.is_some() && widgets::text_button(app, ui, &format!("{tag}.pad{pad}.edit"), edit, "Edit", false, hint) {
+    let hint = crate::i18n::tl!("Open the pad's sample in the audio editor: trim, fade, reverse, normalise…");
+    if buf.is_some() && widgets::text_button(app, ui, &format!("{tag}.pad{pad}.edit"), edit, crate::i18n::tl!("Edit"), false, hint) {
         app.exec("audio.edit", json!({"channel": channel, "pad": pad}));
     }
 }

@@ -93,25 +93,36 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, project: &Project, grid
         x += width + 8.0;
         Rect::from_min_size(pos2(x - width - 8.0, area.top()), vec2(width, BAR))
     };
-    if widgets::text_button(app, ui, "perform.stopAll", next(84.0), "Stop all", false, "Stop all: every track stops at the next line of the quantisation") {
+    if widgets::text_button(
+        app,
+        ui,
+        "perform.stopAll",
+        next(84.0),
+        crate::i18n::tl!("Stop all"),
+        false,
+        crate::i18n::tl!("Stop all: every track stops at the next line of the quantisation"),
+    ) {
         asked.push(("perform.stop", json!({})));
     }
-    let names: Vec<&str> = Quantize::ALL.iter().map(|q| q.label()).collect();
+    let names: Vec<&str> = Quantize::ALL.iter().map(|q| crate::i18n::t(q.label())).collect();
     let current = Quantize::ALL.iter().position(|q| *q == perform.quantize);
-    let shown = format!("Launch: {}", perform.quantize.label());
-    let hint = "Launch quantisation: the line a launch, a stop or a scene waits for";
+    let shown = crate::i18n::fmt("Launch: {quantize}", &[("quantize", crate::i18n::t(perform.quantize.label()))]);
+    let hint = crate::i18n::tl!("Launch quantisation: the line a launch, a stop or a scene waits for");
     if let Some(value) = widgets::dropdown(app, ui, "perform.quantize", next(118.0), &shown, &names, current, hint).and_then(|n| Quantize::ALL.get(n)) {
         asked.push(("perform.quantize", json!({"value": value})));
     }
     let recording = perform.take.is_some();
-    let hint = "Record the performance: what is launched is written into the playlist where it plays, one undo step when recording stops";
-    if widgets::text_button(app, ui, "perform.record", next(96.0), if recording { "Recording" } else { "Record" }, recording, hint) {
+    let hint = crate::i18n::tl!("Record the performance: what is launched is written into the playlist where it plays, one undo step when recording stops");
+    let rec_label = if recording { crate::i18n::tl!("Recording") } else { crate::i18n::tl!("Record") };
+    if widgets::text_button(app, ui, "perform.record", next(96.0), rec_label, recording, hint) {
         asked.push(("perform.record", json!({"on": !recording})));
     }
-    let channels: Vec<String> = std::iter::once("MIDI pads: off".to_string()).chain((1..=16).map(|c| format!("MIDI pads: ch {c}"))).collect();
+    let channels: Vec<String> = std::iter::once(crate::i18n::tl!("MIDI pads: off").to_string())
+        .chain((1..=16).map(|c| crate::i18n::fmt("MIDI pads: ch {ch}", &[("ch", &c.to_string())])))
+        .collect();
     let names: Vec<&str> = channels.iter().map(String::as_str).collect();
     let at = perform.midi.map_or(0, |c| usize::from(c) + 1);
-    let hint = "The MIDI channel whose notes launch the pads: from C2 (note 36) on, eight to a track";
+    let hint = crate::i18n::tl!("The MIDI channel whose notes launch the pads: from C2 (note 36) on, eight to a track");
     if let Some(channel) = widgets::dropdown(app, ui, "perform.midi", next(126.0), names.get(at).copied().unwrap_or_default(), &names, Some(at), hint) {
         asked.push(("perform.midi", json!({"channel": channel})));
     }
@@ -121,7 +132,13 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, project: &Project, grid
     let row_y = |row: usize| top + SCENE + GAP + row as f32 * (PAD.y + GAP);
     if grid.tracks.is_empty() {
         let room = Rect::from_min_max(pos2(area.left(), top), area.max);
-        p.text(room.center(), Align2::CENTER_CENTER, "The playlist has no clips to launch yet", font(12.0), t::TEXT_DIM());
+        p.text(
+            room.center(),
+            Align2::CENTER_CENTER,
+            crate::i18n::display(crate::i18n::tl!("The playlist has no clips to launch yet")).as_ref(),
+            font(12.0),
+            t::TEXT_DIM(),
+        );
         return asked;
     }
     // The scenes: a column launches together.
@@ -129,8 +146,12 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, project: &Project, grid
     for (column, &start) in grid.columns.iter().enumerate() {
         let rect = Rect::from_min_size(pos2(column_x(column), top), vec2(PAD.x, SCENE));
         let bar = bars.locate(start).0 + 1;
-        let hint = format!("Scene {}: launch the clips that start at bar {bar}, on every track, together", column + 1);
-        if key(app, ui, &format!("perform.scene{column}"), rect, Icon::Play, &format!("Bar {bar}"), &hint) {
+        let hint = crate::i18n::fmt(
+            "Scene {scene}: launch the clips that start at bar {bar}, on every track, together",
+            &[("scene", &(column + 1).to_string()), ("bar", &bar.to_string())],
+        );
+        let caption = crate::i18n::fmt("Bar {bar}", &[("bar", &bar.to_string())]);
+        if key(app, ui, &format!("perform.scene{column}"), rect, Icon::Play, &caption, &hint) {
             asked.push(("perform.scene", json!({"slot": column})));
         }
     }
@@ -143,10 +164,11 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, project: &Project, grid
     for (row, &track) in grid.tracks.iter().enumerate() {
         let lane = lanes.get(track).copied().unwrap_or_default();
         let named = project.tracks.get(track).map(|t| t.name.clone()).filter(|name| !name.is_empty());
-        let name = named.unwrap_or_else(|| format!("Track {}", track + 1));
+        let name = named.unwrap_or_else(|| crate::i18n::fmt("Track {track}", &[("track", &(track + 1).to_string())]));
         let head = Rect::from_min_size(pos2(area.left(), row_y(row)), vec2(HEAD - 2.0 * GAP, PAD.y));
         let stop = Rect::from_min_size(head.min + vec2(0.0, (PAD.y - 24.0) / 2.0), vec2(24.0, 24.0));
-        let resp = widgets::hit(app, ui, &format!("perform.{track}.stop"), stop, Sense::click(), &format!("Stop {name} at the next line"));
+        let stop_hint = crate::i18n::fmt("Stop {name} at the next line", &[("name", &name)]);
+        let resp = widgets::hit(app, ui, &format!("perform.{track}.stop"), stop, Sense::click(), &stop_hint);
         widgets::button_face(&p, stop, &resp, t::BUTTON(), false);
         widgets::icon(&p, Icon::Stop, stop.shrink(5.0), t::TEXT());
         if resp.clicked() {
@@ -165,7 +187,10 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, project: &Project, grid
             let (clip_name, rgb) = playlist::clip_name(project, &c.source);
             let mode = perform.mode(clip);
             let id = format!("perform.{track}.slot{column}");
-            let hint = format!("{clip_name}: press to launch it at the next line, let go to stop it if it is a gate clip; right-click for its launch mode");
+            let hint = crate::i18n::fmt(
+                "{clip}: press to launch it at the next line, let go to stop it if it is a gate clip; right-click for its launch mode",
+                &[("clip", &clip_name)],
+            );
             let resp = widgets::hit(app, ui, &id, face, Sense::click(), &hint);
             app.focus.cell(ui, resp.id, focus::Cell::at(pads, column, row).stop(pads));
             let pointed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
@@ -184,8 +209,14 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, project: &Project, grid
             widgets::button_face(&p, face, &resp, fill, false);
             let ink = widgets::ink(fill);
             let words = p.with_clip_rect(face.shrink(3.0).with_max_x(face.right() - 30.0));
-            words.text(face.left_top() + vec2(7.0, 6.0), Align2::LEFT_TOP, &clip_name, t::font(12.0), ink);
-            words.text(face.left_bottom() + vec2(7.0, -6.0), Align2::LEFT_BOTTOM, mode.label(), font(10.0), ink.gamma_multiply(0.75));
+            words.text(face.left_top() + vec2(7.0, 6.0), Align2::LEFT_TOP, crate::i18n::display(&clip_name).as_ref(), t::font(12.0), ink);
+            words.text(
+                face.left_bottom() + vec2(7.0, -6.0),
+                Align2::LEFT_BOTTOM,
+                crate::i18n::display(crate::i18n::t(mode.label())).as_ref(),
+                font(10.0),
+                ink.gamma_multiply(0.75),
+            );
             let center = pos2(face.right() - 17.0, face.center().y);
             if let Some(play) = playing {
                 let len = f64::from(c.len.max(1));
@@ -202,20 +233,24 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, project: &Project, grid
                 }
             }
             let state = match (playing.is_some(), waiting.is_some()) {
-                (true, true) => "playing, stopping at the next line",
-                (true, false) => "playing",
-                (false, true) => "queued",
-                (false, false) => "stopped",
+                (true, true) => crate::i18n::tl!("playing, stopping at the next line"),
+                (true, false) => crate::i18n::tl!("playing"),
+                (false, true) => crate::i18n::tl!("queued"),
+                (false, false) => crate::i18n::tl!("stopped"),
             };
             widgets::access(app, ui, resp.id, |node| {
-                node.set_label(format!("{name}, {clip_name} clip {}, {state}", column + 1));
+                node.set_label(crate::i18n::fmt(
+                    "{track}, {clip} clip {slot}, {state}",
+                    &[("track", &name), ("clip", &clip_name), ("slot", &(column + 1).to_string()), ("state", state)],
+                ));
                 node.set_value(state);
             });
             resp.context_menu(|ui| {
                 let menu = format!("{id}.menu");
                 for choice in LaunchMode::ALL {
-                    let button = widgets::MenuRow::new(choice.label()).mark(widgets::Mark::Radio(choice == mode));
-                    if widgets::menu_entry(app, ui, &menu, &widgets::menu_id(choice.label()), choice.label(), button, true) {
+                    let choice_label = crate::i18n::t(choice.label());
+                    let button = widgets::MenuRow::new(choice_label).mark(widgets::Mark::Radio(choice == mode));
+                    if widgets::menu_entry(app, ui, &menu, &widgets::menu_id(choice.label()), choice_label, button, true) {
                         asked.push(("perform.mode", json!({"clip": clip, "mode": choice})));
                     }
                 }

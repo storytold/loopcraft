@@ -38,18 +38,32 @@ pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
     typed.drawn = frame;
 
     let (prompt, rest) = area.split_top_bottom_at_y(area.top() + ROW);
-    let (field, go) = prompt.split_left_right_at_x(prompt.right() - 64.0);
+    let (field, go) = if crate::i18n::is_rtl() {
+        let (go, field) = prompt.split_left_right_at_x(prompt.left() + 64.0);
+        (field.with_min_x(field.left() + 6.0), go)
+    } else {
+        let (field, go) = prompt.split_left_right_at_x(prompt.right() - 64.0);
+        (field.with_max_x(field.right() - 6.0), go)
+    };
     let (hint, rest) = rest.split_top_bottom_at_y(rest.top() + LINE);
     let (rest, foot) = rest.split_top_bottom_at_y(rest.bottom() - ROW);
     let (lines, detail) = rest.split_top_bottom_at_y(rest.bottom() - 96.0);
 
-    let run = self::prompt(app, ui, field.with_max_x(field.right() - 6.0), &mut typed, opened);
-    if widgets::text_button(app, ui, "scripts.run", go, "Run", false, "Run the line typed (Enter)") || run {
+    let run = self::prompt(app, ui, field, &mut typed, opened);
+    if widgets::text_button(app, ui, "scripts.run", go, crate::i18n::tl!("Run"), false, crate::i18n::tl!("Run the line typed (Enter)")) || run {
         submit(app, &mut typed);
     }
     let offered = offer(&typed.text);
     widgets::label(ui.painter(), hint.shrink2(vec2(4.0, 0.0)), &offered, 11.5, t::TEXT_DIM());
-    widgets::readout(app, ui, "scripts.hint", hint, "Command", &offered, "What the command typed takes, or the ids that complete it (Tab)");
+    widgets::readout(
+        app,
+        ui,
+        "scripts.hint",
+        hint,
+        crate::i18n::tl!("Command"),
+        &offered,
+        crate::i18n::tl!("What the command typed takes, or the ids that complete it (Tab)"),
+    );
 
     entries(app, ui, lines.shrink2(vec2(0.0, 4.0)), &mut typed);
     answer(app, ui, detail, typed.picked);
@@ -100,7 +114,7 @@ fn prompt(app: &mut LoopcraftApp, ui: &mut Ui, well: Rect, typed: &mut Typed, op
     let edit = line.add(edit.hint_text("transport.tempo {\"bpm\": 128}").font(t::font(13.0)).text_color(t::TEXT()).desired_width(inside.width()));
     app.register("scripts.prompt", edit.rect);
     if edit.hovered() {
-        app.hint = "Type a command and its JSON parameters, or a line of a script; Enter runs it".into();
+        app.hint = crate::i18n::tl!("Type a command and its JSON parameters, or a line of a script; Enter runs it").into();
     }
     // The caret is in the prompt when the window opens: it is there to be typed into.
     if opened {
@@ -148,16 +162,23 @@ fn complete(text: &mut String) {
 fn offer(text: &str) -> String {
     let word = text.split_whitespace().next().unwrap_or_default();
     if let Some(c) = COMMANDS.iter().find(|c| c.id == word) {
-        return format!("{}: {}", c.label, if c.params.is_empty() { "no parameters" } else { c.params });
+        let params = if c.params.is_empty() { crate::i18n::tl!("no parameters") } else { c.params };
+        return format!("{}: {params}", crate::i18n::t(c.label));
     }
     match completions(text) {
-        None if word.is_empty() => "Type a command, like transport.tempo {\"bpm\": 128}. Tab completes an id; Up and Down bring back what you typed.".into(),
+        None if word.is_empty() => {
+            crate::i18n::tl!("Type a command, like transport.tempo {\"bpm\": 128}. Tab completes an id; Up and Down bring back what you typed.").into()
+        }
         None => String::new(),
-        Some(ids) if ids.is_empty() => format!("No command begins with '{}'", word),
+        Some(ids) if ids.is_empty() => crate::i18n::fmt("No command begins with '{prefix}'", &[("prefix", word)]),
         Some(ids) => {
             let more = ids.len().saturating_sub(OFFERED);
             let shown = ids.iter().take(OFFERED).copied().collect::<Vec<_>>().join("   ");
-            if more > 0 { format!("Tab: {shown}   and {more} more") } else { format!("Tab: {shown}") }
+            if more > 0 {
+                crate::i18n::fmt("Tab: {commands}   and {more} more", &[("commands", &shown), ("more", &more.to_string())])
+            } else {
+                crate::i18n::fmt("Tab: {commands}", &[("commands", &shown)])
+            }
         }
     }
 }
@@ -166,7 +187,7 @@ fn offer(text: &str) -> String {
 fn entries(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, typed: &mut Typed) {
     let count = app.session.scripts().entries().len();
     if count == 0 {
-        let none = "Nothing has run yet. Run a line above, a script from Tools > Scripts, or record a macro there.";
+        let none = crate::i18n::tl!("Nothing has run yet. Run a line above, a script from Tools > Scripts, or record a macro there.");
         widgets::label(ui.painter(), Rect::from_min_size(area.min, vec2(area.width(), LINE)), none, 12.0, t::TEXT_DIM());
         return;
     }
@@ -175,7 +196,11 @@ fn entries(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, typed: &mut Typed) {
         let entries = app.session.scripts().entries();
         let Some(entry) = entries.get(entries.len().saturating_sub(n + 1)).cloned() else { return };
         let outcome = summary(&entry);
-        let hint: String = format!("Line {}: {} = {outcome}", entry.line, entry.text).chars().take(300).collect();
+        let hint: String =
+            crate::i18n::fmt("Line {line}: {text} = {outcome}", &[("line", &entry.line.to_string()), ("text", &entry.text), ("outcome", &outcome)])
+                .chars()
+                .take(300)
+                .collect();
         if row(app, ui, &format!("scripts.{n}"), line, typed.picked == Some(n), &hint).clicked() {
             clicked = Some(n);
         }
@@ -194,7 +219,7 @@ fn entries(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, typed: &mut Typed) {
 /// An answer on one line, or why the line failed.
 fn summary(entry: &Entry) -> String {
     match &entry.result {
-        Ok(serde_json::Value::Null) => "ok".into(),
+        Ok(serde_json::Value::Null) => crate::i18n::tl!("ok").into(),
         Ok(answer) => answer.to_string(),
         Err(why) => why.clone(),
     }
@@ -206,7 +231,7 @@ fn answer(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, picked: Option<usize>
     let entries = app.session.scripts().entries();
     let entry = picked.and_then(|n| entries.get(entries.len().checked_sub(n + 1)?));
     let text = match entry.map(|entry| &entry.result) {
-        None => "Click a line to read its whole answer here.".to_string(),
+        None => crate::i18n::tl!("Click a line to read its whole answer here.").to_string(),
         Some(Ok(answer)) => serde_json::to_string_pretty(answer).unwrap_or_default(),
         Some(Err(why)) => why.clone(),
     };
@@ -221,9 +246,9 @@ fn answer(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, picked: Option<usize>
     let mut box_ui = ui.new_child(egui::UiBuilder::new().max_rect(inside).id_salt("scripts.result"));
     box_ui.set_clip_rect(inside);
     egui::ScrollArea::vertical().auto_shrink(false).show(&mut box_ui, |ui| {
-        ui.add(egui::Label::new(egui::RichText::new(&text).font(t::font(11.5)).color(color)).selectable(true));
+        ui.add(egui::Label::new(egui::RichText::new(crate::i18n::display(&text).as_ref()).font(t::font(11.5)).color(color)).selectable(true));
     });
-    widgets::readout(app, ui, "scripts.result", area, "Answer", &text, "The whole answer of the line picked in the list");
+    widgets::readout(app, ui, "scripts.result", area, crate::i18n::tl!("Answer"), &text, crate::i18n::tl!("The whole answer of the line picked in the list"));
 }
 
 /// What is being recorded or how the lines went, and the window's buttons.
@@ -231,22 +256,31 @@ fn footer(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
     let console = app.session.scripts();
     let recording = console.recording();
     let (status, color) = match recording {
-        Some(n) => (format!("Recording a macro: {n} command{}", if n == 1 { "" } else { "s" }), t::RECORD()),
+        Some(n) => (crate::i18n::trn(n as u64, "Recording a macro: {n} command", "Recording a macro: {n} commands"), t::RECORD()),
         None => {
             let (lines, failed) = (console.entries().len(), console.entries().iter().filter(|e| e.result.is_err()).count());
-            (format!("{lines} line{}, {failed} failed", if lines == 1 { "" } else { "s" }), t::TEXT_DIM())
+            let head = crate::i18n::trn(lines as u64, "{n} line", "{n} lines");
+            (crate::i18n::fmt("{lines}, {failed} failed", &[("lines", &head), ("failed", &failed.to_string())]), t::TEXT_DIM())
         }
     };
-    let mut x = area.right();
+    let rtl = crate::i18n::is_rtl();
+    let mut x = if rtl { area.left() } else { area.right() };
     let mut button = |width: f32| {
-        x -= width;
-        let rect = Rect::from_min_max(pos2(x, area.top()), pos2(x + width, area.bottom()));
-        x -= 6.0;
-        rect
+        if rtl {
+            let rect = Rect::from_min_max(pos2(x, area.top()), pos2(x + width, area.bottom()));
+            x += width + 6.0;
+            rect
+        } else {
+            x -= width;
+            let rect = Rect::from_min_max(pos2(x, area.top()), pos2(x + width, area.bottom()));
+            x -= 6.0;
+            rect
+        }
     };
     let (clear, save, record) = (button(64.0), button(108.0), button(108.0));
-    widgets::label(ui.painter(), area.with_max_x(record.left() - 8.0), &status, 11.5, color);
-    if widgets::text_button(app, ui, "scripts.clear", clear, "Clear", false, "Forget the lines listed here") {
+    let status_rect = if rtl { area.with_min_x(record.right() + 8.0) } else { area.with_max_x(record.left() - 8.0) };
+    widgets::label(ui.painter(), status_rect, &status, 11.5, color);
+    if widgets::text_button(app, ui, "scripts.clear", clear, crate::i18n::tl!("Clear"), false, crate::i18n::tl!("Forget the lines listed here")) {
         app.exec("view.scriptOutput", json!({"clear": true}));
     }
     if widgets::text_button(
@@ -254,16 +288,16 @@ fn footer(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
         ui,
         "scripts.save",
         save,
-        "Save as script",
+        crate::i18n::tl!("Save as script"),
         false,
-        "Keep the lines typed that ran, or the macro just recorded, as one of your scripts",
+        crate::i18n::tl!("Keep the lines typed that ran, or the macro just recorded, as one of your scripts"),
     ) {
-        app.ask("Save as script", "", "script.save", json!({}));
+        app.ask(crate::i18n::tl!("Save as script"), "", "script.save", json!({}));
     }
     let (caption, hint) = if recording.is_some() {
-        ("Stop", "Stop recording: the macro shows here, ready to save")
+        (crate::i18n::tl!("Stop"), crate::i18n::tl!("Stop recording: the macro shows here, ready to save"))
     } else {
-        ("Record macro", "Keep every command you run from now on as a script")
+        (crate::i18n::tl!("Record macro"), crate::i18n::tl!("Keep every command you run from now on as a script"))
     };
     if widgets::text_button(app, ui, "scripts.record", record, caption, recording.is_some(), hint) {
         app.exec(if recording.is_some() { "script.stop" } else { "script.record" }, json!({}));
@@ -283,7 +317,7 @@ pub(crate) fn menu(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     }
     ui.separator();
-    if widgets::menu_item(app, ui, "menu.scripts", "folder", "Open scripts folder", true) {
+    if widgets::menu_item(app, ui, "menu.scripts", "folder", crate::i18n::tl!("Open scripts folder"), true) {
         let shown = loopcraft_engine::scripts::folder()
             .map_err(|e| e.to_string())
             .and_then(|folder| std::fs::create_dir_all(&folder).and_then(|()| browser::reveal(&folder.to_string_lossy())).map_err(|e| e.to_string()));

@@ -51,31 +51,38 @@ fn entry(name: impl Into<Cow<'static, str>>, detail: impl Into<Cow<'static, str>
 }
 
 fn columns() -> [Vec<Entry>; 3] {
-    let mut start = vec![entry("New empty project", "", Go::Run("file.new", json!({})))];
-    start.extend(templates::TEMPLATES.iter().map(|template| entry(template.title, "", Go::Run("file.newFromTemplate", json!({"template": template.id})))));
-    start.push(entry("Open…", "", Go::Run("file.open", json!({}))));
+    let mut start = vec![entry(crate::i18n::tl!("New empty project"), "", Go::Run("file.new", json!({})))];
+    start.extend(
+        templates::TEMPLATES
+            .iter()
+            .map(|template| entry(crate::i18n::tl!(template.title), "", Go::Run("file.newFromTemplate", json!({"template": template.id})))),
+    );
+    start.push(entry(crate::i18n::tl!("Open…"), "", Go::Run("file.open", json!({}))));
 
     let recent = prefs::recent_projects().into_iter().enumerate().map(|(n, path)| {
         let (file, there) = (std::path::Path::new(&path), std::path::Path::new(&path).is_file());
         let name = file.file_stem().map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
         let folder = file.parent().map_or_else(String::new, |folder| folder.to_string_lossy().into_owned());
-        Entry { dim: !there, ..entry(name, if there { folder } else { "no longer there".into() }, Go::Recent(n, there)) }
+        Entry { dim: !there, ..entry(name, if there { folder } else { crate::i18n::tl!("no longer there").into() }, Go::Recent(n, there)) }
     });
 
-    let demos = songs::DEMOS.iter().map(|demo| Entry { tall: true, ..entry(demo.title, demo.about, Go::Run("file.openDemo", json!({"name": demo.id}))) });
-    let links = LEARN.iter().filter_map(|id| LINKS.iter().find(|link| link.0 == *id)).map(|(_, label, url)| entry(*label, "", Go::Link(url)));
+    let demos = songs::DEMOS.iter().map(|demo| Entry {
+        tall: true,
+        ..entry(crate::i18n::tl!(demo.title), crate::i18n::tl!(demo.about), Go::Run("file.openDemo", json!({"name": demo.id})))
+    });
+    let links = LEARN.iter().filter_map(|id| LINKS.iter().find(|link| link.0 == *id)).map(|(_, label, url)| entry(crate::i18n::tl!(*label), "", Go::Link(url)));
     [start, recent.collect(), demos.chain(links).collect()]
 }
 
 fn hint(entry: &Entry) -> Cow<'static, str> {
     match &entry.go {
-        Go::Run("file.new", _) => "Start a new project".into(),
-        Go::Run("file.open", _) => "Open a project from disk".into(),
-        Go::Run("file.newFromTemplate", _) => format!("Start a new project from the template {}", entry.name).into(),
-        Go::Run(..) => format!("Open the demo song {}: {}", entry.name, entry.detail).into(),
-        Go::Recent(_, true) => format!("Open {}", entry.name).into(),
-        Go::Recent(_, false) => "The file is no longer there: click to take it off the list".into(),
-        Go::Link(url) => format!("Opens {url} in the browser").into(),
+        Go::Run("file.new", _) => crate::i18n::tl!("Start a new project").into(),
+        Go::Run("file.open", _) => crate::i18n::tl!("Open a project from disk").into(),
+        Go::Run("file.newFromTemplate", _) => crate::i18n::fmt("Start a new project from the template {name}", &[("name", &entry.name)]).into(),
+        Go::Run(..) => crate::i18n::fmt("Open the demo song {name}: {detail}", &[("name", &entry.name), ("detail", &entry.detail)]).into(),
+        Go::Recent(_, true) => crate::i18n::fmt("Open {name}", &[("name", &entry.name)]).into(),
+        Go::Recent(_, false) => crate::i18n::tl!("The file is no longer there: click to take it off the list").into(),
+        Go::Link(url) => crate::i18n::fmt("Opens {url} in the browser", &[("url", url)]).into(),
     }
 }
 
@@ -121,13 +128,15 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
     let columns = columns();
     let lens = [columns[0].len(), columns[1].len(), columns[2].len()];
     let mut at: (usize, usize) = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
-    for (key, step) in [(Key::ArrowUp, (0, -1)), (Key::ArrowDown, (0, 1)), (Key::ArrowLeft, (-1, 0)), (Key::ArrowRight, (1, 0))] {
+    let rtl = crate::i18n::is_rtl();
+    let horiz = if rtl { -1 } else { 1 };
+    for (key, step) in [(Key::ArrowUp, (0, -1)), (Key::ArrowDown, (0, 1)), (Key::ArrowLeft, (-horiz, 0)), (Key::ArrowRight, (horiz, 0))] {
         if app.keyed(ctx, id, key) {
             at = moved(at, step, lens);
         }
     }
     let mut chosen = app.entered(ctx, id).then_some(at);
-    let open = widgets::window(app, ctx, id, "Welcome", workspace.center() - SIZE / 2.0, workspace, frame, |app, ui| {
+    let open = widgets::window(app, ctx, id, crate::i18n::tl!("Welcome"), workspace.center() - SIZE / 2.0, workspace, frame, |app, ui| {
         if let Some(clicked) = body(app, ui, &columns, at) {
             (at, chosen) = (clicked, Some(clicked));
         }
@@ -143,22 +152,43 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
 fn body(app: &mut LoopcraftApp, ui: &mut Ui, columns: &[Vec<Entry>; 3], at: (usize, usize)) -> Option<(usize, usize)> {
     let area = pickers::well(ui, SIZE);
     let p = ui.painter().clone();
-    p.text(area.left_top(), Align2::LEFT_TOP, "LoopCraft", t::display(26.0), t::ACCENT());
-    let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
-    p.text(pos2(area.right(), area.top() + 10.0), Align2::RIGHT_TOP, version, t::font(12.0), t::TEXT_DIM());
+    let rtl = crate::i18n::is_rtl();
+    let version = crate::i18n::fmt("Version {version}", &[("version", env!("CARGO_PKG_VERSION"))]);
+    let shown_version = crate::i18n::display(&version);
+    if rtl {
+        p.text(area.right_top(), Align2::RIGHT_TOP, "LoopCraft", t::display(26.0), t::ACCENT());
+        p.text(pos2(area.left(), area.top() + 10.0), Align2::LEFT_TOP, shown_version.as_ref(), t::font(12.0), t::TEXT_DIM());
+    } else {
+        p.text(area.left_top(), Align2::LEFT_TOP, "LoopCraft", t::display(26.0), t::ACCENT());
+        p.text(pos2(area.right(), area.top() + 10.0), Align2::RIGHT_TOP, shown_version.as_ref(), t::font(12.0), t::TEXT_DIM());
+    }
 
     let mut clicked = None;
     let mut left = area.left();
-    for (n, ((id, title, share), entries)) in COLUMNS.into_iter().zip(columns).enumerate() {
-        let column = Rect::from_min_max(pos2(left, area.top() + HEAD), pos2(left + area.width() * share - 12.0, area.bottom() - FOOT));
+    let mut col_rects = [Rect::NOTHING; 3];
+    let shares = if rtl { [COLUMNS[2].2, COLUMNS[1].2, COLUMNS[0].2] } else { [COLUMNS[0].2, COLUMNS[1].2, COLUMNS[2].2] };
+    for (slot, share) in shares.into_iter().enumerate() {
+        let r = Rect::from_min_max(pos2(left, area.top() + HEAD), pos2(left + area.width() * share - 12.0, area.bottom() - FOOT));
         left += area.width() * share;
-        p.text(column.left_top() + vec2(8.0, 0.0), Align2::LEFT_TOP, title, t::display(11.0), t::TEXT_DIM());
+        let col_idx = if rtl { 2 - slot } else { slot };
+        col_rects[col_idx] = r;
+    }
+
+    for (n, ((id, title, _), entries)) in COLUMNS.into_iter().zip(columns).enumerate() {
+        let column = col_rects[n];
+        let title_text = crate::i18n::tl!(title);
+        let title_shown = crate::i18n::display(title_text);
+        if rtl {
+            p.text(column.right_top() + vec2(-8.0, 0.0), Align2::RIGHT_TOP, title_shown.as_ref(), t::display(11.0), t::TEXT_DIM());
+        } else {
+            p.text(column.left_top() + vec2(8.0, 0.0), Align2::LEFT_TOP, title_shown.as_ref(), t::display(11.0), t::TEXT_DIM());
+        }
         let mut y = column.top() + TITLE;
         if entries.is_empty() {
             widgets::label(
                 &p,
                 Rect::from_min_size(pos2(column.left() + 8.0, y), vec2(column.width() - 8.0, ROW)),
-                "Nothing opened or saved yet",
+                crate::i18n::tl!("Nothing opened or saved yet"),
                 12.0,
                 t::TEXT_DIM(),
             );
@@ -175,6 +205,12 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, columns: &[Vec<Entry>; 3], at: (usi
                 let (name, detail) = inner.shrink2(vec2(0.0, 4.0)).split_top_bottom_at_fraction(0.5);
                 widgets::label(&p, name, &entry.name, 12.5, color);
                 widgets::label(&p, detail, &entry.detail, 11.0, t::TEXT_DIM());
+            } else if rtl {
+                let shown_name = crate::i18n::display(&entry.name);
+                let shown_detail = crate::i18n::display(&entry.detail);
+                let name = p.with_clip_rect(inner).text(inner.right_center(), Align2::RIGHT_CENTER, shown_name.as_ref(), t::font(12.5), color);
+                let detail = inner.with_max_x(name.left() - 12.0);
+                p.with_clip_rect(detail).text(detail.left_center(), Align2::LEFT_CENTER, shown_detail.as_ref(), t::font(11.0), t::TEXT_DIM());
             } else {
                 let name = p.with_clip_rect(inner).text(inner.left_center(), Align2::LEFT_CENTER, &*entry.name, t::font(12.5), color);
                 let detail = inner.with_min_x(name.right() + 12.0);
@@ -185,7 +221,8 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, columns: &[Vec<Entry>; 3], at: (usi
 
     let foot = Rect::from_min_max(pos2(area.left() + 6.0, area.bottom() - 20.0), area.max);
     let shown = json!({"show_welcome": prefs::welcome(false)});
-    settings::toggle(app, ui, "welcome.onStart", foot, "show_welcome", &shown, "Show this window when LoopCraft starts without a project");
-    widgets::label(&p, foot.with_min_x(foot.left() + 28.0), "Show welcome on start", 12.0, t::TEXT());
+    settings::toggle(app, ui, "welcome.onStart", foot, "show_welcome", &shown, crate::i18n::tl!("Show this window when LoopCraft starts without a project"));
+    let label_rect = if rtl { foot.with_max_x(foot.right() - 28.0) } else { foot.with_min_x(foot.left() + 28.0) };
+    widgets::label(&p, label_rect, crate::i18n::tl!("Show welcome on start"), 12.0, t::TEXT());
     clicked
 }

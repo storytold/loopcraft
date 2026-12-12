@@ -61,7 +61,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &Ui, project: &Project, bar: Rect
         p.line_segment([pos2(x, bar.top()), pos2(x, bar.bottom())], line(t::PLAYHEAD()));
     }
 
-    let hint = "Song overview: drag the window to scroll, drag its edges to zoom, click elsewhere to centre there";
+    let hint = crate::i18n::tl!("Song overview: drag the window to scroll, drag its edges to zoom, click elsewhere to centre there");
     let resp = widgets::hit(app, ui, "playlist.scroll.x", bar, Sense::click_and_drag(), hint);
     let travel = (total - page).max(1.0);
     widgets::access(app, ui, resp.id, |node| {

@@ -43,8 +43,9 @@ fn window_id() -> egui::Id {
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
     let Some(mut options) = app.session.view.export else { return };
     let mut done = false;
-    let open =
-        widgets::window(app, ctx, window_id(), "Export", workspace.center() - SIZE / 2.0, workspace, frame, |app, ui| done = body(app, ui, &mut options));
+    let open = widgets::window(app, ctx, window_id(), crate::i18n::tl!("Export"), workspace.center() - SIZE / 2.0, workspace, frame, |app, ui| {
+        done = body(app, ui, &mut options)
+    });
     app.session.view.export = (open && !done).then_some(options);
 }
 
@@ -93,7 +94,11 @@ impl Rows {
         let row = Rect::from_min_max(pos2(self.area.left(), self.y), pos2(self.area.right(), self.y + ROW - 6.0));
         self.y += ROW;
         widgets::label(ui.painter(), row, caption, 12.0, t::TEXT());
-        Rect::from_min_max(pos2(row.left() + LABEL_W, row.top()), row.max)
+        if crate::i18n::is_rtl() {
+            Rect::from_min_max(row.min, pos2(row.right() - LABEL_W, row.bottom()))
+        } else {
+            Rect::from_min_max(pos2(row.left() + LABEL_W, row.top()), row.max)
+        }
     }
 
     /// A row of buttons, one per choice (value, id, caption) with the current one lit. Each
@@ -110,8 +115,10 @@ impl Rows {
     ) {
         let rect = self.next(ui, caption);
         let pitch = (rect.width() + 4.0) / choices.len() as f32;
+        let rtl = crate::i18n::is_rtl();
         for (n, (choice, id, name)) in choices.iter().enumerate() {
-            let at = Rect::from_min_size(rect.min + vec2(pitch * n as f32, 0.0), vec2(pitch - 4.0, rect.height()));
+            let slot = if rtl { choices.len() - 1 - n } else { n };
+            let at = Rect::from_min_size(rect.min + vec2(pitch * slot as f32, 0.0), vec2(pitch - 4.0, rect.height()));
             if widgets::text_button(app, ui, &format!("{}.{key}.{id}", self.prefix), at, name, choice == value, hint) {
                 *value = *choice;
             }
@@ -121,7 +128,11 @@ impl Rows {
     /// An on/off light, registered as `<prefix>.<key>`.
     pub(crate) fn toggle(&mut self, app: &mut LoopcraftApp, ui: &Ui, key: &str, caption: &str, value: &mut bool, hint: &str) {
         let rect = self.next(ui, caption);
-        let lamp = Rect::from_min_size(rect.min, vec2(rect.height(), rect.height()));
+        let lamp = if crate::i18n::is_rtl() {
+            Rect::from_min_size(pos2(rect.right() - rect.height(), rect.top()), vec2(rect.height(), rect.height()))
+        } else {
+            Rect::from_min_size(rect.min, vec2(rect.height(), rect.height()))
+        };
         if widgets::led(app, ui, &format!("{}.{key}", self.prefix), lamp, *value, hint).clicked() {
             *value = !*value;
         }
@@ -130,11 +141,12 @@ impl Rows {
 
 /// How long and how large the export will be, or why there is nothing to export.
 fn estimate(app: &LoopcraftApp, o: &RenderOptions) -> Result<String, &'static str> {
-    let seconds = o.seconds(&app.session).map_err(|_| "No loop region is set: mark one in the playlist first")?;
+    let seconds = o.seconds(&app.session).map_err(|_| crate::i18n::tl!("No loop region is set: mark one in the playlist first"))?;
     if seconds <= 0.0 {
-        return Err("Nothing to export yet: the playlist is empty");
+        return Err(crate::i18n::tl!("Nothing to export yet: the playlist is empty"));
     }
-    let length = format!("Length {}:{:04.1}", (seconds / 60.0) as u32, seconds % 60.0);
+    let duration = format!("{}:{:04.1}", (seconds / 60.0) as u32, seconds % 60.0);
+    let length = crate::i18n::fmt("Length {duration}", &[("duration", &duration)]);
     if o.format == Format::Midi {
         return Ok(length);
     }
@@ -143,12 +155,15 @@ fn estimate(app: &LoopcraftApp, o: &RenderOptions) -> Result<String, &'static st
     let rate =
         if matches!(o.format, Format::Mp3 | Format::Ogg) { f64::from(o.bitrate) * 125.0 } else { f64::from(o.sample_rate) * 2.0 * f64::from(o.bits / 8) };
     let megabytes = (seconds + if rings { f64::from(o.tail) } else { 0.0 }) * rate / 1e6;
+    let mb = format!("{megabytes:.1}");
+    let tail_secs = o.tail.to_string();
+    let tail = if rings { crate::i18n::fmt(" + up to {secs} s tail", &[("secs", &tail_secs)]) } else { String::new() };
+    let prefix = if rings || o.format == Format::Flac { crate::i18n::tl!("up to ") } else { "" };
+    let suffix = if o.split == Split::Single { "" } else { crate::i18n::tl!(" per file") };
     // A tail ends when it is silent, and lossless packing depends on the music: both only shrink the file.
-    Ok(format!(
-        "{length}{}, {}{megabytes:.1} MB{}",
-        if rings { format!(" + up to {} s tail", o.tail) } else { String::new() },
-        if rings || o.format == Format::Flac { "up to " } else { "" },
-        if o.split == Split::Single { "" } else { " per file" },
+    Ok(crate::i18n::fmt(
+        "{length}{tail}, {prefix}{mb} MB{suffix}",
+        &[("length", &length), ("tail", &tail), ("prefix", prefix), ("mb", &mb), ("suffix", suffix)],
     ))
 }
 
@@ -169,16 +184,21 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, o: &mut RenderOptions) -> bool {
     let ui = &*ui;
     let when = |applies: bool| if applies { ui } else { &off };
 
-    let formats =
-        [(Format::Wav, "wav", "WAV"), (Format::Flac, "flac", "FLAC"), (Format::Mp3, "mp3", "MP3"), (Format::Ogg, "ogg", "OGG"), (Format::Midi, "midi", "MIDI")];
+    let formats = [
+        (Format::Wav, "wav", crate::i18n::tl!("WAV")),
+        (Format::Flac, "flac", crate::i18n::tl!("FLAC")),
+        (Format::Mp3, "mp3", crate::i18n::tl!("MP3")),
+        (Format::Ogg, "ogg", crate::i18n::tl!("OGG")),
+        (Format::Midi, "midi", crate::i18n::tl!("MIDI")),
+    ];
     rows.pick(
         app,
         ui,
         "format",
-        "Format",
+        crate::i18n::tl!("Format"),
         &mut o.format,
         &formats,
-        "WAV and FLAC hold the sound exactly, MP3 and OGG a small copy of it, a MIDI file the notes",
+        crate::i18n::tl!("WAV and FLAC hold the sound exactly, MP3 and OGG a small copy of it, a MIDI file the notes"),
     );
     let (audio, mp3) = (o.format != Format::Midi, o.format == Format::Mp3);
     let lossy = mp3 || o.format == Format::Ogg;
@@ -192,40 +212,137 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, o: &mut RenderOptions) -> bool {
     if !audio && o.mode == Range::Loop {
         o.mode = Range::Song;
     }
-    let ranges = [(Range::Song, "song", "Full song"), (Range::Pattern, "pattern", "Pattern"), (Range::Loop, "loop", "Loop region")];
+    let ranges = [
+        (Range::Song, "song", crate::i18n::tl!("Full song")),
+        (Range::Pattern, "pattern", crate::i18n::tl!("Pattern")),
+        (Range::Loop, "loop", crate::i18n::tl!("Loop region")),
+    ];
     let ranges = ranges.get(..if audio { 3 } else { 2 }).unwrap_or_default();
-    rows.pick(app, ui, "mode", "Range", &mut o.mode, ranges, "The whole playlist, the selected pattern or the loop region");
+    rows.pick(app, ui, "mode", crate::i18n::tl!("Range"), &mut o.mode, ranges, crate::i18n::tl!("The whole playlist, the selected pattern or the loop region"));
 
     let u = when(audio);
-    let splits = [(Split::Single, "single", "One file"), (Split::Tracks, "tracks", "Mixer tracks"), (Split::Channels, "channels", "Channels")];
-    rows.pick(app, u, "split", "Files", &mut o.split, &splits, "The mix in one file, or a folder with a file per mixer track or channel");
-    let rates = [(44100, "44100", "44.1 kHz"), (48000, "48000", "48 kHz"), (88200, "88200", "88.2 kHz"), (96000, "96000", "96 kHz")];
+    let splits = [
+        (Split::Single, "single", crate::i18n::tl!("One file")),
+        (Split::Tracks, "tracks", crate::i18n::tl!("Mixer tracks")),
+        (Split::Channels, "channels", crate::i18n::tl!("Channels")),
+    ];
+    rows.pick(
+        app,
+        u,
+        "split",
+        crate::i18n::tl!("Files"),
+        &mut o.split,
+        &splits,
+        crate::i18n::tl!("The mix in one file, or a folder with a file per mixer track or channel"),
+    );
+    let rates = [
+        (44100, "44100", crate::i18n::tl!("44.1 kHz")),
+        (48000, "48000", crate::i18n::tl!("48 kHz")),
+        (88200, "88200", crate::i18n::tl!("88.2 kHz")),
+        (96000, "96000", crate::i18n::tl!("96 kHz")),
+    ];
     let rates = rates.get(..if mp3 { 2 } else { 4 }).unwrap_or_default();
-    rows.pick(app, u, "rate", "Sample rate", &mut o.sample_rate, rates, "44.1 kHz is the standard for music, 48 kHz for video");
+    rows.pick(
+        app,
+        u,
+        "rate",
+        crate::i18n::tl!("Sample rate"),
+        &mut o.sample_rate,
+        rates,
+        crate::i18n::tl!("44.1 kHz is the standard for music, 48 kHz for video"),
+    );
     // A lossy file has a bitrate where the others have a depth.
     if lossy {
-        let bitrates =
-            [(128, "128", "128 kbit/s"), (160, "160", "160 kbit/s"), (192, "192", "192 kbit/s"), (256, "256", "256 kbit/s"), (320, "320", "320 kbit/s")];
-        rows.pick(app, u, "bitrate", "Bitrate", &mut o.bitrate, &bitrates, "More bits a second keep more of the sound in a larger file");
+        let bitrates = [
+            (128, "128", crate::i18n::tl!("128 kbit/s")),
+            (160, "160", crate::i18n::tl!("160 kbit/s")),
+            (192, "192", crate::i18n::tl!("192 kbit/s")),
+            (256, "256", crate::i18n::tl!("256 kbit/s")),
+            (320, "320", crate::i18n::tl!("320 kbit/s")),
+        ];
+        rows.pick(
+            app,
+            u,
+            "bitrate",
+            crate::i18n::tl!("Bitrate"),
+            &mut o.bitrate,
+            &bitrates,
+            crate::i18n::tl!("More bits a second keep more of the sound in a larger file"),
+        );
     } else {
-        let depths = [(16, "16", "16 bit"), (24, "24", "24 bit"), (32, "32", "32 bit float")];
+        let depths = [(16, "16", crate::i18n::tl!("16 bit")), (24, "24", crate::i18n::tl!("24 bit")), (32, "32", crate::i18n::tl!("32 bit float"))];
         let depths = depths.get(..if o.format == Format::Flac { 2 } else { 3 }).unwrap_or_default();
-        rows.pick(app, u, "bits", "Bit depth", &mut o.bits, depths, "16 bit for release; 24 bit or float to work on further");
+        rows.pick(
+            app,
+            u,
+            "bits",
+            crate::i18n::tl!("Bit depth"),
+            &mut o.bits,
+            depths,
+            crate::i18n::tl!("16 bit for release; 24 bit or float to work on further"),
+        );
     }
     // Dither is for 16 bits only: at other depths its light is out, and the choice kept.
     let dithers = audio && !lossy && o.bits == 16;
     let mut dither = o.dither && dithers;
-    rows.toggle(app, when(dithers), "dither", "Dither", &mut dither, "A trace of noise that hides the rounding to 16 bits");
+    rows.toggle(app, when(dithers), "dither", crate::i18n::tl!("Dither"), &mut dither, crate::i18n::tl!("A trace of noise that hides the rounding to 16 bits"));
     if dithers {
         o.dither = dither;
     }
-    let tails = [(Tail::Cut, "cut", "Cut at the end"), (Tail::Leave, "leave", "Ring out"), (Tail::Wrap, "wrap", "Wrap to the start")];
-    rows.pick(app, u, "tail", "Tail", &mut o.tail_mode, &tails, "Sound past the end: cut off, left to ring, or mixed into the start");
-    let lengths = [(1.0, "1", "1 s"), (2.0, "2", "2 s"), (4.0, "4", "4 s"), (8.0, "8", "8 s"), (16.0, "16", "16 s")];
-    rows.pick(app, when(audio && o.tail_mode != Tail::Cut), "tailSecs", "Longest tail", &mut o.tail, &lengths, "The tail ends at silence, or after this long");
-    let peaks = [(None, "off", "Off"), (Some(0.0), "0", "0 dB"), (Some(-0.3), "0.3", "-0.3 dB"), (Some(-1.0), "1", "-1 dB"), (Some(-3.0), "3", "-3 dB")];
-    rows.pick(app, u, "normalize", "Normalise", &mut o.normalize, &peaks, "Brings the loudest peak of each file to this level");
-    rows.toggle(app, u, "masterFx", "Master effects", &mut o.master_fx, "Off exports without the effects on the master track");
+    let tails = [
+        (Tail::Cut, "cut", crate::i18n::tl!("Cut at the end")),
+        (Tail::Leave, "leave", crate::i18n::tl!("Ring out")),
+        (Tail::Wrap, "wrap", crate::i18n::tl!("Wrap to the start")),
+    ];
+    rows.pick(
+        app,
+        u,
+        "tail",
+        crate::i18n::tl!("Tail"),
+        &mut o.tail_mode,
+        &tails,
+        crate::i18n::tl!("Sound past the end: cut off, left to ring, or mixed into the start"),
+    );
+    let lengths = [
+        (1.0, "1", crate::i18n::tl!("1 s")),
+        (2.0, "2", crate::i18n::tl!("2 s")),
+        (4.0, "4", crate::i18n::tl!("4 s")),
+        (8.0, "8", crate::i18n::tl!("8 s")),
+        (16.0, "16", crate::i18n::tl!("16 s")),
+    ];
+    rows.pick(
+        app,
+        when(audio && o.tail_mode != Tail::Cut),
+        "tailSecs",
+        crate::i18n::tl!("Longest tail"),
+        &mut o.tail,
+        &lengths,
+        crate::i18n::tl!("The tail ends at silence, or after this long"),
+    );
+    let peaks = [
+        (None, "off", crate::i18n::tl!("Off")),
+        (Some(0.0), "0", crate::i18n::tl!("0 dB")),
+        (Some(-0.3), "0.3", crate::i18n::tl!("-0.3 dB")),
+        (Some(-1.0), "1", crate::i18n::tl!("-1 dB")),
+        (Some(-3.0), "3", crate::i18n::tl!("-3 dB")),
+    ];
+    rows.pick(
+        app,
+        u,
+        "normalize",
+        crate::i18n::tl!("Normalise"),
+        &mut o.normalize,
+        &peaks,
+        crate::i18n::tl!("Brings the loudest peak of each file to this level"),
+    );
+    rows.toggle(
+        app,
+        u,
+        "masterFx",
+        crate::i18n::tl!("Master effects"),
+        &mut o.master_fx,
+        crate::i18n::tl!("Off exports without the effects on the master track"),
+    );
 
     let estimate = estimate(app, o);
     let line = Rect::from_min_max(pos2(inner.left() + 2.0, panel.bottom() + 4.0), pos2(inner.right(), panel.bottom() + 28.0));
@@ -235,17 +352,31 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, o: &mut RenderOptions) -> bool {
     }
 
     let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 24.0), inner.max);
-    let (cancel, go) = Rect::from_min_max(pos2(foot.right() - 196.0, foot.top()), foot.max).split_left_right_at_fraction(0.5);
-    let cancelled = widgets::text_button(app, ui, "export.cancel", cancel.shrink2(vec2(2.0, 0.0)), "Cancel", false, "Close without exporting");
+    let rtl = crate::i18n::is_rtl();
+    let (cancel, go) = if rtl {
+        let (go, cancel) = Rect::from_min_max(foot.min, pos2(foot.left() + 196.0, foot.bottom())).split_left_right_at_fraction(0.5);
+        (cancel, go)
+    } else {
+        Rect::from_min_max(pos2(foot.right() - 196.0, foot.top()), foot.max).split_left_right_at_fraction(0.5)
+    };
+    let cancelled = widgets::text_button(
+        app,
+        ui,
+        "export.cancel",
+        cancel.shrink2(vec2(2.0, 0.0)),
+        crate::i18n::tl!("Cancel"),
+        false,
+        crate::i18n::tl!("Close without exporting"),
+    );
     let ready = estimate.is_ok();
     let clicked = widgets::text_button(
         app,
         when(ready),
         "export.go",
         go.shrink2(vec2(2.0, 0.0)),
-        "Export…",
+        crate::i18n::tl!("Export…"),
         ready,
-        "Choose where to save, then export in the background",
+        crate::i18n::tl!("Choose where to save, then export in the background"),
     );
     // Enter is the Export button.
     let go = clicked || (ready && app.entered(ui.ctx(), window_id()));

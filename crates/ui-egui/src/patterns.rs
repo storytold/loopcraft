@@ -70,11 +70,12 @@ pub fn picker(app: &mut LoopcraftApp, button: &egui::Response) {
     egui::Popup::context_menu(button).id(menu).open_memory(open).show(|ui| {
         let Some((i, pattern)) = line else { return ui.close() };
         let last = project.patterns.len().saturating_sub(1);
-        ui.label(egui::RichText::new(&pattern.name).color(t::TEXT_DIM()).small());
-        if widgets::menu_item(app, ui, MENU, "rename", "Rename…", true) {
+        ui.label(egui::RichText::new(crate::i18n::display(&pattern.name).as_ref()).color(t::TEXT_DIM()).small());
+        if widgets::menu_item(app, ui, MENU, "rename", crate::i18n::tl!("Rename…"), true) {
             rename = Some((i, pattern.name.as_str()));
         }
-        if let Some(color) = widgets::color_menu(app, ui, MENU, pattern.color, "The pattern's colour, in the list and on its playlist clips") {
+        if let Some(color) = widgets::color_menu(app, ui, MENU, pattern.color, crate::i18n::tl!("The pattern's colour, in the list and on its playlist clips"))
+        {
             act = Some(("pattern.set", json!({"pattern": i, "color": color})));
         }
         ui.separator();
@@ -84,13 +85,13 @@ pub fn picker(app: &mut LoopcraftApp, button: &egui::Response) {
                 "pattern.moveDown" | "pattern.merge" => i < last,
                 _ => true,
             };
-            if widgets::menu_item(app, ui, MENU, &widgets::menu_id(label), label, possible) {
+            if widgets::menu_item(app, ui, MENU, &widgets::menu_id(label), crate::i18n::t(label), possible) {
                 act = Some((command, json!({"pattern": i})));
             }
         }
     });
     if let Some((i, name)) = rename {
-        app.ask("Rename pattern", name, "pattern.set", json!({"pattern": i}));
+        app.ask(crate::i18n::tl!("Rename pattern"), name, "pattern.set", json!({"pattern": i}));
     }
     if let Some((command, params)) = act {
         app.exec(command, params);

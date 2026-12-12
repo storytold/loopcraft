@@ -249,7 +249,7 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
     let size = vec2(WIDTH, rows as f32 * ROW + FOOT + 34.0);
     // Each tool's window has its own size, which egui remembers by the id.
     let (id, mut done) = (egui::Id::new(("piano.dialog", tool.id)), None);
-    let open = widgets::window(app, ctx, id, tool.label, workspace.center() - size / 2.0, workspace, frame, |app, ui| {
+    let open = widgets::window(app, ctx, id, crate::i18n::t(tool.label), workspace.center() - size / 2.0, workspace, frame, |app, ui| {
         let area = pickers::well(ui, size);
         done = body(app, ui, area, tool, &mut params);
     });
@@ -273,15 +273,18 @@ fn on_clips(tool: &Tool) -> bool {
 /// Paints the dialog and applies what is clicked to `params`. Returns what its buttons said:
 /// `Some(true)` to apply, `Some(false)` to leave.
 fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: &Tool, params: &mut Map<String, Value>) -> Option<bool> {
+    let rtl = crate::i18n::is_rtl();
     let mut y = area.top();
     for (key, caption, input) in tool.fields {
         if matches!(input, Input::Fixed) {
             continue;
         }
+        let caption = crate::i18n::t(caption);
         let row = Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), y + ROW - 6.0));
         y += ROW;
         widgets::label(ui.painter(), row, caption, 12.0, t::TEXT());
-        let (rect, id) = (row.with_min_x(row.left() + CAPTION), format!("piano.dialog.{key}"));
+        let rect = if rtl { row.with_max_x(row.right() - CAPTION) } else { row.with_min_x(row.left() + CAPTION) };
+        let id = format!("piano.dialog.{key}");
         let Some(value) = params.get_mut(*key) else { continue };
         match *input {
             Input::Number(min, max, _, step) => {
@@ -290,54 +293,67 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: &Tool, params: &m
                 }
             }
             Input::Choice(names) => {
-                let choices: Vec<(Value, String)> = names.iter().map(|name| (json!(name), piano::title(name))).collect();
+                let choices: Vec<(Value, String)> = names.iter().map(|name| (json!(name), crate::i18n::t(&piano::title(name)).to_string())).collect();
                 pick(app, ui, (&id, caption), rect, value, &choices);
             }
             Input::Switch => {
-                let lamp = Rect::from_min_size(rect.min, vec2(rect.height(), rect.height()));
+                let lamp = if rtl {
+                    Rect::from_min_size(pos2(rect.right() - rect.height(), rect.top()), vec2(rect.height(), rect.height()))
+                } else {
+                    Rect::from_min_size(rect.min, vec2(rect.height(), rect.height()))
+                };
                 if widgets::led(app, ui, &id, lamp, value.as_bool() == Some(true), caption).clicked() {
                     *value = json!(value.as_bool() != Some(true));
                 }
             }
             Input::Maybe => {
-                pick(app, ui, (&id, caption), rect, value, &[(Value::Null, "Keep".into()), (json!(true), "On".into()), (json!(false), "Off".into())]);
+                pick(
+                    app,
+                    ui,
+                    (&id, caption),
+                    rect,
+                    value,
+                    &[
+                        (Value::Null, crate::i18n::tl!("Keep").into()),
+                        (json!(true), crate::i18n::tl!("On").into()),
+                        (json!(false), crate::i18n::tl!("Off").into()),
+                    ],
+                );
             }
             Input::Fixed => {}
         }
     }
 
     let foot = Rect::from_min_max(pos2(area.left(), area.bottom() - 24.0), area.max);
-    let (target, buttons) = foot.split_left_right_at_x(foot.right() - 172.0);
+    let (target, buttons) = if rtl {
+        let (b, t) = foot.split_left_right_at_x(foot.left() + 172.0);
+        (t, b)
+    } else {
+        foot.split_left_right_at_x(foot.right() - 172.0)
+    };
     let clips = params.get("clips").and_then(Value::as_array).map_or(1, Vec::len);
     let on = match app.note_targets() {
-        _ if on_clips(tool) && clips == 1 => "On the clip".to_string(),
-        _ if on_clips(tool) => format!("On the {clips} selected clips"),
-        Some(notes) if app.piano.selected.is_empty() => format!("On the {} notes in the time selection", notes.len()),
-        Some(notes) if notes.len() == 1 => "On the selected note".to_string(),
-        Some(notes) => format!("On the {} selected notes", notes.len()),
-        None => "On every note".to_string(),
+        _ if on_clips(tool) && clips == 1 => crate::i18n::tl!("On the clip").to_string(),
+        _ if on_clips(tool) => crate::i18n::fmt("On the {count} selected clips", &[("count", &clips.to_string())]),
+        Some(notes) if app.piano.selected.is_empty() => crate::i18n::fmt("On the {count} notes in the time selection", &[("count", &notes.len().to_string())]),
+        Some(notes) if notes.len() == 1 => crate::i18n::tl!("On the selected note").to_string(),
+        Some(notes) => crate::i18n::fmt("On the {count} selected notes", &[("count", &notes.len().to_string())]),
+        None => crate::i18n::tl!("On every note").to_string(),
     };
     widgets::label(ui.painter(), target, &on, 12.0, t::TEXT_DIM());
-    let (left, right) = buttons.split_left_right_at_fraction(0.5);
-    let what = if on_clips(tool) { "clips" } else { "notes" };
-    let leave = widgets::text_button(
-        app,
-        ui,
-        "piano.dialog.cancel",
-        left.shrink2(vec2(2.0, 0.0)),
-        "Close",
-        false,
-        &format!("Close without changing the {what} (Escape)"),
-    );
-    let go = widgets::text_button(
-        app,
-        ui,
-        "piano.dialog.go",
-        right.shrink2(vec2(2.0, 0.0)),
-        "Apply",
-        true,
-        &format!("Change the {what}, as one step to undo (Enter)"),
-    );
+    let (leave_rect, go_rect) = if rtl {
+        let (g, l) = buttons.split_left_right_at_fraction(0.5);
+        (l, g)
+    } else {
+        buttons.split_left_right_at_fraction(0.5)
+    };
+    let (leave_hint, go_hint) = if on_clips(tool) {
+        (crate::i18n::tl!("Close without changing the clips (Escape)"), crate::i18n::tl!("Change the clips, as one step to undo (Enter)"))
+    } else {
+        (crate::i18n::tl!("Close without changing the notes (Escape)"), crate::i18n::tl!("Change the notes, as one step to undo (Enter)"))
+    };
+    let leave = widgets::text_button(app, ui, "piano.dialog.cancel", leave_rect.shrink2(vec2(2.0, 0.0)), crate::i18n::tl!("Close"), false, leave_hint);
+    let go = widgets::text_button(app, ui, "piano.dialog.go", go_rect.shrink2(vec2(2.0, 0.0)), crate::i18n::tl!("Apply"), true, go_hint);
     if go { Some(true) } else { leave.then_some(false) }
 }
 
@@ -345,9 +361,12 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: &Tool, params: &m
 /// it. Each registers as `<id>.<n>` and says in the hint bar what it sets `caption` to.
 fn pick(app: &mut LoopcraftApp, ui: &Ui, (id, caption): (&str, &str), rect: Rect, value: &mut Value, choices: &[(Value, String)]) {
     let pitch = (rect.width() + 4.0) / choices.len().max(1) as f32;
+    let rtl = crate::i18n::is_rtl();
     for (n, (choice, name)) in choices.iter().enumerate() {
-        let at = Rect::from_min_size(rect.min + vec2(pitch * n as f32, 0.0), vec2(pitch - 4.0, rect.height()));
-        if widgets::text_button(app, ui, &format!("{id}.{n}"), at, name, choice == value, &format!("{caption}: {name}")) {
+        let slot = if rtl { choices.len() - 1 - n } else { n };
+        let at = Rect::from_min_size(rect.min + vec2(pitch * slot as f32, 0.0), vec2(pitch - 4.0, rect.height()));
+        let hint = crate::i18n::fmt("{caption}: {choice}", &[("caption", caption), ("choice", name)]);
+        if widgets::text_button(app, ui, &format!("{id}.{n}"), at, name, choice == value, &hint) {
             *value = choice.clone();
         }
     }
@@ -367,12 +386,19 @@ fn number(app: &mut LoopcraftApp, ui: &mut Ui, (id, caption): (&str, &str), rect
     let field = inside.add(egui::DragValue::new(&mut typed).range(min..=max).speed(step / 4.0).max_decimals(if step >= 1.0 { 0 } else { 2 }));
     app.register(id, field.rect);
     if field.hovered() {
-        app.hint = "Drag to change, click to type a value".into();
+        app.hint = crate::i18n::tl!("Drag to change, click to type a value").into();
     }
     let mut to = (typed != value).then_some(typed);
-    for (name, sign, x, by) in [("less", "−", rect.left(), -step), ("more", "+", rect.right() - KEY, step)] {
+    let rtl = crate::i18n::is_rtl();
+    let (less_x, more_x) = if rtl { (rect.right() - KEY, rect.left()) } else { (rect.left(), rect.right() - KEY) };
+    for (name, sign, x, by) in [("less", "−", less_x, -step), ("more", "+", more_x, step)] {
         let key = Rect::from_min_size(pos2(x, rect.top()), vec2(KEY, rect.height()));
-        if widgets::text_button(app, ui, &format!("{id}.{name}"), key, sign, false, &format!("{caption}: one step {name}")) {
+        let hint = if name == "less" {
+            crate::i18n::fmt("{caption}: one step less", &[("caption", caption)])
+        } else {
+            crate::i18n::fmt("{caption}: one step more", &[("caption", caption)])
+        };
+        if widgets::text_button(app, ui, &format!("{id}.{name}"), key, sign, false, &hint) {
             // Steps of a tenth must not drift: kept to the hundredths the field shows.
             to = Some(((value + by) * 100.0).round() / 100.0);
         }
