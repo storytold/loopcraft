@@ -264,15 +264,18 @@ longer have any.
   Writing what is heard (`expand`) and one track for all are options of the command, not of the dialog.
 - MIDI import and export were tested on files LoopCraft's tests build by hand and on its own
   exports, not on files from other programs. Pitch bend is not imported.
-- Controllers belong to a MIDI channel, not a track: a channel's controllers on a track without its
-  notes go to the channel that plays them, as long as only one does. (In a format 2 file each track
-  is a sequence of its own, so this only happens within one track.) A channel made of several MIDI
+- A channel's controllers on a track without its notes (a mixing track, say) go to every channel
+  of the project that plays its notes. Controllers on a track that plays the channel are that
+  track's own, so tracks that share a MIDI channel keep their own settings. (In a format 2 file
+  each track is a sequence of its own, so a track's controllers only go to its own notes.) A channel made of several MIDI
   channels (one track of several, or Merged) follows the controllers of the one that plays most of
   its notes, even when that one has none; the others' are counted as dropped.
 - **Into pattern** brings in notes only: every volume, pan, expression and modulation change of the
   part, its first settings included, is counted as dropped.
 - A controller curve goes on a playlist track that is neither locked nor muted (automation on a
-  muted track does not play); when there is none it is dropped and counted. Its clip is as long
+  muted track does not play) and has no other clip where the curve's clip goes, so every curve
+  can be seen and picked on its own. When there is no such track, one is added at the end; only
+  with the playlist full is the curve dropped and counted. Its clip is as long
   as the imported patterns' clips, and runs on past them only to the bar of a change that comes
   after them.
 - When a merged channel holds more notes than one import brings in, the MIDI channel whose

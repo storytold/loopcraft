@@ -539,9 +539,16 @@ impl Part {
             .max_by_key(|(source, notes)| (**notes, std::cmp::Reverse(**source)))
             .map(|(source, _)| *source);
         let controls = lead.and_then(|source| streams.remove(&source)).unwrap_or_default();
-        let (same, others): (Vec<_>, Vec<_>) = streams.into_values().filter(|other| !other.is_empty()).partition(|other| *other == controls);
-        self.setup.twins = same.into_iter().flatten().collect();
-        r.lost("controller changes of MIDI channels merged into a channel that follows another's", others.iter().map(Vec::len).sum());
+        // A source none of whose notes are brought in has no share in the curve, the same or not.
+        let mut others = 0;
+        for (source, other) in streams {
+            if other == controls && self.sources.get(&source).is_some_and(|notes| *notes > 0) {
+                self.setup.twins.extend(other);
+            } else {
+                others += other.len();
+            }
+        }
+        r.lost("controller changes of MIDI channels merged into a channel that follows another's", others);
         self.setup.controls = controls;
     }
 
@@ -579,7 +586,7 @@ impl Part {
 fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, r: &mut Report) -> Vec<Part> {
     let mut parts: BTreeMap<usize, Part> = BTreeMap::new();
     let mut room = MAX_NOTES;
-    let mut orphans: Vec<(Stream, Vec<(u32, u8, u8)>)> = Vec::new();
+    let mut controllers: BTreeMap<Stream, Vec<(u32, u8, u8)>> = BTreeMap::new();
     for (t, track) in smf.tracks.iter().enumerate() {
         // The tracks of a format 2 file are sequences of their own: a channel of one is not of another.
         let sequence = if smf.format == 2 { t } else { 0 };
@@ -590,10 +597,12 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, r: &mut Report) -
             }
         }
         let mut setups = setups(track, smf.ticks, r);
-        // The controllers of a channel the track plays no notes on (a track of a file's mixing, say).
+        // The controllers of a channel the track plays no notes on (a track of the file's mixing,
+        // say) are for every track that does. (Those on a track that plays it are that track's
+        // own: files give each of the tracks that share a channel its own settings.)
         for (ch, (notes, setup)) in by_channel.iter().zip(&mut setups).enumerate() {
             if notes.is_empty() && !setup.controls.is_empty() {
-                orphans.push(((sequence, ch), std::mem::take(&mut setup.controls)));
+                controllers.entry((sequence, ch)).or_default().append(&mut setup.controls);
             }
         }
         // A track of several channels names none of them.
@@ -606,7 +615,6 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, r: &mut Report) -
             };
             if parts.len() >= MAX_PARTS && !parts.contains_key(&key) {
                 r.lost("notes of tracks past the most that become channels", notes.len());
-                r.lost("controller changes of tracks past the most that become channels", setup.controls.len());
                 continue;
             }
             let part = parts.entry(key).or_insert_with(|| Part { fallback, ..Part::default() });
@@ -652,18 +660,18 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, r: &mut Report) -
             part.streams.entry((sequence, ch)).or_default().extend(theirs.controls);
         }
     }
-    // A channel's controllers on a track without its notes go to the one part that plays the
-    // channel (of the same sequence); with none or several to choose from they are counted.
-    for (source, controls) in orphans {
-        let mut takers = parts.values_mut().filter(|part| part.sources.get(&source).is_some_and(|notes| *notes > 0));
-        match (takers.next(), takers.next()) {
-            (Some(part), None) => part.streams.entry(source).or_default().extend(controls),
-            _ => r.lost("controller changes of a MIDI channel that no one track plays", controls.len()),
+    // A channel's controllers from tracks without its notes go to every part that brings in notes
+    // of it (of the same sequence); those of a channel none does are counted.
+    for (source, controls) in controllers {
+        let mut takers = parts.values_mut().filter(|part| part.sources.get(&source).is_some_and(|notes| *notes > 0)).peekable();
+        if takers.peek().is_none() {
+            r.lost("controller changes of a MIDI channel no notes are brought in for", controls.len());
+        }
+        for part in takers {
+            part.streams.entry(source).or_default().extend(controls.iter().copied());
         }
     }
-    // A part that brings in no notes (the import is full) brings in none of its controllers either.
-    let (mut parts, empty): (Vec<Part>, Vec<Part>) = parts.into_values().partition(|part| !part.notes.is_empty());
-    r.lost("controller changes of tracks past the most notes one import brings in", empty.iter().flat_map(|part| part.streams.values()).map(Vec::len).sum());
+    let mut parts: Vec<Part> = parts.into_values().filter(|part| !part.notes.is_empty()).collect();
     for part in &mut parts {
         part.settle(r);
         if grid > 1 {
@@ -741,11 +749,19 @@ fn thinned(map: Vec<(u32, f32)>, what: &str, r: &mut Report) -> Vec<(u32, f32)> 
     map.into_iter().step_by(every).collect()
 }
 
-/// The playlist track an imported curve goes on: one that is neither locked nor muted (automation
-/// on a muted track does not play), an empty one first. None when every track is one or the other.
-fn playing_track(project: &Project) -> Option<usize> {
-    let open = || project.tracks.iter().enumerate().filter(|(_, track)| !track.locked && !track.muted).map(|(i, _)| i);
-    open().find(|t| !project.clips.iter().any(|c| c.track == *t)).or_else(|| open().next())
+/// The playlist track an imported curve from `from` to `to` goes on: one that is neither locked
+/// nor muted (automation on a muted track does not play) and has nothing between those ticks, so
+/// the clip covers no other; failing that, a track added at the end. None when the playlist
+/// holds as many tracks as it can.
+fn playing_track(project: &mut Project, from: u32, to: u32) -> Option<usize> {
+    let clear = |t: usize| !project.clips.iter().any(|c| c.track == t && c.start < to && c.start.saturating_add(c.len) > from);
+    let open = project.tracks.iter().enumerate().find(|(t, track)| !track.locked && !track.muted && clear(*t)).map(|(t, _)| t);
+    open.or_else(|| {
+        (project.tracks.len() < loopcraft_project::MAX_TRACKS).then(|| {
+            project.tracks.push(loopcraft_project::Track::default());
+            project.tracks.len() - 1
+        })
+    })
 }
 
 /// What an import made.
@@ -823,12 +839,12 @@ fn place(project: &mut Project, parts: Vec<Part>, file: &Source, o: &ImportOptio
     let end = notes.iter().flat_map(|(_, notes)| notes).map(|n| n.start.saturating_add(n.len)).max().unwrap_or(0).min(MAX_TICK);
     let bar = project.bar_ticks().max(1);
     let whole = |ticks: u32| ticks.div_ceil(bar).max(1).saturating_mul(bar);
-    // A curve of steps, as a file's changes are, in a clip `length` long (given its last point) on
-    // a playlist track that plays it (one neither locked nor muted, an empty one first) from where
-    // the file lands; false when no track takes it.
+    // A curve of steps, as a file's changes are, in a clip `length` long (given its last point)
+    // from where the file lands, on a playlist track that plays it and is free there
+    // ([`playing_track`]); false when no track takes it.
     let steps = |project: &mut Project, name: String, target: Target, levels: Vec<(u32, f32)>, length: &dyn Fn(u32) -> u32| {
-        let Some(lane) = playing_track(project) else { return false };
-        let length = length(levels.last().map_or(0, |(tick, _)| *tick));
+        let length = length(levels.last().map_or(0, |(tick, _)| *tick)).clamp(1, MAX_TICK);
+        let Some(lane) = playing_track(project, at, at.saturating_add(length)) else { return false };
         let points = levels.into_iter().map(|(tick, level)| AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(tick, level) }).collect();
         project.automation.push(AutomationClip { name, target, points, ..AutomationClip::default() });
         project.clips.push(clip(lane, at, length, ClipSource::Automation { index: project.automation.len() - 1 }));

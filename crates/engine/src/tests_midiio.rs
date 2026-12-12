@@ -284,25 +284,29 @@ fn volume_expression_pan_and_modulation_become_automation_clips() {
     let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "intoPattern", "part": 0}));
     assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 8, "other controllers": 1}));
 
-    // With every playlist track locked, a curve has nowhere to go: it is counted, not put on a locked track.
+    // A curve never goes on a locked or a muted track (where it would not play): with every track
+    // one or the other, the curves get tracks added after them.
+    let curve_tracks = |s: &Session| s.project.clips.iter().filter(|c| matches!(c.source, ClipSource::Automation { .. })).map(|c| c.track).collect::<Vec<_>>();
+    for (locked, muted) in [(true, false), (false, true)] {
+        let mut s = Session::default();
+        let count = s.project.tracks.len();
+        s.edit().tracks.iter_mut().for_each(|t| (t.locked, t.muted) = (locked, muted));
+        run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "appendChannels"}));
+        assert_eq!((curve_tracks(&s), s.project.tracks.len()), (vec![count, count + 1, count + 2], count + 3));
+    }
+    // With the playlist full of locked tracks, a curve has nowhere to go: it is counted.
     let mut s = Session::default();
+    s.edit().tracks.resize(loopcraft_project::MAX_TRACKS, loopcraft_project::Track::default());
     s.edit().tracks.iter_mut().for_each(|t| t.locked = true);
     let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "appendChannels"}));
-    assert!(s.project.automation.is_empty() && s.project.clips.iter().all(|c| !matches!(c.source, ClipSource::Automation { .. })), "{out}");
+    assert!(s.project.automation.is_empty() && s.project.tracks.len() == loopcraft_project::MAX_TRACKS, "{out}");
     assert_eq!(out["dropped"]["controller changes with no playlist track to play them on"], json!(5));
 
-    // Nor does a curve go on a muted track, where it would not play: with the notes sent to track
-    // 2 and track 0 muted, the curves take tracks 1, 3 and 4; with every track muted they are counted.
+    // With the notes sent to track 2 and track 0 muted, the curves take tracks 1, 3 and 4.
     let mut s = Session::default();
     s.edit().tracks[0].muted = true;
     run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "appendChannels", "track": 2}));
-    let tracks: Vec<_> = s.project.clips.iter().map(|c| (c.track, matches!(c.source, ClipSource::Automation { .. }))).collect();
-    assert_eq!(tracks, [(2, false), (1, true), (3, true), (4, true)]);
-    let mut s = Session::default();
-    s.edit().tracks.iter_mut().for_each(|t| t.muted = true);
-    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "appendChannels"}));
-    assert!(s.project.automation.is_empty(), "{out}");
-    assert_eq!(out["dropped"]["controller changes with no playlist track to play them on"], json!(5));
+    assert_eq!(curve_tracks(&s), [1, 3, 4]);
 
     // Cut at a marker off the bar line, the patterns end at 100 + 384 (the notes from 100 to 390
     // take a bar from there): the curve, which changes inside that, ends there too.
@@ -398,8 +402,40 @@ fn controllers_follow_their_midi_channel_across_tracks_and_merged_channels_keep_
         assert_eq!(p.channels.len(), 1, "{split}");
         let curve: Vec<_> = p.automation.iter().map(|a| (a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
         assert_eq!(curve, [(Target::ChannelVolume { channel: p.channels[0].id }, vec![(0, 1.0), (192, 0.0)])], "{split}");
-        assert_eq!(out["dropped"], json!({"controller changes of a MIDI channel that no one track plays": 1}), "{split}");
+        assert_eq!(out["dropped"], json!({"controller changes of a MIDI channel no notes are brought in for": 1}), "{split}");
     }
+
+    // Two tracks that play the same channel, by track: the mixing track's volume is for both.
+    let mut shared = file.clone();
+    shared.tracks.insert(1, Track { name: "Bass".into(), notes: vec![note(0, 384, 36, 100, 0)], ..Track::default() });
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "shared.mid", &shared), "mode": "newProject", "split": "byTrack"}));
+    let p = &*s.project;
+    let curves: Vec<_> = p.automation.iter().map(|a| (a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
+    let both: Vec<_> = p.channels.iter().map(|c| (Target::ChannelVolume { channel: c.id }, vec![(0, 1.0), (192, 0.0)])).collect();
+    assert_eq!((p.channels.len(), curves), (2, both));
+    assert_eq!(out["dropped"], json!({"controller changes of a MIDI channel no notes are brought in for": 1}));
+
+    // More curves than the playlist has empty tracks: each still gets a track of its own, where it
+    // covers no other clip, the playlist growing for them.
+    let crowded = Smf {
+        tracks: (0..40u8)
+            .map(|i| Track {
+                notes: vec![note(0, 384, 60, 100, i % 15)],
+                changes: vec![control(0, i % 15, cc::VOLUME, 100), control(192, i % 15, cc::VOLUME, 50)],
+                ..Track::default()
+            })
+            .collect(),
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    run(&mut s, "file.importMidi", json!({"path": saved(&dir, "crowded.mid", &crowded), "mode": "newProject"}));
+    let p = &*s.project;
+    assert_eq!(p.automation.len(), 40);
+    let mut used: Vec<_> = p.clips.iter().map(|c| c.track).collect();
+    used.sort_unstable();
+    used.dedup();
+    assert!(used.len() == p.clips.len() && p.tracks.len() >= 41, "{used:?}");
 
     // Two tracks on two MIDI channels merged into one channel: it follows the channel that plays
     // most of the notes, and the other's volume (set again as it comes in) is counted, not made a curve.
@@ -478,7 +514,7 @@ fn controllers_follow_their_midi_channel_across_tracks_and_merged_channels_keep_
         let mut s = Session::default();
         let out = run(&mut s, "file.importMidi", json!({"path": path.to_str().unwrap(), "mode": "newProject", "split": "byTrack"}));
         assert_eq!(s.project.automation.len(), automated, "format {format}: {out}");
-        assert_eq!(out["dropped"].get("controller changes of a MIDI channel that no one track plays").is_some(), automated == 0, "{out}");
+        assert_eq!(out["dropped"].get("controller changes of a MIDI channel no notes are brought in for").is_some(), automated == 0, "{out}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -700,6 +736,20 @@ fn hostile_and_huge_files_are_errors_or_bounded_imports() {
     let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "crowd2.mid", &crowd), "mode": "newProject", "split": "single"}));
     assert_eq!((s.project.automation.len(), s.project.channels[0].volume), (0, Channel::default().volume), "{out}");
     assert_eq!(out["dropped"]["controller changes of MIDI channels merged into a channel that follows another's"], json!(1));
+    // A channel none of whose notes are brought in is counted even when it says what the followed one says.
+    let crowd = Smf {
+        tracks: vec![
+            Track {
+                notes: (0..MAX_NOTES as u32).map(|i| note(i, 1, 60, 100, 0)).collect(),
+                changes: vec![set(0, 0, What::Control(cc::EXPRESSION), 100)],
+                ..Track::default()
+            },
+            Track { notes: vec![note(0, 1, 64, 100, 1)], changes: vec![set(0, 1, What::Control(cc::EXPRESSION), 100)], ..Track::default() },
+        ],
+        ..Smf::default()
+    };
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "crowd3.mid", &crowd), "mode": "newProject", "split": "single"}));
+    assert_eq!(out["dropped"]["controller changes of MIDI channels merged into a channel that follows another's"], json!(1), "{out}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
