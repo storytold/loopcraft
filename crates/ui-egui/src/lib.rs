@@ -17,6 +17,7 @@ mod autocurve;
 mod autoedit;
 mod browser;
 mod composer;
+mod contributors;
 mod control;
 mod controllers;
 mod export;
@@ -1280,7 +1281,7 @@ impl LoopcraftApp {
                         self.notice = "Diagnostics copied".into();
                     }
                 });
-                ui.add_space(8.0);
+                ui.collapsing("Contributors", |ui| crate::contributors::show(ui, "Contributor credits unavailable"));
             },
         );
         self.session.view.about = open && !self.escaped(ctx, id);
