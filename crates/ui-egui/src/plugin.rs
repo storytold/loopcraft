@@ -127,9 +127,10 @@ pub fn show_windows(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect
         if let Some((_, at)) = stood.iter().find(|(moved, _)| *moved == target) {
             window = window.current_pos(*at);
         }
-        window.show(ctx, |ui| editor(app, ui, &project, place, plugin));
+        window.show(ctx, |ui| editor(app, ui, &project, target, place, plugin));
         if !open || app.escaped(ctx, window_id(target)) {
             app.plugin_windows.retain(|w| *w != target);
+            app.plugin_auto_editors.retain(|w| *w != target);
         }
     }
 }
@@ -177,9 +178,9 @@ fn grid(shape: &[usize], columns: usize, count: usize) -> Vec<(usize, usize)> {
     cells
 }
 
-fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place, plugin: &Plugin) {
+fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, plugin_target: PluginTarget, target: Place, plugin: &Plugin) {
     if let Some(hosted) = plugin.hosted.as_deref() {
-        return installed(app, ui, target, hosted);
+        return installed(app, ui, plugin_target, target, hosted);
     }
     let params = plugin.kind.params();
     let (filed, eq, measured) = (plugin.kind.takes_sample(), plugin.kind == PluginKind::ParametricEq, plugin.kind == PluginKind::Analyser);
@@ -456,7 +457,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
 /// have one.
 /// An installed plugin's window: what it is, whether it plays, and the button that shows its own
 /// editor, where its knobs are.
-fn installed(app: &mut LoopcraftApp, ui: &mut Ui, target: Place, hosted: &Hosted) {
+fn installed(app: &mut LoopcraftApp, ui: &mut Ui, plugin_target: PluginTarget, target: Place, hosted: &Hosted) {
     let tag = format!("plugin.{target:?}");
     let (rect, _) = ui.allocate_exact_size(vec2(CELL.x * 4.0 + 12.0, 112.0), Sense::hover());
     let p = ui.painter().clone();
@@ -468,6 +469,18 @@ fn installed(app: &mut LoopcraftApp, ui: &mut Ui, target: Place, hosted: &Hosted
     // The copy the song plays, and what became of it.
     let hosts = app.session.with_renderer(|r| r.hosts());
     let handle = hosts.get(hosted.uid).and_then(|shared| shared.try_lock().ok().map(|plugin| plugin.handle())).filter(|handle| *handle != 0);
+    if let Some(handle) = handle {
+        if app.plugin_auto_editors.contains(&plugin_target) {
+            app.plugin_auto_editors.retain(|w| *w != plugin_target);
+            if let Some(host) = app.plugin_host.as_mut()
+                && let Err(why) = host.open_editor(handle, &hosted.name)
+            {
+                app.status = why;
+            }
+        }
+    } else if hosts.failure(hosted.uid).is_some() {
+        app.plugin_auto_editors.retain(|w| *w != plugin_target);
+    }
     let host = app.plugin_host.as_ref();
     let status = match (handle, hosts.failure(hosted.uid)) {
         (Some(handle), _) => host.and_then(|host| host.stopped(handle)).map_or_else(|| "Loaded".to_string(), |why| format!("Stopped after {why}")),
