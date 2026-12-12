@@ -663,9 +663,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let slot = |col: usize| focus::Cell::at(headed, col, i).stop(headed);
         let after_lock = usize::from(track.locked);
         let id = format!("playlist.track{i}");
-        // The whole header takes a drag out of the browser. It only senses the pointer, so the name
+        // The track's whole row of the header column (the gaps around the block and the strip up
+        // to the grid too) takes a drag out of the browser. It only senses the pointer, so the name
         // and the keys over it, laid out after it, keep their clicks.
-        let whole_head = head.intersect(heads);
+        let whole_head = Rect::from_min_size(pos2(heads.left(), y), vec2(heads.width(), tall)).intersect(heads);
         if whole_head.is_positive() {
             let hint = "Track header: drop a sound, a pattern or an automation clip from the browser here to place it on this track at the playhead";
             let resp = widgets::hit(app, ui, &format!("{id}.head"), whole_head, Sense::hover(), hint);

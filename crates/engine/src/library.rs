@@ -27,7 +27,11 @@ pub const COMMANDS: &[Command] = &[
         "path (a file) | item (a browser row's id, for what is no file), on? (toggles when omitted)",
         favorite,
     ),
-    cmd("browser.favorites", "List favourites", "", "", "", |_, _| Ok(json!([favorites(), favorite_items()].concat()))),
+    cmd("browser.favorites", "List favourites", "", "", "", |s, _| {
+        // Then the open project's own: its starred automation clips, by their rows' ids.
+        let clips = s.project.automation.iter().enumerate().filter(|(_, clip)| clip.favorite).map(|(i, _)| format!("browser.automation{i}"));
+        Ok(json!([favorites(), favorite_items(), clips.collect()].concat()))
+    }),
     cmd(
         "browser.tag",
         "Tag a browser item",
@@ -270,7 +274,7 @@ fn find_files(query: &str, limit: usize) -> (Vec<Value>, bool) {
 }
 
 /// Everything the browser shows whose name contains the query, whatever the case: patterns,
-/// channels, plugins, presets, then files in the added folders.
+/// automation clips, channels, plugins, presets, then files in the added folders.
 fn search(s: &mut Session, p: &Value) -> Result<Value> {
     let query = text(p, "query").map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
     let query = query.ok_or_else(|| Error::BadParam("'query' (the text to look for) is required".into()))?;
@@ -280,6 +284,7 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
     let project = &s.project;
     let mut matches: Vec<Value> =
         (project.patterns.iter().enumerate().filter(|(_, pat)| hit(&pat.name)).map(|(i, pat)| named(&pat.name, "pattern", "pattern", json!(i))))
+            .chain(project.automation.iter().enumerate().filter(|(_, a)| hit(&a.name)).map(|(i, a)| named(&a.name, "automation", "automation", json!(i))))
             .chain(project.channels.iter().enumerate().filter(|(_, ch)| hit(&ch.name)).map(|(i, ch)| named(&ch.name, "channel", "channel", json!(i))))
             .chain(
                 PluginKind::ALL
@@ -414,5 +419,32 @@ mod tests {
         s.execute("browser.removeFolder", &json!({"path": path})).unwrap();
         assert!(!s.can_undo(), "searching and starring are not edits");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn automation_clips_are_searched_and_listed_with_the_favourites() {
+        let mut s = Session::default();
+        for name in ["Filter sweep", "Tempo ramp", "Sweep back"] {
+            s.execute("automation.add", &json!({"target": {"type": "tempo"}, "name": name})).unwrap();
+        }
+        // Found by name, any case, by their place in the project's list.
+        let found = s.execute("browser.search", &json!({"query": "SWEEP"})).unwrap();
+        let clips: Vec<_> = found["matches"].as_array().unwrap().iter().filter(|m| m["kind"] == "automation").cloned().collect();
+        assert_eq!(
+            clips,
+            [json!({"name": "Filter sweep", "kind": "automation", "automation": 0}), json!({"name": "Sweep back", "kind": "automation", "automation": 2})]
+        );
+        // The starred ones are among the favourites, by their rows' ids, and only while starred.
+        let clips = |s: &mut Session| {
+            let all = s.execute("browser.favorites", &json!({})).unwrap();
+            all.as_array().unwrap().iter().filter_map(Value::as_str).filter(|f| f.starts_with("browser.automation")).map(str::to_string).collect::<Vec<_>>()
+        };
+        assert!(clips(&mut s).is_empty());
+        s.execute("automation.favorite", &json!({"automation": 1})).unwrap();
+        assert_eq!(clips(&mut s), ["browser.automation1"]);
+        s.execute("automation.remove", &json!({"automation": 0})).unwrap();
+        assert_eq!(clips(&mut s), ["browser.automation0"], "the star went where the clip went");
+        s.execute("automation.favorite", &json!({"automation": 0})).unwrap();
+        assert!(clips(&mut s).is_empty());
     }
 }

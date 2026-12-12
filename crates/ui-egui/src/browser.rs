@@ -1600,6 +1600,15 @@ mod tests {
         assert_eq!((project.clips.len(), clip.track, &clip.source), (clips + 1, 5, &loopcraft_project::ClipSource::Automation { index: 0 }));
         rig.run("edit.undo", json!({}));
         assert_eq!(rig.app().session.project.clips.len(), clips);
+        // And in the strip between the header and the grid.
+        let grid = rig.rect("playlist.grid");
+        let edge = pos2(grid.left() - 3.0, head.center().y);
+        assert!(edge.x > head.right() - 12.0, "{head:?} {grid:?}");
+        rig.send("ui.drag", json!({"from": "browser.automation0", "to": [edge.x, edge.y]}));
+        let project = rig.app().session.project.clone();
+        assert_eq!((project.clips.len(), project.clips.last().map(|c| c.track)), (clips + 1, Some(5)));
+        rig.run("edit.undo", json!({}));
+        assert_eq!(rig.app().session.project.clips.len(), clips);
 
         // Its menu stars it in the project, and the Favourites tab keeps it.
         rig.run("automation.add", json!({"target": {"type": "tempo"}, "name": "Tempo ramp"}));

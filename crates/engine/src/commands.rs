@@ -1321,7 +1321,7 @@ fn automation_favorite(s: &mut Session, p: &Value) -> Result<Value> {
     let i = p.get("automation").and_then(whole).ok_or_else(|| Error::BadParam("'automation' (a non-negative integer) is required".into()))?;
     let starred = s.project.automation.get(i).ok_or_else(|| missing("automation clip", i))?.favorite;
     let on = match p.get("on") {
-        None | Some(Value::Null) => !starred,
+        None => !starred,
         Some(on) => on.as_bool().ok_or_else(|| Error::BadParam("'on' must be true or false".into()))?,
     };
     if let Some(clip) = s.edit().automation.get_mut(i) {

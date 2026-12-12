@@ -434,6 +434,7 @@ fn an_automation_clips_star_stays_with_it() {
         json!({"automation": "0"}),
         json!({"automation": 0, "on": "no"}),
         json!({"automation": 0, "on": 0}),
+        json!({"automation": 0, "on": null}),
     ] {
         assert!(s.execute("automation.favorite", &bad).is_err(), "{bad}");
         assert!(s.project.automation[0].favorite, "{bad}");
