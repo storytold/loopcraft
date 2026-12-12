@@ -103,8 +103,9 @@ fn unit(mut out: Vec<f32>) -> Option<Vec<f32>> {
     Some(out)
 }
 
-/// The sample rates a response is read from a file at, in Hz. The resampler's work grows with how
-/// far apart two rates are, so a file that claims a rate outside these is not played.
+/// The sample rates a response is read from a file at, and made for, in Hz. The resampler's work
+/// grows with how far apart two rates are, so a file that claims a rate outside these is not
+/// played, and no file response is made for an output outside them.
 pub const IMPULSE_RATES: std::ops::RangeInclusive<u32> = 4_000..=384_000;
 
 /// Why the decoded `audio` cannot be played as an impulse response, if it cannot: the reverb then
@@ -127,10 +128,11 @@ pub fn unplayable_impulse(audio: &AudioBuffer) -> Option<String> {
 /// The response, left and right, from the file `audio` (a mono file's one channel on both sides)
 /// at `rate`: cut at `decay` seconds, fading out over the last tenth before that. The two sides
 /// share one gain, which brings the louder to unit energy, so the file's stereo image is kept and
-/// a silent side stays silent. `None` when there is nothing in it to play, or it is at a rate
-/// outside [`IMPULSE_RATES`].
+/// a silent side stays silent. `None` when there is nothing in it to play, or the file or `rate`
+/// is outside [`IMPULSE_RATES`].
 pub(crate) fn recorded(audio: &AudioBuffer, decay: f32, rate: f32) -> Option<[Vec<f32>; 2]> {
-    if !(IMPULSE_RATES.contains(&audio.sample_rate) && rate.is_finite() && rate >= 1.0) {
+    // Both rates are bounded, so the resampler's filter and output stay small whoever asks.
+    if !(IMPULSE_RATES.contains(&audio.sample_rate) && rate.is_finite() && IMPULSE_RATES.contains(&(rate as u32))) {
         return None;
     }
     let first = audio.channels.first()?;

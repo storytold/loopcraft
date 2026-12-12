@@ -936,7 +936,8 @@ fn mixer_effect(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let Some(path) = sample else { return Ok(Value::Null) };
     slot.plugin.sample = path.to_string();
-    Ok(json!({"warnings": s.load_samples()}))
+    let given = [slot.plugin.clone()];
+    Ok(json!({"warnings": s.load_impulses(&given)}))
 }
 
 // ---- view ----

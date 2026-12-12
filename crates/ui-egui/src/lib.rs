@@ -926,7 +926,10 @@ impl LoopcraftApp {
         self.notice.clear();
         match self.session.execute(id, &params) {
             Ok(v) => {
-                self.status.clear();
+                // What the command did but warns about (a file it could not read or play) is shown
+                // as an error would be: the command still did what it could.
+                let warned: Vec<&str> = v["warnings"].as_array().map_or(Vec::new(), |w| w.iter().filter_map(Value::as_str).collect());
+                self.status = warned.join("; ");
                 // A plugin added by hand opens its editor. (A command from outside does not come
                 // this way, and a channel made for a file is not asked to show its knobs.)
                 let added = match id {

@@ -301,7 +301,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
 
     if filed {
         let wave = Rect::from_min_size(pos2(rect.left() + 6.0, top), vec2(rect.width() - 12.0, WAVE_H));
-        // A host without a file picker (the web app) loads files only from the browser.
+        // A host without a file picker (the web app) has no files to give an effect.
         let pickable = app.picker.is_some();
         let (what, a, tip) = match plugin.kind {
             PluginKind::SoundFont => ("SoundFont", "a SoundFont", "SoundFont: click to load an .sf2 file"),
@@ -313,7 +313,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
             PluginKind::Convolution => (
                 "Impulse response",
                 "an impulse response",
-                "Impulse response: drop an audio file from the browser (loading one from disk is in the desktop app); right-click to go back to the synthesised space",
+                "Impulse response: loading one from a file is in the desktop app; right-click to go back to the synthesised space",
             ),
             _ => ("Sample", "a sample", "Sample: click to load an audio file"),
         };
@@ -336,7 +336,9 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
                 p.text(wave.center(), Align2::CENTER_CENTER, format!("{} / {}  {name}", index + 1, sf.presets.len()), t::display(13.0), t::TEXT());
             })
         } else {
-            app.session.sample(&plugin.sample).map(|buf| {
+            // A response the reverb cannot play is not drawn as if it played: the hint says so.
+            let playable = |buf: &&std::sync::Arc<AudioBuffer>| plugin.kind != PluginKind::Convolution || loopcraft_audio::unplayable_impulse(buf).is_none();
+            app.session.sample(&plugin.sample).filter(playable).map(|buf| {
                 waveform(&p, inner, buf);
                 match plugin.kind {
                     PluginKind::Sampler => sample_regions(&p, inner, plugin, buf.frames() as f32 / buf.sample_rate.max(1) as f32),
@@ -348,8 +350,11 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         if shown.is_none() {
             let hint = match (plugin.sample.is_empty(), target) {
                 (true, Place::Effect(..)) if pickable => format!("Synthesised space — click to load {a}"),
-                (true, Place::Effect(..)) => format!("Synthesised space — drop {a} here (files load in the desktop app)"),
+                (true, Place::Effect(..)) => format!("Synthesised space — {a} loads from a file in the desktop app"),
                 (true, _) => format!("Click to load {a}"),
+                (false, Place::Effect(..)) if app.session.sample(&plugin.sample).is_some() => {
+                    format!("{what} cannot be played — the synthesised space plays")
+                }
                 (false, Place::Effect(..)) => format!("{what} not found — the synthesised space plays"),
                 (false, _) => format!("{what} not found — click to replace"),
             };
@@ -969,6 +974,19 @@ mod tests {
         assert_eq!(follow(&then, &s.project, clap), Some(clap));
         let then = run(&mut s, "channel.remove", json!({"channel": 3}));
         assert_eq!(follow(&then, &s.project, clap), None);
+    }
+
+    #[test]
+    fn an_impulse_response_that_cannot_be_played_is_reported_in_the_hint_bar() {
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default());
+        app.exec("mixer.addEffect", json!({"insert": 1, "kind": "convolution"}));
+        app.exec("mixer.effect", json!({"insert": 1, "slot": 0, "sample": "no/such/room.wav"}));
+        assert!(app.status.contains("room.wav"), "a missing file: {}", app.status);
+        app.session.add_sample("odd.wav", AudioBuffer { sample_rate: 1, channels: vec![vec![0.5; 10]] });
+        app.exec("mixer.effect", json!({"insert": 1, "slot": 0, "sample": "odd.wav"}));
+        assert!(app.status.contains("odd.wav") && app.status.contains("sample rate"), "a cached file it cannot play: {}", app.status);
+        app.exec("mixer.effect", json!({"insert": 1, "slot": 0, "sample": ""}));
+        assert!(app.status.is_empty(), "the synthesised space: {}", app.status);
     }
 
     #[test]

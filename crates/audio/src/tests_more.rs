@@ -352,6 +352,10 @@ fn a_convolution_reverb_plays_the_file_it_is_given_and_falls_back_without_it() {
         assert!(impulse::recorded(&odd, 4.0, SR).is_none() && crate::unplayable_impulse(&odd).is_some_and(|why| why.contains("sample rate")), "{rate}");
     }
     assert!(crate::unplayable_impulse(file).is_none());
+    // Nor is a response made for an output at such a rate (an edited clip's own, say).
+    for out in [1.0, 3_999.0, 384_001.0, f32::MAX, f32::NAN] {
+        assert!(impulse::recorded(file, 4.0, out).is_none(), "{out}");
+    }
 
     // The sides share one gain: a quieter side stays as much quieter, a silent one silent.
     let quiet = side(2205).iter().map(|s| s * 0.25).collect();

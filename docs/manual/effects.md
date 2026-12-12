@@ -24,8 +24,8 @@ The exact parameters, ranges and defaults of each effect are in the generated
 
 The Convolution Reverb can play a recorded space instead of a synthesised one. In its window, click
 the display under the presets and choose an audio file, or drag an audio file from the browser and
-let go over the display. Right-click the display to go back to the synthesised space. In the web
-app there is no file dialog: drop a file from the browser, or load one in the desktop app.
+let go over the display. Right-click the display to go back to the synthesised space. Loading an
+impulse response from a file is in the desktop app; the web app plays the synthesised spaces.
 
 - A mono file plays on both sides; a stereo file keeps its own balance between them, and a silent
   side stays silent.
@@ -35,8 +35,9 @@ app there is no file dialog: drop a file from the browser, or load one in the de
 - The file travels with the project like a sampler's: a zipped package carries it, and a saved
   mixer track state (`.loopmix`) points to it.
 - A file that is missing, cannot be read, holds only silence or has a sample rate outside 4 to
-  384 kHz is reported when the project or track state opens, and the reverb plays its
-  synthesised space instead.
+  384 kHz is reported in the hint bar when it is loaded or the project or track state opens, the
+  display says the synthesised space plays, and the reverb plays it instead.
+- The audio editor does not apply effects to audio at a sample rate outside 4 to 384 kHz.
 
 ## Tone
 

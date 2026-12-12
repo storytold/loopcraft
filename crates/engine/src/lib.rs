@@ -542,6 +542,22 @@ impl Session {
         problems
     }
 
+    /// [`Session::load_samples`], and then a warning for each impulse response of `plugins` (the
+    /// effects an operation just gave a file) that cannot be played, whether its file was read
+    /// now or was in the bank already. A file is reported once.
+    pub(crate) fn load_impulses(&mut self, plugins: &[Plugin]) -> Vec<String> {
+        let mut problems = self.load_samples();
+        for path in plugins.iter().filter(|p| p.kind == PluginKind::Convolution).flat_map(Plugin::files) {
+            let told = format!("{path}: ");
+            if !problems.iter().any(|p| p.starts_with(&told))
+                && let Some(why) = self.bank.get(path).and_then(|audio| loopcraft_audio::unplayable_impulse(audio))
+            {
+                problems.push(format!("{told}{why}"));
+            }
+        }
+        problems
+    }
+
     /// Registers decoded audio under `name` (the web app and tests have no file system).
     pub fn add_sample(&mut self, name: &str, buf: AudioBuffer) {
         let bank = Arc::make_mut(&mut self.bank);

@@ -660,6 +660,11 @@ fn effect(
     } else if p.get("version").and_then(Value::as_u64) != Some(version) {
         return Err(Error::BadParam("the sample was edited while the effect rendered: run it again".into()));
     }
+    // The effects run at the audio's own rate: one far outside the usual is not rendered at.
+    if !loopcraft_audio::IMPULSE_RATES.contains(&buf.sample_rate) {
+        let (lo, hi) = (loopcraft_audio::IMPULSE_RATES.start(), loopcraft_audio::IMPULSE_RATES.end());
+        return Err(Error::BadParam(format!("effects cannot be applied to audio at {} Hz: its rate must be {lo} to {hi} Hz", buf.sample_rate)));
+    }
     let tail = num(p, "tail").map_or(0.0, |t| if t.is_finite() { t.clamp(0.0, 30.0) as f32 } else { 0.0 });
     let tempo = s.project.tempo;
     let (input, bank) = (edit::cut(buf, from, to), s.bank());

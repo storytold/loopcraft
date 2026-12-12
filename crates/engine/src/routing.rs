@@ -489,10 +489,12 @@ fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let state: Insert = serde_json::from_value(json).map_err(|e| not_a_state(e.to_string()))?;
     let effects = state.effects.len().min(MAX_EFFECTS);
+    let at = index(p, "insert", s.insert)?;
     adopt(insert_mut(s, p)?, state);
-    reslot(s, index(p, "insert", s.insert)?, |_| None);
+    reslot(s, at, |_| None);
     // The files its effects play (a reverb's impulse response) are read, or reported.
-    Ok(json!({"effects": effects, "warnings": s.load_samples()}))
+    let given: Vec<_> = s.project.mixer.get(at).map_or(Vec::new(), |insert| insert.effects.iter().map(|slot| slot.plugin.clone()).collect());
+    Ok(json!({"effects": effects, "warnings": s.load_impulses(&given)}))
 }
 
 fn layout(s: &mut Session, p: &Value) -> Result<Value> {
@@ -799,6 +801,14 @@ mod tests {
         let mut odd = Session::default();
         let warnings = run(&mut odd, "mixer.loadState", json!({"insert": 2, "path": state.to_str().unwrap()}))["warnings"].clone();
         assert!(warnings.as_array().is_some_and(|w| w.len() == 1 && w[0].as_str().is_some_and(|w| w.contains("sample rate"))), "{warnings}");
+        // So is one that was in the bank already (a sampler's, say), once.
+        let mut cached = Session::default();
+        cached.add_sample(file.to_str().unwrap(), loopcraft_dsp::AudioBuffer { sample_rate: 1, channels: vec![vec![0.5; 10]] });
+        let warnings = run(&mut cached, "mixer.loadState", json!({"insert": 2, "path": state.to_str().unwrap()}))["warnings"].clone();
+        assert!(warnings.as_array().is_some_and(|w| w.len() == 1 && w[0].as_str().is_some_and(|w| w.contains("sample rate"))), "{warnings}");
+        cached.add_sample("silent.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 10]] });
+        let warnings = run(&mut cached, "mixer.effect", json!({"insert": 2, "slot": 0, "sample": "silent.wav"}))["warnings"].clone();
+        assert!(warnings.as_array().is_some_and(|w| w.len() == 1 && w[0].as_str().is_some_and(|w| w.contains("silence"))), "{warnings}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
