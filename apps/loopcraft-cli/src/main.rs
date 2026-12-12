@@ -191,7 +191,11 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<(), String> {
             // The options are the command's parameters.
             let mut params = json!(options);
             params["path"] = json!(path);
-            say!("{}", open(&args)?.execute("file.export", &params).map_err(|e| e.to_string())?);
+            let rendered = open(&args)?.execute("file.export", &params).map_err(|e| e.to_string())?;
+            for warning in rendered["warnings"].as_array().into_iter().flatten() {
+                eprintln!("warning: {}", warning.as_str().unwrap_or_default());
+            }
+            say!("{rendered}");
         }
         "convert" => {
             let args = Args::parse(argv, &["--bits", "--split", "--patterns", "--quantize", "--soundfont", "--what"])?;

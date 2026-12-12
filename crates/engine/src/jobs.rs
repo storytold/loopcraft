@@ -15,9 +15,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
-use loopcraft_audio::{Offline, PlayMode, SampleBank};
+use loopcraft_audio::{Hosts, Offline, PlayMode, SampleBank};
 use loopcraft_dsp::AudioBuffer;
-use loopcraft_project::Project;
+use loopcraft_project::{Hosted, Project};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -148,6 +148,8 @@ pub struct RenderJob {
     temps: Vec<(String, String)>,
     stage: Stage,
     files: Vec<String>,
+    /// What a render left out or passed through, as the result says: hosted plugins that did not load.
+    warnings: Vec<String>,
     out: Output,
 }
 
@@ -180,6 +182,7 @@ impl RenderJob {
             temps: Vec::new(),
             stage: Stage::Rendering,
             files: Vec::new(),
+            warnings: Vec::new(),
             out: Output::default(),
         }
     }
@@ -242,6 +245,11 @@ impl RenderJob {
         }
         let Some((render, file)) = self.rendering.take() else { return Ok(None) };
         self.count.1 += 1;
+        for warning in unloaded(&self.source.project, &render.hosts()) {
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
         let (audio, body) = render.finish();
         let Some(o) = self.write else {
             self.out.audio = Some(audio);
@@ -270,8 +278,37 @@ impl RenderJob {
         if self.folder.is_some() {
             self.out.value = json!({"files": self.files});
         }
+        if self.write.is_some() {
+            self.out.value["warnings"] = json!(self.warnings);
+        }
         Ok(std::mem::take(&mut self.out))
     }
+}
+
+/// What each hosted plugin of `project` that did not load costs the render, in words: an
+/// instrument leaves its channel silent, an effect passes the sound through. What is not heard
+/// either way (a muted or unsoloed channel or mixer track, an effect switched off) is not mentioned.
+fn unloaded(project: &Project, hosts: &Hosts) -> Vec<String> {
+    let name = |plugin: &Hosted| format!("{} ({})", plugin.name, plugin.format.label());
+    let mut found = Vec::new();
+    for channel in project.channels.iter().enumerate().filter(|(i, _)| project.channel_audible(*i)).map(|(_, c)| c) {
+        if let Some((hosted, why)) = channel.plugin.hosted.as_deref().and_then(|h| hosts.failure(h.uid).map(|why| (h, why))) {
+            found.push(format!("channel \"{}\": {} is not loaded, so the channel is silent in this render ({why})", channel.name, name(hosted)));
+        }
+    }
+    for (i, insert) in project.mixer.iter().enumerate().filter(|(i, _)| project.insert_audible(*i)) {
+        let track = match (insert.name.is_empty(), i) {
+            (false, _) => insert.name.clone(),
+            (true, 0) => "Master".into(),
+            (true, _) => format!("Insert {i}"),
+        };
+        for slot in insert.effects.iter().filter(|slot| slot.enabled) {
+            if let Some((hosted, why)) = slot.plugin.hosted.as_deref().and_then(|h| hosts.failure(h.uid).map(|why| (h, why))) {
+                found.push(format!("mixer track \"{track}\": {} is not loaded, so the sound passes through it unchanged ({why})", name(hosted)));
+            }
+        }
+    }
+    found
 }
 
 impl Job for RenderJob {

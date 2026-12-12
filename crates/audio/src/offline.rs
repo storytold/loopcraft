@@ -254,6 +254,11 @@ impl Offline {
         !matches!(self.phase, Phase::Done)
     }
 
+    /// The plugins of other makers this render plays, loaded or not ([`Hosts::failures`]).
+    pub fn hosts(&self) -> Arc<Hosts> {
+        self.r.hosts()
+    }
+
     /// Frames made so far: what tells how far along the render is.
     pub fn rendered(&self) -> usize {
         self.out.frames()

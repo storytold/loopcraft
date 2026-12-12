@@ -697,6 +697,49 @@ mod tests {
     }
 
     #[test]
+    fn an_export_names_the_installed_plugins_that_did_not_load() {
+        use loopcraft_project::{EffectSlot, Format as Kind, Hosted};
+        let (mut s, dir) = demo();
+        let hosted = |name: &str, uid| Hosted {
+            format: Kind::Vst3,
+            path: "x.vst3".into(),
+            id: name.into(),
+            name: name.into(),
+            vendor: String::new(),
+            state: String::new(),
+            uid,
+        };
+        s.edit().add_channel(Channel { name: "Lead".into(), plugin: Plugin::of_hosted(hosted("Surge XT", 901), true), ..Channel::default() });
+        let mut project = (*s.project).clone();
+        project.mixer[1].effects.push(EffectSlot { plugin: Plugin::of_hosted(hosted("Big Verb", 902), false), ..EffectSlot::default() });
+        s.project = Arc::new(project);
+        let options = json!({"mode": "loop", "sample_rate": 8000, "tail_mode": "cut"});
+        let said = |out: &Value| out["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect::<Vec<_>>();
+        // Whole mix, and stems of every channel: each plugin is named once, with its place and what it costs.
+        for (name, extra) in [("mix.wav", json!({})), ("stems", json!({"split": "channels"}))] {
+            let out = export(&mut s, "file.export", &dir.join(name), &[options.clone(), extra]);
+            let warnings = said(&out);
+            assert_eq!(warnings.len(), 2, "{out}");
+            assert!(
+                warnings[0].contains("Lead") && warnings[0].contains("Surge XT") && warnings[0].contains("silent") && warnings[0].contains("does not load"),
+                "{warnings:?}"
+            );
+            assert!(
+                warnings[1].contains(&s.project.mixer[1].name) && warnings[1].contains("Big Verb") && warnings[1].contains("passes through"),
+                "{warnings:?}"
+            );
+        }
+        // A muted channel is not heard, so its plugin is not worth a warning.
+        s.execute("channel.set", &json!({"channel": s.project.channels.len() - 1, "muted": true})).unwrap();
+        assert_eq!(said(&export(&mut s, "file.export", &dir.join("muted.wav"), std::slice::from_ref(&options))).len(), 1);
+        // Nor is an effect that is switched off.
+        let slot = s.project.mixer[1].effects.len() - 1;
+        s.execute("mixer.effect", &json!({"insert": 1, "slot": slot, "enabled": false})).unwrap();
+        assert!(said(&export(&mut s, "file.export", &dir.join("off.wav"), &[options])).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn depths_round_trip_and_normalise_hits_its_peak() {
         let (mut s, dir) = demo();
         let at = |name: &str| dir.join(name).to_str().unwrap().to_string();
