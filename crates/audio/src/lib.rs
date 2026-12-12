@@ -796,7 +796,7 @@ impl Renderer {
             && let Some(v) = self.voices.iter_mut().rfind(held)
         {
             let frames = f64::from(s.porta()) / 1000.0 * f64::from(self.sample_rate);
-            return v.legato(at, f32::from(e.key) + e.fine - f32::from(v.key), frames, gate, played);
+            return v.legato(at, f32::from(e.key) + e.fine - f32::from(v.key), frames, gate, played, (e.cutoff, e.resonance));
         }
         // A waiting note that cuts this one off does so when its time comes.
         let mut cut = None;
@@ -1227,6 +1227,7 @@ impl Renderer {
                 let [bent, bending] = bends.get(v.channel).copied().unwrap_or([1.0; 2]);
                 let bend_glide = (bending - bent) / frames.max(1) as f32;
                 for (i, (l, r)) in l.iter_mut().zip(r.iter_mut()).enumerate().skip(start) {
+                    v.catch_up(ch);
                     // (Standing still, `glide` is 0 and this is `from` to the bit.)
                     let (a, b) = v.next_at((from + glide * i as f32) * (bent + bend_glide * i as f32))?;
                     *l += a * gain * pl;

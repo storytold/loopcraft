@@ -66,7 +66,7 @@ pub const COMMANDS: &[Command] = &[
         "",
         "",
         addressed!(
-            ", field? (velocity|pan|fine, default velocity), multiply? (0–4, default 1), offset? (-1–1 of the field's range, default 0), tension? (-1–1: bends the levels up or down before they are scaled)"
+            ", field? (velocity|pan|fine|cutoff|resonance, default velocity), multiply? (0–4, default 1), offset? (-1–1 of the field's range, default 0), tension? (-1–1: bends the levels up or down before they are scaled)"
         ),
         scale_levels,
     ),
@@ -76,7 +76,7 @@ pub const COMMANDS: &[Command] = &[
         "",
         "",
         addressed!(
-            ", field? (velocity|pan|fine, default velocity), shape? (sine|triangle|saw|random), rate (beats a cycle, 0.0625–64), depth (0–1 of the field's range), phase? (0–1 of a cycle), center? (the level it swings around, in the field's units; each note's own when omitted), seed? (integer, for the random shape)"
+            ", field? (velocity|pan|fine|cutoff|resonance, default velocity), shape? (sine|triangle|saw|random), rate (beats a cycle, 0.0625–64), depth (0–1 of the field's range), phase? (0–1 of a cycle), center? (the level it swings around, in the field's units; each note's own when omitted), seed? (integer, for the random shape)"
         ),
         lfo,
     ),

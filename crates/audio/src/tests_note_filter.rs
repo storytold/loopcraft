@@ -8,6 +8,11 @@ const SR: u32 = 24000;
 
 /// A beat of `kind` (its parameters `set`) playing one note with the filter shifts `cutoff` and `resonance`.
 fn render(kind: PluginKind, set: &[(usize, f32)], cutoff: f32, resonance: f32) -> Vec<f32> {
+    render_notes(kind, set, &[], vec![Note { key: 48, start: 0, len: 96, cutoff, resonance, ..Note::default() }])
+}
+
+/// `kind` (its parameters `set`, its channel's settings `settings`) playing `notes`, at 120 BPM.
+fn render_notes(kind: PluginKind, set: &[(usize, f32)], settings: &[(&str, f32)], notes: Vec<Note>) -> Vec<f32> {
     let mut p = Project { tempo: 120.0, ..Project::default() };
     p.patterns[0].notes.clear();
     let mut plugin = Plugin::new(kind);
@@ -15,10 +20,15 @@ fn render(kind: PluginKind, set: &[(usize, f32)], cutoff: f32, resonance: f32) -
     for (index, value) in set {
         plugin.set(*index, *value);
     }
-    let ch = p.add_channel(Channel { plugin, ..Channel::default() });
+    let mut channel = Channel { plugin, ..Channel::default() };
+    for (id, value) in settings {
+        assert!(channel.settings.set(id, *value), "{id}");
+    }
+    let ch = p.add_channel(channel);
     let id = p.channels[ch].id;
-    p.patterns[0].notes.insert(id, vec![Note { key: 48, start: 0, len: 96, cutoff, resonance, ..Note::default() }]);
-    p.clips.push(Clip { track: 0, start: 0, len: 96, offset: 0, source: ClipSource::Pattern { index: 0 }, muted: false, group: 0, audio: Default::default() });
+    let len = notes.iter().map(|n| n.start + n.len).max().unwrap_or(96);
+    p.patterns[0].notes.insert(id, notes);
+    p.clips.push(Clip { track: 0, start: 0, len, offset: 0, source: ClipSource::Pattern { index: 0 }, muted: false, group: 0, audio: Default::default() });
     let mut bank = SampleBank::new();
     // A second of white noise for the sampler.
     let mut x = 1u32;
@@ -34,7 +44,12 @@ fn render(kind: PluginKind, set: &[(usize, f32)], cutoff: f32, resonance: f32) -
 
 /// How much of the energy of the note's middle is in its sample-to-sample movement: its highs.
 fn brightness(left: &[f32]) -> f32 {
-    let part = &left[SR as usize / 8..SR as usize / 4];
+    brightness_in(left, 0.125, 0.25)
+}
+
+/// [`brightness`] from `from` to `to` seconds.
+fn brightness_in(left: &[f32], from: f32, to: f32) -> f32 {
+    let part = &left[(from * SR as f32) as usize..(to * SR as f32) as usize];
     let moved: f32 = part.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
     moved / part.iter().map(|s| s * s).sum::<f32>().max(1e-9)
 }
@@ -58,6 +73,31 @@ fn a_lower_cutoff_takes_highs_off_every_instrument_with_a_filter() {
 fn resonance_changes_the_sound_of_a_filtered_note() {
     let set = [(loopcraft_project::osc3::CUTOFF, 0.5)];
     assert_ne!(render(PluginKind::TripleOsc, &set, 0.0, 0.0), render(PluginKind::TripleOsc, &set, 0.0, 0.9));
+}
+
+#[test]
+fn resonance_alone_engages_a_filter_left_all_the_way_open() {
+    // Triple Osc and Wavetable start with their cutoff all the way up, where the filter is left out.
+    for kind in [PluginKind::TripleOsc, PluginKind::Wavetable] {
+        assert_ne!(render(kind, &[], 0.0, 0.0), render(kind, &[], 0.0, 0.9), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_legato_note_brings_its_own_filter_when_it_takes_over() {
+    // A dull note for two beats; a neutral one starts on the second beat, while it is held, and glides.
+    let glide = [("mono", 1.0), ("porta", 50.0)];
+    let first = Note { key: 48, start: 0, len: 192, cutoff: -0.6, ..Note::default() };
+    let notes = |second: Note| vec![first.clone(), Note { key: 50, start: 96, len: 96, ..second }];
+    let handed = render_notes(PluginKind::TripleOsc, &[], &glide, notes(Note::default()));
+    let kept = render_notes(PluginKind::TripleOsc, &[], &glide, notes(Note { cutoff: -0.6, ..Note::default() }));
+    let onset = SR as usize / 2;
+    // (The second beat lands on its frame give or take the rounding of ticks to frames.)
+    let differs = handed.iter().zip(&kept).position(|(a, b)| a != b);
+    assert!(differs.is_some_and(|at| at.abs_diff(onset) <= 1), "the first note keeps its own filter until the second takes over: {differs:?}");
+    let (before, after) = (brightness_in(&handed, 0.2, 0.45), brightness_in(&handed, 0.7, 0.95));
+    assert!(after > 1.5 * before, "the second note opens the filter: {before} {after}");
+    assert!(brightness_in(&kept, 0.7, 0.95) < 0.7 * after, "a second dull note keeps it shut");
 }
 
 #[test]

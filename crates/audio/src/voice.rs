@@ -571,6 +571,8 @@ pub(crate) struct Voice {
     recorded: bool,
     /// What the note adds to its instrument's filter cutoff and resonance, as fractions of the knobs' travel.
     filter_shift: (f32, f32),
+    /// The filter shifts of the legato note this one glides into, and the frames until it takes over.
+    next_shift: Option<(usize, (f32, f32))>,
 }
 
 impl Voice {
@@ -803,6 +805,7 @@ impl Voice {
             sculpt,
             recorded,
             filter_shift: (0.0, 0.0),
+            next_shift: None,
         };
         voice.follow(ch);
         Some(voice)
@@ -827,8 +830,8 @@ impl Voice {
         let shift = self.filter_shift;
         let (cut, res) = (|i: usize| (p.get(i) + shift.0).clamp(0.0, 1.0), |i: usize| (p.get(i) + shift.1).clamp(0.0, 1.0));
         let low_pass = |cutoff: usize, resonance: usize| (svf_g(cutoff_hz(cut(cutoff)), sr), 2.0 - 1.9 * res(resonance));
-        // A filter that is all the way open is left out.
-        let open = |cutoff: usize| cut(cutoff) >= 0.995;
+        // A filter that is all the way open is left out, unless the note shifts its resonance.
+        let open = |cutoff: usize, resonance: usize| cut(cutoff) >= 0.995 && res(resonance) == p.get(resonance).clamp(0.0, 1.0);
         match (&mut self.src, p.kind) {
             (Source::Osc3 { oscs, filter }, PluginKind::TripleOsc) => {
                 for (i, (_, wave, inc, level)) in oscs.iter_mut().enumerate() {
@@ -838,7 +841,7 @@ impl Voice {
                     *level = p.get(base + osc3::LEVEL);
                 }
                 let (g, k) = low_pass(osc3::CUTOFF, osc3::RESONANCE);
-                *filter = (!open(osc3::CUTOFF)).then(|| (filter.map_or_else(Svf::default, |f| f.0), g, k));
+                *filter = (!open(osc3::CUTOFF, osc3::RESONANCE)).then(|| (filter.map_or_else(Svf::default, |f| f.0), g, k));
             }
             (Source::Bass { wave, inc, fall, base, sweep, feedback, drive, driven, level, .. }, PluginKind::BassLine) => {
                 // How far over the accent's threshold the note was struck, by the accent's amount.
@@ -857,7 +860,7 @@ impl Voice {
             (Source::Wavetable(scanner, filter), PluginKind::Wavetable) => {
                 scanner.follow(p, sr);
                 let (g, k) = low_pass(wt::CUTOFF, wt::RESONANCE);
-                *filter = (!open(wt::CUTOFF)).then(|| (filter.map_or_else(Default::default, |f| f.0), g, k));
+                *filter = (!open(wt::CUTOFF, wt::RESONANCE)).then(|| (filter.map_or_else(Default::default, |f| f.0), g, k));
             }
             (Source::Fm { inc, ratio, amount, .. }, PluginKind::Fm) => (*inc, *ratio, *amount) = (note_hz(semis) / sr, p.get(0), p.get(1)),
             (Source::SuperSaw { oscs, filter }, PluginKind::SuperSaw) => {
@@ -976,11 +979,29 @@ impl Voice {
     }
 
     /// Mono legato: instead of a new note starting at block frame `at`, this one glides to it
-    /// (`semis` from its own key) over `frames` and is held for the new note's `gate`.
-    pub fn legato(&mut self, at: usize, semis: f32, frames: f64, gate: f64, played: Option<(usize, u8)>) {
+    /// (`semis` from its own key) over `frames` and is held for the new note's `gate`. From
+    /// there on its filter is shifted by the new note's `shift` (cutoff, resonance) instead.
+    /// shortcut: a voice holds one pending shift, as it holds one glide.
+    pub fn legato(&mut self, at: usize, semis: f32, frames: f64, gate: f64, played: Option<(usize, u8)>, shift: (f32, f32)) {
         self.glide(at, semis, frames);
         self.gate = at.saturating_sub(self.delay) as f64 + gate;
         self.played = played;
+        self.next_shift = Some((at.saturating_sub(self.delay), shift));
+    }
+
+    /// Hands the filter over to the legato note this one glides into once its time comes: called
+    /// before each frame, with the channel as it is now.
+    pub fn catch_up(&mut self, ch: &Channel) {
+        let Some((wait, shift)) = &mut self.next_shift else { return };
+        if *wait > 0 {
+            *wait -= 1;
+            return;
+        }
+        let shift = *shift;
+        self.next_shift = None;
+        if shift != self.filter_shift {
+            self.shift_filter(ch, shift.0, shift.1);
+        }
     }
 
     /// Gives the note a seed of its own, for what a source draws at random (the Granular's grains):
