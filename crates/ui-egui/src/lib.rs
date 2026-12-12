@@ -945,6 +945,13 @@ impl LoopcraftApp {
                 if let Some(target) = added {
                     self.open_plugin(target);
                 }
+                // What a MIDI import left out of the file is said, however it was started (the
+                // dialog, a drop, or after the question about unsaved work).
+                if id == "file.importMidi"
+                    && let Some(report) = midiimport::report(&v)
+                {
+                    self.notice = report;
+                }
                 Some(v)
             }
             Err(e) => {

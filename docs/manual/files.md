@@ -264,10 +264,12 @@ longer have any.
   Writing what is heard (`expand`) and one track for all are options of the command, not of the dialog.
 - MIDI import and export were tested on files LoopCraft's tests build by hand and on its own
   exports, not on files from other programs. Pitch bend is not imported.
-- A channel's controllers on a track without its notes (a mixing track, say) go to every channel
-  of the project that plays its notes. Controllers on a track that plays the channel are that
-  track's own, so tracks that share a MIDI channel keep their own settings. (In a format 2 file
-  each track is a sequence of its own, so a track's controllers only go to its own notes.) A channel made of several MIDI
+- Controllers belong to a MIDI channel: every channel of the project that plays a MIDI channel's
+  notes follows its controllers, wherever they are in the file (on a mixing track, say, or on
+  another track that plays it too). A track that sets a controller itself keeps its own for that
+  controller, so tracks that share a MIDI channel keep their own settings; when every such track
+  sets one, the others' changes to it are counted as dropped. (In a format 2 file each track is a
+  sequence of its own, so a track's controllers only go to its own notes.) A channel made of several MIDI
   channels (one track of several, or Merged) follows the controllers of the one that plays most of
   its notes, even when that one has none; the others' are counted as dropped.
 - **Into pattern** brings in notes only: every volume, pan, expression and modulation change of the
@@ -280,8 +282,9 @@ longer have any.
   after them.
 - When a merged channel holds more notes than one import brings in, the MIDI channel whose
   controllers it follows is chosen by the notes that were brought in.
-- The import dialog closes when the import is done and does not list what was dropped; the
-  command's answer does.
+- After an import that left something of the file out or has warnings, the hint bar says so (each
+  count of what was dropped, then the warnings) until the next command; the command's answer has
+  the same.
 - A SoundFont for a MIDI import is an option of the command, not of the dialog. A MIDI file dropped
   on the window from the file manager opens the dialog wherever it is dropped; only a drag out of
   the browser lands on the panel under the pointer.
