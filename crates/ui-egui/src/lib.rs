@@ -1467,8 +1467,8 @@ impl LoopcraftApp {
     /// Notes from the MIDI inputs play and record as the typing keyboard's do, at their own
     /// velocity through their port's curve (Settings ▸ MIDI), whether or not the typing keyboard
     /// is on. The sustain pedal holds keys let go, the pitch wheel bends the selected channel and
-    /// key pressure goes to its hosted instrument. Controllers move what they are linked to; an
-    /// external clock moves the transport.
+    /// key pressure goes to its hosted instrument. Controllers move what they are linked to (a
+    /// linked wheel or pedal then neither bends nor holds); an external clock moves the transport.
     fn midi_input(&mut self) {
         // The wheel bends the selected channel: one bent before goes back to its middle.
         if let Some(old) = self.bent.filter(|old| *old != self.session.channel) {
@@ -1485,15 +1485,20 @@ impl LoopcraftApp {
                     let vel = prefs::velocity_of(&port).apply(note.vel);
                     self.play(note.key, vel > 0, Some(f32::from(vel) / 127.0));
                 }
-                midi::MidiEvent::Control(control) => match control.pedal() {
-                    Some(down) => self.pedal(down),
-                    // A sweep is many messages: only where each controller stands by now is acted on.
-                    None => {
-                        bend = control.bend().or(bend);
-                        moved.retain(|m| (m.channel, m.cc) != (control.channel, control.cc));
-                        moved.push(control);
+                midi::MidiEvent::Control(control) => {
+                    let linked = controllers::takes(self, &control);
+                    match control.pedal() {
+                        Some(down) if !linked => self.pedal(down),
+                        // A sweep is many messages: only where each controller stands by now is acted on.
+                        _ => {
+                            if !linked {
+                                bend = control.bend().or(bend);
+                            }
+                            moved.retain(|m| (m.channel, m.cc) != (control.channel, control.cc));
+                            moved.push(control);
+                        }
                     }
-                },
+                }
                 midi::MidiEvent::Pressure { key, value, .. } => {
                     pressed.retain(|p| p.0 != key);
                     pressed.push((key, value));

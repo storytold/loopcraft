@@ -1007,6 +1007,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn the_wheel_bends_held_voices_and_the_pedal_holds_them_unless_a_controller_link_takes_them() {
+        use loopcraft_project::{PITCH_BEND, TEMPO_RANGE};
+        let dir = sandbox("midi-bend");
+        let ctx = egui::Context::default();
+        let ports = Ports::default();
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_midi_input(Box::new(ports.clone()));
+        let play = |app: &mut LoopcraftApp, message| {
+            ports.sent.borrow_mut().push(("Keys", message));
+            app.midi_input();
+        };
+        // The pitch of what the renderer plays next, from the rising zero crossings of its left side.
+        let hz = |app: &LoopcraftApp| {
+            app.session.with_renderer(|r| {
+                let mut out = vec![0.0; 44032];
+                out.chunks_mut(512).for_each(|block| r.render(block));
+                let left: Vec<f32> = out.iter().step_by(2).skip(2205).copied().collect();
+                left.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32 * r.sample_rate() / left.len() as f32
+            })
+        };
+        let near = |hz: f32, want: f32| (hz / want - 1.0).abs() < 0.03;
+        app.exec("options.set", json!({"midi_inputs": ["Keys"]}));
+        sync(&mut app, &ctx);
+        // A plain sine an octave either way of the wheel, selected.
+        app.exec("channel.add", json!({"kind": "fm"}));
+        let ch = app.session.channel;
+        app.exec("channel.param", json!({"param": "amount", "value": 0.0}));
+        app.exec("channel.settings", json!({"bend_range": 12}));
+
+        play(&mut app, [0x90, 69, 127]);
+        assert!(near(hz(&app), 440.0), "{}", hz(&app));
+        play(&mut app, [0xE0, 0x7F, 0x7F]);
+        assert!(near(hz(&app), 880.0), "all the way up bends the held voice the range: {}", hz(&app));
+        play(&mut app, [0xE0, 0, 0x20]);
+        assert!(near(hz(&app), 311.13), "half way down, six semitones: {}", hz(&app));
+
+        // The pedal holds the key let go; lifted, it lets it go.
+        play(&mut app, [0xB0, 64, 127]);
+        play(&mut app, [0x80, 69, 0]);
+        assert_eq!((app.held.len(), app.sustained.as_slice()), (1, &[69][..]));
+        play(&mut app, [0xB0, 64, 0]);
+        assert!(app.held.is_empty() && app.sustained.is_empty());
+
+        // Linked, the wheel moves the tempo and the pedal the channel's volume: neither touches the notes.
+        app.exec("controller.link", json!({"target": {"type": "tempo"}, "cc": PITCH_BEND}));
+        app.exec("controller.link", json!({"target": {"type": "channel-volume", "channel": ch + 1}, "cc": 64}));
+        app.exec("options.midiRemote", json!({"on": true}));
+        play(&mut app, [0x90, 69, 127]);
+        play(&mut app, [0xE0, 0x7F, 0x7F]);
+        assert_eq!(app.session.project.tempo, TEMPO_RANGE.1);
+        assert!(near(hz(&app), 311.13), "the voice keeps the bend it had: {}", hz(&app));
+        play(&mut app, [0xB0, 64, 127]);
+        play(&mut app, [0x80, 69, 0]);
+        assert!(app.session.project.channels[ch].volume == 1.0 && !app.pedal && app.held.is_empty(), "the key was let go, not held");
+        // Remote control off, they play again.
+        app.exec("options.midiRemote", json!({"on": false}));
+        play(&mut app, [0xB0, 64, 127]);
+        assert!(app.pedal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A host that notes which output it was asked for; the one called "gone" cannot be opened.
     struct Host(Rc<RefCell<Vec<String>>>);
 

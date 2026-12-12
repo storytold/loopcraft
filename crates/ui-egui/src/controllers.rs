@@ -164,6 +164,14 @@ pub(crate) fn moved(app: &mut LoopcraftApp, controls: &[MidiControl]) {
     }
 }
 
+/// Whether remote control takes `control`: with it on, a controller linked to a parameter, or any
+/// while a link waits for the next one. Taken, the pitch wheel and the sustain pedal move what they
+/// are linked to instead of bending or holding the notes.
+pub(crate) fn takes(app: &LoopcraftApp, control: &MidiControl) -> bool {
+    let c = &app.session.controllers;
+    c.switches.midi_remote && (!c.learning.is_empty() || app.session.project.controllers.iter().any(|l| (l.channel, l.cc) == (control.channel, control.cc)))
+}
+
 /// What an external clock sent: with Follow external MIDI clock on the transport starts, stops and
 /// moves where it says, and takes the tempo worked out from when its clocks came.
 pub(crate) fn clocked(app: &mut LoopcraftApp, message: SyncMessage, micros: u64) {
