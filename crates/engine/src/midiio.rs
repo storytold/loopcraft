@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use loopcraft_audio::channel::{self, Event, Played};
+use loopcraft_audio::channel::{self, Event, Played, Tone};
 use loopcraft_dsp::SoundFont;
 use loopcraft_midi::{self as midi, What, cc};
 use loopcraft_project::{
@@ -967,9 +967,9 @@ fn file_of(project: &Project, pattern: usize, song: bool, single: bool, expand: 
                         if together.next().is_some_and(|first| !std::ptr::eq(first, n)) {
                             continue;
                         }
-                        chord.extend(std::iter::once(n).chain(together).take(16).map(|m| m.key));
-                        chord.sort_unstable();
-                        chord.dedup();
+                        // (A MIDI file has no note filter: the tones are their keys.)
+                        chord.extend(std::iter::once(n).chain(together).take(16).map(|m| Tone::of(m.key)));
+                        Tone::order(&mut chord);
                     }
                     let seed = n.start.wrapping_mul(131).wrapping_add(*id);
                     let played = Played {

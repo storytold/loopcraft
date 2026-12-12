@@ -11,7 +11,6 @@ use loopcraft_project::{
 use loopcraft_project::{granular as gr, strings as sg};
 
 use crate::additive::Partials;
-use crate::channel::MAX_EVENTS;
 use crate::granular::Grains;
 use crate::sculpt::{Sculpt, drawn};
 use crate::strings::{Ensemble, Tone};
@@ -438,8 +437,6 @@ pub(crate) struct Spare {
     grains: Vec<Box<Grains>>,
     ensembles: Vec<Box<Ensemble>>,
     sculpts: Vec<Box<Sculpt>>,
-    /// The lists of legato notes' filter shifts ([`PendingShifts`]).
-    shifts: Vec<Vec<Shift>>,
     /// How often there was nothing to reuse: the allocations made as notes started.
     pub made: u32,
     /// The next voice plays an audio clip: it ends with the clip however short that is, where a
@@ -448,8 +445,7 @@ pub(crate) struct Spare {
 }
 
 impl Spare {
-    /// Room for what `voices` voices leave behind, and a list of legato notes' filter shifts
-    /// ([`PendingShifts`]) for each of them.
+    /// Room for what `voices` voices leave behind.
     pub fn new(voices: usize) -> Self {
         let (grains, ensembles) = (Vec::with_capacity(voices), Vec::with_capacity(voices));
         let sculpts = Vec::with_capacity(voices);
@@ -460,8 +456,6 @@ impl Spare {
             grains,
             ensembles,
             sculpts,
-            // Made now, off the audio thread: a voice gliding into legato notes takes one.
-            shifts: (0..voices).map(|_| Vec::with_capacity(PENDING_SHIFTS)).collect(),
             made: 0,
             clip: false,
         }
@@ -538,70 +532,9 @@ impl ClipShape {
     }
 }
 
-/// A frame and the filter shifts (cutoff, resonance) that take over at it.
-type Shift = (usize, (f32, f32));
-
-/// How many legato notes' filter shifts one voice keeps waiting: all one note can become
-/// ([`MAX_EVENTS`]), twice over.
-pub(crate) const PENDING_SHIFTS: usize = 2 * MAX_EVENTS;
-
-/// The filter shifts of the legato notes a voice glides into, each waiting for its frame, in the
-/// order they take over. The list comes out of [`Spare`], which made one for every voice before
-/// the first block, and goes back to it as the voice ends: the audio thread never allocates one.
-/// A full list makes room by letting the waiting shift that would be heard for the shortest
-/// time go (the earlier of the two closest together), so the latest shifts are always kept.
-#[derive(Default)]
-struct PendingShifts {
-    /// Frames the voice has played so far.
-    frame: usize,
-    /// The waiting shifts by the frame they take over at, earliest first; no list until a legato note comes.
-    due: Vec<Shift>,
-}
-
-impl PendingShifts {
-    /// Waits `shift` until frame `at`; after any others due by then, so of two at the same frame
-    /// the later scheduled wins.
-    fn push(&mut self, at: usize, shift: (f32, f32), spare: &mut Spare) {
-        if self.due.capacity() == 0 {
-            // (There is a list for every voice the renderer runs; were there none, the shift is let go.)
-            let Some(due) = spare.shifts.pop() else { return };
-            self.due = due;
-        }
-        if self.due.len() >= self.due.capacity() {
-            let briefest = self.due.windows(2).enumerate().min_by_key(|(_, w)| w[1].0.saturating_sub(w[0].0)).map(|(i, _)| i);
-            match briefest {
-                Some(i) => {
-                    self.due.remove(i);
-                }
-                None => return,
-            }
-        }
-        let place = self.due.partition_point(|&(due, _)| due <= at);
-        self.due.insert(place, (at, shift));
-    }
-
-    /// Steps a frame on, giving the latest shift that is due by now (if any) and forgetting it
-    /// and those before it.
-    fn take_due(&mut self) -> Option<(f32, f32)> {
-        let now = self.frame;
-        self.frame += 1;
-        let done = self.due.partition_point(|&(due, _)| due <= now);
-        let shift = done.checked_sub(1).and_then(|i| self.due.get(i)).map(|d| d.1);
-        self.due.drain(..done);
-        shift
-    }
-
-    /// Hands the list back to `spare`, empty, as the voice ends.
-    fn reclaim(&mut self, spare: &mut Spare) {
-        if self.due.capacity() > 0 {
-            let mut due = std::mem::take(&mut self.due);
-            due.clear();
-            Spare::keep(&mut spare.shifts, due);
-        }
-    }
-}
-
 pub(crate) struct Voice {
+    /// Which voice of the renderer's this is, for what waits for it there (a legato note's filter).
+    pub id: u64,
     pub channel: usize,
     pub key: u8,
     pub vel: f32,
@@ -640,8 +573,6 @@ pub(crate) struct Voice {
     recorded: bool,
     /// What the note adds to its instrument's filter cutoff and resonance, as fractions of the knobs' travel.
     filter_shift: (f32, f32),
-    /// The filter shifts of the legato notes this one glides into, waiting for their frames.
-    shifts: PendingShifts,
 }
 
 impl Voice {
@@ -851,6 +782,7 @@ impl Voice {
             _ => return None,
         };
         let mut voice = Voice {
+            id: 0,
             channel,
             key,
             vel: vel.clamp(0.0, 1.5),
@@ -874,7 +806,6 @@ impl Voice {
             sculpt,
             recorded,
             filter_shift: (0.0, 0.0),
-            shifts: PendingShifts::default(),
         };
         voice.follow(ch);
         Some(voice)
@@ -950,7 +881,6 @@ impl Voice {
 
     /// Hands what the voice holds on the heap to `spare`, as it ends: it is silent from here on.
     pub fn reclaim(&mut self, spare: &mut Spare) {
-        self.shifts.reclaim(spare);
         if let Some(sculpt) = self.sculpt.take() {
             Spare::keep(&mut spare.sculpts, sculpt);
         }
@@ -1049,25 +979,18 @@ impl Voice {
     }
 
     /// Mono legato: instead of a new note starting at block frame `at`, this one glides to it
-    /// (`semis` from its own key) over `frames` and is held for the new note's `gate`. From
-    /// there on its filter is shifted by the new note's `shift` (cutoff, resonance) instead.
-    /// Several legato notes waiting at once (more starting in one block, echoes) each take over
-    /// the filter in their turn; the list they wait in comes out of `spare`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn legato(&mut self, at: usize, semis: f32, frames: f64, gate: f64, played: Option<(usize, u8)>, shift: (f32, f32), spare: &mut Spare) {
+    /// (`semis` from its own key) over `frames` and is held for the new note's `gate`. The new
+    /// note's filter waits in the renderer for its frame ([`Voice::hand_over`]).
+    pub fn legato(&mut self, at: usize, semis: f32, frames: f64, gate: f64, played: Option<(usize, u8)>) {
         self.glide(at, semis, frames);
         self.gate = at.saturating_sub(self.delay) as f64 + gate;
         self.played = played;
-        let due = self.shifts.frame + at.saturating_sub(self.delay);
-        self.shifts.push(due, shift, spare);
     }
 
-    /// Hands the filter over to the legato notes this one glides into as their times come:
-    /// called before each frame, with the channel as it is now.
-    pub fn catch_up(&mut self, ch: &Channel) {
-        if let Some(shift) = self.shifts.take_due()
-            && shift != self.filter_shift
-        {
+    /// Hands the filter over to a legato note this one glides into, as its frame comes: from
+    /// now on it is shifted by that note's `shift` (cutoff, resonance).
+    pub fn hand_over(&mut self, ch: &Channel, shift: (f32, f32)) {
+        if shift != self.filter_shift {
             self.shift_filter(ch, shift.0, shift.1);
         }
     }

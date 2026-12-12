@@ -145,18 +145,27 @@ fn every_echo_of_overlapping_legato_notes_brings_its_own_notes_filter() {
 }
 
 #[test]
-fn a_crowd_of_echoed_legato_notes_keeps_the_latest_filters_and_allocates_nothing() {
-    // 32 long notes a tick (125 frames) apart, nine echoes each two steps (6000 frames) apart:
-    // 319 legato notes wait on the one voice, more than its list holds. Only the last note is open.
-    let glide = [("mono", 1.0), ("porta", 50.0), ("echoes", 9.0), ("echo_time", 6.0)];
-    let notes = |last: f32| -> Vec<Note> {
-        (0..32).map(|i| Note { key: 48 + (i % 12) as u8, start: i, len: 480, cutoff: if i == 31 { last } else { -0.6 }, ..Note::default() }).collect()
+fn every_filter_of_a_crowd_of_echoed_legato_notes_is_heard_and_nothing_is_allocated() {
+    // 17 notes 11 ticks (1375 frames, 57 ms) apart, sixteen echoes each two beats (a second)
+    // apart: 288 legato notes wait on the one voice. Every other note is open, the rest dull.
+    let glide = [("mono", 1.0), ("porta", 5.0), ("echoes", 16.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
+    let notes = |odd: f32| -> Vec<Note> {
+        let crowd = (0..17).map(|i| Note { key: 48 + (i % 5) as u8, start: 11 * i, len: 192, cutoff: if i % 2 == 1 { odd } else { -0.6 }, ..Note::default() });
+        // (A silent note at the end keeps the song going for all the echoes.)
+        crowd.chain([Note { key: 48, start: 17 * 192, len: 1, muted: true, ..Note::default() }]).collect()
     };
     let (open, dull) = (render_notes(PluginKind::TripleOsc, &[], &glide, notes(0.0)), render_notes(PluginKind::TripleOsc, &[], &glide, notes(-0.6)));
-    // After the last note's last two echoes (at 2.167 and 2.417 seconds) its own filter is heard.
-    for (from, to) in [(2.18, 2.24), (2.43, 2.55)] {
-        let (bright, shut) = (brightness_in(&open, from, to), brightness_in(&dull, from, to));
-        assert!(bright > 1.3 * shut, "{from}s: the last note's echo opens the filter: {shut} {bright}");
+    // The second half of each note's 57 ms, in the first, the middle and the last echo.
+    for echo in [0, 8, 16] {
+        for note in [1, 2, 9, 10, 15, 16] {
+            let from = echo as f32 + note as f32 * 11.0 * 125.0 / SR as f32 + 0.03;
+            let (heard, shut) = (brightness_in(&open, from, from + 0.025), brightness_in(&dull, from, from + 0.025));
+            if note % 2 == 1 {
+                assert!(heard > 1.3 * shut, "echo {echo}, note {note}: its own open filter: {shut} {heard}");
+            } else {
+                assert!((heard / shut - 1.0).abs() < 0.1, "echo {echo}, note {note}: its own dull filter: {shut} {heard}");
+            }
+        }
     }
     // Played live, block by block, none of it goes to the heap.
     let (p, bank) = project(PluginKind::TripleOsc, &[], &glide, notes(0.0));
@@ -165,11 +174,23 @@ fn a_crowd_of_echoed_legato_notes_keeps_the_latest_filters_and_allocates_nothing
         r.mode = PlayMode::Song;
         r.play();
         let mut buf = vec![0.0f32; block * 2];
-        for _ in 0..3 * SR as usize / block {
+        for _ in 0..17 * SR as usize / block {
             r.render(&mut buf);
         }
         assert_eq!(r.load.allocations, 0, "{block} frames a block");
     }
+}
+
+#[test]
+fn each_tone_of_an_arpeggiated_chord_plays_with_its_own_notes_filter() {
+    // A two-note chord arpeggiated a tone every four steps (half a second): the low tone first.
+    let arp = [("arp", 1.0), ("arp_rate", 8.0)];
+    let chord =
+        |high: f32| vec![Note { key: 48, start: 0, len: 192, ..Note::default() }, Note { key: 55, start: 0, len: 192, cutoff: high, ..Note::default() }];
+    let (open, dull) = (render_notes(PluginKind::TripleOsc, &[], &arp, chord(0.0)), render_notes(PluginKind::TripleOsc, &[], &arp, chord(-0.6)));
+    assert_eq!(open[..SR as usize / 2], dull[..SR as usize / 2], "the low tone keeps its own filter");
+    let (bright, shut) = (brightness_in(&open, 0.6, 0.85), brightness_in(&dull, 0.6, 0.85));
+    assert!(shut > 0.0 && shut < 0.7 * bright, "the high tone plays with its note's lower cutoff: {shut} {bright}");
 }
 
 #[test]

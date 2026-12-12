@@ -1,6 +1,6 @@
 //! The channel functions: what [`channel::expand`] makes of a note, and how it sounds.
 
-use super::channel::{Event, MAX_EVENTS, Played, cuts, expand, start};
+use super::channel::{Event, MAX_EVENTS, Played, Tone, cuts, expand, start};
 use super::*;
 use loopcraft_project::{Channel, ChannelSettings, Note, Plugin, PluginKind, STEP, drum};
 
@@ -23,6 +23,11 @@ fn note(key: u8, len: f64) -> Played {
 }
 
 fn expanded(channels: &[Channel], note: &Played, chord: &[u8]) -> Vec<Event> {
+    let chord: Vec<Tone> = chord.iter().map(|key| Tone::of(*key)).collect();
+    expanded_tones(channels, note, &chord)
+}
+
+fn expanded_tones(channels: &[Channel], note: &Played, chord: &[Tone]) -> Vec<Event> {
     let mut out = Vec::with_capacity(MAX_EVENTS);
     expand(channels, 0, note, chord, &mut out);
     assert_eq!(out.capacity(), MAX_EVENTS, "nothing is allocated");
@@ -67,6 +72,21 @@ fn the_arpeggiator_walks_the_chord_in_its_direction_at_its_rate() {
     assert_eq!(cut.iter().map(|e| (e.at, e.len)).collect::<Vec<_>>(), [(0.0, 24.0 * 0.8f32 as f64), (24.0, 6.0)]);
     // The channel's length scale is the arpeggio's too.
     assert_eq!(keys(&[("arp", 1.0), ("gate", 0.5)], &bar, &chord), [60, 64, 67, 60]);
+}
+
+#[test]
+fn each_arpeggiated_tone_keeps_its_own_notes_filter_through_octaves_and_echoes() {
+    let chord = [Tone { key: 60, cutoff: -0.5, resonance: 0.25 }, Tone { key: 64, cutoff: 0.5, resonance: -0.25 }];
+    let set = [("arp", 1.0), ("arp_range", 2.0), ("echoes", 1.0)];
+    let bar = Played { cutoff: -0.5, resonance: 0.25, ..note(60, 4.0 * f64::from(STEP)) };
+    let played: Vec<(u8, f32, f32)> = expanded_tones(&[channel(&set)], &bar, &chord).iter().map(|e| (e.key, e.cutoff, e.resonance)).collect();
+    let (low, high) = ((-0.5, 0.25), (0.5, -0.25));
+    let tone = |key: u8, (cutoff, resonance): (f32, f32)| [(key, cutoff, resonance); 2];
+    assert_eq!(played, [tone(60, low), tone(64, high), tone(72, low), tone(76, high)].concat());
+    // A chord with filters sorted into order, one tone a key.
+    let mut messy = vec![chord[1], chord[0], Tone::of(64)];
+    Tone::order(&mut messy);
+    assert_eq!(messy, [chord[0], Tone::of(64)]);
 }
 
 #[test]

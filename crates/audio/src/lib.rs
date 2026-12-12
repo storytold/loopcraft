@@ -10,7 +10,7 @@ use std::sync::Arc;
 use loopcraft_dsp::{AudioBuffer, Onset, SoundFont, db_to_gain, note_hz, pan_gains};
 use loopcraft_project::{Bars, Channel, Clip, ClipSource, MarkerKind, PPQ, PluginKind, Project, STEP, Section, Target, Tick};
 
-use channel::{Event, MAX_EVENTS, Played};
+use channel::{Event, MAX_EVENTS, Played, Tone};
 
 mod additive;
 mod analyser;
@@ -105,6 +105,19 @@ pub enum LeadIn {
 const MAX_VOICES: usize = 256;
 /// The most keys of a chord an arpeggio runs over.
 const MAX_CHORD: usize = 16;
+/// The most legato notes' filters that wait at once for the voices they glide into: every note
+/// of a full renderer's worth ([`MAX_VOICES`]) with all it becomes ([`MAX_EVENTS`]). Past that,
+/// as past the voice limit, a new one is let go.
+const MAX_HANDOFFS: usize = MAX_VOICES * MAX_EVENTS;
+
+/// A legato note's filter shifts (cutoff, resonance), waiting for the frame of the renderer's
+/// clock (`at`) at which they take over the voice (`voice`, its [`Voice::id`]) it glides into.
+#[derive(Clone, Copy)]
+struct Handoff {
+    voice: u64,
+    at: u64,
+    shift: (f32, f32),
+}
 /// The most metronome clicks room is kept for: more than sound together at any tempo and block.
 const MAX_CLICKS: usize = 64;
 /// The points of [`Renderer::scope`].
@@ -165,11 +178,17 @@ pub struct Renderer {
     /// A record marker was passed since the interface last asked ([`Renderer::take_record`]).
     record: bool,
     voices: Vec<Voice>,
+    /// The [`Voice::id`] the next voice gets.
+    next_voice: u64,
+    /// The legato notes' filters waiting for their frames, earliest first, with room for
+    /// [`MAX_HANDOFFS`] made before the first block; and the frames rendered so far, their clock.
+    handoffs: Vec<Handoff>,
+    clock: u64,
     /// What finished voices held on the heap, for the notes to come.
     spare: Spare,
     /// Note scratch: what the note being started becomes on its channel, and the keys of its chord.
     events: Vec<Event>,
-    chord: Vec<u8>,
+    chord: Vec<Tone>,
     fx: Vec<FxChain>,
     /// The delays that keep the mixer's paths together where an effect looks ahead ([`pdc`]).
     pdc: Pdc,
@@ -292,6 +311,9 @@ impl Renderer {
             jump: None,
             record: false,
             voices: Vec::with_capacity(MAX_VOICES),
+            next_voice: 1,
+            handoffs: Vec::with_capacity(MAX_HANDOFFS),
+            clock: 0,
             spare: Spare::new(MAX_VOICES),
             events: Vec::with_capacity(MAX_EVENTS),
             chord: Vec::with_capacity(MAX_CHORD),
@@ -508,6 +530,7 @@ impl Renderer {
     fn release_all(&mut self) {
         // What an arpeggio or an echo had still to play is never heard.
         self.retain_voices(|v| v.delay == 0);
+        self.handoffs.clear();
         for v in &mut self.voices {
             v.release(true);
         }
@@ -752,6 +775,8 @@ impl Renderer {
             }
         }
         v.lane = self.lane;
+        v.id = self.next_voice;
+        self.next_voice = self.next_voice.wrapping_add(1);
         self.voices.push(v);
         self.voices.last_mut()
     }
@@ -796,7 +821,14 @@ impl Renderer {
             && let Some(v) = self.voices.iter_mut().rfind(held)
         {
             let frames = f64::from(s.porta()) / 1000.0 * f64::from(self.sample_rate);
-            return v.legato(at, f32::from(e.key) + e.fine - f32::from(v.key), frames, gate, played, (e.cutoff, e.resonance), &mut self.spare);
+            v.legato(at, f32::from(e.key) + e.fine - f32::from(v.key), frames, gate, played);
+            // Its filter waits for its frame, after those due by then: of two at one frame the later wins.
+            let handoff = Handoff { voice: v.id, at: self.clock + at as u64, shift: (e.cutoff, e.resonance) };
+            if self.handoffs.len() < MAX_HANDOFFS {
+                let place = self.handoffs.partition_point(|h| h.at <= handoff.at);
+                self.handoffs.insert(place, handoff);
+            }
+            return;
         }
         // A waiting note that cuts this one off does so when its time comes.
         let mut cut = None;
@@ -972,9 +1004,12 @@ impl Renderer {
                         if chord.next().is_some_and(|first| !std::ptr::eq(first, n)) {
                             continue;
                         }
-                        self.chord.extend(std::iter::once(n).chain(chord).take(MAX_CHORD).map(|m| m.key));
-                        self.chord.sort_unstable();
-                        self.chord.dedup();
+                        self.chord.extend(std::iter::once(n).chain(chord).take(MAX_CHORD).map(|m| Tone {
+                            key: m.key,
+                            cutoff: m.cutoff,
+                            resonance: m.resonance,
+                        }));
+                        Tone::order(&mut self.chord);
                     }
                     // The seed of a random arpeggio is where the note is written.
                     let note = Played {
@@ -1213,7 +1248,13 @@ impl Renderer {
         let glide = (to - from) / frames.max(1) as f32;
         self.pitch = to;
         let (bufs, spare, bends) = (&mut self.mix.bufs, &mut self.spare, &self.bends);
+        // The legato notes' filters that take over in this block.
+        let clock = self.clock;
+        let due = self.handoffs.partition_point(|h| h.at < clock + frames as u64);
+        let handoffs = self.handoffs.get(..due).unwrap_or_default();
         self.voices.retain_mut(|v| {
+            let id = v.id;
+            let mut mine = handoffs.iter().filter(move |h| h.voice == id).peekable();
             let mut sound = || {
                 let ch = channels.get(v.channel)?;
                 v.follow(ch);
@@ -1227,7 +1268,9 @@ impl Renderer {
                 let [bent, bending] = bends.get(v.channel).copied().unwrap_or([1.0; 2]);
                 let bend_glide = (bending - bent) / frames.max(1) as f32;
                 for (i, (l, r)) in l.iter_mut().zip(r.iter_mut()).enumerate().skip(start) {
-                    v.catch_up(ch);
+                    while let Some(h) = mine.next_if(|h| h.at <= clock + i as u64) {
+                        v.hand_over(ch, h.shift);
+                    }
                     // (Standing still, `glide` is 0 and this is `from` to the bit.)
                     let (a, b) = v.next_at((from + glide * i as f32) * (bent + bend_glide * i as f32))?;
                     *l += a * gain * pl;
@@ -1241,6 +1284,8 @@ impl Renderer {
             }
             sounding
         });
+        self.handoffs.drain(..due);
+        self.clock += frames as u64;
         for bend in &mut self.bends {
             bend[0] = bend[1];
         }
