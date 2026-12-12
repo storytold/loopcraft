@@ -5,16 +5,16 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use loopcraft_audio::hosted::{Note, Plugin as Played, Touch};
 use vst3::Steinberg::Vst::{
     AudioBusBuffers, BusDirection, BusDirections_, BusInfo, Event, Event_, IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentTrait, IEventListTrait,
-    IoMode, MediaType, MediaTypes_, ProcessData, ProcessSetup, RoutingInfo, SpeakerArr, SpeakerArrangement,
+    IHostApplication, IHostApplicationTrait, IoMode, MediaType, MediaTypes_, ProcessData, ProcessSetup, RoutingInfo, SpeakerArr, SpeakerArrangement,
 };
 use vst3::Steinberg::{
-    FIDString, FUnknown, IBStream, IBStreamTrait, IPluginBase, IPluginBaseTrait, IPluginFactory, IPluginFactoryTrait, PClassInfo, PFactoryInfo, TBool, TUID,
-    int32, kInvalidArgument, kResultFalse, kResultOk, tresult, uint32,
+    FIDString, FUnknown, IBStream, IBStreamTrait, IPluginBase, IPluginBaseTrait, IPluginFactory, IPluginFactory2Trait, IPluginFactory3, IPluginFactory3Trait,
+    IPluginFactoryTrait, PClassInfo, PClassInfo2, PClassInfoW, PFactoryInfo, TBool, TUID, int32, kInvalidArgument, kResultFalse, kResultOk, tresult, uint32,
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
@@ -216,6 +216,52 @@ impl IPluginFactoryTrait for Factory {
     }
 }
 
+/// A factory that takes a host context, noting what it was asked and in which order.
+struct Factory3 {
+    inner: Factory,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Class for Factory3 {
+    type Interfaces = (IPluginFactory3,);
+}
+
+impl IPluginFactoryTrait for Factory3 {
+    unsafe fn getFactoryInfo(&self, info: *mut PFactoryInfo) -> tresult {
+        unsafe { self.inner.getFactoryInfo(info) }
+    }
+    unsafe fn countClasses(&self) -> int32 {
+        self.log.lock().unwrap().push("classes".into());
+        unsafe { self.inner.countClasses() }
+    }
+    unsafe fn getClassInfo(&self, index: int32, info: *mut PClassInfo) -> tresult {
+        unsafe { self.inner.getClassInfo(index, info) }
+    }
+    unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
+        unsafe { self.inner.createInstance(cid, iid, obj) }
+    }
+}
+
+impl IPluginFactory2Trait for Factory3 {
+    unsafe fn getClassInfo2(&self, _index: int32, _info: *mut PClassInfo2) -> tresult {
+        kResultFalse
+    }
+}
+
+impl IPluginFactory3Trait for Factory3 {
+    unsafe fn getClassInfoUnicode(&self, _index: int32, _info: *mut PClassInfoW) -> tresult {
+        kResultFalse
+    }
+    unsafe fn setHostContext(&self, context: *mut FUnknown) -> tresult {
+        let mut name = [0u16; 128];
+        let asked =
+            unsafe { ComRef::from_raw(context) }.and_then(|c| c.cast::<IHostApplication>()).is_some_and(|host| unsafe { host.getName(&mut name) } == kResultOk);
+        let name = String::from_utf16_lossy(&name[..name.iter().position(|u| *u == 0).unwrap_or(0)]);
+        self.log.lock().unwrap().push(if asked { format!("host {name}") } else { "no host".into() });
+        kResultOk
+    }
+}
+
 /// The stand-ins as the bundle `stand.vst3`, kept loaded by the returned handle.
 fn module() -> Arc<Module> {
     let factory: ComPtr<IPluginFactory> = ComWrapper::new(Factory).to_com_ptr().unwrap();
@@ -257,4 +303,12 @@ fn an_effect_works_on_what_it_is_handed_and_says_how_late_it_is() {
     half.process(&[], &mut l, &mut r);
     assert!(l.iter().all(|x| (*x - 0.4).abs() < 1e-6) && r.iter().all(|x| (*x + 0.2).abs() < 1e-6));
     assert_eq!(half.latency(), LATE as usize);
+}
+
+#[test]
+fn a_factory_is_told_the_host_before_it_is_asked_for_its_classes() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let factory: ComPtr<IPluginFactory> = ComWrapper::new(Factory3 { inner: Factory, log: log.clone() }).to_com_ptr().unwrap();
+    let _module = Module::with_factory(factory, Path::new("told.vst3"), None).unwrap();
+    assert_eq!(log.lock().unwrap().as_slice(), ["host LoopCraft", "classes"]);
 }

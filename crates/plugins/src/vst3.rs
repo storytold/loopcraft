@@ -27,8 +27,8 @@ use vst3::Steinberg::Vst::{
 };
 use vst3::Steinberg::{
     FUnknown, IBStream, IBStream_, IBStreamTrait, IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewTrait, IPluginBaseTrait, IPluginFactory, IPluginFactory2,
-    IPluginFactory2Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, TUID, ViewRect, int32, int64, kInvalidArgument, kNotImplemented, kPlatformTypeHWND,
-    kResultFalse, kResultOk, kResultTrue, tresult,
+    IPluginFactory2Trait, IPluginFactory3, IPluginFactory3Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, TUID, ViewRect, int32, int64, kInvalidArgument,
+    kNotImplemented, kPlatformTypeHWND, kResultFalse, kResultOk, kResultTrue, tresult,
 };
 use vst3::{Class, ComPtr, ComWrapper, Interface};
 
@@ -48,6 +48,8 @@ pub struct Descriptor {
 /// One loaded plugin bundle.
 pub struct Module {
     factory: ComPtr<IPluginFactory>,
+    /// The host the factory was told of (`IPluginFactory3::setHostContext`), kept as long as the factory.
+    _host: ComWrapper<Host>,
     pub path: PathBuf,
     pub plugins: Vec<Descriptor>,
     /// The library, let go after the factory; `None` for a module that is part of this program (a test's).
@@ -137,6 +139,15 @@ impl Module {
 
     /// The audio classes `factory` offers, as the bundle at `path`.
     pub fn with_factory(factory: ComPtr<IPluginFactory>, path: &Path, library: Option<libloading::Library>) -> Result<Arc<Module>, String> {
+        // A factory that takes a host context is told ours before anything else is asked of it.
+        let host = ComWrapper::new(Host);
+        if let (Some(third), Some(context)) = (factory.cast::<IPluginFactory3>(), host.as_com_ref::<IHostApplication>()) {
+            let context = context.as_ptr().cast::<FUnknown>();
+            // SAFETY: the factory's own call, with our host, which `Module` keeps alive as long as the factory.
+            // A factory that refuses it carries on as one without.
+            guard::call(|| unsafe { third.setHostContext(context) })
+                .map_err(|code| format!("{} crashed as it loaded: {}", path.display(), guard::describe(code)))?;
+        }
         let second = factory.cast::<IPluginFactory2>();
         // SAFETY: the factory's own listing, with plain structs it fills.
         let plugins = unsafe {
@@ -168,7 +179,7 @@ impl Module {
                 })
                 .collect()
         };
-        Ok(Arc::new(Module { factory, path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
+        Ok(Arc::new(Module { factory, _host: host, path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
     }
 
     /// An object of class `cid` from the factory, as interface `I`.
