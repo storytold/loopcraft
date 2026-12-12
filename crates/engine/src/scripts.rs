@@ -684,36 +684,66 @@ fn file(name: &str) -> Result<PathBuf> {
     Ok(folder()?.join(format!("{}.{EXTENSION}", userpresets::file_name(name, "a script")?)))
 }
 
-/// Every one of the user's scripts, by its name as its file spells it (case and all), however
-/// many there are; `None` when the folder could not be read through just now. A folder that is
-/// not there holds none.
-pub fn all_names() -> Option<BTreeSet<String>> {
+/// What a look through the whole scripts folder found (see [`scan`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// The scripts there, by name as their files spell it (case and all).
+    pub names: BTreeSet<String>,
+    /// Entries named like a script that could not be looked at just now: they may be scripts.
+    pub unsure: BTreeSet<String>,
+    /// Whether every entry of the folder was read.
+    pub whole: bool,
+}
+
+/// Looks through the whole scripts folder, however many scripts it holds; `None` when the folder
+/// could not be opened just now (one that is not there holds none). An entry that cannot be
+/// looked at is told apart from the rest: one whose file is not there (a link to nothing, a file
+/// deleted meanwhile) is no script, any other trouble leaves it unsure. Either way the others are
+/// listed.
+pub fn scan() -> Option<Listing> {
     let folder = folder().ok()?;
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(BTreeSet::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Listing { whole: true, ..Listing::default() }),
         Err(_) => return None,
     };
-    let mut names = BTreeSet::new();
+    let mut listing = Listing { whole: true, ..Listing::default() };
     for entry in entries {
-        let path = entry.ok()?.path();
+        let Ok(entry) = entry else {
+            // The rest of the folder cannot be read.
+            listing.whole = false;
+            break;
+        };
+        let path = entry.path();
         if path.extension().is_none_or(|ext| ext != EXTENSION) {
             continue;
         }
         let Some(name) = path.file_stem().and_then(|stem| stem.to_str()).filter(|name| userpresets::file_name(name, "").is_ok()) else { continue };
-        if std::fs::metadata(&path).ok()?.is_file() {
-            names.insert(name.to_string());
-        }
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => listing.names.insert(name.to_string()),
+            Ok(_) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => listing.unsure.insert(name.to_string()),
+        };
     }
-    Some(names)
+    Some(listing)
 }
 
-/// Whether the user's script `name` is known to be gone, `all` being [`all_names`]: the name is
-/// not one a script is saved under as it is written, or no file in the folder is spelled so (a
-/// file renamed `FASTER` is no longer `Faster`, even where the system finds it by either). A
-/// folder that could not be read through says nothing, and the script is not taken for gone.
-pub(crate) fn gone(name: &str, all: Option<&BTreeSet<String>>) -> bool {
-    name != name.trim() || userpresets::file_name(name, "").is_err() || all.is_some_and(|all| !all.contains(name))
+/// Every one of the user's scripts that is surely there, by its name as its file spells it,
+/// however many there are; `None` when the folder could not be opened just now (see [`scan`]).
+pub fn all_names() -> Option<BTreeSet<String>> {
+    scan().map(|listing| listing.names)
+}
+
+/// Whether the user's script `name` is known to be gone, `listing` being [`scan`]'s: the name is
+/// not one a script is saved under as it is written, or the whole folder was read and no file in
+/// it is spelled so (a file renamed `FASTER` is no longer `Faster`, even where the system finds it
+/// by either). A folder, or an entry of that name, that could not be looked at says nothing, and
+/// the script is not taken for gone.
+pub(crate) fn gone(name: &str, listing: Option<&Listing>) -> bool {
+    name != name.trim()
+        || userpresets::file_name(name, "").is_err()
+        || listing.is_some_and(|listing| listing.whole && !listing.names.contains(name) && !listing.unsure.contains(name))
 }
 
 /// The user's scripts, by name.

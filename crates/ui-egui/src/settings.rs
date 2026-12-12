@@ -145,13 +145,23 @@ pub fn capture(app: &mut LoopcraftApp, ctx: &egui::Context) -> bool {
     if app.settings.capture.is_none() {
         return false;
     }
+    // A modifier going down on its own is the start of a combination, not one: wait for its key.
+    let alone = [Key::ShiftLeft, Key::ShiftRight, Key::ControlLeft, Key::ControlRight, Key::AltLeft, Key::AltRight, Key::SuperLeft, Key::SuperRight];
     let pressed = ctx.input_mut(|i| {
+        let command = egui::Modifiers { command: true, ctrl: !cfg!(target_os = "macos"), mac_cmd: cfg!(target_os = "macos"), ..i.modifiers };
         let pressed = i.events.iter().find_map(|e| match e {
             // macOS's Control key has no spelling here (Ctrl is its Command key): wait for another.
-            Event::Key { key, pressed: true, repeat: false, modifiers, .. } if modifiers.command || !modifiers.ctrl => Some((*key, *modifiers)),
+            Event::Key { key, pressed: true, repeat: false, modifiers, .. } if !alone.contains(key) && (modifiers.command || !modifiers.ctrl) => {
+                Some((*key, *modifiers))
+            }
+            // The desktop's window system hands Ctrl+C, X and V over as copy, cut and paste, not as
+            // keys: they are what was pressed (and a script is told it cannot have them).
+            Event::Copy => Some((Key::C, command)),
+            Event::Cut => Some((Key::X, command)),
+            Event::Paste(_) => Some((Key::V, command)),
             _ => None,
         });
-        i.events.retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_)));
+        i.events.retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_) | Event::Copy | Event::Cut | Event::Paste(_)));
         pressed
     });
     let Some((key, modifiers)) = pressed else { return true };
@@ -923,7 +933,11 @@ mod tests {
     /// more it would be a repeat, which a shortcut cell does not take).
     fn press(app: &mut LoopcraftApp, ctx: &egui::Context, key: Key, modifiers: Modifiers) {
         let stroke = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
-        let events = vec![Event::ModifiersChanged(modifiers), stroke(true), stroke(false)];
+        frame(app, ctx, vec![Event::ModifiersChanged(modifiers), stroke(true), stroke(false)]);
+    }
+
+    /// One frame of the keyboards with `events`.
+    fn frame(app: &mut LoopcraftApp, ctx: &egui::Context, events: Vec<Event>) {
         ctx.begin_pass(egui::RawInput { events, ..Default::default() });
         app.keyboards(ctx);
         // No renderer to hand the font atlas to.
@@ -1016,6 +1030,23 @@ mod tests {
         assert_eq!(rows("Tools > Scripts", &names).iter().filter(|row| matches!(row, Row::Script(_))).count(), 2);
         app.exec("options.shortcut", shortcut_params(&Bound::Script("Faster".into()), None));
         assert!(prefs::script_shortcuts().is_empty());
+
+        // As a desktop keyboard sends a combination: each modifier goes down as a key of its own,
+        // frames before the key. The cell waits for the key.
+        let held = |key, modifiers| vec![Event::ModifiersChanged(modifiers), Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+        app.settings.capture = Some(Bound::Script("Faster".into()));
+        frame(&mut app, &ctx, held(Key::ControlLeft, ctrl));
+        frame(&mut app, &ctx, held(Key::ShiftLeft, ctrl | Modifiers::SHIFT));
+        assert!(app.settings.capture.is_some() && prefs::script_shortcuts().is_empty(), "still waiting");
+        frame(&mut app, &ctx, held(Key::Y, ctrl | Modifiers::SHIFT));
+        assert_eq!((app.settings.capture.clone(), prefs::script_shortcut("Faster")), (None, "Ctrl+Shift+Y".into()));
+        // Ctrl+C comes from that keyboard as the system's copy, not as keys: a script is told it
+        // cannot have it, and Edit ▸ Copy keeps it.
+        app.settings.capture = Some(Bound::Script("Faster".into()));
+        frame(&mut app, &ctx, vec![Event::ModifiersChanged(ctrl), Event::Copy]);
+        assert!(app.settings.capture.is_none() && app.status.contains("copy, cut or paste"), "{}", app.status);
+        assert_eq!((prefs::script_shortcut("Faster"), prefs::shortcut_of("edit.copy")), ("Ctrl+Shift+Y".into(), "Ctrl+C".into()));
+        app.exec("options.shortcut", shortcut_params(&Bound::Script("Faster".into()), None));
 
         // Closing the window ends the wait: the keys are the app's again.
         app.settings.capture = Some(Bound::Command("file.new"));

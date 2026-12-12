@@ -482,6 +482,21 @@ pub fn key_named(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `keys` (spelled as [`spelled`] spells them) is a combination the desktop's window
+/// system turns into copy, cut or paste before any shortcut sees it as keys: Ctrl with C, X or V
+/// (whatever else is held), Ctrl or Shift with Insert, Shift with Delete, and the Copy, Cut and
+/// Paste keys. The commands that are bound to them by default (Edit ▸ Copy, Cut, Paste) are the
+/// clipboard's own; a script given one would never run from the keyboard, so none is. (Held to
+/// on every system, so that the preferences mean the same wherever they are taken.)
+pub fn clipboard(keys: &str) -> bool {
+    let mut held: Vec<&str> = keys.split('+').collect();
+    let key = held.pop().unwrap_or_default();
+    let has = |modifier: &str| held.contains(&modifier);
+    matches!(key, "Copy" | "Cut" | "Paste")
+        || (has("Ctrl") && matches!(key, "C" | "X" | "V" | "Insert"))
+        || (has("Shift") && matches!(key, "Insert" | "Delete"))
+}
+
 /// `shortcut` in its one spelling (`Ctrl+Shift+Alt+Key`, the key by its name in [`KEYS`]), or
 /// `None` when it is not modifiers and a key.
 fn spelled(shortcut: &str) -> Option<String> {
@@ -540,10 +555,12 @@ impl Prefs {
         // moves a combination; a file or `options.set` cannot share one).
         if !self.script_shortcuts.is_empty() {
             let mut taken: BTreeSet<String> = ALL.iter().map(|c| self.shortcut_of(c.id).to_string()).filter(|keys| !keys.is_empty()).collect();
-            let all = crate::scripts::all_names();
+            let all = crate::scripts::scan();
             self.script_shortcuts = std::mem::take(&mut self.script_shortcuts)
                 .into_iter()
-                .filter_map(|(name, keys)| Some(((!crate::scripts::gone(&name, all.as_ref())).then_some(name)?, spelled(&keys)?)))
+                .filter_map(|(name, keys)| {
+                    Some(((!crate::scripts::gone(&name, all.as_ref())).then_some(name)?, spelled(&keys).filter(|keys| !clipboard(keys))?))
+                })
                 .filter(|(_, keys)| taken.insert(keys.clone()))
                 .collect();
         }
@@ -747,6 +764,9 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
             if !crate::scripts::all_names().is_some_and(|all| all.contains(name)) {
                 return Err(Error::NotFound(format!("you have no script called '{name}' (see script.list)")));
             }
+            if let Some(keys) = p.get("shortcut").and_then(Value::as_str).and_then(spelled).filter(|keys| clipboard(keys)) {
+                return Err(Error::BadParam(format!("{keys} is the system's copy, cut or paste, which never reaches a script: pick other keys")));
+            }
             (None, Some(name))
         }
         (None, None) => return Err(Error::BadParam("'command' (a command id) or 'script' (one of your scripts) is required".into())),
@@ -892,6 +912,16 @@ pub(crate) mod tests {
         // A script that does not exist, or a string that is no shortcut, is an error that changes nothing.
         let kept = s.prefs();
         assert!(matches!(bind(s, json!({"script": "None such", "shortcut": "Ctrl+K"})), Err(Error::NotFound(_))));
+        // The system's copy, cut and paste never reach a script: asked for, they are an error
+        // that leaves Edit ▸ Copy and the rest their keys; set directly, they are dropped.
+        for keys in ["Ctrl+C", "Ctrl+Shift+V", "Ctrl+Alt+X", "Ctrl+Insert", "Shift+Insert", "Shift+Delete", "Copy", "Paste", "Ctrl+KeyC"] {
+            let Err(Error::BadParam(why)) = bind(s, json!({"script": "Faster", "shortcut": keys})) else { panic!("{keys} was given to a script") };
+            assert!(why.contains("copy, cut or paste"), "{why}");
+        }
+        assert_eq!((shortcut_of("edit.copy"), shortcut_of("edit.paste")), ("Ctrl+C".into(), "Ctrl+V".into()));
+        assert!(!clipboard("Ctrl+K") && !clipboard("C") && !clipboard("Alt+V") && !clipboard("Delete") && !clipboard("Insert"));
+        let out = s.execute("options.set", &json!({"script_shortcuts": {"Faster": "Ctrl+Shift+C", "Slower": "Ctrl+Shift+Y"}})).unwrap();
+        assert_eq!(out["script_shortcuts"], json!({"Slower": "Ctrl+Shift+Y"}));
         assert!(matches!(bind(s, json!({"script": "Faster", "shortcut": "Ctrl+"})), Err(Error::BadParam(_))));
         assert_eq!(s.prefs(), kept);
         // A binding to a script that is gone, or to no shortcut, is dropped when the file is read.
@@ -948,10 +978,22 @@ pub(crate) mod tests {
         for n in 0..1000 {
             std::fs::remove_file(folder.join(format!("Filler {n:04}.loopscript"))).unwrap();
         }
-        let all = crate::scripts::all_names();
+        // An entry named like a script that is none (here a folder) is passed over; the scripts
+        // beside it are listed, and can be bound.
+        std::fs::create_dir_all(folder.join("Broken.loopscript")).unwrap();
+        let all = crate::scripts::scan();
+        assert!(all.as_ref().is_some_and(|all| all.whole && all.names.contains("Other") && !all.names.contains("Broken") && all.unsure.is_empty()));
+        assert_eq!(bind(s, json!({"script": "Other", "shortcut": "Alt+Y"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y");
         let gone = |name: &str| crate::scripts::gone(name, all.as_ref());
-        assert!(gone("Filler 0000") && gone(" Other") && gone("a/b") && gone("other") && !gone("Other"));
+        assert!(gone("Filler 0000") && gone(" Other") && gone("a/b") && gone("other") && gone("Broken") && !gone("Other"));
         assert!(!crate::scripts::gone("Filler 0000", None), "a folder that could not be read says nothing");
+        // An entry that could not be looked at, or a folder not read to its end, says nothing of
+        // the names in question, and the others are judged as ever.
+        let unsure = crate::scripts::Listing { unsure: ["Odd".to_string()].into(), ..all.clone().unwrap_or_default() };
+        assert!(!crate::scripts::gone("Odd", Some(&unsure)) && crate::scripts::gone("Gone", Some(&unsure)) && !crate::scripts::gone("Other", Some(&unsure)));
+        let cut_short = crate::scripts::Listing { whole: false, ..all.clone().unwrap_or_default() };
+        assert!(!crate::scripts::gone("Gone", Some(&cut_short)) && crate::scripts::gone(" Gone", Some(&cut_short)));
+        std::fs::remove_dir(folder.join("Broken.loopscript")).unwrap();
         // A script renamed only in case is another name, wherever the system would find it by either.
         std::fs::rename(folder.join("Other.loopscript"), folder.join("OTHER.loopscript")).unwrap();
         store(None);

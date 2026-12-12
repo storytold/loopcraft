@@ -212,7 +212,9 @@ without one; **Reset all** does that for every command and script. The defaults 
 [Shortcuts](shortcuts.md).
 
 A script's key runs it just as **Tools ▸ Scripts** does, as one undo step, and the menu shows the
-key beside the script. A key stays with the script's name: rename or delete the script and the key
+key beside the script. A script cannot have the system's copy, cut and paste keys
+(<kbd>Ctrl</kbd> with <kbd>C</kbd>, <kbd>X</kbd> or <kbd>V</kbd>, and <kbd>Shift</kbd>+<kbd>Insert</kbd>
+and the like): the hint bar says so. A key stays with the script's name: rename or delete the script and the key
 is dropped (at the latest when LoopCraft next starts).
 
 ## Keyboard and screen readers
