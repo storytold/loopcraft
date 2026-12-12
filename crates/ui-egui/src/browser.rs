@@ -403,6 +403,17 @@ impl DragPayload {
         }
     }
 
+    /// On the editor of a `kind` effect in `slot` of mixer track `insert`: an audio file becomes
+    /// the file it plays (a convolution reverb's impulse response).
+    pub(crate) fn on_effect(&self, kind: PluginKind, insert: usize, slot: usize) -> Option<(&'static str, Value)> {
+        match self {
+            DragPayload::File(path, file) if kind.takes_file() && file == "audio" => {
+                Some(("mixer.effect", json!({"insert": insert, "slot": slot, "sample": path})))
+            }
+            _ => None,
+        }
+    }
+
     /// On a mixer track: an effect joins its chain.
     pub(crate) fn on_mixer(&self, insert: usize) -> Option<(&'static str, Value)> {
         match self {
@@ -1325,6 +1336,13 @@ mod tests {
         h.state_mut().browser_tab = 2;
         let plugins = rows(&mut h);
         assert!(plugins.iter().all(|(id, _)| !id.starts_with("browser.pattern")) && plugins.iter().any(|(id, _)| id.starts_with("browser.plugin.")));
+    }
+
+    #[test]
+    fn an_audio_file_dropped_on_a_convolution_reverb_becomes_its_impulse_response() {
+        let (audio, midi) = (DragPayload::File("hall.wav".into(), "audio".into()), DragPayload::File("song.mid".into(), "midi".into()));
+        assert_eq!(audio.on_effect(PluginKind::Convolution, 2, 1), Some(("mixer.effect", json!({"insert": 2, "slot": 1, "sample": "hall.wav"}))));
+        assert!(midi.on_effect(PluginKind::Convolution, 2, 1).is_none() && audio.on_effect(PluginKind::Reverb, 2, 1).is_none());
     }
 
     #[test]

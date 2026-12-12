@@ -488,7 +488,7 @@ impl Session {
             r.perform(performing.0, performing.1);
             (r.stretched(), r.impulses(), (r.hosts(), r.sample_rate()), (r.install(staged), r.set_bank(bank.clone())))
         });
-        if !stretched.fits(&project, &bank) || !impulses.fits(&project) || !hosts.fits(&project, rate) {
+        if !stretched.fits(&project, &bank) || !impulses.fits(&project, &bank) || !hosts.fits(&project, rate) {
             stretch::restretch(&self.restretch, &self.renderer, project, bank);
         }
     }
@@ -504,12 +504,13 @@ impl Session {
         if self.song_mode { loopcraft_audio::song_secs(&self.project, tick) } else { tick * loopcraft_audio::ticks_to_secs(&self.project, 1) }
     }
 
-    /// Decodes every file a channel plays (audio, or a SoundFont for its player) that isn't in the
-    /// bank yet. Missing or unreadable files stay silent and are reported, never fatal.
+    /// Decodes every file a plugin plays (audio, a SoundFont for its player, a convolution
+    /// reverb's impulse response) that isn't in the bank yet. Missing or unreadable files stay
+    /// silent (a reverb plays its synthesised space) and are reported, never fatal.
     pub(crate) fn load_samples(&mut self) -> Vec<String> {
         let (mut problems, mut tried) = (Vec::new(), std::collections::BTreeSet::new());
         let project = self.project.clone();
-        for (plugin, path) in project.channels.iter().flat_map(|c| c.plugin.files().map(move |path| (&c.plugin, path))) {
+        for (plugin, path) in project.plugins().flat_map(|plugin| plugin.files().map(move |path| (plugin, path))) {
             let font = plugin.kind == PluginKind::SoundFont;
             // (A file that several pads or channels play is read, and reported, once.)
             if if font { self.bank.fonts.contains_key(path) } else { self.bank.contains_key(path) } || !tried.insert((path, font)) {

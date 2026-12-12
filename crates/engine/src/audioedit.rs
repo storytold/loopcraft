@@ -662,8 +662,8 @@ fn effect(
     }
     let tail = num(p, "tail").map_or(0.0, |t| if t.is_finite() { t.clamp(0.0, 30.0) as f32 } else { 0.0 });
     let tempo = s.project.tempo;
-    let input = edit::cut(buf, from, to);
-    let out = jobs::run(s, &asked, format!("Effect: {name}"), Some("audio.op"), |_| Ok(EffectJob(Some(FxRender::new(slots, input, tail, tempo)))))?;
+    let (input, bank) = (edit::cut(buf, from, to), s.bank());
+    let out = jobs::run(s, &asked, format!("Effect: {name}"), Some("audio.op"), |_| Ok(EffectJob(Some(FxRender::new(slots, input, tail, tempo, &bank)))))?;
     let Some(rendered) = out.audio else { return Ok(Err(out.value)) };
     // What follows the selection, under the tail.
     let under = edit::cut(buf, to, (from + rendered.frames()).min(buf.frames()));

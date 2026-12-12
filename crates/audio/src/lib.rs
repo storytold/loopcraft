@@ -272,7 +272,7 @@ impl Renderer {
         let stretched = Arc::new(Stretched::build(&project, &bank, &Stretched::default()));
         let sample_rate = sane_rate(sample_rate);
         // And the impulse responses of the convolution reverbs.
-        let impulses = Arc::new(Impulses::build(&project, sample_rate, &Impulses::default()));
+        let impulses = Arc::new(Impulses::build(&project, &bank, sample_rate, &Impulses::default()));
         let mut renderer = Renderer {
             project: project.clone(),
             bars: Bars::default(),
