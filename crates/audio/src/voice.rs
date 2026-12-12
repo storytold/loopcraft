@@ -532,6 +532,51 @@ impl ClipShape {
     }
 }
 
+/// How many legato notes' filter shifts a voice keeps waiting at once.
+pub(crate) const PENDING_SHIFTS: usize = 16;
+
+/// The filter shifts (cutoff, resonance) of the legato notes a voice glides into, each waiting
+/// for its frame, in the order they take over: a fixed array, so nothing is allocated.
+#[derive(Default)]
+struct PendingShifts {
+    /// Frames the voice has played so far.
+    frame: usize,
+    /// The waiting shifts by the frame they take over at, earliest first.
+    due: [(usize, (f32, f32)); PENDING_SHIFTS],
+    len: usize,
+}
+
+impl PendingShifts {
+    /// Waits `shift` until frame `at`; after any others due by then, so of two at the same frame
+    /// the later scheduled wins.
+    fn push(&mut self, at: usize, shift: (f32, f32)) {
+        let place = self.due[..self.len].partition_point(|&(due, _)| due <= at);
+        if place >= PENDING_SHIFTS {
+            return;
+        }
+        let end = self.len.min(PENDING_SHIFTS - 1);
+        self.due.copy_within(place..end, place + 1);
+        if let Some(slot) = self.due.get_mut(place) {
+            *slot = (at, shift);
+            self.len = end + 1;
+        }
+    }
+
+    /// Steps a frame on, giving the latest shift that is due by now (if any) and forgetting it
+    /// and those before it.
+    fn take_due(&mut self) -> Option<(f32, f32)> {
+        let now = self.frame;
+        self.frame += 1;
+        let done = self.due[..self.len].partition_point(|&(due, _)| due <= now);
+        let shift = done.checked_sub(1).and_then(|i| self.due.get(i)).map(|d| d.1);
+        if done > 0 {
+            self.due.copy_within(done..self.len, 0);
+            self.len -= done;
+        }
+        shift
+    }
+}
+
 pub(crate) struct Voice {
     pub channel: usize,
     pub key: u8,
@@ -571,8 +616,8 @@ pub(crate) struct Voice {
     recorded: bool,
     /// What the note adds to its instrument's filter cutoff and resonance, as fractions of the knobs' travel.
     filter_shift: (f32, f32),
-    /// The filter shifts of the legato note this one glides into, and the frames until it takes over.
-    next_shift: Option<(usize, (f32, f32))>,
+    /// The filter shifts of the legato notes this one glides into, waiting for their frames.
+    shifts: PendingShifts,
 }
 
 impl Voice {
@@ -805,7 +850,7 @@ impl Voice {
             sculpt,
             recorded,
             filter_shift: (0.0, 0.0),
-            next_shift: None,
+            shifts: PendingShifts::default(),
         };
         voice.follow(ch);
         Some(voice)
@@ -981,25 +1026,23 @@ impl Voice {
     /// Mono legato: instead of a new note starting at block frame `at`, this one glides to it
     /// (`semis` from its own key) over `frames` and is held for the new note's `gate`. From
     /// there on its filter is shifted by the new note's `shift` (cutoff, resonance) instead.
-    /// shortcut: a voice holds one pending shift, as it holds one glide.
+    /// Several legato notes waiting at once (more starting in one block, echoes) each take over
+    /// the filter in their turn.
+    /// shortcut: of more than [`PENDING_SHIFTS`] waiting at once the latest are dropped.
     pub fn legato(&mut self, at: usize, semis: f32, frames: f64, gate: f64, played: Option<(usize, u8)>, shift: (f32, f32)) {
         self.glide(at, semis, frames);
         self.gate = at.saturating_sub(self.delay) as f64 + gate;
         self.played = played;
-        self.next_shift = Some((at.saturating_sub(self.delay), shift));
+        let due = self.shifts.frame + at.saturating_sub(self.delay);
+        self.shifts.push(due, shift);
     }
 
-    /// Hands the filter over to the legato note this one glides into once its time comes: called
-    /// before each frame, with the channel as it is now.
+    /// Hands the filter over to the legato notes this one glides into as their times come:
+    /// called before each frame, with the channel as it is now.
     pub fn catch_up(&mut self, ch: &Channel) {
-        let Some((wait, shift)) = &mut self.next_shift else { return };
-        if *wait > 0 {
-            *wait -= 1;
-            return;
-        }
-        let shift = *shift;
-        self.next_shift = None;
-        if shift != self.filter_shift {
+        if let Some(shift) = self.shifts.take_due()
+            && shift != self.filter_shift
+        {
             self.shift_filter(ch, shift.0, shift.1);
         }
     }

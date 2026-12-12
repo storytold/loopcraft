@@ -101,6 +101,27 @@ fn a_legato_note_brings_its_own_filter_when_it_takes_over() {
 }
 
 #[test]
+fn legato_notes_starting_in_one_block_each_take_over_the_filter_in_turn() {
+    // At 24 kHz and 120 BPM a tick is 125 frames: ticks 99 and 103 both start in the offline
+    // render's block from frame 12288 to 13312, before any of it is played.
+    let glide = [("mono", 1.0), ("porta", 50.0)];
+    let notes = |second: f32| {
+        vec![
+            Note { key: 48, start: 0, len: 240, cutoff: -0.6, ..Note::default() },
+            Note { key: 50, start: 99, len: 141, cutoff: second, ..Note::default() },
+            Note { key: 52, start: 103, len: 137, cutoff: -0.6, ..Note::default() },
+        ]
+    };
+    let (open, dull) = (render_notes(PluginKind::TripleOsc, &[], &glide, notes(0.0)), render_notes(PluginKind::TripleOsc, &[], &glide, notes(-0.6)));
+    // The second note's own filter is heard between its start and the third's.
+    let (bright, shut) = (brightness_in(&open, 0.518, 0.535), brightness_in(&dull, 0.518, 0.535));
+    assert!(bright > 1.3 * shut, "the second note opens the filter: {shut} {bright}");
+    // And the third shuts it again.
+    let (later, still) = (brightness_in(&open, 0.6, 0.9), brightness_in(&dull, 0.6, 0.9));
+    assert!((later / still - 1.0).abs() < 0.1, "the third note brings its own filter: {later} {still}");
+}
+
+#[test]
 fn instruments_without_a_filter_ignore_the_notes_filter() {
     for kind in [PluginKind::Fm, PluginKind::Pluck, PluginKind::DrumSynth] {
         assert_eq!(render(kind, &[], 0.0, 0.0), render(kind, &[], -1.0, 1.0), "{kind:?}");
