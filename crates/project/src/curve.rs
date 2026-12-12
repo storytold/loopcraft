@@ -248,11 +248,22 @@ pub struct AutomationClip {
     pub points: Vec<AutoPoint>,
     #[serde(skip_serializing_if = "is_default")]
     pub lfo: Lfo,
+    /// Starred in the browser: kept with the clip, so the star stays on it wherever it moves in
+    /// the list and never passes to another project's clip.
+    #[serde(skip_serializing_if = "is_default")]
+    pub favorite: bool,
 }
 
 impl Default for AutomationClip {
     fn default() -> Self {
-        AutomationClip { name: "Automation".into(), color: [206, 150, 84], target: Target::InsertVolume { insert: 0 }, points: Vec::new(), lfo: Lfo::default() }
+        AutomationClip {
+            name: "Automation".into(),
+            color: [206, 150, 84],
+            target: Target::InsertVolume { insert: 0 },
+            points: Vec::new(),
+            lfo: Lfo::default(),
+            favorite: false,
+        }
     }
 }
 

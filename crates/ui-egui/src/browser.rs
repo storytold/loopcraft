@@ -271,18 +271,47 @@ enum Act {
     Menu(&'static str),
 }
 
+/// Where a row's star is kept.
+#[derive(Clone, Copy)]
+enum Star<'a> {
+    /// In the user's favourites, as `browser.favorite` names it: a file by its `path`, an
+    /// instrument, an effect or a preset as an `item`.
+    Library(&'static str, &'a str),
+    /// In the project, on the automation clip of this index: the star goes where the clip goes.
+    Clip(usize),
+}
+
+impl Star<'_> {
+    /// The command that stars the row, or takes its star off.
+    fn toggle(self) -> (&'static str, Value) {
+        match self {
+            Star::Library(param, key) => ("browser.favorite", json!({param: key})),
+            Star::Clip(automation) => ("automation.favorite", json!({"automation": automation})),
+        }
+    }
+
+    /// Whether the row is starred: `favorites` are the files starred, `items` the rest.
+    fn on(self, project: &Project, favorites: &[String], items: &[String]) -> bool {
+        match self {
+            Star::Library("path", path) => favorites.iter().any(|f| f == path),
+            Star::Library(_, item) => items.iter().any(|f| f == item),
+            Star::Clip(i) => project.automation.get(i).is_some_and(|clip| clip.favorite),
+        }
+    }
+}
+
 impl Node {
     /// What the user's tags are kept by: a file's path, any other row's id.
     fn key(&self) -> &str {
         if let Kind::File(path, _) = &self.kind { path } else { &self.id }
     }
 
-    /// How `browser.favorite` names the row, for a row that can be starred: a file by its `path`,
-    /// an instrument, an effect or a preset as an `item`.
-    fn star(&self) -> Option<(&'static str, &str)> {
+    /// How the row is starred, for a row that can be.
+    fn star(&self) -> Option<Star<'_>> {
         match &self.kind {
-            Kind::File(path, _) => Some(("path", path)),
-            Kind::Run { command: "channel.add" | "mixer.addEffect" | "preset.apply" | "automation.edit", .. } => Some(("item", &self.id)),
+            Kind::File(path, _) => Some(Star::Library("path", path)),
+            Kind::Run { command: "channel.add" | "mixer.addEffect" | "preset.apply", .. } => Some(Star::Library("item", &self.id)),
+            Kind::Run { command: "automation.edit", params, .. } => params["automation"].as_u64().map(|i| Star::Clip(i as usize)),
             _ => None,
         }
     }
@@ -522,8 +551,16 @@ fn starred(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: 
     // Everything there is, every section open, as the place to find the rest in.
     let mut everything = build(app, st, &[], roots, 0, Vec::new());
     for item in library::favorite_items() {
-        if let Some(at) = everything.iter().position(|node| node.id == item && node.star().is_some()) {
+        if let Some(at) = everything.iter().position(|node| node.id == item && matches!(node.star(), Some(Star::Library(..)))) {
             tree.nodes.push(Node { depth: 0, ..everything.swap_remove(at) });
+        }
+    }
+    // Then the project's own: the automation clips starred in it.
+    let project = Arc::clone(&app.session.project);
+    for node in everything {
+        let clip = if let Some(Star::Clip(i)) = node.star() { project.automation.get(i) } else { None };
+        if clip.is_some_and(|clip| clip.favorite) {
+            tree.nodes.push(Node { depth: 0, ..node });
         }
     }
     if tree.nodes.is_empty() {
@@ -752,13 +789,14 @@ fn row(app: &mut LoopcraftApp, ui: &mut Ui, node: &Node, cursor: bool, star: boo
     let x = rect.left() + GUTTER + node.depth as f32 * INDENT;
     glyph(&p, node.glyph, pos2(x + 14.0, rect.center().y + down), color);
     let mut lettering = rect;
-    if let Some((param, key)) = node.star().filter(|_| star || ui.rect_contains_pointer(rect)) {
+    if let Some(starring) = node.star().filter(|_| star || ui.rect_contains_pointer(rect)) {
         lettering.set_right(rect.right() - 20.0);
         let at = Rect::from_center_size(pos2(rect.right() - 11.0, rect.center().y), egui::Vec2::splat(18.0));
         let hint = if star { "Take it out of the favourites" } else { "Star it: keep it in the Favourites tab" };
         let pressed = widgets::bare_button(app, ui, &format!("{}.star", node.id), at, widgets::Icon::Star, star, t::TEXT_DIM(), hint);
         if pressed.clicked() {
-            app.exec("browser.favorite", json!({param: key}));
+            let (command, params) = starring.toggle();
+            app.exec(command, params);
         }
     }
     p.with_clip_rect(lettering).text(pos2(x + 25.0, rect.center().y + down), egui::Align2::LEFT_CENTER, &node.text, font(t::BODY), color);
@@ -904,8 +942,9 @@ fn apply(app: &mut LoopcraftApp, st: &mut State, node: &Node, act: Act) {
         _ => !open,
     };
     let under = |dir: &String, path: &str| Path::new(dir).starts_with(path);
-    if let (Act::Menu(STAR | UNSTAR), Some((param, key))) = (act, node.star()) {
-        app.exec("browser.favorite", json!({param: key}));
+    if let (Act::Menu(STAR | UNSTAR), Some(starring)) = (act, node.star()) {
+        let (command, params) = starring.toggle();
+        app.exec(command, params);
         return;
     }
     match (&node.kind, act) {
@@ -1286,11 +1325,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
         }
         for (i, node) in nodes.iter().enumerate().take(rows.end).skip(rows.start) {
             let path = if let Kind::File(path, _) = &node.kind { path.as_str() } else { "" };
-            let favorite = match node.star() {
-                Some(("path", path)) => favorites.iter().any(|f| f == path),
-                Some((_, item)) => items.iter().any(|f| f == item),
-                None => false,
-            };
+            let favorite = node.star().is_some_and(|star| star.on(&app.session.project, &favorites, &items));
             // A file says where it is; the one just auditioned, what it holds.
             let hint = st.info.as_ref().filter(|(of, _)| of == path).map_or(node.hint(), |(_, info)| info);
             let resp = row(app, ui, node, node.id == st.selected, favorite, hint);
@@ -1532,19 +1567,13 @@ mod tests {
         rig.key("Escape");
         assert!(rig.has("browser.automation0") && rig.has("browser.pattern0"));
 
-        // Its menu stars it, and the Favourites tab keeps it.
-        rig.send("ui.click", json!({"id": "browser.automation0", "button": "secondary"}));
-        rig.click("browser.automation0.menu.addToFavourites");
-        assert!(library::favorite_items().contains(&"browser.automation0".to_string()));
-        rig.click("browser.tab.favorites");
-        assert!(rig.has("browser.automation0"));
-        rig.click("browser.tab.all");
-
-        // Dragged onto the playlist it is a clip of it on the track and the beat let go on, in one undo step.
+        // Dragged onto the playlist grid it is a clip of it on the track and the beat let go on, in one undo step.
         let (ruler, track) = (rig.rect("playlist.ruler"), rig.rect("playlist.track4.name"));
         let beat = crate::playlist::View::default().px_per_tick * 96.0;
         let (clips, steps) = (rig.app().session.project.clips.len(), rig.app().session.history().0.len());
-        rig.send("ui.drag", json!({"from": "browser.automation0", "to": [ruler.left() + 4.1 * beat, track.center().y]}));
+        let on_grid = pos2(ruler.left() + 4.1 * beat, track.center().y);
+        assert!(rig.rect("playlist.grid").contains(on_grid));
+        rig.send("ui.drag", json!({"from": "browser.automation0", "to": [on_grid.x, on_grid.y]}));
         let project = rig.app().session.project.clone();
         let clip = project.clips.last().unwrap();
         assert_eq!(project.clips.len(), clips + 1);
@@ -1552,5 +1581,33 @@ mod tests {
         assert_eq!(rig.app().session.history().0.len(), steps + 1);
         rig.run("edit.undo", json!({}));
         assert_eq!(rig.app().session.project.clips.len(), clips);
+        // Onto a track's name, the same on that track at the start of the song.
+        rig.send("ui.drag", json!({"from": "browser.automation0", "to": "playlist.track3.name"}));
+        let project = rig.app().session.project.clone();
+        let clip = project.clips.last().unwrap();
+        assert_eq!((project.clips.len(), clip.track, clip.start, &clip.source), (clips + 1, 3, 0, &loopcraft_project::ClipSource::Automation { index: 0 }));
+        rig.run("edit.undo", json!({}));
+        assert_eq!(rig.app().session.project.clips.len(), clips);
+
+        // Its menu stars it in the project, and the Favourites tab keeps it.
+        rig.run("automation.add", json!({"target": {"type": "tempo"}, "name": "Tempo ramp"}));
+        rig.send("ui.click", json!({"id": "browser.automation1", "button": "secondary"}));
+        rig.click("browser.automation1.menu.addToFavourites");
+        let starred = |rig: &crate::rig::Rig| rig.app().session.project.automation.iter().map(|a| (a.name.clone(), a.favorite)).collect::<Vec<_>>();
+        assert_eq!(starred(&rig), [("Fade in".to_string(), false), ("Tempo ramp".to_string(), true)]);
+        assert!(library::favorite_items().iter().all(|item| !item.starts_with("browser.automation")), "kept in the project, not per user");
+        rig.click("browser.tab.favorites");
+        assert!(rig.has("browser.automation1") && !rig.has("browser.automation0"));
+        // Deleting the clip before it keeps the star on the clip, now in the first place.
+        rig.run("automation.remove", json!({"automation": 0}));
+        rig.frames(3);
+        assert_eq!(starred(&rig), [("Tempo ramp".to_string(), true)]);
+        assert!(rig.has("browser.automation0") && !rig.has("browser.automation1"));
+        // Another project's clip in the same place is not starred.
+        rig.run("file.new", json!({}));
+        rig.run("automation.add", json!({"target": {"type": "tempo"}, "name": "Other"}));
+        rig.frames(3);
+        assert!(!rig.app().session.project.automation[0].favorite && !rig.has("browser.automation0"));
+        assert!(rig.has("browser.favorites.none"));
     }
 }

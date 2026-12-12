@@ -409,6 +409,26 @@ fn automation_commands() {
 }
 
 #[test]
+fn an_automation_clips_star_stays_with_it() {
+    let mut s = Session::default();
+    for name in ["First", "Second"] {
+        run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "name": name}));
+    }
+    assert_eq!(run(&mut s, "automation.favorite", json!({"automation": 1})), json!({"automation": 1, "on": true}));
+    // Deleting the clip before it moves the star along with it, to no other clip.
+    run(&mut s, "automation.remove", json!({"automation": 0}));
+    assert_eq!(s.project.automation.iter().map(|a| (a.name.as_str(), a.favorite)).collect::<Vec<_>>(), [("Second", true)]);
+    run(&mut s, "automation.favorite", json!({"automation": 0, "on": false}));
+    assert!(!s.project.automation[0].favorite);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.project.automation[0].favorite, "starring is a step of the history");
+    // Saved only when starred.
+    let saved = serde_json::to_string(&s.project.automation).unwrap();
+    assert!(saved.contains(r#""favorite":true"#), "{saved}");
+    assert!(s.execute("automation.favorite", &json!({"automation": 5})).is_err() && s.execute("automation.favorite", &json!({})).is_err());
+}
+
+#[test]
 fn automation_reaches_the_tempo_and_instrument_parameters() {
     let mut s = Session::default();
     let decay = PluginKind::DrumSynth.param_index("decay").unwrap();

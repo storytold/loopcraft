@@ -210,6 +210,7 @@ pub const CORE: &[Command] = &[
     ),
     cmd("automation.removePoint", "Delete automation point", "", "", "automation, index", automation_remove_point),
     cmd("automation.remove", "Delete automation clip", "", "", "automation", automation_remove),
+    cmd("automation.favorite", "Star automation clip", "", "", "automation, on? (toggles when omitted)", automation_favorite),
     cmd("mixer.set", "Mixer track settings", "", "", "insert?, name?, volume? (0–2, 1 = 0 dB), pan?, muted?, solo?, color?", mixer_set),
     cmd("mixer.select", "Select mixer track", "", "", "insert", mixer_select),
     cmd("mixer.addEffect", "Add effect", "", "", "insert?, kind (plugin id)", mixer_add_effect),
@@ -1312,4 +1313,16 @@ fn automation_remove(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     Ok(Value::Null)
+}
+
+/// Stars an automation clip for the browser's Favourites, or takes its star off. The star is the
+/// clip's own, so it moves with it when an earlier clip is deleted.
+fn automation_favorite(s: &mut Session, p: &Value) -> Result<Value> {
+    let i = need(p, "automation")? as usize;
+    let starred = s.project.automation.get(i).ok_or_else(|| missing("automation clip", i))?.favorite;
+    let on = flag(p, "on").unwrap_or(!starred);
+    if let Some(clip) = s.edit().automation.get_mut(i) {
+        clip.favorite = on;
+    }
+    Ok(json!({"automation": i, "on": on}))
 }

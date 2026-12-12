@@ -39,7 +39,8 @@ folders and removes them. The browser shows audio files, SoundFonts and MIDI fil
 
 Favourites are listed in their own folder at the top of the tab, and in the FAVOURITES tab with
 the instruments, effects, presets and automation clips you starred (from a row's right-click menu, or the star at
-its right end under the pointer).
+its right end under the pointer). An automation clip's star is saved with the project and stays
+on that clip: it does not pass to another clip, or to another project's.
 
 ## Tags, Back and Collapse all
 
@@ -78,7 +79,7 @@ matches in the project, the plugins and your folders. <kbd>Esc</kbd> or the cros
 ## Known limits
 
 - Only a MIDI file can be dropped onto the piano roll.
-- Favourites, tags, folders and the plugin list are kept per user, not per project.
-- A tag (or a star) is kept by a pattern's, automation clip's or channel's place in the list: it stays with the place, not with
+- Favourites (but an automation clip's star), tags, folders and the plugin list are kept per user, not per project.
+- A tag is kept by a pattern's, automation clip's or channel's place in the list: it stays with the place, not with
   what is there in another project.
 - Loading a SoundFont from the browser was not tried for this manual.
