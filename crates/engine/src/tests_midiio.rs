@@ -277,10 +277,115 @@ fn volume_expression_pan_and_modulation_become_automation_clips() {
     // Only what has no target is dropped: the SuperSaw's modulation and the other controller.
     assert_eq!(out["dropped"], json!({"modulation (CC 1)": 2, "other controllers": 1}));
 
-    // Into a pattern, the curves of the part taken have no place: their changes are counted.
+    // Into a pattern, the controllers of the part taken have no place: all eight, the first settings too, are counted.
     let mut s = Session::default();
     let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "intoPattern", "part": 0}));
-    assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 3, "other controllers": 1}));
+    assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 8, "other controllers": 1}));
+
+    // With every playlist track locked, a curve has nowhere to go: it is counted, not put on a locked track.
+    let mut s = Session::default();
+    s.edit().tracks.iter_mut().for_each(|t| t.locked = true);
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "appendChannels"}));
+    assert!(s.project.automation.is_empty() && s.project.clips.iter().all(|c| !matches!(c.source, ClipSource::Automation { .. })), "{out}");
+    assert_eq!(out["dropped"]["controller changes with no playlist track to play them on"], json!(5));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn expression_and_modulation_start_at_rest_and_move_where_the_file_moves_them() {
+    let dir = folder("rest");
+    let control = |tick, channel, cc: u8, value| set(tick, channel, What::Control(cc), value);
+    // Held notes; the file sets the expression and the modulation only a beat in.
+    let file = Smf {
+        tracks: vec![
+            Track { name: "Lead".into(), notes: vec![note(0, 384, 60, 100, 0)], changes: vec![control(96, 0, cc::EXPRESSION, 0)], ..Track::default() },
+            Track {
+                name: "Strings".into(),
+                notes: vec![note(0, 384, 64, 100, 1)],
+                changes: vec![set(0, 1, What::Program, 48), control(96, 1, cc::MODULATION, 127)],
+                ..Track::default()
+            },
+        ],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "rest.mid", &file), "mode": "newProject"}));
+    let p = &*s.project;
+    assert_eq!(p.channels[1].plugin.kind, PluginKind::Strings);
+    let (lead, strings) = (p.channels[0].id, p.channels[1].id);
+    // The lead sounds at the channel's own level until the expression closes it; the vibrato is
+    // still until the wheel opens it, and the depth all the way up is the most the instrument has.
+    assert_eq!((p.channels[0].volume, p.channels[1].plugin.get(strings::VIBRATO)), (Channel::default().volume, 0.0));
+    let curves: Vec<_> = p.automation.iter().map(|a| (a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
+    assert_eq!(
+        curves,
+        [
+            (Target::ChannelVolume { channel: lead }, vec![(0, Channel::default().volume), (96, 0.0)]),
+            (Target::ChannelParam { channel: strings, param: strings::VIBRATO }, vec![(0, 0.0), (96, 1.0)]),
+        ]
+    );
+    assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+
+    // Into a pattern, the one expression change is counted: nothing of it was brought in.
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "rest.mid", &file), "mode": "intoPattern", "part": 0}));
+    assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 1}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn controllers_follow_their_midi_channel_across_tracks_and_merged_channels_keep_one() {
+    let dir = folder("streams");
+    let control = |tick, channel, cc: u8, value| set(tick, channel, What::Control(cc), value);
+    // A format 1 file: the notes of channel 1 on one track, its volume on a mixing track that
+    // also sets channel 6, which plays nothing.
+    let file = Smf {
+        format: 1,
+        tracks: vec![
+            Track { name: "Keys".into(), notes: vec![note(0, 384, 60, 100, 0)], ..Track::default() },
+            Track {
+                name: "Mix".into(),
+                changes: vec![control(0, 0, cc::VOLUME, 127), control(192, 0, cc::VOLUME, 0), control(0, 5, cc::VOLUME, 90)],
+                ..Track::default()
+            },
+        ],
+        ..Smf::default()
+    };
+    for split in ["byChannel", "byTrack"] {
+        let mut s = Session::default();
+        let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "mix.mid", &file), "mode": "newProject", "split": split}));
+        let p = &*s.project;
+        assert_eq!(p.channels.len(), 1, "{split}");
+        let curve: Vec<_> = p.automation.iter().map(|a| (a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
+        assert_eq!(curve, [(Target::ChannelVolume { channel: p.channels[0].id }, vec![(0, 1.0), (192, 0.0)])], "{split}");
+        assert_eq!(out["dropped"], json!({"controller changes of a MIDI channel that no one track plays": 1}), "{split}");
+    }
+
+    // Two tracks on two MIDI channels merged into one channel: it follows the channel that plays
+    // most of the notes, and the other's volume (set again as it comes in) is counted, not made a curve.
+    let file = Smf {
+        tracks: vec![
+            Track {
+                name: "A".into(),
+                notes: vec![note(0, 96, 60, 100, 0), note(96, 96, 62, 100, 0)],
+                changes: vec![control(0, 0, cc::VOLUME, 100)],
+                ..Track::default()
+            },
+            Track {
+                name: "B".into(),
+                notes: vec![note(192, 96, 64, 100, 1)],
+                changes: vec![control(0, 1, cc::VOLUME, 50), control(192, 1, cc::VOLUME, 50)],
+                ..Track::default()
+            },
+        ],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "merged.mid", &file), "mode": "newProject", "split": "single"}));
+    let p = &*s.project;
+    assert_eq!((p.channels.len(), p.automation.len()), (1, 0));
+    assert!((p.channels[0].volume - 100.0 / 127.0).abs() < 1e-6);
+    assert_eq!(out["dropped"], json!({"controller changes of MIDI channels merged into a channel that follows another's": 2}));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

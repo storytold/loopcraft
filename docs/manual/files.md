@@ -144,11 +144,13 @@ What becomes of what is in a MIDI file:
 | MIDI channel 10 (drums) | A Drum Machine, each General MIDI percussion key on its nearest piece (kick, snare, hats, clap, toms, rimshot, cowbell, cymbal). Sounds it has nothing like are dropped and counted |
 | Notes | Notes, with their velocity and length. Any ticks per beat is brought to LoopCraft's 96: notes that started together still do, notes that touched still touch, and none is left without length. Same-key notes that overlap are told apart oldest first |
 | Sustain pedal (controller 64) | The notes held under it are lengthened until it comes up (a key struck again under the pedal ends the note ringing on it). Not for drums |
-| First volume and pan (controllers 7, 10) | The channel's level and pan |
+| Volume (controller 7) and expression (11) | The channel's level is the first volume times the expression. When either changes, a "*channel* volume" automation clip of steps follows it. Expression starts fully open and changes only where the file changes it |
+| Pan (controller 10) | The channel's pan is the first value, and later changes become a "*channel* pan" automation clip of steps |
+| Modulation (controller 1) | An automation clip of steps on the parameter the wheel plainly moves: the Wavetable's LFO depth or the String Ensemble's vibrato depth. It starts at rest. Other instruments have no target, so it is dropped and counted |
 | Tempo changes | The project's tempo (the first) and, when there are more, a tempo automation clip of steps |
 | Time signature | The project's, in a new project; added to an existing project, the file does not change the signature it starts in. Each later change becomes a [signature change](playlist.md#tempo-and-time-signature) of the song. One that is not on a bar line counts from the next bar line; one a project cannot keep (more than 32 beats, or a 64th-note beat) is dropped and counted |
 | Markers and cue points | Playlist markers |
-| Pitch bend, modulation (1), expression (11), other controllers, channel pressure, later volume, pan and program changes | Dropped, and counted in the report |
+| Pitch bend, other controllers, channel pressure, later program changes | Dropped, and counted in the report |
 | Lyrics, polyphonic aftertouch, system exclusive data, key signatures | Left out |
 
 A file that is cut short, has wrong lengths in it or garbage after its end gives what could be read
@@ -261,7 +263,15 @@ longer have any.
 - A MIDI export uses only the range (full song or pattern); the audio options do not apply to it.
   Writing what is heard (`expand`) and one track for all are options of the command, not of the dialog.
 - MIDI import and export were tested on files LoopCraft's tests build by hand and on its own
-  exports, not on files from other programs. Pitch bend and controller curves are not imported.
+  exports, not on files from other programs. Pitch bend is not imported.
+- Controllers belong to a MIDI channel, not a track: a channel's controllers on a track without its
+  notes go to the channel that plays them, as long as only one does. A channel made of several MIDI
+  channels (one track of several, or Merged) follows the controllers of the one that plays most of
+  its notes; the others' are counted as dropped.
+- **Into pattern** brings in notes only: every volume, pan, expression and modulation change of the
+  part, its first settings included, is counted as dropped.
+- A controller curve needs a playlist track that is not locked; with every track locked it is
+  dropped and counted.
 - A SoundFont for a MIDI import is an option of the command, not of the dialog. A MIDI file dropped
   on the window from the file manager opens the dialog wherever it is dropped; only a drag out of
   the browser lands on the panel under the pointer.
