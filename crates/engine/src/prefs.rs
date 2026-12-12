@@ -311,11 +311,135 @@ fn velocity(s: &mut Session, p: &Value) -> Result<Value> {
     commit(s, prefs.clamped())
 }
 
-/// `shortcut` in its one spelling (`Ctrl+Shift+Alt+Key`), or `None` when it is not modifiers and
-/// a key. Whether the key exists is the frontend's to say: the engine knows no keyboards.
+/// The keys a shortcut can end in, each by its one name: the names the desktop frontend gives its
+/// keys (its tests hold this list to that keyboard's). A key the frontend knows by more than one
+/// name (`S`, `s`, `KeyS`) is taken by this one alone, so two shortcuts are the same keys exactly
+/// when they are spelled the same, and a conflict is found by comparing spellings.
+pub const KEYS: &[&str] = &[
+    "Down",
+    "Left",
+    "Right",
+    "Up",
+    "Escape",
+    "Tab",
+    "Backspace",
+    "Enter",
+    "Insert",
+    "Delete",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "Copy",
+    "Cut",
+    "Paste",
+    "Space",
+    "Colon",
+    "Comma",
+    "Minus",
+    "Period",
+    "Plus",
+    "Equals",
+    "Semicolon",
+    "OpenBracket",
+    "CloseBracket",
+    "OpenCurlyBracket",
+    "CloseCurlyBracket",
+    "Backtick",
+    "Backslash",
+    "Slash",
+    "Pipe",
+    "Questionmark",
+    "Exclamationmark",
+    "Quote",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+    "F13",
+    "F14",
+    "F15",
+    "F16",
+    "F17",
+    "F18",
+    "F19",
+    "F20",
+    "F21",
+    "F22",
+    "F23",
+    "F24",
+    "F25",
+    "F26",
+    "F27",
+    "F28",
+    "F29",
+    "F30",
+    "F31",
+    "F32",
+    "F33",
+    "F34",
+    "F35",
+    "BrowserBack",
+    "ShiftLeft",
+    "ShiftRight",
+    "ControlLeft",
+    "ControlRight",
+    "AltLeft",
+    "AltRight",
+    "SuperLeft",
+    "SuperRight",
+    "IntlBackslash",
+];
+
+/// `shortcut` in its one spelling (`Ctrl+Shift+Alt+Key`, the key by its name in [`KEYS`]), or
+/// `None` when it is not modifiers and a key.
 fn spelled(shortcut: &str) -> Option<String> {
     let mut held: Vec<&str> = shortcut.split('+').collect();
-    let key = held.pop().filter(|k| !k.is_empty() && k.len() <= 16 && k.chars().all(|c| c.is_ascii_alphanumeric()) && !MODIFIERS.contains(k))?;
+    let key = held.pop().filter(|k| KEYS.contains(k))?;
     held.iter().all(|m| MODIFIERS.contains(m)).then(|| MODIFIERS.into_iter().filter(|m| held.contains(m)).chain([key]).collect::<Vec<_>>().join("+"))
 }
 
@@ -363,15 +487,15 @@ impl Prefs {
             .into_iter()
             .filter_map(|(id, keys)| Some((own_shortcut(&id).map(|_| id)?, if keys.is_empty() { keys } else { spelled(&keys)? })))
             .collect();
-        // And of the scripts, only the ones still there, each bound to a well-formed shortcut that
-        // nothing else has: a command keeps its combination, and of two scripts the first by name
-        // does (`options.shortcut` moves a combination; a file or `options.set` cannot share one).
+        // And of the scripts, all but the ones known to be gone (a folder that cannot be read just
+        // now loses nothing), each bound to a well-formed shortcut that nothing else has: a command
+        // keeps its combination, and of two scripts the first by name does (`options.shortcut`
+        // moves a combination; a file or `options.set` cannot share one).
         if !self.script_shortcuts.is_empty() {
-            let present: BTreeSet<String> = crate::scripts::names().into_iter().collect();
             let mut taken: BTreeSet<String> = ALL.iter().map(|c| self.shortcut_of(c.id).to_string()).filter(|keys| !keys.is_empty()).collect();
             self.script_shortcuts = std::mem::take(&mut self.script_shortcuts)
                 .into_iter()
-                .filter_map(|(name, keys)| Some((present.contains(&name).then_some(name)?, spelled(&keys)?)))
+                .filter_map(|(name, keys)| Some(((!crate::scripts::gone(&name)).then_some(name)?, spelled(&keys)?)))
                 .filter(|(_, keys)| taken.insert(keys.clone()))
                 .collect();
         }
@@ -678,7 +802,18 @@ pub(crate) mod tests {
         // A command that does not exist or a string that is no shortcut is an error, and changes nothing.
         let kept = s.prefs();
         assert!(matches!(bind(s, json!({"command": "no.such", "shortcut": "Ctrl+K"})), Err(Error::UnknownCommand(_))));
-        for bad in [json!("Ctrl+"), json!("Ctrl"), json!("Hyper+K"), json!("+"), json!("Ctrl+K+L"), json!("Ctrl+ K"), json!(7), json!("K".repeat(40))] {
+        for bad in [
+            json!("Ctrl+"),
+            json!("Ctrl"),
+            json!("Hyper+K"),
+            json!("+"),
+            json!("Ctrl+K+L"),
+            json!("Ctrl+ K"),
+            json!(7),
+            json!("K".repeat(40)),
+            json!("Ctrl+KeyS"),
+            json!("Ctrl+s"),
+        ] {
             let Err(Error::BadParam(why)) = bind(s, json!({"command": "file.save", "shortcut": bad})) else { panic!("{bad} was accepted") };
             assert!(why.contains("not a shortcut"), "{why}");
         }
@@ -729,6 +864,21 @@ pub(crate) mod tests {
         assert_eq!((&out["script_shortcuts"], shortcut_of("file.save")), (&json!({"Other": "Alt+Y"}), "Ctrl+S".into()));
         store(None);
         assert_eq!(json!(stored().script_shortcuts), json!({"Other": "Alt+Y"}));
+        // A key goes by its one name: another name for the same key (Save's S) is no shortcut.
+        let out = s.execute("options.set", &json!({"script_shortcuts": {"Faster": "Ctrl+KeyS", "Slower": "Ctrl+s", "Other": "Alt+Y"}})).unwrap();
+        assert_eq!(out["script_shortcuts"], json!({"Other": "Alt+Y"}));
+        // A script is taken for gone only when its file is: one that a listing of the folder
+        // leaves out (it lists so many) keeps its key.
+        let folder = crate::scripts::folder().unwrap();
+        for n in 0..1000 {
+            std::fs::write(folder.join(format!("Filler {n:04}.loopscript")), "transport.stop\n").unwrap();
+        }
+        store(None);
+        assert_eq!((crate::scripts::names().len(), stored().script_shortcut("Other")), (1000, "Alt+Y"));
+        for n in 0..1000 {
+            std::fs::remove_file(folder.join(format!("Filler {n:04}.loopscript"))).unwrap();
+        }
+        assert!(crate::scripts::gone("Filler 0000") && crate::scripts::gone(" Other") && crate::scripts::gone("a/b") && !crate::scripts::gone("Other"));
         let out = s.execute("options.set", &json!({"shortcuts": {"file.save": ""}, "script_shortcuts": {"Faster": "Ctrl+S"}})).unwrap();
         assert_eq!(out["script_shortcuts"], json!({"Faster": "Ctrl+S"}), "a command that gave it up leaves it free");
         s.execute("options.set", &json!({"shortcuts": {}})).unwrap();

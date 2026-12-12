@@ -442,6 +442,14 @@ mod tests {
         rig.send("ui.key", json!({"key": "M", "ctrl": true}));
         assert!(rig.app().session.metronome && rig.app().session.project.tempo != 99.0, "Ctrl+M is the metronome's");
         drop(rig);
+        // Nor under another name of the same key, written into the file by hand.
+        std::fs::write(dir.join("prefs.json"), br#"{"version": 3, "script_shortcuts": {"Double time": "Ctrl+KeyM"}}"#).unwrap();
+        loopcraft_engine::prefs::reload();
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        assert!(loopcraft_engine::prefs::script_shortcuts().is_empty());
+        rig.send("ui.key", json!({"key": "M", "ctrl": true}));
+        assert!(rig.app().session.metronome && rig.app().session.project.tempo != 99.0, "Ctrl+M is still the metronome's");
+        drop(rig);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -684,6 +684,20 @@ fn file(name: &str) -> Result<PathBuf> {
     Ok(folder()?.join(format!("{}.{EXTENSION}", userpresets::file_name(name, "a script")?)))
 }
 
+/// Whether the user's script `name` is known to be gone: the name is not one a script is saved
+/// under as it is written, or the file `script.run` would read for it is not there. A folder or
+/// file that cannot be looked at just now says nothing, and the script is not taken for gone.
+pub(crate) fn gone(name: &str) -> bool {
+    if name != name.trim() || userpresets::file_name(name, "").is_err() {
+        return true;
+    }
+    let Ok(path) = file(name) else { return false };
+    match std::fs::metadata(path) {
+        Ok(meta) => !meta.is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// The user's scripts, by name.
 pub fn names() -> Vec<String> {
     let Ok(folder) = folder() else { return Vec::new() };

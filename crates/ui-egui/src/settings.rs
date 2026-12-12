@@ -927,6 +927,13 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = LoopcraftApp::new(loopcraft_engine::Session::default());
         let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        // The keys the preferences take are this keyboard's, each by the one name a cell writes, so
+        // two spellings that differ are two different keys.
+        let names: Vec<&str> = Key::ALL.iter().map(|key| key.name()).collect();
+        assert_eq!(prefs::KEYS, names.as_slice());
+        for name in prefs::KEYS {
+            assert_eq!(Key::from_name(name).map(Key::name), Some(*name));
+        }
         // What a cell would write is what the commands already say: conflicts are found by spelling.
         for c in COMMANDS.iter().filter(|c| !c.shortcut.is_empty()) {
             let parsed = control::parse_shortcut(c.shortcut).unwrap_or_else(|| panic!("{}: {} is no shortcut", c.id, c.shortcut));
