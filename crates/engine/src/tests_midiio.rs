@@ -123,7 +123,7 @@ fn a_file_of_two_tracks_and_drums_becomes_three_channels_that_play_as_it_does() 
     assert!(!out["warnings"].to_string().contains("signature"), "{out}");
 
     // The tempo map: the first tempo is the project's, and the changes are steps of a tempo clip.
-    assert_eq!((p.tempo, &out["bpm"], &out["tempo_changes"], p.automation.len()), (120.0, &json!(120.0), &json!(2), 1));
+    assert_eq!((p.tempo, &out["bpm"], &out["tempo_changes"], p.automation.len()), (120.0, &json!(120.0), &json!(2), 2));
     let curve = &p.automation[0];
     assert_eq!(
         (&curve.target, curve.points.iter().map(|pt| (pt.tick, pt.mode)).collect::<Vec<_>>()),
@@ -135,16 +135,24 @@ fn a_file_of_two_tracks_and_drums_becomes_three_channels_that_play_as_it_does() 
     // Eight beats at 120 and eight at 100 before the third tempo: 4 s and 4.8 s.
     assert!((loopcraft_audio::song_secs(p, 1536.0) - 8.8).abs() < 1e-3);
 
-    // One clip plays the pattern from the start, for the three bars its notes take; the tempo clip covers the map.
+    // The pad's later volume is a curve of steps from its first, which is the channel's.
+    let pad = &p.automation[1];
+    assert_eq!(
+        (pad.name.as_str(), &pad.target, pad.points.iter().map(|pt| (pt.tick, pt.value, pt.mode)).collect::<Vec<_>>()),
+        ("Pad volume", &Target::ChannelVolume { channel: p.channels[1].id }, vec![(0, 1.0, CurveMode::Hold), (10, 60.0 / 127.0, CurveMode::Hold)])
+    );
+
+    // One clip plays the pattern from the start, for the three bars its notes take; the tempo clip
+    // covers the map, the volume clip the notes.
     let clips: Vec<_> = p.clips.iter().map(|c| (c.track, c.start, c.len, c.source.clone())).collect();
-    assert_eq!(clips, [(0, 0, 864, ClipSource::Pattern { index: 0 }), (1, 0, 2016, ClipSource::Automation { index: 0 })]);
+    assert_eq!(
+        clips,
+        [(0, 0, 864, ClipSource::Pattern { index: 0 }), (1, 0, 2016, ClipSource::Automation { index: 0 }), (2, 0, 864, ClipSource::Automation { index: 1 })]
+    );
     assert!(s.song_mode && s.path.is_none() && p.title == "My Song");
 
-    // What a project has no place for is counted, not passed over.
-    assert_eq!(
-        out["dropped"],
-        json!({"modulation (CC 1)": 2, "pitch bend": 1, "volume changes after the first (CC 7)": 1, "drum notes of a sound the Drum Machine has no piece for": 1})
-    );
+    // What a project has no place for is counted, not passed over: the SuperSaw has nothing the modulation wheel moves.
+    assert_eq!(out["dropped"], json!({"modulation (CC 1)": 2, "pitch bend": 1, "drum notes of a sound the Drum Machine has no piece for": 1}));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -183,6 +191,96 @@ fn the_sustain_pedal_lengthens_the_notes_held_under_it() {
     let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "pedal.mid", &file), "mode": "newProject"}));
     assert_eq!(notes_of(&s, 0, 0), [(0, 300, 60, 90), (200, 300, 62, 90), (300, 200, 60, 90), (510, 40, 65, 90), (600, 450, 60, 90), (1000, 50, 64, 90)]);
     assert_eq!((notes_of(&s, 0, 1), &out["sustained"], &out["dropped"]), (vec![(0, 10, 60, 90)], &json!(4), &json!({})), "a drum is not held by a pedal");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn volume_expression_pan_and_modulation_become_automation_clips() {
+    let dir = folder("curves");
+    let control = |tick, channel, cc: u8, value| set(tick, channel, What::Control(cc), value);
+    let file = Smf {
+        tracks: vec![
+            Track {
+                name: "Lead".into(),
+                notes: vec![note(0, 384, 60, 100, 0)],
+                // Expression halves the volume at 96, the volume halves at 192; the pan goes hard
+                // right at 96 (the last of the changes there) and stays.
+                changes: vec![
+                    control(0, 0, cc::VOLUME, 100),
+                    control(0, 0, cc::EXPRESSION, 127),
+                    control(0, 0, cc::PAN, 64),
+                    control(96, 0, cc::EXPRESSION, 64),
+                    control(96, 0, cc::PAN, 0),
+                    control(96, 0, cc::PAN, 127),
+                    control(192, 0, cc::VOLUME, 50),
+                    control(200, 0, cc::PAN, 127),
+                ],
+                ..Track::default()
+            },
+            Track {
+                name: "Sweep".into(),
+                notes: vec![note(0, 384, 64, 100, 1)],
+                changes: vec![
+                    set(0, 1, What::Program, 96),
+                    control(0, 1, cc::MODULATION, 0),
+                    control(48, 1, cc::MODULATION, 127),
+                    control(96, 1, cc::MODULATION, 64),
+                ],
+                ..Track::default()
+            },
+            Track {
+                name: "Pad".into(),
+                notes: vec![note(0, 384, 67, 100, 2)],
+                changes: vec![set(0, 2, What::Program, 89), control(0, 2, cc::MODULATION, 10), control(10, 2, cc::MODULATION, 20), control(0, 2, 74, 30)],
+                ..Track::default()
+            },
+        ],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "newProject"}));
+    let p = &*s.project;
+    sound(&s);
+    let kinds: Vec<_> = p.channels.iter().map(|c| c.plugin.kind).collect();
+    assert_eq!(kinds, [PluginKind::Pluck, PluginKind::Wavetable, PluginKind::SuperSaw]);
+    let (lead, sweep) = (p.channels[0].id, p.channels[1].id);
+
+    // The first values are the channels' settings.
+    assert!((p.channels[0].volume - 100.0 / 127.0).abs() < 1e-6 && p.channels[0].pan == 0.0);
+    assert_eq!(p.channels[1].plugin.get(wavetable::LFO_DEPTH), 0.0);
+
+    // The changes after them are curves of steps, levels on the targets' scales.
+    let curves: Vec<_> =
+        p.automation.iter().map(|a| (a.name.as_str(), a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
+    let volume = |v: f32, e: f32| v / 127.0 * (e / 127.0);
+    assert_eq!(
+        curves,
+        [
+            ("Lead volume", Target::ChannelVolume { channel: lead }, vec![(0, volume(100.0, 127.0)), (96, volume(100.0, 64.0)), (192, volume(50.0, 64.0))]),
+            ("Lead pan", Target::ChannelPan { channel: lead }, vec![(0, 0.5), (96, 1.0)]),
+            ("Sweep LFO depth", Target::ChannelParam { channel: sweep, param: wavetable::LFO_DEPTH }, vec![(0, 0.0), (48, 1.0), (96, 64.0 / 127.0)]),
+        ]
+    );
+    assert!(p.automation.iter().all(|a| a.points.iter().all(|pt| pt.mode == CurveMode::Hold)));
+    // A clip each, on tracks of their own after the pattern's, over the notes.
+    let clips: Vec<_> = p.clips.iter().map(|c| (c.track, c.start, c.len, c.source.clone())).collect();
+    assert_eq!(&clips[1..], (0..3).map(|i| (i + 1, 0, 768, ClipSource::Automation { index: i })).collect::<Vec<_>>());
+    // Played, the curves move their targets.
+    let mut moved = p.clone();
+    for (auto, tick) in [(0, 200.0), (1, 200.0), (2, 60.0)] {
+        let level = p.automation[auto].value_at(tick, p.tempo).unwrap();
+        moved.apply_automation(&p.automation[auto].target, level);
+    }
+    assert!((moved.channels[0].volume - volume(50.0, 64.0)).abs() < 1e-6 && moved.channels[0].pan == 1.0);
+    assert_eq!(moved.channels[1].plugin.get(wavetable::LFO_DEPTH), 1.0);
+
+    // Only what has no target is dropped: the SuperSaw's modulation and the other controller.
+    assert_eq!(out["dropped"], json!({"modulation (CC 1)": 2, "other controllers": 1}));
+
+    // Into a pattern, the curves of the part taken have no place: their changes are counted.
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "intoPattern", "part": 0}));
+    assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 3, "other controllers": 1}));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
