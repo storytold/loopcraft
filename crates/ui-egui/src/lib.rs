@@ -1281,7 +1281,8 @@ impl LoopcraftApp {
                         self.notice = "Diagnostics copied".into();
                     }
                 });
-                ui.collapsing("Contributors", |ui| crate::contributors::show(ui, "Contributor credits unavailable"));
+                let section = ui.collapsing("Contributors", |ui| crate::contributors::show(self, ui));
+                self.register("about.contributors", section.header_response.rect);
             },
         );
         self.session.view.about = open && !self.escaped(ctx, id);
