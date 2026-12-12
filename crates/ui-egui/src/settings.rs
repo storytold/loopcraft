@@ -998,7 +998,7 @@ mod tests {
         // The wheel bends the selected channel and lets it go when another is selected; pressure goes to it too.
         let last = |app: &LoopcraftApp| app.session.log().back().map(|line| (line.command.clone(), line.params.clone())).unwrap_or_default();
         play(&mut app, "Keys", [0xE0, 0x7F, 0x7F]);
-        assert_eq!((app.bent, last(&app).0.as_str()), (Some(0), "channel.bend"));
+        assert_eq!((app.bent, last(&app).0.as_str()), (Some((0, 0)), "channel.bend"));
         play(&mut app, "Keys", [0xA0, 60, 127]);
         assert_eq!(last(&app), ("channel.pressure".to_string(), json!({"channel": 0, "key": 60, "amount": 1.0, "drag": "pressure"}).to_string()));
         app.session.channel = 1;
@@ -1066,7 +1066,7 @@ mod tests {
         assert!(near(hz(&app), 440.0), "the held voice is back in the middle: {}", hz(&app));
         app.transport.tick = 48.0;
         play(&mut app, [0xB0, 64, 0]);
-        assert!(app.session.project.channels[ch].volume == 0.0 && !app.pedal && app.held.is_empty() && app.sustained.is_empty());
+        assert!(app.session.project.channels[ch].volume == 0.0 && app.pedal.is_none() && app.held.is_empty() && app.sustained.is_empty());
         let notes: Vec<_> = app.session.project.patterns[0].notes.values().flatten().map(|n| (n.key, n.start, n.len)).collect();
         assert_eq!(notes, [(69, 0, 48)], "held until the pedal came up");
         app.recording = false;
@@ -1075,20 +1075,38 @@ mod tests {
         play(&mut app, [0x90, 60, 127]);
         assert!(near(hz(&app), 261.63), "a new note is not bent: {}", hz(&app));
         play(&mut app, [0x80, 60, 0]);
-        assert!(app.session.project.channels[ch].volume == 1.0 && !app.pedal && app.held.is_empty(), "the key was let go, not held");
+        assert!(app.session.project.channels[ch].volume == 1.0 && app.pedal.is_none() && app.held.is_empty(), "the key was let go, not held");
 
         // In one poll, a knob that a waiting link learns does not take the unlinked pedal and wheel after it.
         app.exec("controller.learn", json!({"target": {"type": "channel-pan", "channel": ch + 1}}));
         ports.sent.borrow_mut().extend([("Keys", [0xB0, 10, 0]), ("Keys", [0xB1, 64, 127]), ("Keys", [0xE1, 0x7F, 0x7F])]);
         app.midi_input();
         assert!(app.session.project.controllers.iter().any(|l| (l.channel, l.cc) == (0, 10)));
-        assert_eq!((app.pedal, app.bent), (true, Some(ch)));
+        assert_eq!((app.pedal, app.bent), (Some(1), Some((ch, 1))));
+
+        // The linked pedal and wheel on MIDI channel 1 move their parameters, and leave the unlinked
+        // ones on channel 2 holding and bending.
+        play(&mut app, [0x90, 62, 127]);
+        play(&mut app, [0x80, 62, 0]);
+        play(&mut app, [0xB0, 64, 0]);
+        play(&mut app, [0xE0, 0, 0x40]);
+        assert!(app.session.project.channels[ch].volume == 0.0 && app.session.project.tempo < TEMPO_RANGE.1);
+        assert_eq!((app.pedal, app.sustained.as_slice(), app.bent), (Some(1), &[62][..], Some((ch, 1))));
+
+        // In one poll, a knob that relearns the pedal's parameter takes its link: the pedal after it plays.
+        app.exec("controller.learn", json!({"target": {"type": "channel-volume", "channel": ch + 1}}));
+        ports.sent.borrow_mut().extend([("Keys", [0xB0, 11, 127]), ("Keys", [0xB0, 64, 127])]);
+        app.midi_input();
+        let linked: Vec<_> = app.session.project.controllers.iter().map(|l| (l.channel, l.cc)).collect();
+        assert!(linked.contains(&(0, 11)) && !linked.contains(&(0, 64)), "{linked:?}");
+        assert_eq!((app.pedal, app.session.project.channels[ch].volume), (Some(0), 1.0));
         play(&mut app, [0xB1, 64, 0]);
         play(&mut app, [0xE1, 0, 0x40]);
+        assert!(app.pedal.is_none() && app.sustained.is_empty() && app.bent.is_none());
         // Remote control off, they play again.
         app.exec("options.midiRemote", json!({"on": false}));
-        play(&mut app, [0xB0, 64, 127]);
-        assert!(app.pedal);
+        play(&mut app, [0xE0, 0x7F, 0x7F]);
+        assert_eq!(app.bent, Some((ch, 0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

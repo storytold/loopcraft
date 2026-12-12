@@ -7,9 +7,9 @@
 //! frontend has to remember from one frame to the next.
 
 use egui::{Align2, Rect, Sense, Ui, pos2, vec2};
-use loopcraft_engine::controllers::{Switches, source_name, target_name};
+use loopcraft_engine::controllers::{Controllers, Switches, relink, source_name, target_name};
 use loopcraft_midi::sync::{Cue, Follower, Rate, SyncMessage};
-use loopcraft_project::{ClipSource, Project, ROOT_KEY};
+use loopcraft_project::{ClipSource, ControllerLink, Project, ROOT_KEY};
 use serde_json::json;
 
 use crate::midi::MidiControl;
@@ -164,36 +164,34 @@ pub(crate) fn moved(app: &mut LoopcraftApp, controls: &[MidiControl]) {
     }
 }
 
-/// Which controllers of one poll of the MIDI inputs remote control takes, decided message by
-/// message as `controller.input` will when the poll's moves reach it ([`moved`], in the order
-/// they first moved): a linked controller, and one that a link waiting to be learned goes to.
-/// Taken, the pitch wheel and the sustain pedal move what they are linked to instead of bending
-/// or holding the notes.
+/// Which controllers of one poll of the MIDI inputs remote control takes. The engine's learning
+/// runs on copies of its queue and links, controller by controller as [`moved`] hands them to
+/// `controller.input` (each once, in the order they first moved), so a link learned or replaced
+/// earlier in the poll counts. Taken, the pitch wheel and the sustain pedal move what they are
+/// linked to instead of bending or holding the notes.
 pub(crate) struct Routing {
-    remote: bool,
-    /// Links still waiting for a controller, after those this poll has learned.
-    waiting: usize,
-    learned: Option<(u8, u8)>,
-    /// The controllers this poll learned.
-    claimed: Vec<(u8, u8)>,
+    controllers: Controllers,
+    links: Vec<ControllerLink>,
 }
 
 impl Routing {
     pub(crate) fn new(app: &LoopcraftApp) -> Self {
-        let c = &app.session.controllers;
-        Routing { remote: c.switches.midi_remote, waiting: c.learning.len(), learned: c.learned(), claimed: Vec::new() }
+        Routing { controllers: app.session.controllers.clone(), links: app.session.project.controllers.clone() }
     }
 
-    pub(crate) fn takes(&mut self, app: &LoopcraftApp, control: &MidiControl) -> bool {
+    /// Whether `controller.input` takes the first move of `control` in the poll: it is linked, or
+    /// a parameter waiting for a controller goes to it.
+    pub(crate) fn takes(&mut self, project: &Project, control: &MidiControl) -> bool {
         let source = (control.channel, control.cc);
-        if !self.remote {
+        if !self.controllers.switches.midi_remote {
             return false;
         }
-        if self.waiting > 0 && self.learned != Some(source) && !self.claimed.contains(&source) {
-            (self.waiting, self.learned) = (self.waiting - 1, Some(source));
-            self.claimed.push(source);
+        let waiting = self.controllers.learning.len();
+        if let Some(link) = self.controllers.learn(project, source) {
+            // A link the engine refuses (too many) is refused here too.
+            let _ = relink(&mut self.links, link);
         }
-        self.claimed.contains(&source) || app.session.project.controllers.iter().any(|l| (l.channel, l.cc) == source)
+        waiting != self.controllers.learning.len() || self.links.iter().any(|l| (l.channel, l.cc) == source)
     }
 }
 
