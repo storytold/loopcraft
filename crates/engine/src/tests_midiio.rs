@@ -304,6 +304,23 @@ fn volume_expression_pan_and_modulation_become_automation_clips() {
     assert!(s.project.automation.is_empty(), "{out}");
     assert_eq!(out["dropped"]["controller changes with no playlist track to play them on"], json!(5));
 
+    // Cut at a marker off the bar line, the patterns end at 100 + 384 (the notes from 100 to 390
+    // take a bar from there): the curve, which changes inside that, ends there too.
+    let marked = Smf {
+        tracks: vec![Track {
+            name: "Lead".into(),
+            notes: vec![note(100, 290, 60, 100, 0)],
+            changes: vec![control(0, 0, cc::VOLUME, 100), control(192, 0, cc::VOLUME, 50)],
+            ..Track::default()
+        }],
+        markers: vec![marker(100, "Verse")],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    run(&mut s, "file.importMidi", json!({"path": saved(&dir, "marked.mid", &marked), "mode": "newProject", "patterns": "byMarkers"}));
+    let spans: Vec<_> = s.project.clips.iter().map(|c| (c.start, c.len, matches!(c.source, ClipSource::Automation { .. }))).collect();
+    assert_eq!(spans, [(100, 384, false), (0, 484, true)]);
+
     // A change past the notes stretches its clip only as far as it needs: to the bar it is in.
     let mut late = file.clone();
     late.tracks[0].changes.push(control(500, 0, cc::PAN, 0));
@@ -430,6 +447,16 @@ fn controllers_follow_their_midi_channel_across_tracks_and_merged_channels_keep_
     let mut s = Session::default();
     let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "same.mid", &same), "mode": "intoPattern", "split": "single"}));
     assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 2}));
+
+    // Merged onto an instrument the wheel moves nothing on, both channels' modulation is counted,
+    // the same as each other or not.
+    let mut wheels = file.clone();
+    wheels.tracks[0].changes = vec![control(0, 0, cc::MODULATION, 64)];
+    wheels.tracks[1].changes = vec![control(0, 1, cc::MODULATION, 64)];
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "wheels.mid", &wheels), "mode": "newProject", "split": "single"}));
+    assert_eq!(s.project.channels[0].plugin.kind, PluginKind::Pluck);
+    assert_eq!(out["dropped"], json!({"modulation (CC 1)": 2}));
 
     // The tracks of a format 2 file are sequences of their own: the expression of channel 1 in one
     // is not the channel 1 that plays in another, as it would be in a format 1 file.
@@ -656,6 +683,23 @@ fn hostile_and_huge_files_are_errors_or_bounded_imports() {
     };
     let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "crowd.mid", &crowd), "mode": "newProject"}));
     assert_eq!((&out["notes"], &out["dropped"]), (&json!(MAX_NOTES), &json!({"notes past the most one import brings in": 7})));
+    // Merged, the channel whose notes are cut off leads by the notes brought in, not by those of
+    // the file: the two tie, and the first, which has no controllers, is followed.
+    let half = MAX_NOTES as u32 / 2;
+    let crowd = Smf {
+        tracks: vec![
+            Track { notes: (0..half).map(|i| note(i, 1, 60, 100, 0)).collect(), ..Track::default() },
+            Track {
+                notes: (0..=half).map(|i| note(i, 1, 64, 100, 1)).collect(),
+                changes: vec![set(0, 1, What::Control(cc::EXPRESSION), 0)],
+                ..Track::default()
+            },
+        ],
+        ..Smf::default()
+    };
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "crowd2.mid", &crowd), "mode": "newProject", "split": "single"}));
+    assert_eq!((s.project.automation.len(), s.project.channels[0].volume), (0, Channel::default().volume), "{out}");
+    assert_eq!(out["dropped"]["controller changes of MIDI channels merged into a channel that follows another's"], json!(1));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

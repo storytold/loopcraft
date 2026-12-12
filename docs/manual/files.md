@@ -272,8 +272,11 @@ longer have any.
 - **Into pattern** brings in notes only: every volume, pan, expression and modulation change of the
   part, its first settings included, is counted as dropped.
 - A controller curve goes on a playlist track that is neither locked nor muted (automation on a
-  muted track does not play); when there is none it is dropped and counted. Its clip covers the
-  notes, and runs on past them only to the bar of a change that comes after the last note.
+  muted track does not play); when there is none it is dropped and counted. Its clip is as long
+  as the imported patterns' clips, and runs on past them only to the bar of a change that comes
+  after them.
+- When a merged channel holds more notes than one import brings in, the MIDI channel whose
+  controllers it follows is chosen by the notes that were brought in.
 - The import dialog closes when the import is done and does not list what was dropped; the
   command's answer does.
 - A SoundFont for a MIDI import is an option of the command, not of the dialog. A MIDI file dropped
