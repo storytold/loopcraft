@@ -632,7 +632,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     }
 
-    // Track headers and row separators. The track whose name a drag out of the browser is over.
+    // Track headers and row separators. The track whose header a drag out of the browser is over.
     let mut dropped_on_head = None;
     let h = p.with_clip_rect(heads);
     for (i, track) in project.tracks.iter().enumerate() {
@@ -663,6 +663,16 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let slot = |col: usize| focus::Cell::at(headed, col, i).stop(headed);
         let after_lock = usize::from(track.locked);
         let id = format!("playlist.track{i}");
+        // The whole header takes a drag out of the browser. It only senses the pointer, so the name
+        // and the keys over it, laid out after it, keep their clicks.
+        let whole_head = head.intersect(heads);
+        if whole_head.is_positive() {
+            let hint = "Track header: drop a sound, a pattern or an automation clip from the browser here to place it on this track at the playhead";
+            let resp = widgets::hit(app, ui, &format!("{id}.head"), whole_head, Sense::hover(), hint);
+            if app.drag.is_some() && resp.contains_pointer() {
+                dropped_on_head = Some(i);
+            }
+        }
         let mut chosen: Option<(&str, Value)> = None;
         if name_rect.is_positive() {
             let resp =
@@ -1031,9 +1041,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     widgets::access(app, ui, resp.id, |node| {
         node.set_label(format!("Playlist, {} clips on {} tracks, {} selected", project.clips.len(), project.tracks.len(), app.playlist.selected.len()));
     });
-    // Something dragged out of the browser, over the grid (`playlist.grid`) or a track's name
-    // (`playlist.track<n>.name`): the track and the grid line it would land on. On a name it lands
-    // on that track at the playhead (the song's: in pattern mode it stands at the start).
+    // Something dragged out of the browser, over the grid (`playlist.grid`) or a track's header
+    // (`playlist.track<n>.head`, or its name over it): the track and the grid line it would land
+    // on. On a header it lands on that track at the playhead (the song's: in pattern mode it stands at the start).
     if app.drag.is_some()
         && let Some(pos) = ui.ctx().pointer_latest_pos()
     {

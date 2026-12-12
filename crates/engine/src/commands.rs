@@ -1318,9 +1318,12 @@ fn automation_remove(s: &mut Session, p: &Value) -> Result<Value> {
 /// Stars an automation clip for the browser's Favourites, or takes its star off. The star is the
 /// clip's own, so it moves with it when an earlier clip is deleted.
 fn automation_favorite(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = need(p, "automation")? as usize;
+    let i = p.get("automation").and_then(whole).ok_or_else(|| Error::BadParam("'automation' (a non-negative integer) is required".into()))?;
     let starred = s.project.automation.get(i).ok_or_else(|| missing("automation clip", i))?.favorite;
-    let on = flag(p, "on").unwrap_or(!starred);
+    let on = match p.get("on") {
+        None | Some(Value::Null) => !starred,
+        Some(on) => on.as_bool().ok_or_else(|| Error::BadParam("'on' must be true or false".into()))?,
+    };
     if let Some(clip) = s.edit().automation.get_mut(i) {
         clip.favorite = on;
     }

@@ -425,7 +425,19 @@ fn an_automation_clips_star_stays_with_it() {
     // Saved only when starred.
     let saved = serde_json::to_string(&s.project.automation).unwrap();
     assert!(saved.contains(r#""favorite":true"#), "{saved}");
-    assert!(s.execute("automation.favorite", &json!({"automation": 5})).is_err() && s.execute("automation.favorite", &json!({})).is_err());
+    // Malformed requests change no star: not a negative or fractional index, not an `on` that is no switch.
+    for bad in [
+        json!({"automation": 5}),
+        json!({}),
+        json!({"automation": -1}),
+        json!({"automation": 0.5}),
+        json!({"automation": "0"}),
+        json!({"automation": 0, "on": "no"}),
+        json!({"automation": 0, "on": 0}),
+    ] {
+        assert!(s.execute("automation.favorite", &bad).is_err(), "{bad}");
+        assert!(s.project.automation[0].favorite, "{bad}");
+    }
 }
 
 #[test]

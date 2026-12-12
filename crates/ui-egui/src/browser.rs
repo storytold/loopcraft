@@ -1588,6 +1588,18 @@ mod tests {
         assert_eq!((project.clips.len(), clip.track, clip.start, &clip.source), (clips + 1, 3, 0, &loopcraft_project::ClipSource::Automation { index: 0 }));
         rig.run("edit.undo", json!({}));
         assert_eq!(rig.app().session.project.clips.len(), clips);
+        // Anywhere on a track's header: below the name of a tall track, too.
+        rig.run("playlist.trackHeight", json!({"track": 5, "height": "large"}));
+        let (head, name) = (rig.rect("playlist.track5.head"), rig.rect("playlist.track5.name"));
+        let below = head.center();
+        assert!(below.y > name.bottom() + 4.0, "{head:?} {name:?}");
+        let clips = rig.app().session.project.clips.len();
+        rig.send("ui.drag", json!({"from": "browser.automation0", "to": [below.x, below.y]}));
+        let project = rig.app().session.project.clone();
+        let clip = project.clips.last().unwrap();
+        assert_eq!((project.clips.len(), clip.track, &clip.source), (clips + 1, 5, &loopcraft_project::ClipSource::Automation { index: 0 }));
+        rig.run("edit.undo", json!({}));
+        assert_eq!(rig.app().session.project.clips.len(), clips);
 
         // Its menu stars it in the project, and the Favourites tab keeps it.
         rig.run("automation.add", json!({"target": {"type": "tempo"}, "name": "Tempo ramp"}));

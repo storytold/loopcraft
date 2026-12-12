@@ -70,7 +70,7 @@ matches in the project, the plugins and your folders. <kbd>Esc</kbd> or the cros
 | A sound | The playlist grid | A new Sampler channel and an audio clip where you let go |
 | A pattern (PROJECT tab) | The playlist grid | A clip of that pattern |
 | An automation clip (PROJECT tab) | The playlist grid | A clip of that automation clip, as long as its curve (at least a bar) |
-| A sound, a pattern or an automation clip | A playlist track's name | The same, on that track at the playhead (in pattern mode, at the start of the song) |
+| A sound, a pattern or an automation clip | A playlist track's header (its name or anywhere else on it) | The same, on that track at the playhead (in pattern mode, at the start of the song) |
 | An instrument | The rack | A new channel |
 | An effect | A mixer strip | The effect in that track's next free slot |
 | A MIDI file | The rack or the playlist grid | A channel for each of its tracks, with their patterns and clips (the project keeps its tempo) |
