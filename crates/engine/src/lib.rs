@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
 pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
 use loopcraft_dsp::{AudioBuffer, SoundFont};
-use loopcraft_project::{PluginKind, Project};
+use loopcraft_project::{Plugin, PluginKind, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -527,6 +527,16 @@ impl Session {
             });
             if let Err(e) = loaded {
                 problems.push(format!("{path}: {e}"));
+            }
+        }
+        // A file read now that a reverb cannot play as its response is reported too, once.
+        let mut told = std::collections::BTreeSet::new();
+        for path in project.plugins().filter(|p| p.kind == PluginKind::Convolution).flat_map(Plugin::files) {
+            if tried.contains(&(path, false))
+                && told.insert(path)
+                && let Some(why) = self.bank.get(path).and_then(|audio| loopcraft_audio::unplayable_impulse(audio))
+            {
+                problems.push(format!("{path}: {why}"));
             }
         }
         problems

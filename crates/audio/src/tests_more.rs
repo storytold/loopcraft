@@ -328,24 +328,61 @@ fn a_convolution_reverb_plays_the_file_it_is_given_and_falls_back_without_it() {
 
     // Resampled to the output rate, cut at the decay: the echoes where they were in seconds.
     let file = bank.get("ir.wav").unwrap();
-    let (left, right) = (impulse::recorded(file, 0.5, SR, 0).unwrap(), impulse::recorded(file, 0.5, SR, 1).unwrap());
+    let [left, right] = impulse::recorded(file, 0.5, SR).unwrap();
     let loudest = |x: &[f32]| x.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
     assert_eq!((left.len(), right.len(), loudest(&left), loudest(&right)), (22050, 22050, 4410, 8820));
-    assert!((energy(&left) - 1.0).abs() < 1e-3 && left[22049].abs() < 1e-4, "unit energy, faded out where it is cut");
+    assert!((energy(&left).max(energy(&right)) - 1.0).abs() < 1e-3 && left[22049].abs() < 1e-4, "unit energy, faded out where it is cut");
     // A mono file plays on both sides; nothing to play is no response.
     let mono = AudioBuffer { sample_rate: 8000, channels: vec![side(800)] };
-    assert_eq!(impulse::recorded(&mono, 4.0, SR, 1), impulse::recorded(&mono, 4.0, SR, 0));
+    let [l, r] = impulse::recorded(&mono, 4.0, SR).unwrap();
     // (8 kHz to 44.1 kHz is 80 frames to 441.)
-    assert_eq!(impulse::recorded(&mono, 4.0, SR, 0).unwrap().len(), 26460 * 441 / 80, "a file shorter than the decay is as long as it is");
+    assert!(l == r && l.len() == 26460 * 441 / 80, "a file shorter than the decay is as long as it is");
     for silent in [
         AudioBuffer::default(),
         AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 100]] },
         AudioBuffer { sample_rate: 0, channels: vec![vec![1.0; 100]] },
     ] {
-        assert!(impulse::recorded(&silent, 1.0, SR, 0).is_none());
+        assert!(impulse::recorded(&silent, 1.0, SR).is_none() && crate::unplayable_impulse(&silent).is_some());
     }
     let wild = AudioBuffer { sample_rate: 8000, channels: vec![vec![f32::NAN, f32::INFINITY, 0.5, -0.5]] };
-    assert!(impulse::recorded(&wild, f32::NAN, SR, 0).unwrap().iter().all(|s| s.is_finite()));
+    assert!(impulse::recorded(&wild, f32::NAN, SR).unwrap().iter().flatten().all(|s| s.is_finite()));
+    // A rate no response is read at is turned away before any resampling, and reported.
+    for rate in [1, 3_999, 384_001, u32::MAX] {
+        let odd = AudioBuffer { sample_rate: rate, channels: vec![side(10)] };
+        assert!(impulse::recorded(&odd, 4.0, SR).is_none() && crate::unplayable_impulse(&odd).is_some_and(|why| why.contains("sample rate")), "{rate}");
+    }
+    assert!(crate::unplayable_impulse(file).is_none());
+
+    // The sides share one gain: a quieter side stays as much quieter, a silent one silent.
+    let quiet = side(2205).iter().map(|s| s * 0.25).collect();
+    let [loud, soft] = impulse::recorded(&AudioBuffer { sample_rate: 22050, channels: vec![side(2205), quiet] }, 0.5, SR).unwrap();
+    assert!((energy(&loud) - 1.0).abs() < 1e-3 && (energy(&soft) - 0.25 * 0.25).abs() < 0.005, "{} {}", energy(&loud), energy(&soft));
+    let one_sided = AudioBuffer { sample_rate: 22050, channels: vec![vec![0.0; 26460], side(4410)] };
+    let [silent, heard] = impulse::recorded(&one_sided, 0.5, SR).unwrap();
+    assert!(silent.iter().all(|s| *s == 0.0) && (energy(&heard) - 1.0).abs() < 1e-3);
+    let mut one = project.clone();
+    one.mixer[1].effects[0].plugin.sample = "one.wav".into();
+    let mut with_one = SampleBank::new();
+    with_one.insert("one.wav".into(), Arc::new(one_sided));
+    let mut chain = fx::FxChain::default();
+    let (mut l, mut r) = (vec![0.0; 30000], impulse(30000));
+    let made = Impulses::build(&one, &with_one, SR, &Impulses::default());
+    for (l, r) in l.chunks_mut(500).zip(r.chunks_mut(500)) {
+        chain.process(&one.mixer[1].effects, l, r, &Default::default(), &made, SR, 120.0);
+    }
+    assert!(l.iter().all(|s| *s == 0.0) && energy(&r) > 0.1, "no synthesised space on the silent side");
+
+    // Another effect's recording is never borrowed while a response is being made: with nothing
+    // but it, a synthesised space or another file plays dry; beside a space, that space plays.
+    let recording = made.get(&one.mixer[1].effects[0].plugin).unwrap();
+    let mut space = reverb(&[(cv::DECAY, 0.5)]);
+    assert!(made.get(&space).is_none(), "a synthesised space waits on the dry signal, not on a file");
+    space.sample = "other.wav".into();
+    assert!(made.get(&space).is_none());
+    let mut two = one.clone();
+    two.mixer[2].effects = vec![EffectSlot { plugin: reverb(&[]), ..EffectSlot::default() }];
+    let both = Impulses::build(&two, &with_one, SR, &made);
+    assert!(both.get(&space).is_some_and(|got| !Arc::ptr_eq(got, recording)));
 
     // Through the effect: the left echo, pre-delayed, on the left alone.
     let impulses = Impulses::build(&project, &bank, SR, &Impulses::default());

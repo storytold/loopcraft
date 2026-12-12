@@ -301,12 +301,19 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
 
     if filed {
         let wave = Rect::from_min_size(pos2(rect.left() + 6.0, top), vec2(rect.width() - 12.0, WAVE_H));
+        // A host without a file picker (the web app) loads files only from the browser.
+        let pickable = app.picker.is_some();
         let (what, a, tip) = match plugin.kind {
             PluginKind::SoundFont => ("SoundFont", "a SoundFont", "SoundFont: click to load an .sf2 file"),
-            PluginKind::Convolution => (
+            PluginKind::Convolution if pickable => (
                 "Impulse response",
                 "an impulse response",
                 "Impulse response: click to load an audio file, or drop one from the browser; right-click to go back to the synthesised space",
+            ),
+            PluginKind::Convolution => (
+                "Impulse response",
+                "an impulse response",
+                "Impulse response: drop an audio file from the browser (loading one from disk is in the desktop app); right-click to go back to the synthesised space",
             ),
             _ => ("Sample", "a sample", "Sample: click to load an audio file"),
         };
@@ -340,7 +347,8 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         };
         if shown.is_none() {
             let hint = match (plugin.sample.is_empty(), target) {
-                (true, Place::Effect(..)) => format!("Synthesised space — click to load {a}"),
+                (true, Place::Effect(..)) if pickable => format!("Synthesised space — click to load {a}"),
+                (true, Place::Effect(..)) => format!("Synthesised space — drop {a} here (files load in the desktop app)"),
                 (true, _) => format!("Click to load {a}"),
                 (false, Place::Effect(..)) => format!("{what} not found — the synthesised space plays"),
                 (false, _) => format!("{what} not found — click to replace"),

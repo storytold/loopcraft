@@ -17,7 +17,8 @@
 //! A file is decoded into the sample bank like a sampler's, and its response is made from that:
 //! resampled to the output rate, cut at the decay with a short fade, and of unit energy like the
 //! others, so the pre-delay, the cuts and the mix work on it as on a synthesised one. A file that
-//! is not in the bank (missing, unreadable) or holds only silence leaves the synthesised space.
+//! is not in the bank (missing, unreadable), holds only silence or claims a sample rate outside
+//! [`IMPULSE_RATES`] leaves the synthesised space, on both sides.
 //!
 //! The responses follow what the project stores. An automation clip on the space, size or decay
 //! cannot have them remade block by block: while one plays, the stored values are heard.
@@ -102,27 +103,61 @@ fn unit(mut out: Vec<f32>) -> Option<Vec<f32>> {
     Some(out)
 }
 
-/// One side's response from the file `audio` (a mono file's one channel on both sides) at `rate`:
-/// cut at `decay` seconds, fading out over the last tenth before that, at unit energy. `None`
-/// when there is nothing in it to play.
-pub(crate) fn recorded(audio: &AudioBuffer, decay: f32, rate: f32, side: usize) -> Option<Vec<f32>> {
-    let channel = audio.channels.get(side).or(audio.channels.first())?;
-    if audio.sample_rate == 0 {
+/// The sample rates a response is read from a file at, in Hz. The resampler's work grows with how
+/// far apart two rates are, so a file that claims a rate outside these is not played.
+pub const IMPULSE_RATES: std::ops::RangeInclusive<u32> = 4_000..=384_000;
+
+/// Why the decoded `audio` cannot be played as an impulse response, if it cannot: the reverb then
+/// plays its synthesised space.
+pub fn unplayable_impulse(audio: &AudioBuffer) -> Option<String> {
+    if !IMPULSE_RATES.contains(&audio.sample_rate) {
+        Some(format!(
+            "a sample rate of {} Hz is not one an impulse response is read at ({} to {} Hz); the synthesised space plays",
+            audio.sample_rate,
+            IMPULSE_RATES.start(),
+            IMPULSE_RATES.end()
+        ))
+    } else if audio.channels.iter().flatten().all(|s| !s.is_finite() || *s == 0.0) {
+        Some("it holds only silence; the synthesised space plays".into())
+    } else {
+        None
+    }
+}
+
+/// The response, left and right, from the file `audio` (a mono file's one channel on both sides)
+/// at `rate`: cut at `decay` seconds, fading out over the last tenth before that. The two sides
+/// share one gain, which brings the louder to unit energy, so the file's stereo image is kept and
+/// a silent side stays silent. `None` when there is nothing in it to play, or it is at a rate
+/// outside [`IMPULSE_RATES`].
+pub(crate) fn recorded(audio: &AudioBuffer, decay: f32, rate: f32) -> Option<[Vec<f32>; 2]> {
+    if !(IMPULSE_RATES.contains(&audio.sample_rate) && rate.is_finite() && rate >= 1.0) {
         return None;
     }
+    let first = audio.channels.first()?;
     let decay = if decay.is_finite() { decay.clamp(0.05, cv::MAX_DECAY) } else { cv::MAX_DECAY };
     // Only what is heard is resampled: a long file costs no more than the longest response.
     let heard = (decay * audio.sample_rate as f32).ceil() as usize + 1;
-    let cut =
-        AudioBuffer { sample_rate: audio.sample_rate, channels: vec![channel.iter().take(heard).map(|s| if s.is_finite() { *s } else { 0.0 }).collect()] };
+    let clean = |c: &Vec<f32>| c.iter().take(heard).map(|s| if s.is_finite() { *s } else { 0.0 }).collect::<Vec<f32>>();
+    let cut = AudioBuffer { sample_rate: audio.sample_rate, channels: vec![clean(first), clean(audio.channels.get(1).unwrap_or(first))] };
     let end = ((decay * rate) as usize).max(1);
-    let mut out = resample(&cut, rate as u32).channels.into_iter().next()?;
-    out.truncate(end);
     let fade = end as f32 * 0.1;
-    for (i, s) in out.iter_mut().enumerate() {
-        *s *= ((end - i) as f32 / fade).min(1.0);
+    let mut sides = resample(&cut, rate as u32).channels.into_iter().map(|mut out| {
+        out.truncate(end);
+        for (i, s) in out.iter_mut().enumerate() {
+            *s *= ((end - i) as f32 / fade).min(1.0);
+        }
+        out
+    });
+    let (mut left, mut right) = (sides.next()?, sides.next()?);
+    let energy = |x: &[f32]| x.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>().sqrt() as f32;
+    let louder = energy(&left).max(energy(&right));
+    if !(louder.is_finite() && louder > 0.0) {
+        return None;
     }
-    unit(out)
+    for s in left.iter_mut().chain(right.iter_mut()) {
+        *s /= louder;
+    }
+    Some([left, right])
 }
 
 /// A pulse going round a loop of `period` samples: every trip takes `gain` off its level and puts
@@ -246,8 +281,9 @@ impl Impulses {
             let recording = recording(bank, file);
             let kept = old.made.iter().find(|e| old.rate == rate && e.is(key, file) && e.recording == recording).cloned();
             made.push(kept.unwrap_or_else(|| {
-                let side = |side| recording.as_ref().and_then(|r| recorded(&r.0, key.2, rate, side)).unwrap_or_else(|| taps(key, rate, side));
-                Entry { key, file: file.to_string(), sides: Arc::new([0, 1].map(|s| Impulse::new(&side(s)))), recording }
+                // A file that cannot be played leaves the whole response synthesised, both sides.
+                let sides = recording.as_ref().and_then(|r| recorded(&r.0, key.2, rate)).unwrap_or_else(|| [0, 1].map(|side| taps(key, rate, side)));
+                Entry { key, file: file.to_string(), sides: Arc::new(sides.map(|side| Impulse::new(&side))), recording }
             }));
         }
         let gone = old.made.iter().chain(&old.replaced).filter(|e| old.rate == rate && !made.iter().any(|kept| Arc::ptr_eq(&kept.sides, &e.sides)));
@@ -255,13 +291,14 @@ impl Impulses {
         Impulses { rate, made, replaced }
     }
 
-    /// The response `plugin` plays: while that one is still being made, the nearest there is, of
-    /// its own file and then its own space if any.
+    /// The response `plugin` plays: while that one is still being made, the nearest there is of
+    /// its own file, or else of a synthesised space, its own if any. Another effect's recording
+    /// is never borrowed: with nothing near, the dry signal plays.
     pub(crate) fn get(&self, plugin: &Plugin) -> Option<&Arc<[Impulse; 2]>> {
         let ((space, size, decay), file) = key(plugin)?;
         let off = |e: &Entry| {
             (e.key.1 - size).abs() + (e.key.2 - decay).abs() + if e.key.0 == space { 0.0 } else { 100.0 } + if e.file == file { 0.0 } else { 1000.0 }
         };
-        self.made.iter().min_by(|a, b| off(a).total_cmp(&off(b))).map(|e| &e.sides)
+        self.made.iter().filter(|e| e.file == file || e.recording.is_none()).min_by(|a, b| off(a).total_cmp(&off(b))).map(|e| &e.sides)
     }
 }
