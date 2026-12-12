@@ -450,6 +450,18 @@ mod tests {
         rig.send("ui.key", json!({"key": "M", "ctrl": true}));
         assert!(rig.app().session.metronome && rig.app().session.project.tempo != 99.0, "Ctrl+M is still the metronome's");
         drop(rig);
+        // A command's key kept under another name by an earlier version still runs it, and is
+        // kept in its one spelling from then on.
+        std::fs::write(dir.join("prefs.json"), br#"{"version": 3, "shortcuts": {"options.metronome": "Ctrl+Shift+KeyQ"}}"#).unwrap();
+        loopcraft_engine::prefs::reload();
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        assert_eq!(loopcraft_engine::prefs::shortcut_of("options.metronome"), "Ctrl+Shift+Q");
+        rig.send("ui.key", json!({"key": "Q", "ctrl": true, "shift": true}));
+        assert!(rig.app().session.metronome, "{}", rig.app().status);
+        rig.run("options.set", json!({"ui_scale": 1.0}));
+        let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("prefs.json")).unwrap()).unwrap();
+        assert_eq!(saved["shortcuts"], json!({"options.metronome": "Ctrl+Shift+Q"}));
+        drop(rig);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

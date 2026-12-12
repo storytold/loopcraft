@@ -435,11 +435,58 @@ pub const KEYS: &[&str] = &[
     "IntlBackslash",
 ];
 
+/// The other names the frontend knows keys by (beside a letter in lower case, `KeyA`, `Digit0`
+/// and `Numpad0`; see [`key_named`]), each with the one name in [`KEYS`] it stands for. Shortcuts
+/// saved by earlier versions may use them: they are read as that key.
+pub const KEY_ALIASES: &[(&str, &str)] = &[
+    ("Esc", "Escape"),
+    ("Return", "Enter"),
+    ("Backquote", "Backtick"),
+    ("Grave", "Backtick"),
+    ("BracketLeft", "OpenBracket"),
+    ("BracketRight", "CloseBracket"),
+    ("Equal", "Equals"),
+    ("ArrowDown", "Down"),
+    ("ArrowUp", "Up"),
+    ("ArrowLeft", "Left"),
+    ("ArrowRight", "Right"),
+    ("NumpadAdd", "Plus"),
+    ("NumpadSubtract", "Minus"),
+    ("NumpadEnter", "Enter"),
+    ("NumpadDecimal", "Period"),
+    ("NumpadDivide", "Slash"),
+    ("NumpadEqual", "Equals"),
+    ("NumpadComma", "Comma"),
+    ("OSLeft", "SuperLeft"),
+    ("OSRight", "SuperRight"),
+    ("MetaLeft", "SuperLeft"),
+    ("MetaRight", "SuperRight"),
+    ("Help", "Insert"),
+];
+
+/// The one name in [`KEYS`] of the key `name` names (by that name or another), if any.
+pub fn key_named(name: &str) -> Option<&'static str> {
+    let one = |name: &str| KEYS.iter().copied().find(|key| *key == name);
+    if let Some(key) = one(name) {
+        return Some(key);
+    }
+    if let Some(&(_, key)) = KEY_ALIASES.iter().find(|(alias, _)| *alias == name) {
+        return Some(key);
+    }
+    let letter = name.strip_prefix("Key").unwrap_or(name);
+    let digit = name.strip_prefix("Digit").or_else(|| name.strip_prefix("Numpad"));
+    match (letter.as_bytes(), digit.map(str::as_bytes)) {
+        ([c], _) if c.is_ascii_alphabetic() && (letter.len() < name.len()) == c.is_ascii_uppercase() => one(&letter.to_ascii_uppercase()),
+        (_, Some([c])) if c.is_ascii_digit() => one(digit.unwrap_or_default()),
+        _ => None,
+    }
+}
+
 /// `shortcut` in its one spelling (`Ctrl+Shift+Alt+Key`, the key by its name in [`KEYS`]), or
 /// `None` when it is not modifiers and a key.
 fn spelled(shortcut: &str) -> Option<String> {
     let mut held: Vec<&str> = shortcut.split('+').collect();
-    let key = held.pop().filter(|k| KEYS.contains(k))?;
+    let key = held.pop().and_then(key_named)?;
     held.iter().all(|m| MODIFIERS.contains(m)).then(|| MODIFIERS.into_iter().filter(|m| held.contains(m)).chain([key]).collect::<Vec<_>>().join("+"))
 }
 
@@ -493,9 +540,10 @@ impl Prefs {
         // moves a combination; a file or `options.set` cannot share one).
         if !self.script_shortcuts.is_empty() {
             let mut taken: BTreeSet<String> = ALL.iter().map(|c| self.shortcut_of(c.id).to_string()).filter(|keys| !keys.is_empty()).collect();
+            let all = crate::scripts::all_names();
             self.script_shortcuts = std::mem::take(&mut self.script_shortcuts)
                 .into_iter()
-                .filter_map(|(name, keys)| Some(((!crate::scripts::gone(&name)).then_some(name)?, spelled(&keys)?)))
+                .filter_map(|(name, keys)| Some(((!crate::scripts::gone(&name, all.as_ref())).then_some(name)?, spelled(&keys)?)))
                 .filter(|(_, keys)| taken.insert(keys.clone()))
                 .collect();
         }
@@ -695,7 +743,8 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(id), _) => (Some(id), None),
         (None, Some(name)) => {
             let name = name.trim();
-            if !crate::scripts::names().iter().any(|script| script == name) {
+            // Looked up in the whole folder, as it spells its files: however many scripts there are.
+            if !crate::scripts::all_names().is_some_and(|all| all.contains(name)) {
                 return Err(Error::NotFound(format!("you have no script called '{name}' (see script.list)")));
             }
             (None, Some(name))
@@ -811,8 +860,10 @@ pub(crate) mod tests {
             json!("Ctrl+ K"),
             json!(7),
             json!("K".repeat(40)),
-            json!("Ctrl+KeyS"),
-            json!("Ctrl+s"),
+            json!("Ctrl+Keys"),
+            json!("Ctrl+Key"),
+            json!("Ctrl+Digit"),
+            json!("Ctrl+Numpad10"),
         ] {
             let Err(Error::BadParam(why)) = bind(s, json!({"command": "file.save", "shortcut": bad})) else { panic!("{bad} was accepted") };
             assert!(why.contains("not a shortcut"), "{why}");
@@ -864,21 +915,48 @@ pub(crate) mod tests {
         assert_eq!((&out["script_shortcuts"], shortcut_of("file.save")), (&json!({"Other": "Alt+Y"}), "Ctrl+S".into()));
         store(None);
         assert_eq!(json!(stored().script_shortcuts), json!({"Other": "Alt+Y"}));
-        // A key goes by its one name: another name for the same key (Save's S) is no shortcut.
-        let out = s.execute("options.set", &json!({"script_shortcuts": {"Faster": "Ctrl+KeyS", "Slower": "Ctrl+s", "Other": "Alt+Y"}})).unwrap();
-        assert_eq!(out["script_shortcuts"], json!({"Other": "Alt+Y"}));
-        // A script is taken for gone only when its file is: one that a listing of the folder
-        // leaves out (it lists so many) keeps its key.
+        // Another name for a key (as earlier versions kept some) is read as that key, in its one
+        // spelling: Save's S stays Save's, and what is free is kept.
+        let out = s
+            .execute(
+                "options.set",
+                &json!({"shortcuts": {"file.open": "Ctrl+Shift+Digit7"}, "script_shortcuts": {"Faster": "Ctrl+KeyS", "Slower": "Alt+KeyQ", "Other": "Ctrl+s"}}),
+            )
+            .unwrap();
+        assert_eq!((&out["script_shortcuts"], &out["shortcuts"]), (&json!({"Slower": "Alt+Q"}), &json!({"file.open": "Ctrl+Shift+7"})));
+        for (name, key) in [("Esc", "Escape"), ("ArrowUp", "Up"), ("a", "A"), ("KeyZ", "Z"), ("Numpad3", "3"), ("F12", "F12")] {
+            assert_eq!(key_named(name), Some(key), "{name}");
+        }
+        for name in ["Keya", "Key", "aa", "Digit10", "Numpad", "Del"] {
+            assert_eq!(key_named(name), None, "{name}");
+        }
+        s.execute("options.set", &json!({"shortcuts": {}, "script_shortcuts": {"Other": "Alt+Y"}})).unwrap();
+
+        // A script is taken for gone only when no file is spelled as its name: one that a listing
+        // of the folder leaves out (it lists so many) keeps its key, and can be bound by name.
         let folder = crate::scripts::folder().unwrap();
         for n in 0..1000 {
             std::fs::write(folder.join(format!("Filler {n:04}.loopscript")), "transport.stop\n").unwrap();
         }
         store(None);
         assert_eq!((crate::scripts::names().len(), stored().script_shortcut("Other")), (1000, "Alt+Y"));
+        assert_eq!(crate::scripts::all_names().map(|all| all.len()), Some(1003));
+        for name in ["Filler 0000", "Filler 0999", "Faster", "Slower"] {
+            assert_eq!(bind(s, json!({"script": name, "shortcut": "Alt+Q"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y", "{name}");
+            assert_eq!(stored().script_shortcut(name), "Alt+Q", "{name}");
+        }
         for n in 0..1000 {
             std::fs::remove_file(folder.join(format!("Filler {n:04}.loopscript"))).unwrap();
         }
-        assert!(crate::scripts::gone("Filler 0000") && crate::scripts::gone(" Other") && crate::scripts::gone("a/b") && !crate::scripts::gone("Other"));
+        let all = crate::scripts::all_names();
+        let gone = |name: &str| crate::scripts::gone(name, all.as_ref());
+        assert!(gone("Filler 0000") && gone(" Other") && gone("a/b") && gone("other") && !gone("Other"));
+        assert!(!crate::scripts::gone("Filler 0000", None), "a folder that could not be read says nothing");
+        // A script renamed only in case is another name, wherever the system would find it by either.
+        std::fs::rename(folder.join("Other.loopscript"), folder.join("OTHER.loopscript")).unwrap();
+        store(None);
+        assert_eq!((stored().script_shortcut("Other"), stored().script_shortcut("OTHER")), ("", ""));
+        std::fs::rename(folder.join("OTHER.loopscript"), folder.join("Other.loopscript")).unwrap();
         let out = s.execute("options.set", &json!({"shortcuts": {"file.save": ""}, "script_shortcuts": {"Faster": "Ctrl+S"}})).unwrap();
         assert_eq!(out["script_shortcuts"], json!({"Faster": "Ctrl+S"}), "a command that gave it up leaves it free");
         s.execute("options.set", &json!({"shortcuts": {}})).unwrap();

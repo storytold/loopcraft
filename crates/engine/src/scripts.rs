@@ -684,18 +684,36 @@ fn file(name: &str) -> Result<PathBuf> {
     Ok(folder()?.join(format!("{}.{EXTENSION}", userpresets::file_name(name, "a script")?)))
 }
 
-/// Whether the user's script `name` is known to be gone: the name is not one a script is saved
-/// under as it is written, or the file `script.run` would read for it is not there. A folder or
-/// file that cannot be looked at just now says nothing, and the script is not taken for gone.
-pub(crate) fn gone(name: &str) -> bool {
-    if name != name.trim() || userpresets::file_name(name, "").is_err() {
-        return true;
+/// Every one of the user's scripts, by its name as its file spells it (case and all), however
+/// many there are; `None` when the folder could not be read through just now. A folder that is
+/// not there holds none.
+pub fn all_names() -> Option<BTreeSet<String>> {
+    let folder = folder().ok()?;
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(BTreeSet::new()),
+        Err(_) => return None,
+    };
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        let path = entry.ok()?.path();
+        if path.extension().is_none_or(|ext| ext != EXTENSION) {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|stem| stem.to_str()).filter(|name| userpresets::file_name(name, "").is_ok()) else { continue };
+        if std::fs::metadata(&path).ok()?.is_file() {
+            names.insert(name.to_string());
+        }
     }
-    let Ok(path) = file(name) else { return false };
-    match std::fs::metadata(path) {
-        Ok(meta) => !meta.is_file(),
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-    }
+    Some(names)
+}
+
+/// Whether the user's script `name` is known to be gone, `all` being [`all_names`]: the name is
+/// not one a script is saved under as it is written, or no file in the folder is spelled so (a
+/// file renamed `FASTER` is no longer `Faster`, even where the system finds it by either). A
+/// folder that could not be read through says nothing, and the script is not taken for gone.
+pub(crate) fn gone(name: &str, all: Option<&BTreeSet<String>>) -> bool {
+    name != name.trim() || userpresets::file_name(name, "").is_err() || all.is_some_and(|all| !all.contains(name))
 }
 
 /// The user's scripts, by name.

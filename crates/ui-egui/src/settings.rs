@@ -720,8 +720,17 @@ fn line(row: Row, names: &[String]) -> Option<Line<'_>> {
 fn scripts(app: &mut LoopcraftApp) -> (f64, Vec<String>) {
     match app.settings.scripts.take() {
         Some((at, names)) if (0.0..SCRIPTS_EVERY).contains(&(app.now - at)) => (at, names),
-        _ => (app.now, loopcraft_engine::scripts::names()),
+        _ => (app.now, all_scripts()),
     }
+}
+
+/// Every one of the user's scripts, however many (the menu lists so many; a key may be bound to
+/// any), in the order the menu lists them. A folder that cannot be read through gives the menu's.
+fn all_scripts() -> Vec<String> {
+    let Some(all) = loopcraft_engine::scripts::all_names() else { return loopcraft_engine::scripts::names() };
+    let mut names: Vec<String> = all.into_iter().collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names
 }
 
 /// Every command and every script of the user's with its shortcut. Clicking a shortcut makes it
@@ -933,6 +942,16 @@ mod tests {
         assert_eq!(prefs::KEYS, names.as_slice());
         for name in prefs::KEYS {
             assert_eq!(Key::from_name(name).map(Key::name), Some(*name));
+        }
+        // The other names this keyboard knows a key by are read as that key, as it reads them.
+        for (alias, key) in prefs::KEY_ALIASES {
+            assert_eq!(Key::from_name(alias).map(Key::name), Some(*key), "{alias}");
+        }
+        let forms = |name: &str| {
+            [name.to_lowercase(), name.to_uppercase(), format!("Key{name}"), format!("Digit{name}"), format!("Numpad{name}"), format!("Arrow{name}")]
+        };
+        for form in prefs::KEYS.iter().flat_map(|name| forms(name)) {
+            assert_eq!(prefs::key_named(&form), Key::from_name(&form).map(Key::name), "{form}");
         }
         // What a cell would write is what the commands already say: conflicts are found by spelling.
         for c in COMMANDS.iter().filter(|c| !c.shortcut.is_empty()) {
