@@ -122,6 +122,23 @@ fn legato_notes_starting_in_one_block_each_take_over_the_filter_in_turn() {
 }
 
 #[test]
+fn every_echo_of_overlapping_legato_notes_brings_its_own_notes_filter() {
+    // Two long notes a tick (125 frames) apart, nine echoes each two steps (6000 frames) apart:
+    // 19 legato notes wait on the one voice before its first block is played. Each echo of
+    // the second note takes over from the first's just before it.
+    let glide = [("mono", 1.0), ("porta", 50.0), ("echoes", 9.0), ("echo_time", 6.0)];
+    let notes = |second: f32| {
+        vec![Note { key: 48, start: 0, len: 480, cutoff: -0.6, ..Note::default() }, Note { key: 50, start: 1, len: 480, cutoff: second, ..Note::default() }]
+    };
+    let (open, dull) = (render_notes(PluginKind::TripleOsc, &[], &glide, notes(0.0)), render_notes(PluginKind::TripleOsc, &[], &glide, notes(-0.6)));
+    // After the second note's last two echoes (at 2.005 and 2.255 seconds) its own filter is heard.
+    for (from, to) in [(2.03, 2.24), (2.28, 2.45)] {
+        let (bright, shut) = (brightness_in(&open, from, to), brightness_in(&dull, from, to));
+        assert!(bright > 1.3 * shut, "{from}s: the second note's echo opens the filter: {shut} {bright}");
+    }
+}
+
+#[test]
 fn instruments_without_a_filter_ignore_the_notes_filter() {
     for kind in [PluginKind::Fm, PluginKind::Pluck, PluginKind::DrumSynth] {
         assert_eq!(render(kind, &[], 0.0, 0.0), render(kind, &[], -1.0, 1.0), "{kind:?}");

@@ -796,7 +796,7 @@ impl Renderer {
             && let Some(v) = self.voices.iter_mut().rfind(held)
         {
             let frames = f64::from(s.porta()) / 1000.0 * f64::from(self.sample_rate);
-            return v.legato(at, f32::from(e.key) + e.fine - f32::from(v.key), frames, gate, played, (e.cutoff, e.resonance));
+            return v.legato(at, f32::from(e.key) + e.fine - f32::from(v.key), frames, gate, played, (e.cutoff, e.resonance), &mut self.spare);
         }
         // A waiting note that cuts this one off does so when its time comes.
         let mut cut = None;
