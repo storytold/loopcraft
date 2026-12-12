@@ -821,6 +821,8 @@ fn a_marker_takes_its_kind_from_its_menu_and_about_copies_the_diagnostics() {
     rig.run("help.about", json!({}));
     rig.click("about.diagnostics");
     assert_eq!(rig.app().notice, "Diagnostics copied");
+    rig.click("about.contributors");
+    assert!(rig.app().last_widgets.iter().any(|(id, _)| id.starts_with("about.contributor.")));
 }
 
 #[test]

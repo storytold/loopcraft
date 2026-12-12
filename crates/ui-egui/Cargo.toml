@@ -19,6 +19,7 @@ craft-midi = { workspace = true }
 loopcraft-midi = { workspace = true }
 egui = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
 # PNG encoding for ui.screenshot.
 image = { version = "0.25", default-features = false, features = ["png"] }
