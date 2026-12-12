@@ -431,6 +431,52 @@ mod tests {
         assert_eq!(loopcraft_engine::prefs::script_shortcuts().get("Double time").map(String::as_str), Some("Ctrl+Shift+D"));
         press(&mut rig);
         assert_eq!(rig.app().session.project.tempo, 99.0);
+
+        // A combination a command has cannot be given to a script behind the editor's back: the
+        // command keeps it, before and after the next start.
+        let out = rig.run("options.set", json!({"script_shortcuts": {"Double time": "Ctrl+M"}}));
+        assert_eq!(out["script_shortcuts"], json!({}));
+        drop(rig);
+        loopcraft_engine::prefs::reload();
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        rig.send("ui.key", json!({"key": "M", "ctrl": true}));
+        assert!(rig.app().session.metronome && rig.app().session.project.tempo != 99.0, "Ctrl+M is the metronome's");
+        drop(rig);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each script's row in the Keyboard tab has controls of its own, whatever its name, told to
+    /// assistive technology (and agents) by the script they bind.
+    #[test]
+    fn script_rows_of_the_keyboard_tab_are_told_and_pressed_apart() {
+        use crate::rig::{Rig, sandbox};
+        let dir = sandbox("script-rows");
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        // A name may hold a dot: `Faster.reset` must not be taken for the reset button of `Faster`.
+        for name in ["Faster", "Faster.reset"] {
+            rig.run("script.save", json!({"name": name, "text": "transport.stop"}));
+        }
+        rig.run("options.shortcut", json!({"script": "Faster", "shortcut": "Ctrl+Shift+Y"}));
+        rig.run("options.keyboard", json!({}));
+        rig.click("settings.keyboard.search");
+        rig.text("Faster");
+        let shown = |rig: &mut Rig| -> Vec<(String, Value)> {
+            let widgets = rig.send("ui.widgets", json!({"prefix": "settings.keyboard.scripts."}));
+            widgets.as_array().unwrap().iter().map(|w| (w["id"].as_str().unwrap().to_string(), w["value"].clone())).collect()
+        };
+        let key = |name: &str| format!("settings.keyboard.scripts.key.{name}");
+        let reset = |name: &str| format!("settings.keyboard.scripts.reset.{name}");
+        let listed = shown(&mut rig);
+        assert!(listed.contains(&(key("Faster"), json!("Ctrl+Shift+Y"))) && listed.contains(&(key("Faster.reset"), json!("None"))), "{listed:?}");
+        assert!(listed.iter().any(|(id, _)| *id == reset("Faster")) && !listed.iter().any(|(id, _)| *id == reset("Faster.reset")), "{listed:?}");
+
+        // The cell of `Faster.reset` waits for keys; the reset of `Faster` clears `Faster` alone.
+        rig.click(&key("Faster.reset"));
+        assert!(shown(&mut rig).contains(&(key("Faster.reset"), json!("Press the keys…"))));
+        rig.key("Escape");
+        rig.click(&reset("Faster"));
+        assert_eq!(loopcraft_engine::prefs::script_shortcuts(), Default::default());
+        assert!(!shown(&mut rig).iter().any(|(id, _)| id.starts_with(&reset(""))));
         drop(rig);
         let _ = std::fs::remove_dir_all(&dir);
     }

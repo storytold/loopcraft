@@ -363,12 +363,16 @@ impl Prefs {
             .into_iter()
             .filter_map(|(id, keys)| Some((own_shortcut(&id).map(|_| id)?, if keys.is_empty() { keys } else { spelled(&keys)? })))
             .collect();
-        // And of the scripts, only the ones still there, each bound to a well-formed shortcut.
+        // And of the scripts, only the ones still there, each bound to a well-formed shortcut that
+        // nothing else has: a command keeps its combination, and of two scripts the first by name
+        // does (`options.shortcut` moves a combination; a file or `options.set` cannot share one).
         if !self.script_shortcuts.is_empty() {
             let present: BTreeSet<String> = crate::scripts::names().into_iter().collect();
+            let mut taken: BTreeSet<String> = ALL.iter().map(|c| self.shortcut_of(c.id).to_string()).filter(|keys| !keys.is_empty()).collect();
             self.script_shortcuts = std::mem::take(&mut self.script_shortcuts)
                 .into_iter()
                 .filter_map(|(name, keys)| Some((present.contains(&name).then_some(name)?, spelled(&keys)?)))
+                .filter(|(_, keys)| taken.insert(keys.clone()))
                 .collect();
         }
         self.hidden_toolbars.retain(|id| views::TOOLBARS.iter().any(|group| group.0 == id));
@@ -413,7 +417,14 @@ pub fn revision() -> u64 {
 pub(crate) fn with<T>(read: impl FnOnce(&Prefs) -> T) -> T {
     STORE.with(|store| {
         read(store.prefs.get_or_insert_with(|| {
-            file().and_then(|path| crate::read_file(path).ok()).and_then(|bytes| serde_json::from_slice::<Prefs>(&bytes).ok()).unwrap_or_default().clamped()
+            let read = file().and_then(|path| crate::read_file(path).ok()).and_then(|bytes| serde_json::from_slice::<Prefs>(&bytes).ok()).unwrap_or_default();
+            let prefs = read.clone().clamped();
+            // A script's shortcut that was dropped stays dropped: a script made again under its
+            // name later does not get it back. (Unwritable, it is dropped again on the next read.)
+            if prefs.script_shortcuts != read.script_shortcuts {
+                let _ = save(&prefs);
+            }
+            prefs
         }))
     })
 }
@@ -433,6 +444,11 @@ pub fn shortcut_of(id: &str) -> String {
 /// what Tools ▸ Scripts shows.
 pub fn script_shortcuts() -> BTreeMap<String, String> {
     with(|prefs| prefs.script_shortcuts.clone())
+}
+
+/// The shortcut of the user's script `name`; empty is none.
+pub fn script_shortcut(name: &str) -> String {
+    with(|prefs| prefs.script_shortcut(name).to_string())
 }
 
 /// Forgets the preferences as last read: the next ask reads them from the data folder again, as a
@@ -701,7 +717,23 @@ pub(crate) mod tests {
         std::fs::write(&path, on_disk.to_string()).unwrap();
         store(None);
         assert_eq!(json!(stored().script_shortcuts), json!({"Slower": "Ctrl+Shift+Y"}));
-        std::fs::write(&path, br#"{"script_shortcuts": {"Slower": "Ctrl+", "Faster": "Ctrl+K"}}"#).unwrap();
+        // Dropped on disk too: a script made again under the name later does not get the key back.
+        s.execute("script.save", &json!({"name": "Faster", "text": "transport.tempo {\"bpm\": 150}"})).unwrap();
+        store(None);
+        assert_eq!((stored().script_shortcut("Faster"), stored().script_shortcut("Slower")), ("", "Ctrl+Shift+Y"));
+
+        // A combination is never shared: set directly, a command keeps its own, and of two
+        // scripts the first by name keeps it; so does a later run.
+        s.execute("script.save", &json!({"name": "Other", "text": "transport.stop"})).unwrap();
+        let out = s.execute("options.set", &json!({"script_shortcuts": {"Faster": "Ctrl+S", "Slower": "Alt+Y", "Other": "Alt+Y"}})).unwrap();
+        assert_eq!((&out["script_shortcuts"], shortcut_of("file.save")), (&json!({"Other": "Alt+Y"}), "Ctrl+S".into()));
+        store(None);
+        assert_eq!(json!(stored().script_shortcuts), json!({"Other": "Alt+Y"}));
+        let out = s.execute("options.set", &json!({"shortcuts": {"file.save": ""}, "script_shortcuts": {"Faster": "Ctrl+S"}})).unwrap();
+        assert_eq!(out["script_shortcuts"], json!({"Faster": "Ctrl+S"}), "a command that gave it up leaves it free");
+        s.execute("options.set", &json!({"shortcuts": {}})).unwrap();
+        assert_eq!((stored().script_shortcut("Faster"), shortcut_of("file.save")), ("", "Ctrl+S".into()), "and taking it back takes it from the script");
+        std::fs::write(&path, br#"{"script_shortcuts": {"Slower": "Ctrl+", "Gone": "Alt+K"}}"#).unwrap();
         store(None);
         assert!(stored().script_shortcuts.is_empty());
         bind(s, json!({"script": "Slower", "shortcut": "Ctrl+Shift+Y"})).unwrap();

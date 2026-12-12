@@ -46,6 +46,8 @@ pub(crate) struct State {
     capture: Option<Bound>,
     /// What the Keyboard tab's list is narrowed to.
     search: String,
+    /// The user's scripts as the Keyboard tab lists them, and when they were read (see [`scripts`]).
+    scripts: Option<(f64, Vec<String>)>,
     /// Seconds between recovery copies.
     pub autosave_secs: f64,
     /// The test tone that is sounding: when to end it, and its channel.
@@ -72,6 +74,7 @@ impl State {
             devices: None,
             capture: None,
             search: String::new(),
+            scripts: None,
             autosave_secs: f64::from(prefs::Prefs::default().autosave_secs),
             tone: None,
             number_drag: None,
@@ -136,7 +139,8 @@ impl State {
 pub fn capture(app: &mut LoopcraftApp, ctx: &egui::Context) -> bool {
     use egui::{Event, Key};
     if app.session.view.settings != Some(Tab::Keyboard) {
-        app.settings.capture = None;
+        // (And the tab reads the scripts afresh when it opens again.)
+        (app.settings.capture, app.settings.scripts) = (None, None);
     }
     if app.settings.capture.is_none() {
         return false;
@@ -643,43 +647,81 @@ fn curves() -> [(String, Value); 4] {
     [("Linear", Linear), ("Soft", Soft), ("Hard", Hard), ("Fixed", Fixed)].map(|(name, curve)| (name.to_string(), json!(curve)))
 }
 
-/// A line of the Keyboard tab: a command, or one of the user's scripts.
-struct Binding {
+/// Where the user's scripts are found, as the Keyboard tab shows it.
+const SCRIPTS_PLACE: &str = "Tools > Scripts";
+/// While the Keyboard tab is open, the most often it reads the scripts folder again, in seconds.
+const SCRIPTS_EVERY: f64 = 1.0;
+
+/// A line of the Keyboard tab: a command or one of the user's scripts, by its place in
+/// [`COMMANDS`] or among the scripts listed. What it shows is made only for the lines in sight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Command(usize),
+    Script(usize),
+}
+
+/// Every command, then the user's scripts (`names`), as the search has them.
+fn rows(query: &str, names: &[String]) -> Vec<Row> {
+    let has = |text: &str| query.is_empty() || text.as_bytes().windows(query.len()).any(|part| part.eq_ignore_ascii_case(query.as_bytes()));
+    let commands = COMMANDS.iter().enumerate().filter(|(_, c)| has(c.label) || has(c.menu) || has(c.id)).map(|(n, _)| Row::Command(n));
+    let every = has(SCRIPTS_PLACE);
+    let scripts = names.iter().enumerate().filter(|(_, name)| every || has(name)).map(|(n, _)| Row::Script(n));
+    commands.chain(scripts).collect()
+}
+
+/// What a line in sight shows and does.
+struct Line<'a> {
     target: Bound,
-    label: String,
+    label: &'a str,
     /// Where it is found: its menu, or a command's id when it has none.
-    place: String,
+    place: std::borrow::Cow<'a, str>,
     /// What it is bound to now, and when nobody changed it.
     keys: String,
     own: &'static str,
-    /// Its controls are `settings.keyboard.<id>`.
-    id: String,
+    /// Its shortcut cell and its reset button. A script's name may hold dots, so what a control
+    /// does comes before the name: `settings.keyboard.scripts.key.<name>`, `….reset.<name>`.
+    cell: String,
+    reset: String,
 }
 
-/// Every command, then the user's scripts, as the search has them.
-fn bindings(query: &str) -> Vec<Binding> {
-    let has = |text: &str| query.is_empty() || text.as_bytes().windows(query.len()).any(|part| part.eq_ignore_ascii_case(query.as_bytes()));
-    let commands = COMMANDS.iter().filter(|c| has(c.label) || has(c.menu) || has(c.id)).map(|c| Binding {
-        target: Bound::Command(c.id),
-        label: c.label.to_string(),
-        // Commands without a menu item are told apart by their id.
-        place: if c.menu.is_empty() { c.id.to_string() } else { c.menu.replace('/', " > ") },
-        keys: prefs::shortcut_of(c.id),
-        own: c.shortcut,
-        id: c.id.to_string(),
-    });
-    let bound = prefs::script_shortcuts();
-    let place = "Tools > Scripts";
-    let scripts = loopcraft_engine::scripts::names().into_iter().filter(|name| has(name) || has(place)).map(|name| Binding {
-        keys: bound.get(&name).cloned().unwrap_or_default(),
-        // (No command's id starts with `scripts.`.)
-        id: format!("scripts.{name}"),
-        label: name.clone(),
-        target: Bound::Script(name),
-        place: place.to_string(),
-        own: "",
-    });
-    commands.chain(scripts).collect()
+fn line(row: Row, names: &[String]) -> Option<Line<'_>> {
+    Some(match row {
+        Row::Command(n) => {
+            let c = COMMANDS.get(n)?;
+            Line {
+                target: Bound::Command(c.id),
+                label: c.label,
+                // Commands without a menu item are told apart by their id.
+                place: if c.menu.is_empty() { c.id.into() } else { c.menu.replace('/', " > ").into() },
+                keys: prefs::shortcut_of(c.id),
+                own: c.shortcut,
+                cell: format!("settings.keyboard.{}", c.id),
+                reset: format!("settings.keyboard.{}.reset", c.id),
+            }
+        }
+        Row::Script(n) => {
+            let name = names.get(n)?;
+            Line {
+                target: Bound::Script(name.clone()),
+                label: name,
+                place: SCRIPTS_PLACE.into(),
+                keys: prefs::script_shortcut(name),
+                own: "",
+                // (No command's id starts with `scripts.`.)
+                cell: format!("settings.keyboard.scripts.key.{name}"),
+                reset: format!("settings.keyboard.scripts.reset.{name}"),
+            }
+        }
+    })
+}
+
+/// The user's scripts as the Keyboard tab lists them, and when they were read: read as the tab
+/// opens, and again at most every [`SCRIPTS_EVERY`] seconds while it is open.
+fn scripts(app: &mut LoopcraftApp) -> (f64, Vec<String>) {
+    match app.settings.scripts.take() {
+        Some((at, names)) if (0.0..SCRIPTS_EVERY).contains(&(app.now - at)) => (at, names),
+        _ => (app.now, loopcraft_engine::scripts::names()),
+    }
 }
 
 /// Every command and every script of the user's with its shortcut. Clicking a shortcut makes it
@@ -693,20 +735,21 @@ fn keyboard(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
     if text_button(app, ui, "settings.keyboard.resetAll", all.with_min_x(all.left() + 6.0), "Reset all", false, hint) {
         app.exec("options.resetShortcuts", json!({}));
     }
-    let found = bindings(app.settings.search.trim());
-    list(app, ui, "settings.keyboard.list", rest.with_min_y(rest.top() + 6.0), found.len(), |app, ui, n, line| {
-        let Some(c) = found.get(n) else { return };
+    let (read, names) = scripts(app);
+    let found = rows(app.settings.search.trim(), &names);
+    list(app, ui, "settings.keyboard.list", rest.with_min_y(rest.top() + 6.0), found.len(), |app, ui, n, row| {
+        let Some(c) = found.get(n).and_then(|found| line(*found, &names)) else { return };
         let p = ui.painter();
-        let (text, right) = line.shrink2(vec2(0.0, 1.0)).split_left_right_at_x(line.right() - 142.0);
+        let (text, right) = row.shrink2(vec2(0.0, 1.0)).split_left_right_at_x(row.right() - 142.0);
         let (name, path) = text.split_left_right_at_fraction(0.46);
-        widgets::label(p, name.with_min_x(name.left() + 4.0).with_max_x(name.right() - 6.0), &c.label, 12.0, t::TEXT());
+        widgets::label(p, name.with_min_x(name.left() + 4.0).with_max_x(name.right() - 6.0), c.label, 12.0, t::TEXT());
         widgets::label(p, path.with_max_x(path.right() - 6.0), &c.place, 11.0, t::TEXT_DIM());
 
         let (cell, reset) = right.split_left_right_at_x(right.right() - 34.0);
         let keys = &c.keys;
         let waiting = app.settings.capture.as_ref() == Some(&c.target);
         let hint = "Click, then press the new keys. Esc cancels, Delete clears";
-        let resp = widgets::hit(app, ui, &format!("settings.keyboard.{}", c.id), cell, Sense::click(), hint);
+        let resp = widgets::hit(app, ui, &c.cell, cell, Sense::click(), hint);
         let (shown, color) = match (waiting, control::parse_shortcut(keys)) {
             (true, _) => ("Press the keys…", t::ACCENT()),
             (_, Some(_)) => (keys.as_str(), t::TEXT()),
@@ -714,18 +757,29 @@ fn keyboard(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
             (_, None) => (keys.as_str(), t::RECORD()),
         };
         widgets::lcd(p, cell, shown, 11.5, color, Align2::CENTER_CENTER);
+        // Told by what it binds, not by the hint every cell shares.
+        widgets::access(app, ui, resp.id, |node| {
+            node.set_label(format!("Shortcut of {}", c.label));
+            node.set_description(hint);
+            node.set_value(if waiting || !keys.is_empty() { shown } else { "None" });
+        });
         if resp.clicked() {
             app.settings.capture = (!waiting).then(|| c.target.clone());
         }
         let reset = Rect::from_center_size(reset.center(), vec2(22.0, 20.0));
-        let hint = match c.target {
-            Bound::Command(_) => "Back to this command's own shortcut",
-            Bound::Script(_) => "Leave this script without a shortcut",
+        let (hint, told) = match c.target {
+            Bound::Command(_) => ("Back to this command's own shortcut", "Reset the shortcut of"),
+            Bound::Script(_) => ("Leave this script without a shortcut", "Clear the shortcut of"),
         };
-        if *keys != c.own && widgets::icon_button(app, ui, &format!("settings.keyboard.{}.reset", c.id), reset, Icon::Undo, false, t::TEXT(), hint).clicked() {
-            app.exec("options.shortcut", shortcut_params(&c.target, None));
+        if *keys != c.own {
+            let resp = widgets::icon_button(app, ui, &c.reset, reset, Icon::Undo, false, t::TEXT(), hint);
+            widgets::access(app, ui, resp.id, |node| node.set_label(format!("{told} {}", c.label)));
+            if resp.clicked() {
+                app.exec("options.shortcut", shortcut_params(&c.target, None));
+            }
         }
     });
+    app.settings.scripts = Some((read, names));
 }
 
 fn general(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) {
@@ -926,12 +980,14 @@ mod tests {
         assert!(prefs::script_shortcuts().is_empty() && app.notice.contains("the script Faster"), "{}", app.notice);
         app.exec("options.shortcut", json!({"script": "Faster", "shortcut": "Ctrl+Shift+Y"}));
         // The Keyboard tab lists it; its reset leaves it without one.
-        let found = bindings("faster");
+        let names = ["Faster".to_string(), "Slower".to_string()];
+        assert_eq!(rows("faster", &names), [Row::Script(0)]);
+        let found = line(Row::Script(0), &names).unwrap();
         assert_eq!(
-            found.iter().map(|b| (b.id.as_str(), b.keys.as_str(), b.place.as_str())).collect::<Vec<_>>(),
-            [("scripts.Faster", "Ctrl+Shift+Y", "Tools > Scripts")]
+            (found.cell.as_str(), found.reset.as_str(), found.keys.as_str(), &*found.place),
+            ("settings.keyboard.scripts.key.Faster", "settings.keyboard.scripts.reset.Faster", "Ctrl+Shift+Y", "Tools > Scripts")
         );
-        assert_eq!(bindings("Tools > Scripts").iter().filter(|b| b.target == Bound::Script("Faster".into())).count(), 1);
+        assert_eq!(rows("Tools > Scripts", &names).iter().filter(|row| matches!(row, Row::Script(_))).count(), 2);
         app.exec("options.shortcut", shortcut_params(&Bound::Script("Faster".into()), None));
         assert!(prefs::script_shortcuts().is_empty());
 
