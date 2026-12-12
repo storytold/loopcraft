@@ -3,8 +3,8 @@
 //! lights up. Clicking a folder opens or closes it, an instrument adds a channel, an effect goes
 //! onto the selected mixer track, an audio file is auditioned (and loaded on a double-click).
 //! With the pointer over the browser the arrow keys walk the rows and Enter loads. Audio files,
-//! SoundFonts, plugins and patterns can be dragged out, onto the channel rack, the playlist or a
-//! mixer track: [`DragPayload`]'s methods here say what a drop does where.
+//! SoundFonts, plugins, patterns and automation clips can be dragged out, onto the channel rack, the
+//! playlist or a mixer track: [`DragPayload`]'s methods here say what a drop does where.
 //!
 //! Its title bar has the options menu, Collapse all and Back (to the row selected before). Any
 //! file, instrument, effect or preset can be starred (from its menu, or the star at its right
@@ -27,15 +27,15 @@ use crate::{DragPayload, LoopcraftApp, widgets};
 /// The tabs: the name in their ids, what assistive technology calls them, their glyphs and hints.
 const TABS: [(&str, &str, widgets::Icon, &str); 5] = [
     ("all", "All", widgets::Icon::Wave, "All: the project, the plugins and your folders"),
-    ("project", "Project", widgets::Icon::File, "Current project: its patterns, history and channels"),
+    ("project", "Project", widgets::Icon::File, "Current project: its patterns, automation clips, history and channels"),
     ("plugins", "Plugins", widgets::Icon::Speaker, "Plugin database: the instruments and effects, and their presets"),
     ("files", "Files", widgets::Icon::Folder, "Files: the folders you have added"),
-    ("favorites", "Favourites", widgets::Icon::Star, "Favourites: every file, instrument, effect and preset you starred"),
+    ("favorites", "Favourites", widgets::Icon::Star, "Favourites: every file, instrument, effect, preset and automation clip you starred"),
 ];
 /// The Favourites tab.
 const FAVOURITES: usize = 4;
 /// Every section of the tree, by its key in `browser_closed`: Collapse all closes them all.
-const SECTIONS: [&str; 10] = ["project", "patterns", "history", "channels", "plugins", "generators", "effects", "presets", "files", "favorites"];
+const SECTIONS: [&str; 11] = ["project", "patterns", "automation", "history", "channels", "plugins", "generators", "effects", "presets", "files", "favorites"];
 /// The heights of the title bar, the footer and the panel about the selected file.
 const HEADER: f32 = 22.0;
 const FOOTER: f32 = 27.0;
@@ -61,6 +61,7 @@ const PROCESS: &str = "Process…";
 enum Glyph {
     Folder { open: bool },
     Pattern,
+    Automation,
     Channel,
     Generator,
     Effect,
@@ -87,6 +88,14 @@ fn glyph(p: &egui::Painter, kind: Glyph, c: Pos2, color: Color32) {
             for (i, w) in [8.0, 5.0, 10.0].into_iter().enumerate() {
                 p.rect_filled(Rect::from_min_size(c + vec2(-5.0 + i as f32 * 1.5, -4.5 + i as f32 * 3.5), vec2(w, 2.0)), 0.5, color);
             }
+        }
+        // A curve rising between two points.
+        Glyph::Automation => {
+            let (from, to) = (c + vec2(-5.0, 3.5), c + vec2(5.0, -3.5));
+            let curve: Vec<Pos2> = (0..=8).map(|i| i as f32 / 8.0).map(|f| pos2(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f * f)).collect();
+            p.add(egui::Shape::line(curve, stroke));
+            p.circle_filled(from, 1.6, color);
+            p.circle_filled(to, 1.6, color);
         }
         Glyph::Channel => {
             p.circle_stroke(c, 4.5, stroke);
@@ -161,8 +170,9 @@ impl PartialEq for Same {
 #[derive(Clone, PartialEq)]
 struct Basis {
     project: Same,
-    /// The selected pattern, channel and mixer track.
+    /// The selected pattern, channel and mixer track, and the automation clip in the editor.
     selected: [usize; 3],
+    editing: Option<usize>,
     history: (Vec<&'static str>, Vec<&'static str>),
     /// The revision of the preferences: the plugins on offer, and the favourites among them.
     prefs: u64,
@@ -272,12 +282,12 @@ impl Node {
     fn star(&self) -> Option<(&'static str, &str)> {
         match &self.kind {
             Kind::File(path, _) => Some(("path", path)),
-            Kind::Run { command: "channel.add" | "mixer.addEffect" | "preset.apply", .. } => Some(("item", &self.id)),
+            Kind::Run { command: "channel.add" | "mixer.addEffect" | "preset.apply" | "automation.edit", .. } => Some(("item", &self.id)),
             _ => None,
         }
     }
 
-    /// Whether the row is a thing the user can tag: a file, a pattern, a channel, a plugin or a preset (no step of the history).
+    /// Whether the row is a thing the user can tag: a file, a pattern, an automation clip, a channel, a plugin or a preset (no step of the history).
     fn taggable(&self) -> bool {
         matches!(&self.kind, Kind::File(..)) || matches!(&self.kind, Kind::Run { command, .. } if *command != "edit.step")
     }
@@ -291,6 +301,7 @@ impl Node {
             Kind::File(path, _) => path,
             Kind::Run { command, .. } => match *command {
                 "pattern.select" => "Pattern: click to select it, or drag it onto the playlist",
+                "automation.edit" => "Automation clip: click to edit its curve, or drag it onto the playlist",
                 "channel.select" => "Channel: click to select it",
                 "edit.step" => "History: click to go back or forward to this step",
                 "channel.add" => "Instrument: click to add it as a channel, or drag it onto the channel rack",
@@ -304,7 +315,7 @@ impl Node {
     }
 
     /// What dragging the row out of the browser carries: an audio file, a SoundFont or a MIDI
-    /// file, a plugin or a pattern. The other rows stay where they are.
+    /// file, a plugin, a pattern or an automation clip. The other rows stay where they are.
     fn payload(&self) -> Option<DragPayload> {
         match &self.kind {
             Kind::File(path, kind) if matches!(kind.as_str(), "audio" | "soundfont" | "midi") => Some(DragPayload::File(path.clone(), kind.clone())),
@@ -312,6 +323,7 @@ impl Node {
                 params["kind"].as_str().and_then(PluginKind::from_id).map(DragPayload::Plugin)
             }
             Kind::Run { command: "pattern.select", params, .. } => params["pattern"].as_u64().map(|i| DragPayload::Pattern(i as usize)),
+            Kind::Run { command: "automation.edit", params, .. } => params["automation"].as_u64().map(|i| DragPayload::Automation(i as usize)),
             _ => None,
         }
     }
@@ -392,13 +404,14 @@ impl DragPayload {
         }
     }
 
-    /// On the playlist grid: an audio file becomes a channel and its clip, a pattern a clip of it,
-    /// a MIDI file channels and the clips of its patterns from there on.
+    /// On the playlist grid: an audio file becomes a channel and its clip, a pattern or an
+    /// automation clip a clip of it, a MIDI file channels and the clips of its patterns from there on.
     pub(crate) fn on_playlist(&self, track: usize, tick: u32) -> Option<(&'static str, Value)> {
         match self {
             DragPayload::File(_, kind) if kind == "midi" => self.midi(json!({"tick": tick, "track": track})),
             DragPayload::File(path, kind) if kind == "audio" => Some(("record.import", json!({"path": path, "tick": tick, "track": track}))),
             DragPayload::Pattern(pattern) => Some(("playlist.addClip", json!({"pattern": pattern, "track": track, "start": tick}))),
+            DragPayload::Automation(automation) => Some(("playlist.addClip", json!({"automation": automation, "track": track, "start": tick}))),
             _ => None,
         }
     }
@@ -499,7 +512,7 @@ impl Tree {
     }
 }
 
-/// The Favourites tab: the files starred, then the instruments, effects and presets, in the
+/// The Favourites tab: the files starred, then the instruments, effects, presets and automation clips, in the
 /// order they were starred, each as the other tabs show it.
 fn starred(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Vec<String>) -> Vec<Node> {
     let mut tree = Tree { nodes: Vec::new(), query: st.query.trim().to_lowercase(), closed: Vec::new(), tags: library::tags(), filter: st.filter.clone() };
@@ -514,7 +527,7 @@ fn starred(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: 
         }
     }
     if tree.nodes.is_empty() {
-        let note = if tree.narrowed() { "Nothing matches" } else { "Star a file, an instrument, an effect or a preset to keep it here" };
+        let note = if tree.narrowed() { "Nothing matches" } else { "Star a file, an instrument, an effect, a preset or an automation clip to keep it here" };
         tree.fixed("browser.favorites.none".into(), 0, Glyph::None, note, t::TEXT_DIM(), Kind::Note);
     }
     tree.nodes
@@ -536,6 +549,7 @@ fn tree(app: &mut LoopcraftApp, st: &mut State, favorites: &[String]) -> Arc<Vec
     let basis = Basis {
         project: Same(Arc::clone(&session.project)),
         selected: [session.pattern, session.channel, session.insert],
+        editing: session.view.automation.clip,
         history: session.history(),
         prefs: loopcraft_engine::prefs::revision(),
         favorites: favorites.to_vec(),
@@ -579,6 +593,20 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
                     t::TREE_PATTERNS(),
                     app.session.pattern == i,
                     run("pattern.select", json!({"pattern": i})),
+                );
+            }
+        }
+        // The automation clips: a click opens one in its editor, a drag places it on the playlist.
+        if !project.automation.is_empty() && tree.folder("automation", 1, "Automation clips", t::TREE_AUTOMATION()) {
+            for (i, clip) in project.automation.iter().enumerate() {
+                tree.leaf(
+                    format!("browser.automation{i}"),
+                    2,
+                    Glyph::Automation,
+                    &clip.name,
+                    t::TREE_AUTOMATION(),
+                    app.session.view.automation.clip == Some(i),
+                    run("automation.edit", json!({"automation": i})),
                 );
             }
         }
@@ -1479,5 +1507,50 @@ mod tests {
         drag(&mut h, "browser.plugin.pluck", "rack.0.name", vec2(0.0, -14.0));
         assert_eq!((names(&h).len(), names(&h)[0].as_str()), (10, "Pluck"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn automation_clips_are_listed_searched_starred_and_dragged_onto_the_playlist() {
+        crate::rig::scratch_data();
+        let mut session = loopcraft_engine::Session::default();
+        session.execute("automation.add", &json!({"target": {"type": "insert-volume", "insert": 2}, "name": "Fade in"})).unwrap();
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        assert!(rig.has("browser.folder.automation") && rig.has("browser.automation0"));
+
+        // A click opens the clip in its editor, and its row is the current one.
+        rig.click("browser.automation0");
+        assert_eq!(rig.app().session.view.automation.clip, Some(0));
+        rig.run("automation.edit", json!({"open": false}));
+
+        // A search finds it by its name, and leaves it out when it does not match.
+        rig.run("tools.browserFind", json!({"query": "fade"}));
+        rig.frames(3);
+        assert!(rig.has("browser.automation0") && !rig.has("browser.pattern0"));
+        rig.run("tools.browserFind", json!({"query": "zzzz"}));
+        rig.frames(3);
+        assert!(!rig.has("browser.automation0") && rig.has("browser.found.none"));
+        rig.key("Escape");
+        assert!(rig.has("browser.automation0") && rig.has("browser.pattern0"));
+
+        // Its menu stars it, and the Favourites tab keeps it.
+        rig.send("ui.click", json!({"id": "browser.automation0", "button": "secondary"}));
+        rig.click("browser.automation0.menu.addToFavourites");
+        assert!(library::favorite_items().contains(&"browser.automation0".to_string()));
+        rig.click("browser.tab.favorites");
+        assert!(rig.has("browser.automation0"));
+        rig.click("browser.tab.all");
+
+        // Dragged onto the playlist it is a clip of it on the track and the beat let go on, in one undo step.
+        let (ruler, track) = (rig.rect("playlist.ruler"), rig.rect("playlist.track4.name"));
+        let beat = crate::playlist::View::default().px_per_tick * 96.0;
+        let (clips, steps) = (rig.app().session.project.clips.len(), rig.app().session.history().0.len());
+        rig.send("ui.drag", json!({"from": "browser.automation0", "to": [ruler.left() + 4.1 * beat, track.center().y]}));
+        let project = rig.app().session.project.clone();
+        let clip = project.clips.last().unwrap();
+        assert_eq!(project.clips.len(), clips + 1);
+        assert_eq!((clip.track, clip.start, &clip.source), (4, 384, &loopcraft_project::ClipSource::Automation { index: 0 }));
+        assert_eq!(rig.app().session.history().0.len(), steps + 1);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(rig.app().session.project.clips.len(), clips);
     }
 }

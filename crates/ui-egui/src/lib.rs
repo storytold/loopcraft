@@ -477,6 +477,8 @@ pub(crate) enum DragPayload {
     File(String, String),
     Plugin(PluginKind),
     Pattern(usize),
+    /// An automation clip of the project, by its index.
+    Automation(usize),
 }
 
 /// A drag out of the browser: what it carries, the lettering that follows the pointer, and the
