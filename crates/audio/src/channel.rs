@@ -19,6 +19,9 @@ pub struct Played {
     pub pan: f32,
     /// Semitones off the key.
     pub fine: f32,
+    /// What the note adds to its instrument's filter cutoff and resonance ([`loopcraft_project::Note::cutoff`]).
+    pub cutoff: f32,
+    pub resonance: f32,
     /// Ticks; infinite for a key that is held down.
     pub len: f64,
     /// What a random arpeggio is drawn from: the same note makes the same arpeggio every time.
@@ -36,6 +39,8 @@ pub struct Event {
     pub vel: f32,
     pub pan: f32,
     pub fine: f32,
+    pub cutoff: f32,
+    pub resonance: f32,
     pub len: f64,
 }
 
@@ -128,6 +133,8 @@ fn own(ch: &Channel, channel: usize, note: &Played, chord: &[u8], out: &mut Vec<
                 vel: vel * s.echo_feedback().powi(e),
                 pan: (note.pan + side).clamp(-1.0, 1.0),
                 fine,
+                cutoff: note.cutoff,
+                resonance: note.resonance,
                 len,
             });
         }

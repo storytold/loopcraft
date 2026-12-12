@@ -60,10 +60,12 @@ pub(crate) enum Lane {
     Velocity,
     Pan,
     Fine,
+    Cutoff,
+    Resonance,
 }
 
 impl Lane {
-    const ALL: [Lane; 3] = [Lane::Velocity, Lane::Pan, Lane::Fine];
+    const ALL: [Lane; 5] = [Lane::Velocity, Lane::Pan, Lane::Fine, Lane::Cutoff, Lane::Resonance];
 
     /// The label and the automation name, which is also the level's name in the note tools.
     fn names(self) -> (&'static str, &'static str) {
@@ -71,10 +73,12 @@ impl Lane {
             Lane::Velocity => ("Velocity", "velocity"),
             Lane::Pan => ("Pan", "pan"),
             Lane::Fine => ("Fine pitch", "fine"),
+            Lane::Cutoff => ("Filter cutoff", "cutoff"),
+            Lane::Resonance => ("Resonance", "resonance"),
         }
     }
 
-    /// Pan and pitch rest in the middle of the lane.
+    /// Pan, pitch and the filter rest in the middle of the lane.
     fn bipolar(self) -> bool {
         self != Lane::Velocity
     }
@@ -85,6 +89,8 @@ impl Lane {
             Lane::Velocity => n.vel,
             Lane::Pan => (n.pan + 1.0) / 2.0,
             Lane::Fine => (n.fine + 100.0) / 200.0,
+            Lane::Cutoff => (n.cutoff + 1.0) / 2.0,
+            Lane::Resonance => (n.resonance + 1.0) / 2.0,
         }
     }
 
@@ -94,6 +100,8 @@ impl Lane {
             Lane::Velocity => ("note.set", json!({"index": index, "vel": frac})),
             Lane::Pan => ("note.set", json!({"index": index, "pan": frac * 2.0 - 1.0})),
             Lane::Fine => ("note.fine", json!({"indexes": [index], "cents": (frac * 200.0 - 100.0).round()})),
+            Lane::Cutoff => ("note.set", json!({"index": index, "cutoff": frac * 2.0 - 1.0})),
+            Lane::Resonance => ("note.set", json!({"index": index, "resonance": frac * 2.0 - 1.0})),
         }
     }
 }
@@ -414,7 +422,7 @@ fn open_props(app: &mut LoopcraftApp, notes: &[Note]) {
     };
     match one {
         Some(n) => {
-            let own = json!({"velocity": n.vel, "pan": n.pan, "fine": n.fine, "start": n.start, "len": n.len, "muted": n.muted, "slide": n.slide});
+            let own = json!({"velocity": n.vel, "pan": n.pan, "fine": n.fine, "cutoff": n.cutoff, "resonance": n.resonance, "start": n.start, "len": n.len, "muted": n.muted, "slide": n.slide});
             pianotools::open(app, PROPS, &own);
         }
         None => pianotools::open(app, PROPS_MANY, &Value::Null),

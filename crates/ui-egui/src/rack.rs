@@ -207,7 +207,16 @@ fn sounding(session: &Session, tick: f64) -> Vec<u32> {
                     chord.dedup();
                 }
                 let seed = n.start.wrapping_mul(131).wrapping_add(*id);
-                let played = Played { key: n.key, vel: n.vel, pan: n.pan, fine: n.fine.clamp(-100.0, 100.0) / 100.0, len: f64::from(n.len.max(1)), seed };
+                let played = Played {
+                    key: n.key,
+                    vel: n.vel,
+                    pan: n.pan,
+                    fine: n.fine.clamp(-100.0, 100.0) / 100.0,
+                    cutoff: 0.0,
+                    resonance: 0.0,
+                    len: f64::from(n.len.max(1)),
+                    seed,
+                };
                 events.clear();
                 expand(channels, row, &played, &chord, &mut events);
                 // A step lights for a whole sixteenth, however short its note.

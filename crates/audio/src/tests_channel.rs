@@ -19,7 +19,7 @@ fn channel(set: &[(&str, f32)]) -> Channel {
 }
 
 fn note(key: u8, len: f64) -> Played {
-    Played { key, vel: 0.8, pan: 0.0, fine: 0.0, len, seed: 7 }
+    Played { key, vel: 0.8, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, len, seed: 7 }
 }
 
 fn expanded(channels: &[Channel], note: &Played, chord: &[u8]) -> Vec<Event> {
@@ -37,8 +37,11 @@ fn keys(set: &[(&str, f32)], note: &Played, chord: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_plain_channel_plays_the_note_as_written() {
-    let played = Played { key: 62, vel: 0.5, pan: -0.25, fine: 0.3, len: 48.0, seed: 0 };
-    assert_eq!(expanded(&[channel(&[])], &played, &[]), [Event { channel: 0, at: 0.0, key: 62, vel: 0.5, pan: -0.25, fine: 0.3, len: 48.0 }]);
+    let played = Played { key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, len: 48.0, seed: 0 };
+    assert_eq!(
+        expanded(&[channel(&[])], &played, &[]),
+        [Event { channel: 0, at: 0.0, key: 62, vel: 0.5, pan: -0.25, fine: 0.3, cutoff: -0.5, resonance: 0.25, len: 48.0 }]
+    );
     assert!(expanded(&[], &played, &[]).is_empty(), "a channel that is not there plays nothing");
 }
 

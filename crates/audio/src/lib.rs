@@ -536,7 +536,7 @@ impl Renderer {
     pub fn note_on(&mut self, channel: usize, key: u8, vel: f32) {
         let (project, tps) = (self.project.clone(), self.ticks_per_sample(self.block_tempo()));
         self.chord.clear();
-        let note = Played { key, vel, pan: 0.0, fine: 0.0, len: f64::INFINITY, seed: u32::from(key) };
+        let note = Played { key, vel, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, len: f64::INFINITY, seed: u32::from(key) };
         self.play_note(&project.channels, channel, &note, 0, tps, Some((channel, key)));
     }
 
@@ -816,6 +816,9 @@ impl Renderer {
             if e.fine != 0.0 {
                 v.tune(e.fine);
             }
+            if (e.cutoff, e.resonance) != (0.0, 0.0) {
+                v.shift_filter(ch, e.cutoff, e.resonance);
+            }
             v.played = played;
             v.seed(seed);
             if let Some(cut) = cut {
@@ -974,7 +977,16 @@ impl Renderer {
                         self.chord.dedup();
                     }
                     // The seed of a random arpeggio is where the note is written.
-                    let note = Played { key: n.key, vel: n.vel, pan: n.pan, fine, len, seed: n.start.wrapping_mul(131).wrapping_add(id) };
+                    let note = Played {
+                        key: n.key,
+                        vel: n.vel,
+                        pan: n.pan,
+                        fine,
+                        cutoff: n.cutoff,
+                        resonance: n.resonance,
+                        len,
+                        seed: n.start.wrapping_mul(131).wrapping_add(id),
+                    };
                     self.play_note(channels, ch, &note, at, tps, None);
                 }
             }
@@ -1512,6 +1524,8 @@ mod tests_master_pitch;
 mod tests_monitor;
 #[cfg(test)]
 mod tests_more;
+#[cfg(test)]
+mod tests_note_filter;
 #[cfg(test)]
 mod tests_pads;
 #[cfg(test)]

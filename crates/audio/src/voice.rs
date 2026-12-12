@@ -569,6 +569,8 @@ pub(crate) struct Voice {
     sculpt: Option<Box<Sculpt>>,
     /// An audio clip's voice: it keeps the pitch its audio was recorded at, whatever the master pitch.
     recorded: bool,
+    /// What the note adds to its instrument's filter cutoff and resonance, as fractions of the knobs' travel.
+    filter_shift: (f32, f32),
 }
 
 impl Voice {
@@ -800,6 +802,7 @@ impl Voice {
             heard: None,
             sculpt,
             recorded,
+            filter_shift: (0.0, 0.0),
         };
         voice.follow(ch);
         Some(voice)
@@ -820,9 +823,12 @@ impl Voice {
         self.heard = heard;
         let (p, sr, vel) = (&ch.plugin, self.sample_rate, self.vel);
         let semis = f32::from(self.key) + ch.pitch;
-        let low_pass = |cutoff: usize, resonance: usize| (svf_g(cutoff_hz(p.get(cutoff)), sr), 2.0 - 1.9 * p.get(resonance));
+        // The knobs as the note shifts them.
+        let shift = self.filter_shift;
+        let (cut, res) = (|i: usize| (p.get(i) + shift.0).clamp(0.0, 1.0), |i: usize| (p.get(i) + shift.1).clamp(0.0, 1.0));
+        let low_pass = |cutoff: usize, resonance: usize| (svf_g(cutoff_hz(cut(cutoff)), sr), 2.0 - 1.9 * res(resonance));
         // A filter that is all the way open is left out.
-        let open = |cutoff: usize| p.get(cutoff) >= 0.995;
+        let open = |cutoff: usize| cut(cutoff) >= 0.995;
         match (&mut self.src, p.kind) {
             (Source::Osc3 { oscs, filter }, PluginKind::TripleOsc) => {
                 for (i, (_, wave, inc, level)) in oscs.iter_mut().enumerate() {
@@ -841,9 +847,9 @@ impl Voice {
                 *inc = note_hz(semis + p.get(bass::TUNE)) / sr;
                 // An accented note opens the filter further and closes it sooner.
                 *fall = (-5.0 / (p.get(bass::DECAY) * (1.0 - 0.5 * accent) * sr)).exp();
-                *base = BASS_CUTOFF.0 * (BASS_CUTOFF.1 / BASS_CUTOFF.0).powf(p.get(bass::CUTOFF));
+                *base = BASS_CUTOFF.0 * (BASS_CUTOFF.1 / BASS_CUTOFF.0).powf(cut(bass::CUTOFF));
                 *sweep = p.get(bass::ENV_MOD) * BASS_SWEEP + accent * ACCENT_SWEEP;
-                *feedback = p.get(bass::RESONANCE) * 3.6 + accent * ACCENT_FEEDBACK;
+                *feedback = res(bass::RESONANCE) * 3.6 + accent * ACCENT_FEEDBACK;
                 *drive = 1.0 + p.get(bass::DRIVE) * 8.0;
                 *driven = drive.tanh();
                 *level = 0.6 * (1.0 + accent * ACCENT_LEVEL);
@@ -863,7 +869,7 @@ impl Voice {
             }
             (Source::Sample(_), PluginKind::Sampler) => {
                 if let Some(sculpt) = &mut self.sculpt {
-                    sculpt.follow(p);
+                    sculpt.follow(p, shift);
                 }
             }
             _ => {}
@@ -997,6 +1003,17 @@ impl Voice {
         if let Some(sculpt) = &mut self.sculpt {
             sculpt.clock(pos, tps, tempo, self.delay);
         }
+    }
+
+    /// Shifts the filter of the note's instrument (Sampler, Triple Osc, Bass Line, SuperSaw,
+    /// Wavetable) by `cutoff` and `resonance`, fractions of the knobs' travel (-1..1), from now
+    /// on; an instrument without a filter takes no notice.
+    pub fn shift_filter(&mut self, ch: &Channel, cutoff: f32, resonance: f32) {
+        let clean = |x: f32| if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 };
+        self.filter_shift = (clean(cutoff), clean(resonance));
+        // Read the channel again, now through the shifted knobs.
+        self.heard = None;
+        self.follow(ch);
     }
 
     /// Sets the pitch `semis` semitones from the note's own key.
