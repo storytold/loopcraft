@@ -419,61 +419,133 @@ struct Setup {
 /// A controller change: (tick, controller, value).
 type Control = (u32, u8, u8);
 
-/// The controllers that become curves, each a bit of a [`Take`]'s mask.
+/// The controllers that become curves, by their place in a [`State`] (and bit of a mask).
 const CONTROLLERS: [u8; 4] = [cc::MODULATION, cc::VOLUME, cc::PAN, cc::EXPRESSION];
 const ALL: u8 = 0b1111;
+/// The modulation wheel's bit.
+const WHEEL: u8 = 1;
 
-fn bit(n: u8) -> u8 {
-    CONTROLLERS.iter().position(|c| *c == n).map_or(0, |i| 1 << i)
+fn slot(n: u8) -> Option<usize> {
+    CONTROLLERS.iter().position(|c| *c == n)
 }
 
-/// The changes of the controllers in `mask` among those one track makes on one channel, which are
-/// kept once however many parts take them.
-#[derive(Clone)]
-struct Take {
-    feed: Arc<[Control]>,
-    mask: u8,
+/// What each of [`CONTROLLERS`] is set to, if anything.
+type State = [Option<u8>; 4];
+
+/// Where controller changes come from: (the sequence, which is 0 but in a file of independent
+/// sequences, format 2; the MIDI channel).
+type Stream = (usize, usize);
+
+/// The controllers of one MIDI channel (of one sequence). A track's changes up to its first note
+/// on the channel (the channel's first note, for a track that plays none of it) are its settings:
+/// files give each of the tracks that share a channel its own. The changes after that, of every
+/// track, are the channel's playing, which every part that follows the channel follows.
+#[derive(Default)]
+struct Feed {
+    settings: Vec<(usize, Vec<Control>)>,
+    /// In order of time (at one tick, in the order of the tracks).
+    play: Vec<Control>,
+    /// The first channel whose playing is the same as this one's.
+    class: Stream,
 }
 
-impl Take {
-    fn events(&self) -> impl Iterator<Item = &Control> {
-        self.feed.iter().filter(|e| bit(e.1) & self.mask != 0)
+impl Feed {
+    /// The last setting of each controller among the settings of the tracks `of` takes.
+    fn settled(&self, of: impl Fn(usize) -> bool) -> [Option<(u32, u8)>; 4] {
+        let mut state = [None; 4];
+        for (_, events) in self.settings.iter().filter(|(t, _)| of(*t)) {
+            for &(tick, n, value) in events {
+                if let Some(at) = slot(n).and_then(|i| state.get_mut(i))
+                    && at.is_none_or(|(was, _)| tick >= was)
+                {
+                    *at = Some((tick, value));
+                }
+            }
+        }
+        state
+    }
+
+    /// Where a part whose notes are on `tracks` starts each controller: at the tracks' own
+    /// setting, or for one they do not set, at the channel's (any track's); and which are its own.
+    fn state(&self, tracks: &[usize]) -> (State, [bool; 4]) {
+        let (own, all) = (self.settled(|t| tracks.contains(&t)), self.settled(|_| true));
+        let state = std::array::from_fn(|i| own.get(i).copied().flatten().or_else(|| all.get(i).copied().flatten()).map(|(_, value)| value));
+        (state, own.map(|set| set.is_some()))
+    }
+
+    /// Of each track's settings, the controllers (bits by [`CONTROLLERS`]) a part on `tracks` takes.
+    fn masks(&self, tracks: &[usize]) -> Vec<u8> {
+        let (_, own) = self.state(tracks);
+        let shared = own.iter().enumerate().filter(|(_, own)| !**own).fold(0, |mask, (i, _)| mask | 1 << i);
+        self.settings.iter().map(|(t, _)| if tracks.contains(t) { ALL } else { shared }).collect()
+    }
+
+    /// How many changes of the controllers in `only` the settings `masks` take and the playing has.
+    fn count(&self, masks: &[u8], only: u8) -> usize {
+        let taken = |mask: u8| move |e: &&Control| slot(e.1).is_some_and(|i| mask & only & (1 << i) != 0);
+        let settings: usize = self.settings.iter().zip(masks).map(|((_, events), mask)| events.iter().filter(taken(*mask)).count()).sum();
+        settings + self.play.iter().filter(taken(ALL)).count()
+    }
+
+    /// How many of its changes a part on `tracks` takes (of the controllers in `only`).
+    fn used(&self, tracks: &[usize], only: u8) -> usize {
+        self.count(&self.masks(tracks), only)
+    }
+
+    /// The curves a part that starts at `state` follows: its volume (CC 7 times the expression,
+    /// CC 11), its pan (CC 10, in -1..1) and the modulation wheel (CC 1, in 0..1).
+    fn curves(&self, state: State) -> Curves {
+        let level = |value: Option<u8>, none: f32| value.map_or(none, |v| f32::from(v) / 127.0);
+        Curves {
+            volume: curve(state, &self.play, [cc::VOLUME, cc::EXPRESSION], |[volume, expression]| {
+                level(volume, Channel::default().volume) * level(expression, 1.0)
+            }),
+            pan: curve(state, &self.play, [cc::PAN], |[pan]| pan.map_or(0.0, |v| ((f32::from(v) - 64.0) / 63.0).clamp(-1.0, 1.0))),
+            wheel: curve(state, &self.play, [cc::MODULATION], |[amount]| level(amount, 0.0)),
+        }
     }
 }
 
-/// The changes `takes` make, in order of time (at one tick, in the order of the tracks).
-fn events(takes: &[Take]) -> Vec<Control> {
-    let mut events: Vec<Control> = takes.iter().flat_map(Take::events).copied().collect();
-    events.sort_by_key(|e| e.0);
-    events
+/// The controllers of the file, by where they come from.
+type Feeds = BTreeMap<Stream, Feed>;
+
+/// A curve held to the points a clip holds, and how many points it had.
+type Curve = (Vec<(u32, f32)>, usize);
+
+/// What a channel's controllers make from one start: made once, however many parts follow them.
+struct Curves {
+    volume: Option<Curve>,
+    pan: Option<Curve>,
+    wheel: Option<Curve>,
 }
 
-fn count(takes: &[Take]) -> usize {
-    takes.iter().map(|take| take.events().count()).sum()
-}
-
-/// What controllers `ccs` make of a target among `events`, in its units, by `units` (which is
-/// given the value of each: for volume and pan, settings, the first one until it changes; for the
-/// others none until the file sets them, where it sets them): the level at the start, then a point
-/// wherever it changes (the last of the changes at one tick). None when none of them is set.
-fn curve<const N: usize>(events: &[Control], ccs: [u8; N], units: impl Fn([Option<u8>; N]) -> f32) -> Option<Vec<(u32, f32)>> {
-    if !events.iter().any(|c| ccs.contains(&c.1)) {
+/// What controllers `ccs` make of a target, from `state` through the changes of `play`, in its
+/// units, by `units` (which is given the value of each: where `state` has none, for volume and pan
+/// the first change, which is a setting; for the others none until the file sets them): the level
+/// at the start, then a point wherever it changes (the last of the changes at one tick). None when
+/// none of them is set.
+fn curve<const N: usize>(state: State, play: &[Control], ccs: [u8; N], units: impl Fn([Option<u8>; N]) -> f32) -> Option<Curve> {
+    let mut values = ccs.map(|n| slot(n).and_then(|i| state.get(i).copied().flatten()));
+    if values.iter().all(Option::is_none) && !play.iter().any(|c| ccs.contains(&c.1)) {
         return None;
     }
-    let setting = |n: u8| matches!(n, cc::VOLUME | cc::PAN);
-    let mut state = ccs.map(|n| events.iter().find(|c| c.1 == n && setting(n)).map(|c| c.2));
-    let mut points = vec![(0, units(state))];
-    for &(tick, n, value) in events {
-        let Some(slot) = ccs.iter().position(|c| *c == n).and_then(|i| state.get_mut(i)) else { continue };
-        *slot = Some(value);
-        let point = (tick.min(MAX_TICK), units(state));
+    for (value, n) in values.iter_mut().zip(ccs) {
+        if value.is_none() && matches!(n, cc::VOLUME | cc::PAN) {
+            *value = play.iter().find(|c| c.1 == n).map(|c| c.2);
+        }
+    }
+    let mut points = vec![(0, units(values))];
+    for &(tick, n, value) in play {
+        let Some(at) = ccs.iter().position(|c| *c == n).and_then(|i| values.get_mut(i)) else { continue };
+        *at = Some(value);
+        let point = (tick.min(MAX_TICK), units(values));
         match points.last_mut() {
             Some(last) if last.0 == point.0 => *last = point,
             _ => points.push(point),
         }
     }
     points.dedup_by(|later, earlier| later.1 == earlier.1);
-    Some(points)
+    Some(thin(points))
 }
 
 impl Setup {
@@ -526,67 +598,55 @@ struct Part {
     fallback: String,
     notes: Vec<Note>,
     drum_notes: usize,
-    /// Its program, bank and pedal (its controllers are in `takes`).
+    /// Its program, bank and pedal (its controllers are in `feeds`, as `follows` says).
     setup: Setup,
     sustained: usize,
-    /// How many of its notes (of those the import brings in) each [`Stream`] plays, the tracks
-    /// that bring them in, and the controller changes it takes of each.
+    /// How many of its notes (of those the import brings in) each [`Stream`] plays, and the
+    /// tracks that bring them in.
     sources: BTreeMap<Stream, usize>,
     own: BTreeMap<Stream, Vec<usize>>,
-    streams: BTreeMap<Stream, Vec<Take>>,
-    /// Once settled: the controller changes it follows, and those of other MIDI channels merged
-    /// with it that are the same (one curve plays them all; where it cannot, they are counted with it).
-    takes: Vec<Take>,
-    twins: Vec<Take>,
+    /// Once settled: the controllers it follows and where it starts them, and every source whose
+    /// changes it takes (that one, and others merged with it that are the same: one curve plays
+    /// them all, and where it cannot, they are counted with it).
+    follows: Option<(Stream, State)>,
+    uses: Vec<Stream>,
 }
 
-/// Where controller changes come from: (the sequence, which is 0 but in a file of independent
-/// sequences, format 2; the MIDI channel).
-type Stream = (usize, usize);
-
 impl Part {
+    fn tracks(&self, source: &Stream) -> &[usize] {
+        self.own.get(source).map_or(&[], Vec::as_slice)
+    }
+
     /// Follows the controllers of the source that plays most of its notes, whether it has any or
     /// not; those of other sources, which a channel of the project cannot follow at once, are
     /// counted unless they are the same.
-    fn settle(&mut self, r: &mut Report) {
-        let mut streams = std::mem::take(&mut self.streams);
+    fn settle(&mut self, feeds: &Feeds, r: &mut Report) {
         let lead = self
             .sources
             .iter()
             .filter(|(_, notes)| **notes > 0)
             .max_by_key(|(source, notes)| (**notes, std::cmp::Reverse(**source)))
             .map(|(source, _)| *source);
-        self.takes = lead.and_then(|source| streams.remove(&source)).unwrap_or_default();
-        let followed = events(&self.takes);
+        let followed = lead.and_then(|source| Some((source, feeds.get(&source)?)));
+        self.follows = followed.map(|(source, feed)| (source, feed.state(self.tracks(&source)).0));
+        self.uses = self.follows.iter().map(|(source, _)| *source).collect();
         let mut others = 0;
-        for other in streams.into_values() {
-            if events(&other) == followed {
-                self.twins.extend(other);
+        for (source, _) in self.sources.iter().filter(|(source, notes)| **notes > 0 && Some(**source) != lead) {
+            let Some(feed) = feeds.get(source) else { continue };
+            let tracks = self.tracks(source);
+            let same = followed.is_some_and(|(_, lead)| lead.class == feed.class) && self.follows.is_some_and(|(_, state)| state == feed.state(tracks).0);
+            if same {
+                self.uses.push(*source);
             } else {
-                others += count(&other);
+                others += feed.used(tracks, ALL);
             }
         }
         r.lost("controller changes of MIDI channels merged into a channel that follows another's", others);
     }
 
-    /// The curves of the channel it becomes (id `channel`, instrument `kind`): its volume (CC 7
-    /// times the expression, CC 11), its pan (CC 10) and, where the instrument has a parameter for
-    /// it, the modulation (CC 1). Modulation with nowhere to go is counted.
-    fn curves(&self, channel: u32, kind: PluginKind, r: &mut Report) -> Vec<(Target, Vec<(u32, f32)>)> {
-        let events = events(&self.takes);
-        let level = |value: Option<u8>, none: f32| value.map_or(none, |v| f32::from(v) / 127.0);
-        let volume = curve(&events, [cc::VOLUME, cc::EXPRESSION], |[volume, expression]| level(volume, Channel::default().volume) * level(expression, 1.0));
-        let pan = curve(&events, [cc::PAN], |[pan]| pan.map_or(0.0, |v| ((f32::from(v) - 64.0) / 63.0).clamp(-1.0, 1.0)));
-        let modulation = match modulation_param(kind).and_then(|param| Some((param, kind.params().get(param)?))) {
-            Some((param, desc)) => curve(&events, [cc::MODULATION], |[amount]| Scale::linear(desc.min, desc.max).units(level(amount, 0.0))).map(|c| (param, c)),
-            None => {
-                let wheel = |takes: &[Take]| takes.iter().flat_map(Take::events).filter(|c| c.1 == cc::MODULATION).count();
-                r.lost("modulation (CC 1)", wheel(&self.takes) + wheel(&self.twins));
-                None
-            }
-        };
-        let modulation = modulation.map(|(param, curve)| (Target::ChannelParam { channel, param }, curve));
-        [volume.map(|c| (Target::ChannelVolume { channel }, c)), pan.map(|c| (Target::ChannelPan { channel }, c)), modulation].into_iter().flatten().collect()
+    /// How many of the changes of the controllers in `only` it takes.
+    fn used(&self, feeds: &Feeds, only: u8) -> usize {
+        self.uses.iter().filter_map(|source| Some(feeds.get(source)?.used(self.tracks(source), only))).sum()
     }
 
     fn drums(&self) -> bool {
@@ -619,11 +679,15 @@ impl Part {
 }
 
 /// The parts of the file under `split`, each with its notes in order. The sustain pedal has
-/// lengthened the notes held under it, and `grid` (ticks, above 1) has moved their starts.
-fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, r: &mut Report) -> Vec<Part> {
+/// lengthened the notes held under it, and `grid` (ticks, above 1) has moved their starts. With
+/// `controllers`, the file's controllers too (what no part takes of them is counted); without,
+/// none (the dialog lists the parts by name).
+fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, controllers: bool, r: &mut Report) -> (Vec<Part>, Feeds) {
     let mut parts: BTreeMap<usize, Part> = BTreeMap::new();
     let mut room = MAX_NOTES;
-    let mut feeds: BTreeMap<Stream, Vec<(usize, Arc<[Control]>)>> = BTreeMap::new();
+    // Each track's controllers of a channel, with its first note on it; the first note of each channel.
+    let mut raw: Vec<(Stream, usize, Option<u32>, Vec<Control>)> = Vec::new();
+    let mut first_notes: BTreeMap<Stream, u32> = BTreeMap::new();
     for (t, track) in smf.tracks.iter().enumerate() {
         // The tracks of a format 2 file are sequences of their own: a channel of one is not of another.
         let sequence = if smf.format == 2 { t } else { 0 };
@@ -634,10 +698,14 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, r: &mut Report) -
             }
         }
         let mut setups = setups(track, smf.ticks, r);
-        // Every track's controllers of each channel, kept once.
-        for (ch, setup) in setups.iter_mut().enumerate() {
-            if !setup.controls.is_empty() {
-                feeds.entry((sequence, ch)).or_default().push((t, Arc::from(std::mem::take(&mut setup.controls))));
+        for (ch, (notes, setup)) in by_channel.iter().zip(&mut setups).enumerate() {
+            let first = notes.iter().map(|n| n.start).min();
+            if let Some(first) = first {
+                let at = first_notes.entry((sequence, ch)).or_insert(first);
+                *at = (*at).min(first);
+            }
+            if controllers && !setup.controls.is_empty() {
+                raw.push(((sequence, ch), t, first, std::mem::take(&mut setup.controls)));
             }
         }
         // A track of several channels names none of them.
@@ -697,30 +765,52 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, r: &mut Report) -
             (mine.program, mine.bank) = (mine.program.or(theirs.program), mine.bank.or(theirs.bank));
         }
     }
-    // A channel's controllers (of one sequence) are for every part that brings in notes of it: all
-    // of those on its own tracks, and of those on other tracks (another that plays the channel, or
-    // one of the file's mixing) the controllers its own tracks do not set. Files give each of the
-    // tracks that share a channel its own settings: those stay with it. What no part takes is counted.
-    for (source, feeds) in &feeds {
-        let sets = |tracks: &[usize]| feeds.iter().filter(|(t, _)| tracks.contains(t)).flat_map(|(_, feed)| feed.iter()).fold(0, |mask, e| mask | bit(e.1));
-        let mut takers: Vec<&mut Part> = parts.values_mut().filter(|part| part.sources.get(source).is_some_and(|notes| *notes > 0)).collect();
-        let (mut owned, mut everyone_sets) = (Vec::new(), ALL);
-        for part in &mut takers {
-            let own = part.own.get(source).cloned().unwrap_or_default();
-            let mine = sets(&own);
-            everyone_sets &= mine;
-            let takes = feeds.iter().map(|(t, feed)| Take { feed: feed.clone(), mask: if own.contains(t) { ALL } else { ALL & !mine } });
-            part.streams.insert(*source, takes.filter(|take| take.events().next().is_some()).collect());
-            owned.extend(own);
+    // Each channel's controllers: the tracks' settings, up to their first notes, and the playing after.
+    let mut feeds = Feeds::new();
+    for (source, t, first, controls) in raw {
+        let until = first.or_else(|| first_notes.get(&source).copied()).unwrap_or(u32::MAX);
+        let (settings, play): (Vec<Control>, Vec<Control>) = controls.into_iter().partition(|c| c.0 <= until);
+        let feed = feeds.entry(source).or_default();
+        if !settings.is_empty() {
+            feed.settings.push((t, settings));
         }
-        let untaken = feeds.iter().filter(|(t, _)| !owned.contains(t)).flat_map(|(_, feed)| feed.iter());
-        if takers.is_empty() {
-            r.lost("controller changes of a MIDI channel no notes are brought in for", untaken.count());
+        feed.play.extend(play);
+    }
+    // (The tracks came in order, each in order of time: at one tick, the tracks keep theirs.)
+    let mut seen: BTreeMap<(usize, u64), Vec<Stream>> = BTreeMap::new();
+    let mut classes = Vec::new();
+    for (source, feed) in &mut feeds {
+        feed.play.sort_by_key(|c| c.0);
+        let mut hash = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&feed.play, &mut hash);
+        classes.push((*source, (feed.play.len(), std::hash::Hasher::finish(&hash))));
+    }
+    for (source, key) in classes {
+        let bucket = seen.entry(key).or_default();
+        let play = |s: &Stream| feeds.get(s).map(|feed| &feed.play);
+        let class = bucket.iter().copied().find(|other| play(other) == play(&source)).unwrap_or(source);
+        if class == source {
+            bucket.push(source);
+        }
+        if let Some(feed) = feeds.get_mut(&source) {
+            feed.class = class;
+        }
+    }
+    // What no part that brings in notes of a channel takes is counted: all of it, with none; else
+    // the settings of other tracks of the controllers every such part's own tracks set.
+    for (source, feed) in &feeds {
+        let mut masks = vec![0; feed.settings.len()];
+        let mut taken = false;
+        for part in parts.values().filter(|part| part.sources.get(source).is_some_and(|notes| *notes > 0)) {
+            taken = true;
+            masks.iter_mut().zip(feed.masks(part.tracks(source))).for_each(|(all, mask)| *all |= mask);
+        }
+        let untaken =
+            feed.settings.iter().zip(&masks).map(|((_, events), mask)| events.iter().filter(|e| slot(e.1).is_some_and(|i| mask & (1 << i) == 0)).count());
+        if taken {
+            r.lost("controller changes on other tracks of a MIDI channel whose tracks set their own", untaken.sum());
         } else {
-            r.lost(
-                "controller changes on other tracks of a MIDI channel whose tracks set their own",
-                untaken.filter(|e| bit(e.1) & everyone_sets != 0).count(),
-            );
+            r.lost("controller changes of a MIDI channel no notes are brought in for", untaken.sum::<usize>() + feed.play.len());
         }
     }
     let mut parts: Vec<Part> = parts.into_values().filter(|part| !part.notes.is_empty()).collect();
@@ -730,7 +820,7 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, r: &mut Report) -
         }
         part.notes.sort_by_key(|n| (n.start, n.key));
     }
-    parts
+    (parts, feeds)
 }
 
 /// The SoundFont at `path`, loaded if the session does not hold it yet; none for no path.
@@ -790,14 +880,36 @@ fn clip(track: usize, start: u32, len: u32, source: ClipSource) -> Clip {
     Clip { track, start, len: len.clamp(1, MAX_TICK), offset: 0, source, muted: false, group: 0, audio: AudioProps::default() }
 }
 
-/// `map` with every so many of its changes kept when there are more than a curve holds, which is said.
-fn thinned(map: Vec<(u32, f32)>, what: &str, r: &mut Report) -> Vec<(u32, f32)> {
-    if map.len() <= MAX_POINTS {
-        return map;
+/// How many points of a curve of `points` thinning steps over (1 when it holds them all).
+fn every(points: usize) -> usize {
+    if points <= MAX_POINTS { 1 } else { (points - 1).div_ceil(MAX_POINTS - 1) }
+}
+
+/// `map` with every so many of its points kept when there are more than a curve holds, its first
+/// and its last always (where it ends up is where the file leaves it); and how many it had.
+fn thin(map: Vec<(u32, f32)>) -> Curve {
+    let (points, every) = (map.len(), every(map.len()));
+    if every == 1 {
+        return (map, points);
     }
-    let every = map.len().div_ceil(MAX_POINTS);
-    r.warn(format!("{what} changes {} times in the file: every {every}th change was kept", map.len() - 1));
-    map.into_iter().step_by(every).collect()
+    let last = map.last().copied();
+    let mut kept: Vec<(u32, f32)> = map.into_iter().take(points - 1).step_by(every).collect();
+    kept.extend(last);
+    (kept, points)
+}
+
+/// Says that a curve of `points` was thinned, if it was.
+fn said(what: &str, points: usize, r: &mut Report) {
+    if every(points) > 1 {
+        r.warn(format!("{what} changes {} times in the file: every {}th change was kept, and the last", points - 1, every(points)));
+    }
+}
+
+/// [`thin`], said.
+fn thinned(map: Vec<(u32, f32)>, what: &str, r: &mut Report) -> Vec<(u32, f32)> {
+    let (kept, points) = thin(map);
+    said(what, points, r);
+    kept
 }
 
 /// The playlist track an imported curve from `from` to `to` goes on: one that is neither locked
@@ -837,7 +949,7 @@ struct Source<'a> {
 /// Lays the parts of a file into `project`: channels, patterns, clips, and what of the tempo map,
 /// the signatures and the markers the options ask for. `new` is a project made for the file,
 /// which takes its time signature.
-fn place(project: &mut Project, parts: Vec<Part>, file: &Source, o: &ImportOptions, new: bool, r: &mut Report) -> Made {
+fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Source, o: &ImportOptions, new: bool, r: &mut Report) -> Made {
     let Source { smf, name, font } = *file;
     let mut made = Made::default();
     let at = o.tick.min(MAX_TICK);
@@ -866,22 +978,40 @@ fn place(project: &mut Project, parts: Vec<Part>, file: &Source, o: &ImportOptio
     // Channels, each with its notes as its instrument plays them.
     // Its controllers' first values are the channel's settings; the changes after them make curves (in levels).
     let mut notes: Vec<(u32, Vec<Note>)> = Vec::new();
-    // (Each curve is held to the points a clip holds as it is made: a file's worth of changes is never kept.)
+    // The curves of a channel's controllers are made once for each start, however many parts
+    // follow them, and are held to the points a clip holds as they are made.
+    let mut made_curves: BTreeMap<(Stream, State), Curves> = BTreeMap::new();
     let mut curves: Vec<(String, Target, Vec<(u32, f32)>)> = Vec::new();
     for part in parts {
         let channel = channel_for(&part, font.map(|font| (o.soundfont.as_str(), font)), r);
         let (kind, kit) = (channel.plugin.kind, channel.plugin.kind == PluginKind::DrumMachine);
         let index = project.add_channel(channel);
         let id = project.channels.get(index).map_or(0, |c| c.id);
-        for (target, points) in part.curves(id, kind, r) {
+        let followed = part.follows.and_then(|(source, state)| {
+            let feed = feeds.get(&source)?;
+            Some(&*made_curves.entry((source, state)).or_insert_with(|| feed.curves(state)))
+        });
+        // The modulation wheel moves the instrument's parameter for it, if it has one; else it is counted.
+        let wheel = modulation_param(kind).and_then(|param| Some((param, kind.params().get(param)?)));
+        if wheel.is_none() {
+            r.lost("modulation (CC 1)", part.used(feeds, WHEEL));
+        }
+        let targets = followed.into_iter().flat_map(|curves| {
+            let volume = curves.volume.as_ref().map(|curve| (Target::ChannelVolume { channel: id }, curve, None));
+            let pan = curves.pan.as_ref().map(|curve| (Target::ChannelPan { channel: id }, curve, None));
+            let modulation = wheel.zip(curves.wheel.as_ref()).map(|((param, desc), curve)| (Target::ChannelParam { channel: id, param }, curve, Some(desc)));
+            [volume, pan, modulation].into_iter().flatten()
+        });
+        for (target, (points, had), desc) in targets {
             let Some(scale) = project.automation_scale(&target) else { continue };
-            let levels: Vec<(u32, f32)> = points.into_iter().map(|(tick, units)| (tick, scale.level(units))).collect();
+            let units = |value: f32| desc.map_or(value, |desc| Scale::linear(desc.min, desc.max).units(value));
+            let levels: Vec<(u32, f32)> = points.iter().map(|(tick, value)| (*tick, scale.level(units(*value)))).collect();
             if let Some((_, first)) = levels.first() {
                 project.apply_automation(&target, *first);
             }
             if levels.len() > 1 {
                 let name = describe_target(project, &target).map_or_else(|_| String::new(), |(name, _)| name);
-                let levels = thinned(levels, &name, r);
+                said(&name, *had, r);
                 curves.push((name, target, levels));
             }
         }
@@ -1002,7 +1132,7 @@ fn place(project: &mut Project, parts: Vec<Part>, file: &Source, o: &ImportOptio
 }
 
 /// Notes for one channel of a pattern that is there: every part of the file merged, or the one asked for.
-fn into_pattern(s: &mut Session, parts: Vec<Part>, o: &ImportOptions, mut r: Report) -> Result<Value> {
+fn into_pattern(s: &mut Session, parts: Vec<Part>, feeds: &Feeds, o: &ImportOptions, mut r: Report) -> Result<Value> {
     let (pattern, at) = (o.pattern.unwrap_or(s.pattern), o.channel.unwrap_or(s.channel));
     let channel = s.project.channels.get(at).ok_or_else(|| missing("channel", at))?;
     let (id, kind) = (channel.id, channel.plugin.kind);
@@ -1011,11 +1141,19 @@ fn into_pattern(s: &mut Session, parts: Vec<Part>, o: &ImportOptions, mut r: Rep
         Some(part) => vec![parts.into_iter().nth(part).ok_or_else(|| missing("part", part))?],
         None => parts,
     };
+    // A pattern's notes have no place for the controllers the parts take, their settings or their
+    // changes: each change is counted once, however many of the parts take it.
+    let mut taken: BTreeMap<Stream, Vec<u8>> = BTreeMap::new();
+    for part in &parts {
+        for source in &part.uses {
+            let Some(feed) = feeds.get(source) else { continue };
+            let all = taken.entry(*source).or_insert_with(|| vec![0; feed.settings.len()]);
+            all.iter_mut().zip(feed.masks(part.tracks(source))).for_each(|(all, mask)| *all |= mask);
+        }
+    }
+    r.lost("controller changes a pattern has no place for", taken.iter().filter_map(|(source, masks)| Some(feeds.get(source)?.count(masks, ALL))).sum());
     let mut notes = Vec::new();
     for part in parts {
-        // A pattern's notes have no place for the channel's controllers, its first settings or its changes.
-        // (Those of merged channels that are the same as the ones it follows are each counted too.)
-        r.lost("controller changes a pattern has no place for", count(&part.takes) + count(&part.twins));
         let kit = kit && part.drums();
         notes.extend(part.keyed(kit, &mut r).into_iter().map(|n| Note { start: n.start.saturating_add(o.tick).min(MAX_TICK), ..n }));
     }
@@ -1035,27 +1173,25 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
     let name = stem(path);
     let mut r = Report { warnings: std::mem::take(&mut smf.warnings), ..Report::default() };
     let split = o.split.unwrap_or(if smf.format == 0 { Split::ByChannel } else { Split::ByTrack });
-    let mut parts = parts(&smf, split, &name, o.quantize, &mut r);
+    let (mut parts, feeds) = parts(&smf, split, &name, o.quantize, true, &mut r);
     if parts.is_empty() {
         return Err(Error::Io(format!("{path}: the file holds no notes")));
     }
-    // Which controllers each part follows is settled for an import only (the dialog's list of the
-    // parts has no use for it).
-    parts.iter_mut().for_each(|part| part.settle(&mut r));
+    parts.iter_mut().for_each(|part| part.settle(&feeds, &mut r));
     if o.mode == Mode::IntoPattern {
-        return into_pattern(s, parts, o, r);
+        return into_pattern(s, parts, &feeds, o, r);
     }
     let font = font(s, &o.soundfont)?;
     let file = Source { smf: &smf, name: &name, font: font.as_deref() };
     let made = if o.mode == Mode::NewProject {
         let mut project = Project { channels: Vec::new(), patterns: Vec::new(), title: name.clone(), ..prefs::new_project() };
-        let made = place(&mut project, parts, &file, o, true, &mut r);
+        let made = place(&mut project, (parts, &feeds), &file, o, true, &mut r);
         r.warnings.extend(s.replace_project(project, None));
         // The file is a song: it plays as one.
         s.song_mode = true;
         made
     } else {
-        let made = place(s.edit(), parts, &file, o, false, &mut r);
+        let made = place(s.edit(), (parts, &feeds), &file, o, false, &mut r);
         r.warnings.extend(s.load_samples());
         made
     };
@@ -1084,7 +1220,7 @@ fn dialog(s: &mut Session, p: &Value) -> Result<Value> {
     let o = shown.filter(|shown| shown.path == path).map_or_else(ImportOptions::default, |shown| shown.options).with(p)?;
     let smf = load(&path)?;
     let split = o.split.unwrap_or(if smf.format == 0 { Split::ByChannel } else { Split::ByTrack });
-    let parts: Vec<String> = parts(&smf, split, &stem(&path), 0, &mut Report::default()).iter().map(Part::name).collect();
+    let parts: Vec<String> = parts(&smf, split, &stem(&path), 0, false, &mut Report::default()).0.iter().map(Part::name).collect();
     if parts.is_empty() {
         return Err(Error::Io(format!("{path}: the file holds no notes")));
     }

@@ -318,6 +318,8 @@ mod tests {
         drop(&mut app, crate::DragPayload::File(alone, "midi".into()).on_piano(2)).unwrap();
         let (project, pattern) = (&app.session.project, app.session.pattern);
         assert_eq!((project.patterns[pattern].notes[&project.channels[2].id].len(), app.session.view.midi_import.is_none()), (2, true));
+        // Its volume and pan have no place in a pattern: the hint bar says they were left out.
+        assert_eq!(app.notice, "MIDI import: left out 2 controller changes a pattern has no place for");
 
         // Anything else is nothing to the piano roll, and as it was to the rack and the playlist.
         let audio = crate::DragPayload::File("a.wav".into(), "audio".into());

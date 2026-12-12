@@ -427,14 +427,55 @@ fn controllers_follow_their_midi_channel_across_tracks_and_merged_channels_keep_
     let both: Vec<_> = p.channels.iter().map(|c| (Target::ChannelVolume { channel: c.id }, vec![(0, 1.0), (192, 0.0)])).collect();
     assert_eq!((p.channels.len(), curves), (2, both));
     assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
-    // A track that sets the channel's volume itself keeps its own.
+    // A track that sets the channel's volume itself (before its notes) starts at its own, and the
+    // channel's later change, on the other track, moves both.
     let mut own = on_keys.clone();
     own.tracks[1].changes = vec![control(0, 0, cc::VOLUME, 64)];
     let mut s = Session::default();
     let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "own.mid", &own), "mode": "newProject", "split": "byTrack"}));
     let p = &*s.project;
-    assert_eq!((p.automation.len(), p.channels[1].volume), (1, 64.0 / 127.0));
+    let curves: Vec<_> = p.automation.iter().map(|a| a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>()).collect();
+    assert_eq!((curves, p.channels[1].volume), (vec![vec![(0, 1.0), (192, 0.0)], vec![(0, 64.0 / 127.0), (192, 0.0)]], 64.0 / 127.0));
     assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+    // Both tracks set the expression; only the first changes it later: both follow the change.
+    let mut both_set = on_keys.clone();
+    both_set.tracks[0].changes = vec![control(0, 0, cc::EXPRESSION, 127), control(192, 0, cc::EXPRESSION, 0)];
+    both_set.tracks[1].changes = vec![control(0, 0, cc::EXPRESSION, 100)];
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "both_set.mid", &both_set), "mode": "newProject", "split": "byTrack"}));
+    let p = &*s.project;
+    let volume = Channel::default().volume;
+    let curves: Vec<_> = p.automation.iter().map(|a| a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>()).collect();
+    assert_eq!(curves, [vec![(0, volume), (192, 0.0)], vec![(0, volume * (100.0 / 127.0)), (192, 0.0)]]);
+    assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+    // Into one pattern, the one change both parts take is counted once, with the two settings.
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "both_set.mid", &both_set), "mode": "intoPattern"}));
+    assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 3}));
+
+    // A dense playing shared by many tracks: each curve is made once, held to the points a clip
+    // holds, and ends where the file leaves it (silent).
+    let dense = Smf {
+        tracks: std::iter::once(Track {
+            name: "Mix".into(),
+            changes: (0..MAX_POINTS as u32 * 2 + 3)
+                .map(|i| control(i + 1, 0, cc::EXPRESSION, if i == MAX_POINTS as u32 * 2 + 2 { 0 } else { (i % 100) as i16 + 20 }))
+                .collect(),
+            ..Track::default()
+        })
+        .chain((0..40).map(|i| Track { notes: vec![note(0, 384, 60 + i, 100, 0)], ..Track::default() }))
+        .collect(),
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "dense.mid", &dense), "mode": "newProject", "split": "byTrack"}));
+    let p = &*s.project;
+    assert_eq!(p.automation.len(), 40, "{out}");
+    for auto in &p.automation {
+        let last = auto.points.last().map(|pt| (pt.tick, pt.value));
+        assert!(auto.points.len() <= MAX_POINTS && last == Some((MAX_POINTS as u32 * 2 + 3, 0.0)), "{} {last:?}", auto.points.len());
+    }
+    assert!(out["warnings"].to_string().contains("and the last"), "{out}");
 
     // More curves than the playlist has empty tracks: each still gets a track of its own, where it
     // covers no other clip, the playlist growing for them.

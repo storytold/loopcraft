@@ -946,8 +946,9 @@ impl LoopcraftApp {
                     self.open_plugin(target);
                 }
                 // What a MIDI import left out of the file is said, however it was started (the
-                // dialog, a drop, or after the question about unsaved work).
-                if id == "file.importMidi"
+                // dialog, a drop, a one-part file the dialog imports at once, or after the question
+                // about unsaved work).
+                if matches!(id, "file.importMidi" | "view.midiImport")
                     && let Some(report) = midiimport::report(&v)
                 {
                     self.notice = report;
