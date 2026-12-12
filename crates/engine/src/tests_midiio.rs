@@ -262,9 +262,11 @@ fn volume_expression_pan_and_modulation_become_automation_clips() {
         ]
     );
     assert!(p.automation.iter().all(|a| a.points.iter().all(|pt| pt.mode == CurveMode::Hold)));
-    // A clip each, on tracks of their own after the pattern's, over the notes.
+    // A clip each, on tracks of their own after the pattern's, over the notes: the changes inside
+    // the bar the notes take do not make the song any longer.
     let clips: Vec<_> = p.clips.iter().map(|c| (c.track, c.start, c.len, c.source.clone())).collect();
-    assert_eq!(&clips[1..], (0..3).map(|i| (i + 1, 0, 768, ClipSource::Automation { index: i })).collect::<Vec<_>>());
+    assert_eq!(&clips[1..], (0..3).map(|i| (i + 1, 0, 384, ClipSource::Automation { index: i })).collect::<Vec<_>>());
+    assert_eq!(clips[0].2, 384);
     // Played, the curves move their targets.
     let mut moved = p.clone();
     for (auto, tick) in [(0, 200.0), (1, 200.0), (2, 60.0)] {
@@ -288,6 +290,27 @@ fn volume_expression_pan_and_modulation_become_automation_clips() {
     let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "appendChannels"}));
     assert!(s.project.automation.is_empty() && s.project.clips.iter().all(|c| !matches!(c.source, ClipSource::Automation { .. })), "{out}");
     assert_eq!(out["dropped"]["controller changes with no playlist track to play them on"], json!(5));
+
+    // Nor does a curve go on a muted track, where it would not play: with the notes sent to track
+    // 2 and track 0 muted, the curves take tracks 1, 3 and 4; with every track muted they are counted.
+    let mut s = Session::default();
+    s.edit().tracks[0].muted = true;
+    run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "appendChannels", "track": 2}));
+    let tracks: Vec<_> = s.project.clips.iter().map(|c| (c.track, matches!(c.source, ClipSource::Automation { .. }))).collect();
+    assert_eq!(tracks, [(2, false), (1, true), (3, true), (4, true)]);
+    let mut s = Session::default();
+    s.edit().tracks.iter_mut().for_each(|t| t.muted = true);
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "appendChannels"}));
+    assert!(s.project.automation.is_empty(), "{out}");
+    assert_eq!(out["dropped"]["controller changes with no playlist track to play them on"], json!(5));
+
+    // A change past the notes stretches its clip only as far as it needs: to the bar it is in.
+    let mut late = file.clone();
+    late.tracks[0].changes.push(control(500, 0, cc::PAN, 0));
+    let mut s = Session::default();
+    run(&mut s, "file.importMidi", json!({"path": saved(&dir, "late.mid", &late), "mode": "newProject"}));
+    let lens: Vec<_> = s.project.clips.iter().map(|c| c.len).collect();
+    assert_eq!(lens, [384, 384, 768, 384]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -386,6 +409,50 @@ fn controllers_follow_their_midi_channel_across_tracks_and_merged_channels_keep_
     assert_eq!((p.channels.len(), p.automation.len()), (1, 0));
     assert!((p.channels[0].volume - 100.0 / 127.0).abs() < 1e-6);
     assert_eq!(out["dropped"], json!({"controller changes of MIDI channels merged into a channel that follows another's": 2}));
+
+    // It follows that channel even when it has no controllers: the other's expression, which would
+    // close the whole channel, is counted instead.
+    let mut quiet = file.clone();
+    quiet.tracks[0].changes.clear();
+    quiet.tracks[1].changes = vec![control(96, 1, cc::EXPRESSION, 0)];
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "quiet.mid", &quiet), "mode": "newProject", "split": "single"}));
+    assert_eq!((s.project.automation.len(), s.project.channels[0].volume), (0, Channel::default().volume));
+    assert_eq!(out["dropped"], json!({"controller changes of MIDI channels merged into a channel that follows another's": 1}));
+
+    // Two channels that say the same thing make one curve, and into a pattern each one's change is counted.
+    let mut same = file.clone();
+    same.tracks[0].changes = vec![control(0, 0, cc::EXPRESSION, 100)];
+    same.tracks[1].changes = vec![control(0, 1, cc::EXPRESSION, 100)];
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "same.mid", &same), "mode": "newProject", "split": "single"}));
+    assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "same.mid", &same), "mode": "intoPattern", "split": "single"}));
+    assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 2}));
+
+    // The tracks of a format 2 file are sequences of their own: the expression of channel 1 in one
+    // is not the channel 1 that plays in another, as it would be in a format 1 file.
+    let mut sequences = Smf {
+        format: 2,
+        tracks: vec![
+            Track { name: "One".into(), notes: vec![note(0, 384, 60, 100, 0)], ..Track::default() },
+            Track { name: "Two".into(), changes: vec![control(96, 0, cc::EXPRESSION, 0)], ..Track::default() },
+        ],
+        ..Smf::default()
+    };
+    for (format, automated) in [(2u8, 0), (1, 1)] {
+        sequences.format = u16::from(format);
+        // (The writer writes a file of tracks as format 1: the header says which it is.)
+        let mut bytes = midi::write(&sequences);
+        bytes[9] = format;
+        let path = dir.join("sequences.mid");
+        std::fs::write(&path, bytes).unwrap();
+        let mut s = Session::default();
+        let out = run(&mut s, "file.importMidi", json!({"path": path.to_str().unwrap(), "mode": "newProject", "split": "byTrack"}));
+        assert_eq!(s.project.automation.len(), automated, "format {format}: {out}");
+        assert_eq!(out["dropped"].get("controller changes of a MIDI channel that no one track plays").is_some(), automated == 0, "{out}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

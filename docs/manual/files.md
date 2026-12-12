@@ -265,13 +265,17 @@ longer have any.
 - MIDI import and export were tested on files LoopCraft's tests build by hand and on its own
   exports, not on files from other programs. Pitch bend is not imported.
 - Controllers belong to a MIDI channel, not a track: a channel's controllers on a track without its
-  notes go to the channel that plays them, as long as only one does. A channel made of several MIDI
+  notes go to the channel that plays them, as long as only one does. (In a format 2 file each track
+  is a sequence of its own, so this only happens within one track.) A channel made of several MIDI
   channels (one track of several, or Merged) follows the controllers of the one that plays most of
-  its notes; the others' are counted as dropped.
+  its notes, even when that one has none; the others' are counted as dropped.
 - **Into pattern** brings in notes only: every volume, pan, expression and modulation change of the
   part, its first settings included, is counted as dropped.
-- A controller curve needs a playlist track that is not locked; with every track locked it is
-  dropped and counted.
+- A controller curve goes on a playlist track that is neither locked nor muted (automation on a
+  muted track does not play); when there is none it is dropped and counted. Its clip covers the
+  notes, and runs on past them only to the bar of a change that comes after the last note.
+- The import dialog closes when the import is done and does not list what was dropped; the
+  command's answer does.
 - A SoundFont for a MIDI import is an option of the command, not of the dialog. A MIDI file dropped
   on the window from the file manager opens the dialog wherever it is dropped; only a drag out of
   the browser lands on the panel under the pointer.
