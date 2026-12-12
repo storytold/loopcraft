@@ -809,6 +809,11 @@ mod tests {
         cached.add_sample("silent.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 10]] });
         let warnings = run(&mut cached, "mixer.effect", json!({"insert": 2, "slot": 0, "sample": "silent.wav"}))["warnings"].clone();
         assert!(warnings.as_array().is_some_and(|w| w.len() == 1 && w[0].as_str().is_some_and(|w| w.contains("silence"))), "{warnings}");
+        // And a project opened with such a response in the bank says so too.
+        let mut opened = Session::default();
+        opened.add_sample("silent.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 10]] });
+        let warnings = opened.replace_project((*cached.project).clone(), None);
+        assert!(warnings.iter().filter(|w| w.starts_with("silent.wav: ") && w.contains("silence")).count() == 1, "{warnings:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -40,7 +40,7 @@ mod wavetable;
 use fx::FxChain;
 pub use hosted::Hosts;
 use hosted::{Note, Touch};
-pub use impulse::{IMPULSE_RATES, Impulses, unplayable_impulse};
+pub use impulse::{IMPULSE_RATES, Impulses, impulse_rate_problem, unplayable_impulse};
 pub use monitor::{MonitorRing, RING_FRAMES};
 pub use offline::{FxRender, Offline};
 use pdc::{Hold, Pdc};

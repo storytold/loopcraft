@@ -665,6 +665,12 @@ fn effect(
         let (lo, hi) = (loopcraft_audio::IMPULSE_RATES.start(), loopcraft_audio::IMPULSE_RATES.end());
         return Err(Error::BadParam(format!("effects cannot be applied to audio at {} Hz: its rate must be {lo} to {hi} Hz", buf.sample_rate)));
     }
+    // Nor is a reverb's impulse response taken to a rate it cannot be resampled to.
+    for path in slots.iter().filter(|slot| slot.plugin.kind == PluginKind::Convolution).flat_map(|slot| slot.plugin.files()) {
+        if let Some(why) = s.sample(path).and_then(|ir| loopcraft_audio::impulse_rate_problem(ir.sample_rate, buf.sample_rate)) {
+            return Err(Error::BadParam(format!("{path}: {why}")));
+        }
+    }
     let tail = num(p, "tail").map_or(0.0, |t| if t.is_finite() { t.clamp(0.0, 30.0) as f32 } else { 0.0 });
     let tempo = s.project.tempo;
     let (input, bank) = (edit::cut(buf, from, to), s.bank());

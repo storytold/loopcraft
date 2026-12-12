@@ -529,28 +529,24 @@ impl Session {
                 problems.push(format!("{path}: {e}"));
             }
         }
-        // A file read now that a reverb cannot play as its response is reported too, once.
-        let mut told = std::collections::BTreeSet::new();
-        for path in project.plugins().filter(|p| p.kind == PluginKind::Convolution).flat_map(Plugin::files) {
-            if tried.contains(&(path, false))
-                && told.insert(path)
-                && let Some(why) = self.bank.get(path).and_then(|audio| loopcraft_audio::unplayable_impulse(audio))
-            {
-                problems.push(format!("{path}: {why}"));
-            }
-        }
         problems
     }
 
     /// [`Session::load_samples`], and then a warning for each impulse response of `plugins` (the
-    /// effects an operation just gave a file) that cannot be played, whether its file was read
-    /// now or was in the bank already. A file is reported once.
+    /// effects an operation just gave a file, or those of a project just opened) that cannot be
+    /// played, or not at the output's rate, whether its file was read now or was in the bank
+    /// already. A file is reported once.
     pub(crate) fn load_impulses(&mut self, plugins: &[Plugin]) -> Vec<String> {
         let mut problems = self.load_samples();
+        let rate = self.with_renderer(|r| r.sample_rate()) as u32;
         for path in plugins.iter().filter(|p| p.kind == PluginKind::Convolution).flat_map(Plugin::files) {
             let told = format!("{path}: ");
-            if !problems.iter().any(|p| p.starts_with(&told))
-                && let Some(why) = self.bank.get(path).and_then(|audio| loopcraft_audio::unplayable_impulse(audio))
+            let why = self.bank.get(path).and_then(|audio| {
+                loopcraft_audio::unplayable_impulse(audio)
+                    .or_else(|| loopcraft_audio::impulse_rate_problem(audio.sample_rate, rate).map(|why| format!("{why}; the synthesised space plays")))
+            });
+            if let Some(why) = why
+                && !problems.iter().any(|p| p.starts_with(&told))
             {
                 problems.push(format!("{told}{why}"));
             }
@@ -631,7 +627,9 @@ impl Session {
         self.view.arrange = self.view.arrange.kept();
         self.view.rack = steps::State::default();
         autoedit::forget(self);
-        warnings.extend(self.load_samples());
+        // Its reverbs' impulse responses are checked whether they are read now or were in the bank.
+        let reverbs: Vec<Plugin> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();
+        warnings.extend(self.load_impulses(&reverbs));
         warnings
     }
 

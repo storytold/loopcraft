@@ -31,13 +31,16 @@ impulse response from a file is in the desktop app; the web app plays the synthe
   side stays silent.
 - The file is resampled to the output rate and cut at **Decay** (at most 4 seconds), fading out
   over the last tenth. **Pre-delay**, the low and high cuts and the mix work on it as on a
-  synthesised space; **Space** and **Size** apply only to the synthesised one.
+  synthesised space; **Space** and **Size** apply only to the synthesised one. A Decay that ends
+  before the first sound in the file leaves the reverb silent until you lengthen it.
 - The file travels with the project like a sampler's: a zipped package carries it, and a saved
   mixer track state (`.loopmix`) points to it.
-- A file that is missing, cannot be read, holds only silence or has a sample rate outside 4 to
-  384 kHz is reported in the hint bar when it is loaded or the project or track state opens, the
+- A file that is missing, cannot be read, holds only silence, has a sample rate outside 4 to
+  384 kHz or cannot be resampled to the output rate is reported in the hint bar when it is loaded or the project or track state opens, the
   display says the synthesised space plays, and the reverb plays it instead.
-- The audio editor does not apply effects to audio at a sample rate outside 4 to 384 kHz.
+- The audio editor does not apply effects to audio at a sample rate outside 4 to 384 kHz, nor a
+  Convolution Reverb whose file is at a rate too far from the audio's to resample it to (a
+  384 kHz response on 4 kHz audio, say).
 
 ## Tone
 

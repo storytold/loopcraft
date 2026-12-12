@@ -356,6 +356,19 @@ fn a_convolution_reverb_plays_the_file_it_is_given_and_falls_back_without_it() {
     for out in [1.0, 3_999.0, 384_001.0, f32::MAX, f32::NAN] {
         assert!(impulse::recorded(file, 4.0, out).is_none(), "{out}");
     }
+    // Rates that are each fine but would have the resampler table megabytes of taps (4001 phases
+    // of 3072) are turned away too; the usual output rates take a file at any rate there is.
+    let far = AudioBuffer { sample_rate: 384_000, channels: vec![side(10)] };
+    assert!(impulse::recorded(&far, 0.1, 4001.0).is_none() && crate::impulse_rate_problem(384_000, 4001).is_some());
+    for out in [44_100, 48_000, 88_200, 96_000, 192_000] {
+        assert!(crate::IMPULSE_RATES.clone().all(|from| crate::impulse_rate_problem(from, out).is_none()), "{out}");
+    }
+
+    // A decay that ends before the first sound of the file leaves it playing, silently.
+    let late = AudioBuffer { sample_rate: 22050, channels: vec![side(6615)] };
+    let [l, r] = impulse::recorded(&late, 0.2, SR).unwrap();
+    assert!(l.len() == 8820 && l.iter().chain(&r).all(|s| *s == 0.0) && crate::unplayable_impulse(&late).is_none());
+    assert!(impulse::recorded(&late, 0.4, SR).unwrap()[0].iter().any(|s| *s != 0.0), "a longer decay reaches it");
 
     // The sides share one gain: a quieter side stays as much quieter, a silent one silent.
     let quiet = side(2205).iter().map(|s| s * 0.25).collect();

@@ -228,6 +228,20 @@ fn no_effect_renders_at_a_rate_far_outside_the_usual() {
         assert!(matches!(&refused, Err(crate::Error::BadParam(m)) if m.contains("1 Hz")), "{refused:?}");
     }
     assert_eq!(shown(&s).sample_rate, 1);
+
+    // Nor at a rate an effect's impulse response would take megabytes of filter to reach.
+    let mut s = Session::default();
+    s.add_sample("clip.wav", AudioBuffer { sample_rate: 4001, channels: vec![vec![0.5; 100]] });
+    s.add_sample("far.wav", AudioBuffer { sample_rate: 384_000, channels: vec![vec![0.5; 100]] });
+    let plugin = Plugin { sample: "clip.wav".into(), ..Plugin::new(PluginKind::Sampler) };
+    let i = s.edit().add_channel(Channel { plugin, ..Channel::default() });
+    run(&mut s, "audio.edit", json!({"channel": i}));
+    run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "convolution"}));
+    run(&mut s, "mixer.effect", json!({"insert": 1, "slot": 0, "sample": "far.wav"}));
+    let refused = s.execute("audio.op", &json!({"op": "effect", "insert": 1, "slot": 0, "from": 0, "to": 100}));
+    assert!(matches!(&refused, Err(crate::Error::BadParam(m)) if m.contains("far.wav")), "{refused:?}");
+    run(&mut s, "mixer.effect", json!({"insert": 1, "slot": 0, "sample": ""}));
+    run(&mut s, "audio.op", json!({"op": "effect", "insert": 1, "slot": 0, "from": 0, "to": 100}));
 }
 
 #[test]

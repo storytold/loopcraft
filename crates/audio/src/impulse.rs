@@ -125,14 +125,50 @@ pub fn unplayable_impulse(audio: &AudioBuffer) -> Option<String> {
     }
 }
 
+/// The most filter coefficients the resampler may table to take a response from one rate to
+/// another: 8 MiB of them. (Its taps run to the end of what is heard, which the decay bounds.)
+const MAX_TABLE: u64 = 1 << 21;
+
+/// The coefficients the resampler (`loopcraft_dsp::resample`) tables to go `from` one rate `to`
+/// another: a row of taps per phase, when there are no more than its 4096 phases, and none when
+/// it works each frame's taps out as it goes. Its own sums, mirrored here: 16 zero crossings a
+/// side, stretched by the ratio going down.
+fn table_size(from: u32, to: u32) -> u64 {
+    fn gcd(a: u32, b: u32) -> u32 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    if from == 0 || to == 0 || from == to {
+        return 0;
+    }
+    let shared = gcd(from, to).max(1);
+    let (up, down) = (u64::from(to / shared), u64::from(from / shared));
+    let cut = (up as f64 / down as f64).min(1.0);
+    let taps = 2 * (16.0 / cut).ceil() as u64;
+    if up <= 4096 { up * taps } else { 0 }
+}
+
+/// Why a response cannot be taken `from` a file's rate `to` an output's, if it cannot: either is
+/// outside [`IMPULSE_RATES`], or the two are so far apart, in so awkward a ratio, that the
+/// resampler's filter would take more memory than a response is worth.
+pub fn impulse_rate_problem(from: u32, to: u32) -> Option<String> {
+    if !IMPULSE_RATES.contains(&from) || !IMPULSE_RATES.contains(&to) {
+        Some(format!("an impulse response is played from and at {} to {} Hz, not {from} Hz to {to} Hz", IMPULSE_RATES.start(), IMPULSE_RATES.end()))
+    } else if table_size(from, to) > MAX_TABLE {
+        Some(format!("an impulse response at {from} Hz cannot be resampled to {to} Hz"))
+    } else {
+        None
+    }
+}
+
 /// The response, left and right, from the file `audio` (a mono file's one channel on both sides)
 /// at `rate`: cut at `decay` seconds, fading out over the last tenth before that. The two sides
 /// share one gain, which brings the louder to unit energy, so the file's stereo image is kept and
-/// a silent side stays silent. `None` when there is nothing in it to play, or the file or `rate`
-/// is outside [`IMPULSE_RATES`].
+/// a silent side stays silent. A decay that ends before anything in the file is heard leaves a
+/// silent response: the file is still the one that plays. `None` when the file cannot be played
+/// ([`unplayable_impulse`]) or not at `rate` ([`impulse_rate_problem`]).
 pub(crate) fn recorded(audio: &AudioBuffer, decay: f32, rate: f32) -> Option<[Vec<f32>; 2]> {
-    // Both rates are bounded, so the resampler's filter and output stay small whoever asks.
-    if !(IMPULSE_RATES.contains(&audio.sample_rate) && rate.is_finite() && IMPULSE_RATES.contains(&(rate as u32))) {
+    // Both rates and the resampler's filter are bounded, so the work stays small whoever asks.
+    if !rate.is_finite() || unplayable_impulse(audio).is_some() || impulse_rate_problem(audio.sample_rate, rate as u32).is_some() {
         return None;
     }
     let first = audio.channels.first()?;
@@ -153,8 +189,11 @@ pub(crate) fn recorded(audio: &AudioBuffer, decay: f32, rate: f32) -> Option<[Ve
     let (mut left, mut right) = (sides.next()?, sides.next()?);
     let energy = |x: &[f32]| x.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>().sqrt() as f32;
     let louder = energy(&left).max(energy(&right));
-    if !(louder.is_finite() && louder > 0.0) {
+    if !louder.is_finite() {
         return None;
+    }
+    if louder <= 0.0 {
+        return Some([vec![0.0; left.len().max(1)], vec![0.0; right.len().max(1)]]);
     }
     for s in left.iter_mut().chain(right.iter_mut()) {
         *s /= louder;
