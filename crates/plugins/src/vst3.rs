@@ -26,9 +26,9 @@ use vst3::Steinberg::Vst::{
     SymbolicSampleSizes_, ViewType,
 };
 use vst3::Steinberg::{
-    FUnknown, IBStream, IBStream_, IBStreamTrait, IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewTrait, IPluginBaseTrait, IPluginFactory, IPluginFactory2,
-    IPluginFactory2Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, TUID, ViewRect, int32, int64, kInvalidArgument, kNotImplemented, kPlatformTypeHWND,
-    kResultFalse, kResultOk, kResultTrue, tresult,
+    FUnknown, IBStream, IBStream_, IBStreamTrait, IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewContentScaleSupport, IPlugViewContentScaleSupportTrait,
+    IPlugViewTrait, IPluginBaseTrait, IPluginFactory, IPluginFactory2, IPluginFactory2Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, TUID, ViewRect,
+    int32, int64, kInvalidArgument, kNotImplemented, kPlatformTypeHWND, kResultFalse, kResultOk, kResultTrue, tresult,
 };
 use vst3::{Class, ComPtr, ComWrapper, Interface};
 
@@ -826,8 +826,20 @@ impl Instance {
         if !supported {
             return Err(format!("{} cannot show its editor in a window of ours", self.name));
         }
-        let (width, height) = (((rect.right - rect.left).clamp(16, 8192)) as u32, ((rect.bottom - rect.top).clamp(16, 8192)) as u32);
-        let window = crate::editor::Window::open(title, width, height, resizable)?;
+        let (mut width, mut height) = (((rect.right - rect.left).clamp(16, 8192)) as u32, ((rect.bottom - rect.top).clamp(16, 8192)) as u32);
+        let max_size = crate::editor::max_client_size(resizable);
+        let mut clamped = false;
+        if resizable
+            && let Some((max_w, max_h)) = max_size
+            && (width > max_w || height > max_h)
+        {
+            let mut desired = ViewRect { left: 0, top: 0, right: width.min(max_w) as i32, bottom: height.min(max_h) as i32 };
+            let _ = self.call(|| unsafe { view.checkSizeConstraint(&mut desired) });
+            width = (desired.right - desired.left).clamp(16, 8192) as u32;
+            height = (desired.bottom - desired.top).clamp(16, 8192) as u32;
+            clamped = true;
+        }
+        let mut window = crate::editor::Window::open(title, width, height, resizable)?;
         let frame = ComWrapper::new(Frame { window: window.handle() });
         let frame_ptr = frame.as_com_ref::<IPlugFrame>().map_or(ptr::null_mut(), |f| f.as_ptr());
         // SAFETY: the view is given its frame and embedded in our window, as VST3 orders it.
@@ -839,6 +851,43 @@ impl Instance {
             // SAFETY: as above.
             let _ = self.call(|| unsafe { view.setFrame(ptr::null_mut()) });
             return Err(format!("{} would not show its editor in a window of ours", self.name));
+        }
+        if let Some((max_w, max_h)) = max_size
+            && (width > max_w || height > max_h)
+            && let Some(scale_support) = view.cast::<IPlugViewContentScaleSupport>()
+        {
+            let fit = (max_w as f32 / width as f32).min(max_h as f32 / height as f32).clamp(0.5, 1.0);
+            let mut scaled_rect = ViewRect { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+            let scaled = self.call(|| unsafe {
+                let res = scale_support.setContentScaleFactor(fit);
+                view.getSize(&mut scaled_rect);
+                res
+            });
+            if matches!(scaled, Ok(r) if r == kResultOk || r == kResultTrue) {
+                let sw = (scaled_rect.right - scaled_rect.left).clamp(16, 8192) as u32;
+                let sh = (scaled_rect.bottom - scaled_rect.top).clamp(16, 8192) as u32;
+                if sw != width || sh != height {
+                    width = sw;
+                    height = sh;
+                    window.resize(width, height);
+                }
+            }
+        }
+        if clamped {
+            let mut target_rect = ViewRect { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+            let _ = self.call(|| unsafe { view.onSize(&mut target_rect) });
+            window.resize(width, height);
+        }
+        if resizable {
+            let resize_view = view.clone();
+            window.set_on_resize(move |w, h| {
+                let mut rect = ViewRect { left: 0, top: 0, right: w.clamp(16, 8192) as i32, bottom: h.clamp(16, 8192) as i32 };
+                // SAFETY: called on the main thread from our window's WM_SIZE handler.
+                let _ = guard::call(|| unsafe {
+                    resize_view.checkSizeConstraint(&mut rect);
+                    resize_view.onSize(&mut rect);
+                });
+            });
         }
         window.show();
         *self.editor.lock().unwrap_or_else(PoisonError::into_inner) = Some(Editor { view, _frame: frame, window });
