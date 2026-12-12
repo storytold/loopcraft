@@ -155,11 +155,22 @@ pub fn capture(app: &mut LoopcraftApp, ctx: &egui::Context) -> bool {
         Key::Backspace | Key::Delete if !modifiers.any() => String::new(),
         _ => control::format_shortcut(modifiers, key),
     };
-    let taken = app.exec("options.shortcut", json!({"command": command, "shortcut": keys})).map(|out| out["unbound"].clone());
-    let labels: Vec<&str> =
-        taken.iter().filter_map(Value::as_array).flatten().filter_map(|id| COMMANDS.iter().find(|c| Some(c.id) == id.as_str())).map(|c| c.label).collect();
+    // (A combination refused, Tab on a piano roll grid command, says why in the hint bar.)
+    let Some(out) = app.exec("options.shortcut", json!({"command": command, "shortcut": keys})) else { return true };
+    let label = |id: &Value| COMMANDS.iter().find(|c| Some(c.id) == id.as_str()).map(|c| c.label);
+    let labels: Vec<&str> = out["unbound"].as_array().into_iter().flatten().filter_map(label).collect();
+    let mut said = Vec::new();
     if !labels.is_empty() {
-        app.notice = format!("{keys} was the shortcut of {}: it has none now", labels.join(", "));
+        said.push(format!("{keys} was the shortcut of {}: it has none now", labels.join(", ")));
+    }
+    // A piano roll grid shortcut can also take a second combination of another grid command (a move's with Ctrl, Backspace, +).
+    for shadow in out["shadowed"].as_array().into_iter().flatten() {
+        if let (Some(combination), Some(name)) = (shadow["shortcut"].as_str(), label(&shadow["command"])) {
+            said.push(format!("on the piano roll grid {combination} no longer runs {name}"));
+        }
+    }
+    if !said.is_empty() {
+        app.notice = said.join("; ");
     }
     true
 }

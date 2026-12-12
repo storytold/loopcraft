@@ -155,8 +155,19 @@ pub(crate) struct View {
     pub cursor: (u32, u8),
     anchor: Option<(u32, u8)>,
     /// What the last grid command run from the keyboard did ("Note added"), told before the
-    /// cursor's place until the cursor moves on.
-    pub said: Option<String>,
+    /// cursor's place until the cursor moves on, and only while the project, the pattern and the
+    /// channel are as that command left them (`Said::of`): an undo or another pattern lets it go.
+    pub said: Option<(String, Said)>,
+}
+
+/// The project revision, pattern and channel a grid command's words were said in.
+pub type Said = (u64, usize, usize);
+
+impl LoopcraftApp {
+    /// Where the piano roll stands now, to tell whether what was said still holds.
+    fn said_of(&self) -> Said {
+        (self.session.revision, self.session.pattern, self.session.channel)
+    }
 }
 
 impl Default for View {
@@ -195,25 +206,13 @@ impl View {
     }
 }
 
-/// The piano roll grid's commands ([`loopcraft_engine::gridkeys`]) and the keys that run them
-/// there: each one's shortcut; a move's with Ctrl as well, which goes a bar or an octave (`true`);
-/// and while lengthening and deleting keep their own keys, + (the key that = shares, with or
-/// without Shift, and the keypad's) and Backspace (the delete key of a Mac) too.
+/// The piano roll grid's commands and the keys that run them there, as
+/// [`gridkeys::bindings`] has them (a move's with Ctrl marked `true`: a bar or an octave).
 pub(crate) fn grid_keys() -> Vec<(KeyboardShortcut, &'static str, bool)> {
-    let bound: Vec<_> = gridkeys::COMMANDS.iter().filter_map(|c| Some((control::parse_shortcut(&prefs::shortcut_of(c.id))?, c.id, false))).collect();
-    let far: Vec<_> = bound
-        .iter()
-        .filter(|(keys, id, _)| id.starts_with("pianoRoll.move") && !keys.modifiers.command)
-        .map(|(keys, id, _)| (KeyboardShortcut::new(keys.modifiers | Modifiers::COMMAND, keys.logical_key), *id, true))
-        .collect();
-    let own = |id: &str| gridkeys::COMMANDS.iter().any(|c| c.id == id && prefs::shortcut_of(id) == c.shortcut);
-    let also = [
-        ("pianoRoll.lengthen", Modifiers::NONE, Key::Plus),
-        ("pianoRoll.lengthen", Modifiers::SHIFT, Key::Plus),
-        ("pianoRoll.deleteNotes", Modifiers::NONE, Key::Backspace),
-    ];
-    let also = also.into_iter().filter(|(id, ..)| own(id)).map(|(id, modifiers, key)| (KeyboardShortcut::new(modifiers, key), id, false));
-    bound.into_iter().chain(far).chain(also).collect()
+    // (A combination the keyboard's walking needs is never the grid's, even from a hand-edited preferences file.)
+    let usable =
+        |(keys, id, far): (String, &'static str, bool)| Some((control::parse_shortcut(&keys).filter(|_| gridkeys::reserved(&keys).is_none())?, id, far));
+    gridkeys::bindings(prefs::shortcut_of).into_iter().filter_map(usable).collect()
 }
 
 /// The keyboard on the grid ([`focus::Focus::canvas_with`]): a cursor a grid step (`step`) wide on
@@ -317,7 +316,7 @@ fn grid_command(app: &mut LoopcraftApp, command: &str, far: bool, (channel, patt
             format!("{} moved", count(picked.len()))
         }
     };
-    app.piano.said = Some(said);
+    app.piano.said = Some((said, app.said_of()));
 }
 
 /// What the grid's cursor is told as (its accessible value): what the last key did, where the
@@ -327,7 +326,8 @@ fn cursor_value(app: &LoopcraftApp, (tick, pitch): (u32, u8), beat: u32, bar: u3
     let session = &app.session;
     let id = session.project.channels.get(session.channel).map(|ch| ch.id);
     let notes = session.project.patterns.get(session.pattern).zip(id).and_then(|(pattern, id)| pattern.notes.get(&id)).map_or(&[][..], Vec::as_slice);
-    let mut value = app.piano.said.as_ref().map_or(String::new(), |said| format!("{said}. "));
+    let holds = app.piano.said.as_ref().filter(|(_, then)| *then == app.said_of());
+    let mut value = holds.map_or(String::new(), |(said, _)| format!("{said}. "));
     value += &format!("{}, {}", key_name(pitch), focus::beat_place(tick, beat, bar));
     if let Some(n) = notes.iter().find(|n| n.key == pitch && (n.start..n.start.saturating_add(n.len.max(1))).contains(&tick)) {
         value += &format!(", on a note {} long", focus::length(n.len, bar));
@@ -1208,7 +1208,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
 
     if ui.rect_contains_pointer(rect) && !ui.ctx().text_edit_focused() {
         let pressed = |modifiers: Modifiers, key: Key| ui.input_mut(|i| i.consume_key(modifiers, key));
-        if pressed(Modifiers::NONE, Key::Delete) || pressed(Modifiers::NONE, Key::Backspace) {
+        // (While the grid has the keyboard, deleting is its command's, by whatever key that is bound to.)
+        if !resp.has_focus() && (pressed(Modifiers::NONE, Key::Delete) || pressed(Modifiers::NONE, Key::Backspace)) {
             let group = std::mem::take(&mut app.piano.selected);
             if !group.is_empty() {
                 app.exec("note.removeMany", json!({"channel": channel, "indexes": group}));

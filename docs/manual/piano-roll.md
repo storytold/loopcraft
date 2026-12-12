@@ -132,7 +132,11 @@ the selection, or else on the note under the cursor:
 Each is a command of its own, an undo step each, and can be rebound in **Options ▸ Keyboard
 shortcuts** (the second keys in brackets work while the command keeps its own key). These keys
 are the grid's: they run only while it has the keyboard, and a key given to one of them is taken
-from no command elsewhere. A move that would take a note off the grid moves none of them. What
+from no command elsewhere. <kbd>Tab</kbd>, <kbd>Shift</kbd>+<kbd>Tab</kbd> and <kbd>Esc</kbd>
+cannot be given to them: they take the keyboard off the grid. A key given to one of them that
+was another's second key (a move with <kbd>Ctrl</kbd>, <kbd>+</kbd>, <kbd>Backspace</kbd>) runs
+the new command there from then on, and the shortcut editor says so. A move that would take a
+note off the grid moves none of them. What
 each key did is said with the cursor's place ("Note added. C5, bar 1 beat 1, on a note 2 steps
 long"), so a screen reader speaks it. The rest is under
 [Keyboard and screen readers](interface.md#keyboard-and-screen-readers).

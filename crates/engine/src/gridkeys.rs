@@ -43,6 +43,34 @@ pub fn on_grid(id: &str) -> bool {
     COMMANDS.iter().any(|c| c.id == id)
 }
 
+/// The combinations no grid command can have: Tab and Shift+Tab take the keyboard off the grid,
+/// Escape lets go of it, and none of them can also edit notes on the way.
+pub fn reserved(shortcut: &str) -> Option<&'static str> {
+    match shortcut {
+        "Tab" | "Shift+Tab" => Some("Tab and Shift+Tab move the keyboard off the grid"),
+        "Escape" => Some("Escape lets go of the grid"),
+        _ => None,
+    }
+}
+
+/// Every combination that runs a grid command, as `shortcut_of` has them bound, in the order the
+/// grid tries them (the first that matches a key runs): each command's shortcut; a move's with
+/// Ctrl as well, which goes a bar or an octave (`true`); and while lengthening and deleting keep
+/// their own shortcuts, + (the key = shares, with or without Shift, and the keypad's) and
+/// Backspace (the delete key of a Mac) as well.
+pub fn bindings(shortcut_of: impl Fn(&str) -> String) -> Vec<(String, &'static str, bool)> {
+    let bound: Vec<(String, &'static str, bool)> = COMMANDS.iter().map(|c| (shortcut_of(c.id), c.id, false)).filter(|(keys, ..)| !keys.is_empty()).collect();
+    let far: Vec<_> = bound
+        .iter()
+        .filter(|(keys, id, _)| id.starts_with("pianoRoll.move") && !keys.starts_with("Ctrl+"))
+        .map(|(keys, id, _)| (format!("Ctrl+{keys}"), *id, true))
+        .collect();
+    let own = |id: &str| COMMANDS.iter().any(|c| c.id == id && shortcut_of(id) == c.shortcut);
+    let also = [("Plus", "pianoRoll.lengthen"), ("Shift+Plus", "pianoRoll.lengthen"), ("Backspace", "pianoRoll.deleteNotes")];
+    let also = also.into_iter().filter(|(_, id)| own(id)).map(|(keys, id)| (keys.to_string(), id, false));
+    bound.into_iter().chain(far).chain(also).collect()
+}
+
 /// The most a press moves or stretches by: 64 quarter notes, five octaves.
 const MAX_GRID: f64 = 96.0 * 64.0;
 const MAX_SEMITONES: f64 = 60.0;
@@ -104,23 +132,28 @@ fn nudge(s: &mut Session, p: &Value, across: i64, up: i64) -> Result<Value> {
     };
     let fits = picked.iter().filter_map(|i| notes.get(*i)).all(lands);
     if fits {
-        for (_, n) in notes.iter_mut().enumerate().filter(|(i, _)| picked.contains(i)) {
-            n.start = (i64::from(n.start) + dtick) as u32;
-            n.key = (i64::from(n.key) + dkey) as u8;
+        // (The indexes are distinct: each note moves once.)
+        for &i in &picked {
+            if let Some(n) = notes.get_mut(i) {
+                n.start = (i64::from(n.start) + dtick) as u32;
+                n.key = (i64::from(n.key) + dkey) as u8;
+            }
         }
     }
     Ok(json!({"indexes": picked, "moved": fits && !picked.is_empty(), "dstart": dtick, "dkey": dkey}))
 }
 
 /// Makes the notes a grid longer (`by` 1) or shorter (-1). Shortening stops at a grid's length,
-/// and leaves a note that is shorter still as it is.
+/// and leaves a note that is shorter still as it is. Lengthening stops at the end of the grid, and
+/// never shortens a note that already reaches past it.
 fn stretch(s: &mut Session, p: &Value, by: i64) -> Result<Value> {
     let step = grid(p);
     let notes = notes_mut(s, p)?;
     let picked = group(notes, p)?;
-    for (_, n) in notes.iter_mut().enumerate().filter(|(i, _)| picked.contains(i)) {
+    for &i in &picked {
+        let Some(n) = notes.get_mut(i) else { continue };
         let longest = MAX_TICK.saturating_sub(n.start).max(1);
-        n.len = if by > 0 { n.len.saturating_add(step).min(longest) } else { n.len.saturating_sub(step).max(n.len.min(step)) };
+        n.len = if by > 0 { n.len.saturating_add(step).min(longest).max(n.len) } else { n.len.saturating_sub(step).max(n.len.min(step)) };
     }
     let lens: Vec<u32> = picked.iter().filter_map(|i| notes.get(*i)).map(|n| n.len).collect();
     Ok(json!({"indexes": picked, "lens": lens}))
@@ -193,6 +226,39 @@ mod tests {
             assert!(s.execute(id, &p).is_err(), "{id} {p}");
         }
         assert_eq!(s.project, kept);
+    }
+
+    #[test]
+    fn lengthening_never_shortens_a_note_that_reaches_past_the_end_of_the_grid() {
+        let mut s = Session::default();
+        let start = MAX_TICK - 12;
+        run(&mut s, "pianoRoll.addNote", json!({"start": start, "key": 60, "len": 48}));
+        run(&mut s, "pianoRoll.lengthen", json!({"start": start, "key": 60}));
+        assert_eq!(notes(&s), [(start, 60, 48)]);
+        // Short of the end, it grows up to it.
+        run(&mut s, "note.set", json!({"index": 0, "len": 4}));
+        run(&mut s, "pianoRoll.lengthen", json!({"start": start, "key": 60}));
+        assert_eq!(notes(&s), [(start, 60, 12)]);
+    }
+
+    #[test]
+    fn the_grid_bindings_are_the_shortcuts_then_ctrl_moves_then_the_second_keys() {
+        let own = |id: &str| COMMANDS.iter().find(|c| c.id == id).map_or(String::new(), |c| c.shortcut.to_string());
+        let all = bindings(own);
+        assert_eq!(all.len(), COMMANDS.len() + 4 + 3);
+        assert!(all.contains(&("Ctrl+Alt+Right".into(), "pianoRoll.moveRight", true)) && all.contains(&("Backspace".into(), "pianoRoll.deleteNotes", false)));
+        // Rebound, deleting loses its second key; a move already with Ctrl has no Ctrl variant.
+        let rebound = bindings(|id| {
+            if id == "pianoRoll.deleteNotes" {
+                "D".into()
+            } else if id == "pianoRoll.moveLeft" {
+                "Ctrl+J".into()
+            } else {
+                own(id)
+            }
+        });
+        assert!(!rebound.iter().any(|(keys, ..)| keys == "Backspace" || keys == "Ctrl+Ctrl+J"));
+        assert_eq!((reserved("Tab").is_some(), reserved("Shift+Tab").is_some(), reserved("Ctrl+Tab")), (true, true, None));
     }
 
     #[test]

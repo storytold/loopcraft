@@ -527,11 +527,15 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Some("")) => String::new(),
         Some(given) => given.and_then(spelled).ok_or_else(|| Error::BadParam(format!("{} is not a shortcut: write it like Ctrl+Shift+K", p["shortcut"])))?,
     };
+    let grid = gridkeys::on_grid(id);
+    if let Some(why) = gridkeys::reserved(&wanted).filter(|_| grid) {
+        return Err(Error::BadParam(format!("{wanted} cannot run a piano roll grid command: {why}")));
+    }
     let mut prefs = s.prefs();
     // The piano roll grid's commands have keys of their own there: they share none with the rest.
-    let rivals = |other: &&str| *other != id && gridkeys::on_grid(other) == gridkeys::on_grid(id);
+    let rivals = |other: &&str| *other != id && gridkeys::on_grid(other) == grid;
     let unbound: Vec<&str> = ALL.iter().map(|c| c.id).filter(rivals).filter(|other| !wanted.is_empty() && prefs.shortcut_of(other) == wanted).collect();
-    for (id, keys) in unbound.iter().map(|other| (*other, String::new())).chain([(id, wanted)]) {
+    for (id, keys) in unbound.iter().map(|other| (*other, String::new())).chain([(id, wanted.clone())]) {
         // Only what differs from the command's own is kept.
         if own_shortcut(id) == Some(keys.as_str()) {
             prefs.shortcuts.remove(id);
@@ -539,9 +543,28 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
             prefs.shortcuts.insert(id.to_string(), keys);
         }
     }
+    let shadowed = if grid { shadowed(&prefs, id) } else { Vec::new() };
     let mut out = commit(s, prefs)?;
     out["unbound"] = json!(unbound);
+    out["shadowed"] = json!(shadowed.iter().map(|(keys, command)| json!({"shortcut": keys, "command": command})).collect::<Vec<_>>());
     Ok(out)
+}
+
+/// The grid's second combinations ([`gridkeys::bindings`]: a move's with Ctrl, the second keys)
+/// that a shortcut now runs instead, where `id` is the command whose shortcut wins or whose
+/// combination loses. The command that lost one keeps its shortcut and its other combinations.
+fn shadowed(prefs: &Prefs, id: &str) -> Vec<(String, &'static str)> {
+    let all = gridkeys::bindings(|other| prefs.shortcut_of(other).to_string());
+    // The shortcuts themselves come first, one for each command that has one.
+    let count = gridkeys::COMMANDS.iter().filter(|c| !prefs.shortcut_of(c.id).is_empty()).count().min(all.len());
+    let (firsts, seconds) = all.split_at(count);
+    seconds
+        .iter()
+        .filter_map(|(keys, loser, _)| {
+            let winner = firsts.iter().find(|(first, other, _)| first == keys && other != loser).map(|(_, other, _)| *other)?;
+            (winner == id || *loser == id).then(|| (keys.clone(), *loser))
+        })
+        .collect()
 }
 
 impl Session {
@@ -603,6 +626,17 @@ pub(crate) mod tests {
         assert_eq!((&out["unbound"], shortcut_of("pianoRoll.moveLeft")), (&json!(["pianoRoll.moveLeft"]), String::new()));
         bind(s, json!({"command": "pianoRoll.addNote"})).unwrap();
         bind(s, json!({"command": "pianoRoll.moveLeft"})).unwrap();
+        // A grid shortcut that takes another grid command's second combination says so; Tab is refused there.
+        let out = bind(s, json!({"command": "pianoRoll.addNote", "shortcut": "Ctrl+Alt+Right"})).unwrap();
+        assert_eq!(out["shadowed"], json!([{"shortcut": "Ctrl+Alt+Right", "command": "pianoRoll.moveRight"}]));
+        let out = bind(s, json!({"command": "pianoRoll.addNote", "shortcut": "Backspace"})).unwrap();
+        assert_eq!(out["shadowed"], json!([{"shortcut": "Backspace", "command": "pianoRoll.deleteNotes"}]));
+        bind(s, json!({"command": "pianoRoll.addNote"})).unwrap();
+        for tab in ["Tab", "Shift+Tab", "Escape"] {
+            let Err(Error::BadParam(why)) = bind(s, json!({"command": "pianoRoll.deleteNotes", "shortcut": tab})) else { panic!("{tab} was accepted") };
+            assert!(why.contains("grid"), "{why}");
+        }
+        assert_eq!(shortcut_of("pianoRoll.deleteNotes"), "Delete");
         assert_eq!((shortcut_of("pianoRoll.moveLeft"), shortcut_of("marker.prev")), ("Alt+Left".into(), "Alt+Left".into()));
 
         // '' unbinds; leaving the shortcut out gives the command its own back, taking it from its holder.

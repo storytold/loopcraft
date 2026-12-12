@@ -1488,9 +1488,9 @@ mod tests {
             (notes(&rig), grid(&rig)),
             (vec![(384 + TICKS, 1, 3 * TICKS)], "Note 3 steps long. C#0, bar 2 beat 1 step 2, on a note 3 steps long".into())
         );
-        // Every key was a step of its own to undo.
-        rig.run("edit.undo", json!({}));
-        assert_eq!(notes(&rig), [(384 + TICKS, 1, 4 * TICKS)]);
+        // Every key was a step of its own to undo, by Ctrl+Z on the grid; what the key said goes with it.
+        press(&mut rig, ctrl, Key::Z);
+        assert_eq!((notes(&rig), grid(&rig)), (vec![(384 + TICKS, 1, 4 * TICKS)], "C#0, bar 2 beat 1 step 2, on a note 4 steps long".into()));
         // Moving the cursor away lets what was said go; Enter on the note selects it, Delete takes it away.
         press(&mut rig, none, Key::ArrowRight);
         assert_eq!(grid(&rig), "C#0, bar 2 beat 1 step 3, on a note 4 steps long");
@@ -1501,6 +1501,18 @@ mod tests {
         );
         press(&mut rig, none, Key::Delete);
         assert_eq!((notes(&rig), grid(&rig)), (vec![], "1 note deleted. C#0, bar 2 beat 1 step 3".into()));
+        press(&mut rig, ctrl, Key::Z);
+        assert_eq!((notes(&rig).len(), grid(&rig)), (1, "C#0, bar 2 beat 1 step 3, on a note 4 steps long".into()));
+        // Rebound, Delete and Backspace leave the note alone, even with the pointer over the roll; D deletes.
+        rig.run("options.shortcut", json!({"command": "pianoRoll.deleteNotes", "shortcut": "D"}));
+        rig.send("ui.move", json!({"id": "piano.grid"}));
+        press(&mut rig, none, Key::Enter);
+        press(&mut rig, none, Key::Delete);
+        press(&mut rig, none, Key::Backspace);
+        assert_eq!((notes(&rig).len(), rig.app().piano.selected.clone()), (1, vec![0]));
+        press(&mut rig, none, Key::D);
+        assert!(notes(&rig).is_empty());
+        rig.run("options.shortcut", json!({"command": "pianoRoll.deleteNotes"}));
         press(&mut rig, none, Key::Delete);
         assert!(grid(&rig).starts_with("No note here."));
         // The keys can be rebound: N writes now, and Insert is left to nothing.
@@ -1512,6 +1524,12 @@ mod tests {
         // The grid's keys are its own: away from it, N does not write, and Alt+Right still goes to the next marker.
         rig.run("options.shortcut", json!({"command": "pianoRoll.addNote"}));
         assert_eq!(prefs::shortcut_of("marker.next"), "Alt+Right");
+        // Tab is the keyboard's way off the grid: no grid command can have it, and it edits nothing on the way.
+        assert!(rig.h.state_mut().session.execute("options.shortcut", &json!({"command": "pianoRoll.deleteNotes", "shortcut": "Tab"})).is_err());
+        assert_eq!(prefs::shortcut_of("pianoRoll.deleteNotes"), "Delete");
+        let before = rig.app().session.project.clone();
+        press(&mut rig, none, Key::Tab);
+        assert!(at(&rig) != "piano.grid" && rig.app().session.project == before);
         press(&mut rig, none, Key::Escape);
         press(&mut rig, none, Key::Insert);
         assert_eq!(notes(&rig).len(), 1);
