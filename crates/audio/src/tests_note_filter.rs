@@ -13,6 +13,14 @@ fn render(kind: PluginKind, set: &[(usize, f32)], cutoff: f32, resonance: f32) -
 
 /// `kind` (its parameters `set`, its channel's settings `settings`) playing `notes`, at 120 BPM.
 fn render_notes(kind: PluginKind, set: &[(usize, f32)], settings: &[(&str, f32)], notes: Vec<Note>) -> Vec<f32> {
+    let (p, bank) = project(kind, set, settings, notes);
+    let out = render_offline(p, bank, SR, PlayMode::Song, 0.0).channels[0].clone();
+    assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0), "{kind:?}");
+    out
+}
+
+/// The project [`render_notes`] plays, and its samples.
+fn project(kind: PluginKind, set: &[(usize, f32)], settings: &[(&str, f32)], notes: Vec<Note>) -> (Arc<Project>, Arc<SampleBank>) {
     let mut p = Project { tempo: 120.0, ..Project::default() };
     p.patterns[0].notes.clear();
     let mut plugin = Plugin::new(kind);
@@ -37,9 +45,7 @@ fn render_notes(kind: PluginKind, set: &[(usize, f32)], settings: &[(&str, f32)]
         (x >> 8) as f32 / (1u32 << 23) as f32 - 1.0
     });
     bank.insert("noise".into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![noise.collect()] }));
-    let out = render_offline(Arc::new(p), Arc::new(bank), SR, PlayMode::Song, 0.0).channels[0].clone();
-    assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0), "{kind:?}");
-    out
+    (Arc::new(p), Arc::new(bank))
 }
 
 /// How much of the energy of the note's middle is in its sample-to-sample movement: its highs.
@@ -135,6 +141,34 @@ fn every_echo_of_overlapping_legato_notes_brings_its_own_notes_filter() {
     for (from, to) in [(2.03, 2.24), (2.28, 2.45)] {
         let (bright, shut) = (brightness_in(&open, from, to), brightness_in(&dull, from, to));
         assert!(bright > 1.3 * shut, "{from}s: the second note's echo opens the filter: {shut} {bright}");
+    }
+}
+
+#[test]
+fn a_crowd_of_echoed_legato_notes_keeps_the_latest_filters_and_allocates_nothing() {
+    // 32 long notes a tick (125 frames) apart, nine echoes each two steps (6000 frames) apart:
+    // 319 legato notes wait on the one voice, more than its list holds. Only the last note is open.
+    let glide = [("mono", 1.0), ("porta", 50.0), ("echoes", 9.0), ("echo_time", 6.0)];
+    let notes = |last: f32| -> Vec<Note> {
+        (0..32).map(|i| Note { key: 48 + (i % 12) as u8, start: i, len: 480, cutoff: if i == 31 { last } else { -0.6 }, ..Note::default() }).collect()
+    };
+    let (open, dull) = (render_notes(PluginKind::TripleOsc, &[], &glide, notes(0.0)), render_notes(PluginKind::TripleOsc, &[], &glide, notes(-0.6)));
+    // After the last note's last two echoes (at 2.167 and 2.417 seconds) its own filter is heard.
+    for (from, to) in [(2.18, 2.24), (2.43, 2.55)] {
+        let (bright, shut) = (brightness_in(&open, from, to), brightness_in(&dull, from, to));
+        assert!(bright > 1.3 * shut, "{from}s: the last note's echo opens the filter: {shut} {bright}");
+    }
+    // Played live, block by block, none of it goes to the heap.
+    let (p, bank) = project(PluginKind::TripleOsc, &[], &glide, notes(0.0));
+    for block in [64, 1024] {
+        let mut r = Renderer::new(p.clone(), bank.clone(), SR as f32);
+        r.mode = PlayMode::Song;
+        r.play();
+        let mut buf = vec![0.0f32; block * 2];
+        for _ in 0..3 * SR as usize / block {
+            r.render(&mut buf);
+        }
+        assert_eq!(r.load.allocations, 0, "{block} frames a block");
     }
 }
 

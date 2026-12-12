@@ -448,7 +448,8 @@ pub(crate) struct Spare {
 }
 
 impl Spare {
-    /// Room for what `voices` voices leave behind.
+    /// Room for what `voices` voices leave behind, and a list of legato notes' filter shifts
+    /// ([`PendingShifts`]) for each of them.
     pub fn new(voices: usize) -> Self {
         let (grains, ensembles) = (Vec::with_capacity(voices), Vec::with_capacity(voices));
         let sculpts = Vec::with_capacity(voices);
@@ -459,7 +460,8 @@ impl Spare {
             grains,
             ensembles,
             sculpts,
-            shifts: Vec::with_capacity(voices),
+            // Made now, off the audio thread: a voice gliding into legato notes takes one.
+            shifts: (0..voices).map(|_| Vec::with_capacity(PENDING_SHIFTS)).collect(),
             made: 0,
             clip: false,
         }
@@ -539,15 +541,20 @@ impl ClipShape {
 /// A frame and the filter shifts (cutoff, resonance) that take over at it.
 type Shift = (usize, (f32, f32));
 
+/// How many legato notes' filter shifts one voice keeps waiting: all one note can become
+/// ([`MAX_EVENTS`]), twice over.
+pub(crate) const PENDING_SHIFTS: usize = 2 * MAX_EVENTS;
+
 /// The filter shifts of the legato notes a voice glides into, each waiting for its frame, in the
-/// order they take over. None is dropped: the list comes out of [`Spare`] with room for all a
-/// note can become ([`MAX_EVENTS`]) and goes back to it as the voice ends, so once as many have
-/// waited together before, nothing is allocated.
+/// order they take over. The list comes out of [`Spare`], which made one for every voice before
+/// the first block, and goes back to it as the voice ends: the audio thread never allocates one.
+/// A full list makes room by letting the waiting shift that would be heard for the shortest
+/// time go (the earlier of the two closest together), so the latest shifts are always kept.
 #[derive(Default)]
 struct PendingShifts {
     /// Frames the voice has played so far.
     frame: usize,
-    /// The waiting shifts by the frame they take over at, earliest first; no heap until a legato note comes.
+    /// The waiting shifts by the frame they take over at, earliest first; no list until a legato note comes.
     due: Vec<Shift>,
 }
 
@@ -556,14 +563,18 @@ impl PendingShifts {
     /// the later scheduled wins.
     fn push(&mut self, at: usize, shift: (f32, f32), spare: &mut Spare) {
         if self.due.capacity() == 0 {
-            self.due = spare.shifts.pop().unwrap_or_else(|| {
-                spare.made += 1;
-                Vec::with_capacity(MAX_EVENTS)
-            });
+            // (There is a list for every voice the renderer runs; were there none, the shift is let go.)
+            let Some(due) = spare.shifts.pop() else { return };
+            self.due = due;
         }
-        if self.due.len() == self.due.capacity() {
-            // It grows; counted as what had to be allocated.
-            spare.made += 1;
+        if self.due.len() >= self.due.capacity() {
+            let briefest = self.due.windows(2).enumerate().min_by_key(|(_, w)| w[1].0.saturating_sub(w[0].0)).map(|(i, _)| i);
+            match briefest {
+                Some(i) => {
+                    self.due.remove(i);
+                }
+                None => return,
+            }
         }
         let place = self.due.partition_point(|&(due, _)| due <= at);
         self.due.insert(place, (at, shift));
