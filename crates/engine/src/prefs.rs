@@ -994,6 +994,27 @@ pub(crate) mod tests {
         let cut_short = crate::scripts::Listing { whole: false, ..all.clone().unwrap_or_default() };
         assert!(!crate::scripts::gone("Gone", Some(&cut_short)) && crate::scripts::gone(" Gone", Some(&cut_short)));
         std::fs::remove_dir(folder.join("Broken.loopscript")).unwrap();
+        // A link to nothing named like a script (where this system lets a test make links): the
+        // lookup of it fails, which costs the scripts beside it nothing, and its binding goes.
+        let ghost = folder.join("Ghost.loopscript");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(folder.join("nowhere"), &ghost).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(folder.join("nowhere"), &ghost).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if linked {
+            let listing = crate::scripts::scan().unwrap();
+            assert!(listing.whole && listing.names.contains("Other") && !listing.names.contains("Ghost") && !listing.unsure.contains("Ghost"), "{listing:?}");
+            assert_eq!(bind(s, json!({"script": "Other", "shortcut": "Alt+Y"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y");
+            assert!(matches!(bind(s, json!({"script": "Ghost", "shortcut": "Alt+G"})), Err(Error::NotFound(_))));
+            let mut on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            on_disk["script_shortcuts"]["Ghost"] = json!("Alt+G");
+            std::fs::write(&path, on_disk.to_string()).unwrap();
+            store(None);
+            assert_eq!((stored().script_shortcut("Ghost"), stored().script_shortcut("Other")), ("", "Alt+Y"));
+            std::fs::remove_file(&ghost).unwrap();
+        }
         // A script renamed only in case is another name, wherever the system would find it by either.
         std::fs::rename(folder.join("Other.loopscript"), folder.join("OTHER.loopscript")).unwrap();
         store(None);
