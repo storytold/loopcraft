@@ -1362,7 +1362,9 @@ impl LoopcraftApp {
         let (typing, focused) = (ctx.text_edit_focused(), ctx.egui_wants_keyboard_input());
         let revision = prefs::revision();
         if self.bound.0 != Some(revision) {
-            let mut bound: Vec<_> = COMMANDS.iter().filter_map(|c| Some((control::parse_shortcut(&prefs::shortcut_of(c.id))?, c.id))).collect();
+            // The piano roll grid's commands run from its own keys only (`piano`), while it has the keyboard.
+            let everywhere = COMMANDS.iter().filter(|c| !loopcraft_engine::gridkeys::on_grid(c.id));
+            let mut bound: Vec<_> = everywhere.filter_map(|c| Some((control::parse_shortcut(&prefs::shortcut_of(c.id))?, c.id))).collect();
             // Most modifiers first: Ctrl+Shift+Z must win over Ctrl+Z.
             bound.sort_by_key(|(s, _)| std::cmp::Reverse(u8::from(s.modifiers.shift) + u8::from(s.modifiers.alt) + u8::from(s.modifiers.command)));
             self.bound = (Some(revision), bound);

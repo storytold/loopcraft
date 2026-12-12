@@ -15,7 +15,7 @@ use crate::commands::{Command, cmd, flag, index, missing, no_history, text};
 use crate::controllers::Switches;
 use crate::recopts::RecordOptions;
 use crate::scope::Scoped;
-use crate::{COMMANDS as ALL, Error, Result, Session, Theme, autosave, bounce, views, workspace};
+use crate::{COMMANDS as ALL, Error, Result, Session, Theme, autosave, bounce, gridkeys, views, workspace};
 
 pub const COMMANDS: &[Command] = &[
     cmd("options.get", "Read the preferences", "", "", "", |s, _| Ok(json!(s.prefs()))),
@@ -528,7 +528,9 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
         Some(given) => given.and_then(spelled).ok_or_else(|| Error::BadParam(format!("{} is not a shortcut: write it like Ctrl+Shift+K", p["shortcut"])))?,
     };
     let mut prefs = s.prefs();
-    let unbound: Vec<&str> = ALL.iter().map(|c| c.id).filter(|other| !wanted.is_empty() && *other != id && prefs.shortcut_of(other) == wanted).collect();
+    // The piano roll grid's commands have keys of their own there: they share none with the rest.
+    let rivals = |other: &&str| *other != id && gridkeys::on_grid(other) == gridkeys::on_grid(id);
+    let unbound: Vec<&str> = ALL.iter().map(|c| c.id).filter(rivals).filter(|other| !wanted.is_empty() && prefs.shortcut_of(other) == wanted).collect();
     for (id, keys) in unbound.iter().map(|other| (*other, String::new())).chain([(id, wanted)]) {
         // Only what differs from the command's own is kept.
         if own_shortcut(id) == Some(keys.as_str()) {
@@ -593,6 +595,15 @@ pub(crate) mod tests {
         assert_eq!((&out["unbound"], shortcut_of("file.save"), shortcut_of("file.open")), (&json!(["file.save"]), String::new(), "Ctrl+S".into()));
         let out = bind(s, json!({"command": "edit.undo", "shortcut": "Ctrl+Shift+K"})).unwrap();
         assert_eq!((&out["unbound"], out["shortcuts"].get("options.get")), (&json!(["options.get"]), None), "back at its own: nothing to keep");
+
+        // The piano roll grid's keys are its own: the same combination there takes nothing elsewhere, and back.
+        let out = bind(s, json!({"command": "pianoRoll.moveLeft", "shortcut": "Ctrl+N"})).unwrap();
+        assert_eq!((&out["unbound"], shortcut_of("file.new")), (&json!([]), "Ctrl+N".into()));
+        let out = bind(s, json!({"command": "pianoRoll.addNote", "shortcut": "Ctrl+N"})).unwrap();
+        assert_eq!((&out["unbound"], shortcut_of("pianoRoll.moveLeft")), (&json!(["pianoRoll.moveLeft"]), String::new()));
+        bind(s, json!({"command": "pianoRoll.addNote"})).unwrap();
+        bind(s, json!({"command": "pianoRoll.moveLeft"})).unwrap();
+        assert_eq!((shortcut_of("pianoRoll.moveLeft"), shortcut_of("marker.prev")), ("Alt+Left".into(), "Alt+Left".into()));
 
         // '' unbinds; leaving the shortcut out gives the command its own back, taking it from its holder.
         bind(s, json!({"command": "edit.undo", "shortcut": ""})).unwrap();

@@ -1,0 +1,202 @@
+//! The piano roll's grid from the keyboard: the commands its cursor runs. Each acts on one point
+//! of a channel's notes in a pattern, `start` (ticks) on `key`, as the cursor gives it: on the
+//! notes in `indexes` (the selection) when it is given, else on the notes that sound there. They
+//! are ordinary commands (an undo step each, callable from scripts, the CLI and MCP), but their
+//! shortcuts are the grid's own: they run only while the grid has the keyboard, and a combination
+//! bound to one of them is taken from no command elsewhere ([`on_grid`]).
+
+use loopcraft_project::{MAX_TICK, Note, STEP};
+use serde_json::{Value, json};
+
+use crate::commands::{Command, cmd, need, note_indexes, notes_mut, num, tick};
+use crate::{Result, Session};
+
+/// What every one of them is addressed with.
+macro_rules! at {
+    ($rest:literal) => {
+        concat!("channel?, pattern?, start (ticks), key, indexes? (the selection: acted on instead of the notes that sound at start on key)", $rest)
+    };
+}
+
+pub const COMMANDS: &[Command] = &[
+    cmd("pianoRoll.addNote", "Add note at cursor", "", "Insert", "channel?, pattern?, start (ticks), key, len? (ticks), vel? (0–1)", add),
+    cmd(
+        "pianoRoll.selectNote",
+        "Select note at cursor",
+        "",
+        "Enter",
+        "channel?, pattern?, start (ticks), key, len? (ticks, of the note written where there is none)",
+        select,
+    ),
+    cmd("pianoRoll.moveLeft", "Move notes left", "", "Alt+Left", at!(", grid? (ticks, default a step)"), |s, p| nudge(s, p, -1, 0)),
+    cmd("pianoRoll.moveRight", "Move notes right", "", "Alt+Right", at!(", grid? (ticks, default a step)"), |s, p| nudge(s, p, 1, 0)),
+    cmd("pianoRoll.moveUp", "Move notes up", "", "Alt+Up", at!(", semitones? (default 1)"), |s, p| nudge(s, p, 0, 1)),
+    cmd("pianoRoll.moveDown", "Move notes down", "", "Alt+Down", at!(", semitones? (default 1)"), |s, p| nudge(s, p, 0, -1)),
+    cmd("pianoRoll.lengthen", "Lengthen notes", "", "Equals", at!(", grid? (ticks, default a step)"), |s, p| stretch(s, p, 1)),
+    cmd("pianoRoll.shorten", "Shorten notes", "", "Minus", at!(", grid? (ticks, default a step; never shorter than that)"), |s, p| stretch(s, p, -1)),
+    cmd("pianoRoll.deleteNotes", "Delete notes at cursor", "", "Delete", at!(""), remove),
+];
+
+/// Whether the command `id` is one of the grid's: its shortcut runs it only on the grid, and
+/// shares its combination with no command elsewhere.
+pub fn on_grid(id: &str) -> bool {
+    COMMANDS.iter().any(|c| c.id == id)
+}
+
+/// The most a press moves or stretches by: 64 quarter notes, five octaves.
+const MAX_GRID: f64 = 96.0 * 64.0;
+const MAX_SEMITONES: f64 = 60.0;
+
+/// The point the cursor stands on.
+fn point(p: &Value) -> Result<(u32, u8)> {
+    need(p, "start")?;
+    Ok((tick(p, "start").unwrap_or(0), need(p, "key")?.clamp(0.0, 127.0) as u8))
+}
+
+/// The notes that sound at `start` on `key`, by index.
+fn under(notes: &[Note], (start, key): (u32, u8)) -> Vec<usize> {
+    let sounds = |n: &Note| n.key == key && (n.start..n.start.saturating_add(n.len.max(1))).contains(&start);
+    notes.iter().enumerate().filter(|(_, n)| sounds(n)).map(|(i, _)| i).collect()
+}
+
+/// The notes a command acts on: the selection when given, else what sounds under the cursor.
+fn group(notes: &[Note], p: &Value) -> Result<Vec<usize>> {
+    let at = point(p)?;
+    if p.get("indexes").is_some_and(|v| !v.is_null()) { note_indexes(p, notes.len()) } else { Ok(under(notes, at)) }
+}
+
+/// A grid in ticks, a step when omitted.
+fn grid(p: &Value) -> u32 {
+    num(p, "grid").map_or(STEP, |g| g.clamp(1.0, MAX_GRID) as u32)
+}
+
+/// A note at the cursor. One that already starts there on that key is not written twice: it is
+/// answered with instead (`added` false).
+fn add(s: &mut Session, p: &Value) -> Result<Value> {
+    let at = point(p)?;
+    let len = tick(p, "len").unwrap_or(2 * STEP).max(1);
+    let vel = num(p, "vel").map_or(Note::default().vel, |v| v.clamp(0.0, 1.0) as f32);
+    let notes = notes_mut(s, p)?;
+    if let Some(i) = notes.iter().position(|n| (n.start, n.key) == at) {
+        return Ok(json!({"indexes": [i], "added": false}));
+    }
+    notes.push(Note { start: at.0, key: at.1, len, vel, ..Note::default() });
+    Ok(json!({"indexes": [notes.len() - 1], "added": true}))
+}
+
+/// The notes that sound at the cursor, to be selected; where there are none, a note is written there.
+fn select(s: &mut Session, p: &Value) -> Result<Value> {
+    let at = point(p)?;
+    let found = under(notes_mut(s, p)?, at);
+    if found.is_empty() { add(s, p) } else { Ok(json!({"indexes": found, "added": false})) }
+}
+
+/// Moves the notes by `across` grids and `up` semitones, all of them or none: a note that would
+/// leave the grid keeps them all where they are (`moved` false).
+fn nudge(s: &mut Session, p: &Value, across: i64, up: i64) -> Result<Value> {
+    let semitones = num(p, "semitones").map_or(1, |n| n.clamp(1.0, MAX_SEMITONES) as i64);
+    let (dtick, dkey) = (across * i64::from(grid(p)), up * semitones);
+    let notes = notes_mut(s, p)?;
+    let picked = group(notes, p)?;
+    let lands = |n: &Note| {
+        let (start, key) = (i64::from(n.start) + dtick, i64::from(n.key) + dkey);
+        (0..=i64::from(MAX_TICK)).contains(&start) && (0..=127).contains(&key)
+    };
+    let fits = picked.iter().filter_map(|i| notes.get(*i)).all(lands);
+    if fits {
+        for (_, n) in notes.iter_mut().enumerate().filter(|(i, _)| picked.contains(i)) {
+            n.start = (i64::from(n.start) + dtick) as u32;
+            n.key = (i64::from(n.key) + dkey) as u8;
+        }
+    }
+    Ok(json!({"indexes": picked, "moved": fits && !picked.is_empty(), "dstart": dtick, "dkey": dkey}))
+}
+
+/// Makes the notes a grid longer (`by` 1) or shorter (-1). Shortening stops at a grid's length,
+/// and leaves a note that is shorter still as it is.
+fn stretch(s: &mut Session, p: &Value, by: i64) -> Result<Value> {
+    let step = grid(p);
+    let notes = notes_mut(s, p)?;
+    let picked = group(notes, p)?;
+    for (_, n) in notes.iter_mut().enumerate().filter(|(i, _)| picked.contains(i)) {
+        let longest = MAX_TICK.saturating_sub(n.start).max(1);
+        n.len = if by > 0 { n.len.saturating_add(step).min(longest) } else { n.len.saturating_sub(step).max(n.len.min(step)) };
+    }
+    let lens: Vec<u32> = picked.iter().filter_map(|i| notes.get(*i)).map(|n| n.len).collect();
+    Ok(json!({"indexes": picked, "lens": lens}))
+}
+
+/// Deletes the selection, or what sounds at the cursor.
+fn remove(s: &mut Session, p: &Value) -> Result<Value> {
+    let notes = notes_mut(s, p)?;
+    let doomed = group(notes, p)?;
+    let mut i = 0;
+    notes.retain(|_| {
+        i += 1;
+        doomed.binary_search(&(i - 1)).is_err()
+    });
+    Ok(json!({"removed": doomed.len()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(s: &mut Session, id: &str, p: Value) -> Value {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    fn notes(s: &Session) -> Vec<(u32, u8, u32)> {
+        let id = s.project.channels[s.channel].id;
+        s.project.patterns[s.pattern].notes.get(&id).into_iter().flatten().map(|n| (n.start, n.key, n.len)).collect()
+    }
+
+    #[test]
+    fn the_grid_commands_write_select_move_stretch_and_delete_at_a_point_one_undo_step_each() {
+        let mut s = Session::default();
+        let at = |start: u32, key: u8| json!({"start": start, "key": key});
+        // Written once: a second press on the same start and key answers with the note.
+        assert_eq!(run(&mut s, "pianoRoll.addNote", at(0, 60)), json!({"indexes": [0], "added": true}));
+        assert_eq!(run(&mut s, "pianoRoll.addNote", at(0, 60)), json!({"indexes": [0], "added": false}));
+        assert_eq!(notes(&s), [(0, 60, 48)]);
+        // Selecting finds what sounds there (inside the note too), and writes where nothing does.
+        assert_eq!(run(&mut s, "pianoRoll.selectNote", at(24, 60))["indexes"], json!([0]));
+        assert_eq!(run(&mut s, "pianoRoll.selectNote", json!({"start": 96, "key": 62, "len": 24}))["added"], true);
+        assert_eq!(notes(&s), [(0, 60, 48), (96, 62, 24)]);
+        // A move takes what is under the cursor, or the selection; Ctrl's bar or octave is a bigger grid.
+        run(&mut s, "pianoRoll.moveRight", at(0, 60));
+        run(&mut s, "pianoRoll.moveUp", json!({"start": 0, "key": 0, "indexes": [0, 1], "semitones": 12}));
+        assert_eq!(notes(&s), [(24, 72, 48), (96, 74, 24)]);
+        // All or nothing at the edge of the grid.
+        let out = run(&mut s, "pianoRoll.moveLeft", json!({"start": 0, "key": 0, "indexes": [0, 1], "grid": 48}));
+        assert_eq!((out["moved"].clone(), notes(&s)), (json!(false), vec![(24, 72, 48), (96, 74, 24)]));
+        // Longer and shorter by the grid; shortening stops at one grid.
+        run(&mut s, "pianoRoll.lengthen", at(24, 72));
+        assert_eq!(run(&mut s, "pianoRoll.shorten", json!({"start": 0, "key": 0, "indexes": [0, 1]}))["lens"], json!([48, 24]));
+        assert_eq!(notes(&s), [(24, 72, 48), (96, 74, 24)]);
+        // Nothing under the cursor: nothing changes, and no undo step is made.
+        let undo = s.undo.len();
+        assert_eq!(run(&mut s, "pianoRoll.deleteNotes", at(0, 30))["removed"], 0);
+        assert_eq!(s.undo.len(), undo);
+        assert_eq!(run(&mut s, "pianoRoll.deleteNotes", at(100, 74))["removed"], 1);
+        assert_eq!(notes(&s), [(24, 72, 48)]);
+        // Each change was a step of its own.
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(notes(&s), [(24, 72, 48), (96, 74, 24)]);
+        // Without the point, or with a selection that is not there, nothing is done.
+        let kept = s.project.clone();
+        for (id, p) in [
+            ("pianoRoll.addNote", json!({"key": 60})),
+            ("pianoRoll.moveUp", json!({"start": 0})),
+            ("pianoRoll.deleteNotes", json!({"start": 0, "key": 1, "indexes": [9]})),
+        ] {
+            assert!(s.execute(id, &p).is_err(), "{id} {p}");
+        }
+        assert_eq!(s.project, kept);
+    }
+
+    #[test]
+    fn only_grid_commands_are_on_the_grid() {
+        assert!(on_grid("pianoRoll.moveLeft") && !on_grid("marker.prev") && !on_grid("note.edit"));
+    }
+}

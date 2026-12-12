@@ -1071,7 +1071,7 @@ fn playlist_reset_empty(s: &mut Session, _: &Value) -> Result<Value> {
 // ---- editing several notes ----
 
 /// `indexes` as sorted, distinct note indexes below `len`; every note when omitted.
-fn note_indexes(p: &Value, len: usize) -> Result<Vec<usize>> {
+pub(crate) fn note_indexes(p: &Value, len: usize) -> Result<Vec<usize>> {
     let Some(list) = p.get("indexes").filter(|v| !v.is_null()) else { return Ok((0..len).collect()) };
     let mut out = list
         .as_array()

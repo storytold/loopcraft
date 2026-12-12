@@ -116,10 +116,26 @@ Notes are shaded by velocity; **View ▸ Velocity shading** switches that off.
 
 With the keyboard on the grid (<kbd>Tab</kbd> to it, or <kbd>Ctrl</kbd>+<kbd>F6</kbd> to the piano
 roll and <kbd>Tab</kbd> on), a cursor a snap step wide stands on one key. The arrows move it
-(<kbd>Ctrl</kbd>: a bar, an octave), <kbd>Enter</kbd> or <kbd>Insert</kbd> writes a note there as
-long as the last one drawn, <kbd>Delete</kbd> removes the note under it, <kbd>Shift</kbd>+arrows
-select, <kbd>Alt</kbd>+arrows move the selection and <kbd>+</kbd> and <kbd>−</kbd> make it longer
-or shorter. The full table is under [Keyboard and screen readers](interface.md#keyboard-and-screen-readers).
+(<kbd>Ctrl</kbd>: a bar, an octave) and <kbd>Shift</kbd>+arrows select. The editing keys act on
+the selection, or else on the note under the cursor:
+
+| Key | Command | What it does |
+|---|---|---|
+| <kbd>Insert</kbd> | Add note at cursor (`pianoRoll.addNote`) | Writes a note at the cursor, as long as the last one drawn |
+| <kbd>Enter</kbd> | Select note at cursor (`pianoRoll.selectNote`) | Selects the note under the cursor; where there is none, writes one |
+| <kbd>Alt</kbd>+<kbd>←</kbd> <kbd>→</kbd> | Move notes left, right (`pianoRoll.moveLeft`, `pianoRoll.moveRight`) | A snap step earlier or later, the cursor going along; with <kbd>Ctrl</kbd> as well, a bar |
+| <kbd>Alt</kbd>+<kbd>↑</kbd> <kbd>↓</kbd> | Move notes up, down (`pianoRoll.moveUp`, `pianoRoll.moveDown`) | A semitone; with <kbd>Ctrl</kbd> as well, an octave |
+| <kbd>=</kbd> (or <kbd>+</kbd>) | Lengthen notes (`pianoRoll.lengthen`) | A snap step longer; with no note there, the next note drawn is |
+| <kbd>−</kbd> | Shorten notes (`pianoRoll.shorten`) | A snap step shorter, down to one step |
+| <kbd>Delete</kbd> (or <kbd>Backspace</kbd>) | Delete notes at cursor (`pianoRoll.deleteNotes`) | Removes them |
+
+Each is a command of its own, an undo step each, and can be rebound in **Options ▸ Keyboard
+shortcuts** (the second keys in brackets work while the command keeps its own key). These keys
+are the grid's: they run only while it has the keyboard, and a key given to one of them is taken
+from no command elsewhere. A move that would take a note off the grid moves none of them. What
+each key did is said with the cursor's place ("Note added. C5, bar 1 beat 1, on a note 2 steps
+long"), so a screen reader speaks it. The rest is under
+[Keyboard and screen readers](interface.md#keyboard-and-screen-readers).
 
 ## Known limits
 

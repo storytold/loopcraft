@@ -10,15 +10,15 @@
 //! What is switched on here beyond the tool in hand is `Session::view.piano` (so `inspect` shows
 //! it); the tools that take numbers open the dialog in [`crate::pianotools`].
 
-use egui::{Align2, Color32, Key, Modifiers, PointerButton, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
-use loopcraft_engine::Held;
+use egui::{Align2, Color32, Key, KeyboardShortcut, Modifiers, PointerButton, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
 use loopcraft_engine::pianoroll::{CHORDS, KEY_HEIGHTS, SCALES, STAMP_RUN, in_scale, nearest_in_scale, stamped};
+use loopcraft_engine::{Held, gridkeys, prefs};
 use loopcraft_project::{MAX_TICK, Note, Project, STEP};
 use serde_json::{Value, json};
 
 use crate::pianotools::{self, PROPS, PROPS_MANY};
 use crate::theme::{self as t, font, line};
-use crate::{LoopcraftApp, focus, snap, widgets};
+use crate::{LoopcraftApp, control, focus, snap, widgets};
 
 const KEYS_W: f32 = 64.0;
 const TOOLS_H: f32 = 26.0;
@@ -154,6 +154,9 @@ pub(crate) struct View {
     /// Shift and the arrows began ([`keyboard`]).
     pub cursor: (u32, u8),
     anchor: Option<(u32, u8)>,
+    /// What the last grid command run from the keyboard did ("Note added"), told before the
+    /// cursor's place until the cursor moves on.
+    pub said: Option<String>,
 }
 
 impl Default for View {
@@ -173,6 +176,7 @@ impl Default for View {
             lane: Lane::default(),
             cursor: (0, loopcraft_project::ROOT_KEY),
             anchor: None,
+            said: None,
         }
     }
 }
@@ -191,68 +195,65 @@ impl View {
     }
 }
 
-/// The keyboard on the grid ([`focus::Focus::canvas`]): a cursor a grid step (`step`) wide on one
-/// key. The arrows move it (with Ctrl a `bar`, an octave). With Shift they select the notes between
-/// where it stood and where it goes; with Alt they take the selection, or the notes under the
-/// cursor, along. Enter and Insert put a note there (on a note, they select it), Delete and
-/// Backspace take away the selection or what is under the cursor, + and − make those notes a grid
-/// step longer or shorter (with none, the notes drawn next).
-fn keyboard(app: &mut LoopcraftApp, keys: &[(Modifiers, Key)], (channel, id, pattern): (usize, u32, usize), (step, bar): (u32, u32)) {
+/// The piano roll grid's commands ([`loopcraft_engine::gridkeys`]) and the keys that run them
+/// there: each one's shortcut; a move's with Ctrl as well, which goes a bar or an octave (`true`);
+/// and while lengthening and deleting keep their own keys, + (the key that = shares, with or
+/// without Shift, and the keypad's) and Backspace (the delete key of a Mac) too.
+pub(crate) fn grid_keys() -> Vec<(KeyboardShortcut, &'static str, bool)> {
+    let bound: Vec<_> = gridkeys::COMMANDS.iter().filter_map(|c| Some((control::parse_shortcut(&prefs::shortcut_of(c.id))?, c.id, false))).collect();
+    let far: Vec<_> = bound
+        .iter()
+        .filter(|(keys, id, _)| id.starts_with("pianoRoll.move") && !keys.modifiers.command)
+        .map(|(keys, id, _)| (KeyboardShortcut::new(keys.modifiers | Modifiers::COMMAND, keys.logical_key), *id, true))
+        .collect();
+    let own = |id: &str| gridkeys::COMMANDS.iter().any(|c| c.id == id && prefs::shortcut_of(id) == c.shortcut);
+    let also = [
+        ("pianoRoll.lengthen", Modifiers::NONE, Key::Plus),
+        ("pianoRoll.lengthen", Modifiers::SHIFT, Key::Plus),
+        ("pianoRoll.deleteNotes", Modifiers::NONE, Key::Backspace),
+    ];
+    let also = also.into_iter().filter(|(id, ..)| own(id)).map(|(id, modifiers, key)| (KeyboardShortcut::new(modifiers, key), id, false));
+    bound.into_iter().chain(far).chain(also).collect()
+}
+
+/// The keyboard on the grid ([`focus::Focus::canvas_with`]): a cursor a grid step (`step`) wide on
+/// one key. The arrows move it (with Ctrl a `bar`, an octave); with Shift they select the notes
+/// between where it stood and where it goes. The rest are the grid's commands, run by the keys
+/// [`grid_keys`] gives them (`bindings`) on the selection, or else on the notes under the cursor:
+/// Insert writes a note there, Enter selects the note under it (or writes one), Alt and the arrows
+/// move the notes (the cursor going along), + and − make them a grid step longer or shorter (with
+/// none, the notes drawn next), Delete takes them away. What a command did is told with the
+/// cursor's place ([`View::said`]).
+fn keyboard(
+    app: &mut LoopcraftApp,
+    keys: &[(Modifiers, Key)],
+    bindings: &[(KeyboardShortcut, &'static str, bool)],
+    (channel, id, pattern): (usize, u32, usize),
+    (step, bar): (u32, u32),
+) {
     for &(modifiers, key) in keys {
-        // (As the key before left them.)
-        let project = app.session.project.clone();
-        let notes = project.patterns.get(pattern).and_then(|pattern| pattern.notes.get(&id)).map_or(&[][..], Vec::as_slice);
         let (tick, pitch) = app.piano.cursor;
-        let under: Vec<usize> = notes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.key == pitch && (n.start..n.start.saturating_add(n.len.max(1))).contains(&tick))
-            .map(|(i, _)| i)
-            .collect();
-        let group = if app.piano.selected.is_empty() { under.clone() } else { app.piano.selected.clone() };
-        let on = |params: Value| {
-            let mut params = params;
-            (params["channel"], params["indexes"]) = (json!(channel), json!(group));
-            params
-        };
+        if let Some(&(_, command, far)) = bindings.iter().find(|(keys, ..)| keys.logical_key == key && focus::same_held(keys.modifiers, modifiers)) {
+            grid_command(app, command, far, (channel, pattern), (step, bar));
+            continue;
+        }
+        // Only the arrows are left: the cursor's own. (With Alt they belong to a move bound elsewhere.)
         let (across, up) = if modifiers.command { (i64::from(bar), 12) } else { (i64::from(step), 1) };
         let (dtick, dkey) = match key {
             Key::ArrowLeft => (-across, 0),
             Key::ArrowRight => (across, 0),
             Key::ArrowUp => (0, up),
             Key::ArrowDown => (0, -up),
-            Key::Enter | Key::Insert => {
-                app.piano.selected = under;
-                if app.piano.selected.is_empty() {
-                    app.exec("note.add", json!({"channel": channel, "start": tick, "key": pitch, "len": app.piano.note_len}));
-                }
-                continue;
-            }
-            Key::Delete | Key::Backspace => {
-                app.piano.selected.clear();
-                if !group.is_empty() {
-                    app.exec("note.removeMany", on(json!({})));
-                }
-                continue;
-            }
-            _ => {
-                let longer = if key == Key::Minus { -i64::from(step) } else { i64::from(step) };
-                if group.is_empty() {
-                    app.piano.note_len = (i64::from(app.piano.note_len) + longer).clamp(i64::from(step), i64::from(MAX_TICK)) as u32;
-                } else {
-                    app.exec("note.edit", on(json!({"dlen": longer})));
-                }
-                continue;
-            }
+            _ => continue,
         };
-        let to = ((i64::from(tick) + dtick).clamp(0, i64::from(MAX_TICK)) as u32, (i64::from(pitch) + dkey).clamp(0, 127) as u8);
         if modifiers.alt {
-            let by = json!({"dstart": i64::from(to.0) - i64::from(tick), "dkey": i64::from(to.1) - i64::from(pitch)});
-            // (Notes that cannot go there stay, and the cursor with them.)
-            if !group.is_empty() && app.exec("note.edit", on(by)).is_none() {
-                continue;
-            }
-        } else if modifiers.shift {
+            continue;
+        }
+        let to = ((i64::from(tick) + dtick).clamp(0, i64::from(MAX_TICK)) as u32, (i64::from(pitch) + dkey).clamp(0, 127) as u8);
+        if modifiers.shift {
+            // (As the key before left them.)
+            let project = app.session.project.clone();
+            let notes = project.patterns.get(pattern).and_then(|pattern| pattern.notes.get(&id)).map_or(&[][..], Vec::as_slice);
             let from = *app.piano.anchor.get_or_insert((tick, pitch));
             let (first, last, keys) = (from.0.min(to.0), from.0.max(to.0).saturating_add(step), from.1.min(to.1)..=from.1.max(to.1));
             let inside = |n: &Note| keys.contains(&n.key) && n.start < last && n.start.saturating_add(n.len) > first;
@@ -260,8 +261,81 @@ fn keyboard(app: &mut LoopcraftApp, keys: &[(Modifiers, Key)], (channel, id, pat
         } else if app.piano.anchor.take().is_some() {
             app.piano.selected.clear();
         }
-        app.piano.cursor = to;
+        (app.piano.cursor, app.piano.said) = (to, None);
     }
+}
+
+/// Runs the grid command `command` at the cursor (on the selection, when there is one), and brings
+/// the selection, the cursor and what is told in line with what it did. `far`: a move by a bar or
+/// an octave.
+fn grid_command(app: &mut LoopcraftApp, command: &str, far: bool, (channel, pattern): (usize, usize), (step, bar): (u32, u32)) {
+    let (tick, pitch) = app.piano.cursor;
+    let mut params = json!({"channel": channel, "pattern": pattern, "start": tick, "key": pitch});
+    let writes = matches!(command, "pianoRoll.addNote" | "pianoRoll.selectNote");
+    if !writes && !app.piano.selected.is_empty() {
+        params["indexes"] = json!(app.piano.selected);
+    }
+    match command {
+        _ if writes => params["len"] = json!(app.piano.note_len),
+        "pianoRoll.moveUp" | "pianoRoll.moveDown" => params["semitones"] = json!(if far { 12 } else { 1 }),
+        "pianoRoll.moveLeft" | "pianoRoll.moveRight" => params["grid"] = json!(if far { bar } else { step }),
+        _ => params["grid"] = json!(step),
+    }
+    let Some(out) = app.exec(command, params) else { return };
+    let picked = indexes_of(&out);
+    let count = |n: usize| if n == 1 { "1 note".to_string() } else { format!("{n} notes") };
+    let lengthen = command == "pianoRoll.lengthen";
+    let said = match command {
+        _ if writes => {
+            let added = out["added"] == true;
+            app.piano.selected = if added { Vec::new() } else { picked.clone() };
+            if added { "Note added".to_string() } else { format!("{} selected", count(picked.len())) }
+        }
+        "pianoRoll.deleteNotes" => {
+            app.piano.selected.clear();
+            match out["removed"].as_u64().unwrap_or(0) as usize {
+                0 => "No note here".to_string(),
+                n => format!("{} deleted", count(n)),
+            }
+        }
+        // With no note to stretch, the notes drawn next are.
+        "pianoRoll.lengthen" | "pianoRoll.shorten" if picked.is_empty() => {
+            let longer = if lengthen { i64::from(step) } else { -i64::from(step) };
+            app.piano.note_len = (i64::from(app.piano.note_len) + longer).clamp(i64::from(step), i64::from(MAX_TICK)) as u32;
+            format!("New notes {} long", focus::length(app.piano.note_len, bar))
+        }
+        "pianoRoll.lengthen" | "pianoRoll.shorten" => match out["lens"].as_array().map(Vec::as_slice) {
+            Some([len]) => format!("Note {} long", focus::length(len.as_u64().unwrap_or(0) as u32, bar)),
+            _ => format!("{} {}", count(picked.len()), if lengthen { "lengthened" } else { "shortened" }),
+        },
+        _ if picked.is_empty() => "No note here".to_string(),
+        _ if out["moved"] != true => "Cannot move further".to_string(),
+        _ => {
+            // The cursor goes along with the notes it moved.
+            let (dtick, dkey) = (out["dstart"].as_i64().unwrap_or(0), out["dkey"].as_i64().unwrap_or(0));
+            app.piano.cursor = ((i64::from(tick) + dtick).clamp(0, i64::from(MAX_TICK)) as u32, (i64::from(pitch) + dkey).clamp(0, 127) as u8);
+            format!("{} moved", count(picked.len()))
+        }
+    };
+    app.piano.said = Some(said);
+}
+
+/// What the grid's cursor is told as (its accessible value): what the last key did, where the
+/// cursor stands, the note under it and how many are selected. "Note added. C5, bar 1 beat 1, on a
+/// note 2 steps long".
+fn cursor_value(app: &LoopcraftApp, (tick, pitch): (u32, u8), beat: u32, bar: u32) -> String {
+    let session = &app.session;
+    let id = session.project.channels.get(session.channel).map(|ch| ch.id);
+    let notes = session.project.patterns.get(session.pattern).zip(id).and_then(|(pattern, id)| pattern.notes.get(&id)).map_or(&[][..], Vec::as_slice);
+    let mut value = app.piano.said.as_ref().map_or(String::new(), |said| format!("{said}. "));
+    value += &format!("{}, {}", key_name(pitch), focus::beat_place(tick, beat, bar));
+    if let Some(n) = notes.iter().find(|n| n.key == pitch && (n.start..n.start.saturating_add(n.len.max(1))).contains(&tick)) {
+        value += &format!(", on a note {} long", focus::length(n.len, bar));
+    }
+    if !app.piano.selected.is_empty() {
+        value += &format!(", {} selected", app.piano.selected.len());
+    }
+    value
 }
 
 fn is_black(key: i32) -> bool {
@@ -906,10 +980,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         node.set_label(format!("Piano roll, {} notes of {} in {pattern}, {} selected", notes.len(), ch.name, app.piano.selected.len()));
     });
     // The keyboard's cursor, while the grid has the keyboard: kept in sight, ringed in the focus
-    // colour, and told to a screen reader as where it stands ("C5, bar 2 beat 3").
-    let keys = app.focus.canvas(ui, &resp);
+    // colour, and told to a screen reader as where it stands ("C5, bar 2 beat 3"), after what the
+    // last key did ("Note added. C5, bar 2 beat 3, on a note 2 steps long").
+    let bindings = if resp.has_focus() { grid_keys() } else { Vec::new() };
+    let keys = app.focus.canvas_with(ui, &resp, bindings.iter().map(|(keys, ..)| *keys).collect());
     if !keys.is_empty() {
-        keyboard(app, &keys, (channel, ch.id, pattern), (tool_grid, bar));
+        keyboard(app, &keys, &bindings, (channel, ch.id, pattern), (tool_grid, bar));
         let (tick, pitch, view) = (app.piano.cursor.0 as f32, f32::from(app.piano.cursor.1), &mut app.piano);
         view.scroll = view.scroll.min(tick).max(tick + tool_grid as f32 - grid.width() / ppt).max(0.0);
         view.top_key = top_row(view.top_key.max(pitch).min(pitch + (grid.height() / key_h).floor() - 1.0));
@@ -920,7 +996,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let top = y_of(f32::from(pitch));
         let at = Rect::from_min_max(pos2(x_of(tick as f32), top), pos2(x_of(tick.saturating_add(tool_grid) as f32), top + key_h));
         g.rect_stroke(at, 2.0, Stroke::new(2.0, t::FOCUS()), egui::StrokeKind::Inside);
-        widgets::access(app, ui, resp.id, |node| node.set_value(format!("{}, {}", key_name(pitch), focus::beat_place(tick, project.beat_ticks(), bar))));
+        let value = cursor_value(app, (tick, pitch), project.beat_ticks(), bar);
+        widgets::access(app, ui, resp.id, |node| node.set_value(value));
     }
     let note_at = |pos: Pos2| notes.iter().enumerate().rev().find(|(_, n)| note_rect(n).contains(pos));
     // A ghost note that can be grabbed: unlocked, and with none of this channel's notes over it.

@@ -28,6 +28,7 @@ mod commands;
 pub mod composer;
 pub mod controllers;
 pub mod demo;
+pub mod gridkeys;
 pub mod hosting;
 pub mod jobs;
 pub mod library;
@@ -78,6 +79,7 @@ pub static COMMANDS: std::sync::LazyLock<Vec<Command>> = std::sync::LazyLock::ne
         bounce::COMMANDS,
         package::COMMANDS,
         pianoroll::COMMANDS,
+        gridkeys::COMMANDS,
         steps::COMMANDS,
         prefs::COMMANDS,
         stretch::COMMANDS,
