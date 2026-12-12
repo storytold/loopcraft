@@ -296,6 +296,64 @@ fn a_browser_item_dropped_on_a_track_header_lands_on_that_track_at_the_playhead(
     assert_eq!(placed, [(2, 768, loopcraft_project::ClipSource::Pattern { index: 0 })], "{}", rig.app().status);
 }
 
+#[test]
+fn a_pattern_or_a_midi_file_dropped_on_the_piano_roll_lands_on_the_grid_line_in_one_undo_step() {
+    let dir = sandbox("pianodrop");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut session = Session::default();
+    session.view = loopcraft_engine::View { channel_rack: false, mixer: false, playlist: false, piano_roll: true, ..session.view.clone() };
+    for start in [0, 96] {
+        session.execute("note.add", &json!({"start": start, "key": 60 + start / 24, "len": 48})).unwrap();
+    }
+    let file = dir.join("riff.mid").to_string_lossy().into_owned();
+    session.execute("file.exportMidi", &json!({"path": file, "what": "pattern"})).unwrap();
+    // The roll shows a new, empty pattern for the first channel.
+    session.execute("pattern.add", &json!({})).unwrap();
+    let mut rig = rig(session);
+    rig.frames(2);
+    let shown = |rig: &Rig| {
+        let project = &rig.app().session.project;
+        project.patterns[1].notes.get(&project.channels[0].id).into_iter().flatten().map(|n| (n.start, n.key)).collect::<Vec<_>>()
+    };
+    // The view starts out a point a tick: the pointer at tick 400 lands on the step line at 384.
+    let at = |rig: &Rig, tick: f32| {
+        let grid = rig.rect("piano.grid");
+        json!([grid.left() + tick, grid.center().y])
+    };
+
+    // A pattern pastes its notes for this channel, its start on the line dropped on.
+    rig.send("ui.drag", json!({"from": "browser.pattern0", "to": at(&rig, 400.0)}));
+    assert_eq!(shown(&rig), [(384, 60), (480, 64)], "{}", rig.app().status);
+    rig.run("edit.undo", json!({}));
+    assert_eq!(shown(&rig), [], "one undo step takes it back");
+    rig.run("edit.redo", json!({}));
+
+    // A MIDI file's notes go in the same way.
+    let folder = dir.to_string_lossy().into_owned();
+    rig.run("browser.addFolder", json!({"path": folder}));
+    rig.h.state_mut().browser_tab = 3;
+    rig.frames(3);
+    let row = |rig: &Rig, tail: &str| rig.app().last_widgets.iter().map(|(id, _)| id.clone()).find(|id| id.starts_with("browser.") && id.ends_with(tail));
+    rig.click(&row(&rig, &format!("browser.dir.{folder}")).expect("the folder is listed"));
+    let riff = row(&rig, "riff.mid").expect("the file is listed");
+    rig.send("ui.drag", json!({"from": riff, "to": at(&rig, 200.0)}));
+    // (The kick's channel takes them on its drum key, as any import into it does.)
+    let starts: Vec<u32> = shown(&rig).iter().map(|(start, _)| *start).collect();
+    assert_eq!(starts, [384, 480, 192, 288], "{}", rig.app().status);
+    assert!(rig.app().session.view.midi_import.is_none());
+    rig.run("edit.undo", json!({}));
+    assert_eq!(shown(&rig), [(384, 60), (480, 64)], "one undo step takes it back");
+
+    // A pattern that holds nothing for the channel shown is nothing to the roll.
+    rig.h.state_mut().browser_tab = 0;
+    rig.run("channel.select", json!({"channel": 1}));
+    rig.frames(3);
+    let before = rig.app().session.project.clone();
+    rig.send("ui.drag", json!({"from": "browser.pattern0", "to": at(&rig, 400.0)}));
+    assert!(*rig.app().session.project == *before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The transport's lead-in and place (to a thousandth of a tick), and whether Record is armed, as
 /// the app last saw them.
 fn transport(rig: &Rig) -> (bool, f64, loopcraft_engine::recopts::LeadIn, bool) {

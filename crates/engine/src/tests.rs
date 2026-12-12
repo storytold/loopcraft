@@ -373,6 +373,29 @@ fn editing_several_notes_at_once() {
     }
 }
 
+#[test]
+fn a_patterns_notes_for_the_channel_paste_into_another_at_a_tick_in_one_step() {
+    let mut s = Session::default();
+    for (start, key) in [(0, 60), (96, 64)] {
+        run(&mut s, "note.add", json!({"start": start, "key": key, "len": 20}));
+    }
+    run(&mut s, "pattern.add", json!({}));
+    run(&mut s, "note.add", json!({"start": 0, "key": 50, "len": 20}));
+    let steps = s.undo.len();
+    assert_eq!(run(&mut s, "note.pastePattern", json!({"from": 0, "start": 384}))["indexes"], json!([1, 2]));
+    assert_eq!(notes_in(&s, 1), [(0, 50, 20), (384, 60, 20), (480, 64, 20)]);
+    assert_eq!(s.undo.len(), steps + 1);
+    // Into the pattern itself, at its start when no tick is given.
+    run(&mut s, "note.pastePattern", json!({"from": 0, "pattern": 0}));
+    assert_eq!(notes_in(&s, 0), [(0, 60, 20), (96, 64, 20), (0, 60, 20), (96, 64, 20)]);
+    // A pattern with nothing for the channel, or one that is not there, pastes nothing.
+    let before = s.project.clone();
+    for bad in [json!({"from": 0, "channel": 1}), json!({"from": 9}), json!({}), json!({"from": -1}), json!({"from": 0, "channel": 99})] {
+        assert!(s.execute("note.pastePattern", &bad).is_err(), "{bad}");
+    }
+    assert!(Arc::ptr_eq(&s.project, &before) || *s.project == *before);
+}
+
 fn notes_in(s: &Session, pattern: usize) -> Vec<(u32, u8, u32)> {
     s.project.patterns[pattern].notes[&1].iter().map(|n| (n.start, n.key, n.len)).collect()
 }

@@ -275,24 +275,29 @@ mod tests {
         assert_eq!((project.channels.len(), project.clips.iter().map(|c| (c.track, c.start)).collect::<Vec<_>>()), (8, vec![(0, 0), (7, 768)]));
         assert_eq!(project.markers.iter().map(|m| m.tick).collect::<Vec<_>>(), [384, 1152]);
 
-        // On the piano roll: a file of several tracks asks which, set to this channel's pattern…
-        drop(&mut app, dragged.on_piano(2)).unwrap();
+        // On the piano roll: a file of several tracks asks which, set to this channel's pattern and the tick dropped on…
+        let on_piano = |app: &LoopcraftApp, payload: &crate::DragPayload, tick| payload.on_piano(&app.session.project, 2, app.session.pattern, tick);
+        let offer = on_piano(&app, &dragged, 192);
+        drop(&mut app, offer).unwrap();
         let shown = app.session.view.midi_import.take().unwrap();
         assert_eq!((shown.options.mode, shown.options.channel, shown.parts.len(), app.session.project.channels.len()), (Mode::IntoPattern, Some(2), 2, 8));
-        // …and one of a single track goes straight in.
+        assert_eq!((shown.options.tick, shown.options.pattern), (192, Some(app.session.pattern)));
+        // …and one of a single track goes straight in, from there.
         let alone = dir.join("alone.mid").to_str().unwrap().to_string();
         let mut one = Session::default();
         for start in [0, 96] {
             one.execute("note.add", &json!({"channel": 0, "start": start, "key": 60})).unwrap();
         }
         one.execute("file.exportMidi", &json!({"path": alone, "what": "pattern"})).unwrap();
-        drop(&mut app, crate::DragPayload::File(alone, "midi".into()).on_piano(2)).unwrap();
+        let offer = on_piano(&app, &crate::DragPayload::File(alone, "midi".into()), 384);
+        drop(&mut app, offer).unwrap();
         let (project, pattern) = (&app.session.project, app.session.pattern);
-        assert_eq!((project.patterns[pattern].notes[&project.channels[2].id].len(), app.session.view.midi_import.is_none()), (2, true));
+        let starts: Vec<u32> = project.patterns[pattern].notes[&project.channels[2].id].iter().map(|n| n.start).collect();
+        assert_eq!((starts, app.session.view.midi_import.is_none()), (vec![384, 480], true));
 
         // Anything else is nothing to the piano roll, and as it was to the rack and the playlist.
         let audio = crate::DragPayload::File("a.wav".into(), "audio".into());
-        assert!(audio.on_piano(0).is_none() && crate::DragPayload::Pattern(0).on_piano(0).is_none());
+        assert!(on_piano(&app, &audio, 0).is_none() && on_piano(&app, &crate::DragPayload::Plugin(loopcraft_project::PluginKind::Reverb), 0).is_none());
         assert_eq!((audio.on_rack(None, 0).map(|offer| offer.0), audio.on_playlist(0, 0).map(|offer| offer.0)), (Some("channel.add"), Some("record.import")));
         std::fs::remove_dir_all(&dir).unwrap();
     }

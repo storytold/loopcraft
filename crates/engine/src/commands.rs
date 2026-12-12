@@ -170,6 +170,14 @@ pub const CORE: &[Command] = &[
     cmd("edit.copy", "Copy", "Edit/Copy", "Ctrl+C", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, false)),
     cmd("edit.cut", "Cut", "Edit/Cut", "Ctrl+X", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, true)),
     cmd("edit.paste", "Paste", "Edit/Paste", "Ctrl+V", "channel?, pattern?, start? (ticks; the copied position when omitted)", paste_notes),
+    cmd(
+        "note.pastePattern",
+        "Paste pattern notes",
+        "",
+        "",
+        "from (the pattern whose notes for the channel are pasted), channel?, pattern?, start? (ticks; where that pattern's start lands, default 0)",
+        paste_pattern,
+    ),
     cmd("note.clear", "Delete all notes", "", "", "channel?, pattern?", note_clear),
     cmd("playlist.addClip", "Add clip", "", "", "track? (0), start (ticks), pattern? | audio (channel index), len? (ticks)", playlist_add_clip),
     cmd("playlist.setClip", "Change clip", "", "", "clip, track?, start?, len?, offset?, muted?", playlist_set_clip),
@@ -1143,6 +1151,24 @@ fn paste_notes(s: &mut Session, p: &Value) -> Result<Value> {
     let from = notes.len();
     notes.extend(clip.into_iter().map(|n| Note { start: (n.start - first).saturating_add(at).min(MAX_TICK), ..n }));
     Ok(json!({"indexes": (from..notes.len()).collect::<Vec<_>>()}))
+}
+
+/// Pastes the notes pattern `from` holds for the channel into the pattern given (the selected
+/// one), its start at `start`: what a pattern dropped on the piano roll does.
+fn paste_pattern(s: &mut Session, p: &Value) -> Result<Value> {
+    let from = p.get("from").and_then(whole).ok_or_else(|| Error::BadParam("'from' (a pattern index) is required".into()))?;
+    let ch = index(p, "channel", s.channel)?;
+    let id = s.project.channels.get(ch).ok_or_else(|| missing("channel", ch))?.id;
+    let source = s.project.patterns.get(from).ok_or_else(|| missing("pattern", from))?;
+    let picked = source.notes.get(&id).cloned().unwrap_or_default();
+    if picked.is_empty() {
+        return Err(Error::NotFound(format!("notes for channel {ch} in pattern {from}")));
+    }
+    let at = tick(p, "start").unwrap_or(0);
+    let notes = notes_mut(s, p)?;
+    let first = notes.len();
+    notes.extend(picked.into_iter().map(|n| Note { start: n.start.saturating_add(at).min(MAX_TICK), ..n }));
+    Ok(json!({"indexes": (first..notes.len()).collect::<Vec<_>>()}))
 }
 
 // ---- automation ----

@@ -3,8 +3,8 @@
 //! lights up. Clicking a folder opens or closes it, an instrument adds a channel, an effect goes
 //! onto the selected mixer track, an audio file is auditioned (and loaded on a double-click).
 //! With the pointer over the browser the arrow keys walk the rows and Enter loads. Audio files,
-//! SoundFonts, plugins and patterns can be dragged out, onto the channel rack, the playlist or a
-//! mixer track: [`DragPayload`]'s methods here say what a drop does where.
+//! SoundFonts, plugins and patterns can be dragged out, onto the channel rack, the playlist, the
+//! piano roll or a mixer track: [`DragPayload`]'s methods here say what a drop does where.
 //!
 //! Its title bar has the options menu, Collapse all and Back (to the row selected before). Any
 //! file, instrument, effect or preset can be starred (from its menu, or the star at its right
@@ -351,12 +351,18 @@ impl DragPayload {
         (kind == "midi").then_some(("file.importMidi", params))
     }
 
-    /// On the piano roll: a MIDI file's notes go into the pattern shown, for `channel`. A file of
-    /// several tracks opens the import dialog set to that, to choose one or all.
-    pub(crate) fn on_piano(&self, channel: usize) -> Option<(&'static str, Value)> {
+    /// On the piano roll showing `pattern` for `channel`, its start at `tick`: a MIDI file's notes
+    /// go in (a file of several tracks opens the import dialog set to that, to choose one or all),
+    /// and so do the notes a pattern holds for the channel. A pattern with none is nothing to it.
+    pub(crate) fn on_piano(&self, project: &Project, channel: usize, pattern: usize, tick: u32) -> Option<(&'static str, Value)> {
         match self {
             DragPayload::File(path, kind) if kind == "midi" => {
-                Some(("view.midiImport", json!({"path": path, "mode": "intoPattern", "channel": channel, "choose": true})))
+                Some(("view.midiImport", json!({"path": path, "mode": "intoPattern", "channel": channel, "pattern": pattern, "tick": tick, "choose": true})))
+            }
+            DragPayload::Pattern(from) => {
+                let id = project.channels.get(channel)?.id;
+                let holds = project.patterns.get(*from)?.notes.get(&id).is_some_and(|notes| !notes.is_empty());
+                holds.then(|| ("note.pastePattern", json!({"from": from, "channel": channel, "pattern": pattern, "start": tick})))
             }
             _ => None,
         }
