@@ -164,12 +164,37 @@ pub(crate) fn moved(app: &mut LoopcraftApp, controls: &[MidiControl]) {
     }
 }
 
-/// Whether remote control takes `control`: with it on, a controller linked to a parameter, or any
-/// while a link waits for the next one. Taken, the pitch wheel and the sustain pedal move what they
-/// are linked to instead of bending or holding the notes.
-pub(crate) fn takes(app: &LoopcraftApp, control: &MidiControl) -> bool {
-    let c = &app.session.controllers;
-    c.switches.midi_remote && (!c.learning.is_empty() || app.session.project.controllers.iter().any(|l| (l.channel, l.cc) == (control.channel, control.cc)))
+/// Which controllers of one poll of the MIDI inputs remote control takes, decided message by
+/// message as `controller.input` will when the poll's moves reach it ([`moved`], in the order
+/// they first moved): a linked controller, and one that a link waiting to be learned goes to.
+/// Taken, the pitch wheel and the sustain pedal move what they are linked to instead of bending
+/// or holding the notes.
+pub(crate) struct Routing {
+    remote: bool,
+    /// Links still waiting for a controller, after those this poll has learned.
+    waiting: usize,
+    learned: Option<(u8, u8)>,
+    /// The controllers this poll learned.
+    claimed: Vec<(u8, u8)>,
+}
+
+impl Routing {
+    pub(crate) fn new(app: &LoopcraftApp) -> Self {
+        let c = &app.session.controllers;
+        Routing { remote: c.switches.midi_remote, waiting: c.learning.len(), learned: c.learned(), claimed: Vec::new() }
+    }
+
+    pub(crate) fn takes(&mut self, app: &LoopcraftApp, control: &MidiControl) -> bool {
+        let source = (control.channel, control.cc);
+        if !self.remote {
+            return false;
+        }
+        if self.waiting > 0 && self.learned != Some(source) && !self.claimed.contains(&source) {
+            (self.waiting, self.learned) = (self.waiting - 1, Some(source));
+            self.claimed.push(source);
+        }
+        self.claimed.contains(&source) || app.session.project.controllers.iter().any(|l| (l.channel, l.cc) == source)
+    }
 }
 
 /// What an external clock sent: with Follow external MIDI clock on the transport starts, stops and

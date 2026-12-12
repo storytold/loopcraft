@@ -1478,6 +1478,7 @@ impl LoopcraftApp {
         // shortcut: notes are taken once a frame, so they sound up to a frame late; hand them to
         // the renderer from the MIDI thread when that is too loose.
         let (mut moved, mut pressed, mut bend) = (Vec::<midi::MidiControl>::new(), Vec::<(Option<u8>, f32)>::new(), None);
+        let mut routing = controllers::Routing::new(self);
         for (port, event) in self.settings.midi_events() {
             match event {
                 midi::MidiEvent::Note(note) if perform::midi(self, note) => {}
@@ -1485,18 +1486,22 @@ impl LoopcraftApp {
                     let vel = prefs::velocity_of(&port).apply(note.vel);
                     self.play(note.key, vel > 0, Some(f32::from(vel) / 127.0));
                 }
+                midi::MidiEvent::Control(control) if !routing.takes(self, &control) => match control.pedal() {
+                    Some(down) => self.pedal(down),
+                    None => bend = control.bend().or(bend),
+                },
                 midi::MidiEvent::Control(control) => {
-                    let linked = controllers::takes(self, &control);
-                    match control.pedal() {
-                        Some(down) if !linked => self.pedal(down),
-                        // A sweep is many messages: only where each controller stands by now is acted on.
-                        _ => {
-                            if !linked {
-                                bend = control.bend().or(bend);
-                            }
-                            moved.retain(|m| (m.channel, m.cc) != (control.channel, control.cc));
-                            moved.push(control);
-                        }
+                    // Taken by a link, the pedal lets go of what it held and the wheel of its bend.
+                    if control.pedal().is_some() && self.pedal {
+                        self.pedal(false);
+                    } else if control.bend().is_some() && self.bent.is_some() {
+                        bend = bend.or(Some(0.0));
+                    }
+                    // A sweep is many messages: only where each controller stands by now is acted
+                    // on, in the order they first moved, as the routing learned them.
+                    match moved.iter_mut().find(|m| (m.channel, m.cc) == (control.channel, control.cc)) {
+                        Some(m) => *m = control,
+                        None => moved.push(control),
                     }
                 }
                 midi::MidiEvent::Pressure { key, value, .. } => {

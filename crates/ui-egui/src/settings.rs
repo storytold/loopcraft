@@ -1050,17 +1050,41 @@ mod tests {
         play(&mut app, [0xB0, 64, 0]);
         assert!(app.held.is_empty() && app.sustained.is_empty());
 
-        // Linked, the wheel moves the tempo and the pedal the channel's volume: neither touches the notes.
+        // Linked while the wheel is bent and the pedal down, the wheel moves the tempo and the pedal the
+        // channel's volume. Taking over, the wheel lets the bend go and the pedal what it held, recorded that long.
+        app.recording = true;
+        app.transport = crate::Transport { playing: true, tick: 0.0 };
+        play(&mut app, [0x90, 69, 127]);
+        play(&mut app, [0xB0, 64, 127]);
+        app.transport.tick = 24.0;
+        play(&mut app, [0x80, 69, 0]);
         app.exec("controller.link", json!({"target": {"type": "tempo"}, "cc": PITCH_BEND}));
         app.exec("controller.link", json!({"target": {"type": "channel-volume", "channel": ch + 1}, "cc": 64}));
         app.exec("options.midiRemote", json!({"on": true}));
-        play(&mut app, [0x90, 69, 127]);
         play(&mut app, [0xE0, 0x7F, 0x7F]);
-        assert_eq!(app.session.project.tempo, TEMPO_RANGE.1);
-        assert!(near(hz(&app), 311.13), "the voice keeps the bend it had: {}", hz(&app));
+        assert_eq!((app.session.project.tempo, app.bent), (TEMPO_RANGE.1, None));
+        assert!(near(hz(&app), 440.0), "the held voice is back in the middle: {}", hz(&app));
+        app.transport.tick = 48.0;
+        play(&mut app, [0xB0, 64, 0]);
+        assert!(app.session.project.channels[ch].volume == 0.0 && !app.pedal && app.held.is_empty() && app.sustained.is_empty());
+        let notes: Vec<_> = app.session.project.patterns[0].notes.values().flatten().map(|n| (n.key, n.start, n.len)).collect();
+        assert_eq!(notes, [(69, 0, 48)], "held until the pedal came up");
+        app.recording = false;
+        hz(&app);
         play(&mut app, [0xB0, 64, 127]);
-        play(&mut app, [0x80, 69, 0]);
+        play(&mut app, [0x90, 60, 127]);
+        assert!(near(hz(&app), 261.63), "a new note is not bent: {}", hz(&app));
+        play(&mut app, [0x80, 60, 0]);
         assert!(app.session.project.channels[ch].volume == 1.0 && !app.pedal && app.held.is_empty(), "the key was let go, not held");
+
+        // In one poll, a knob that a waiting link learns does not take the unlinked pedal and wheel after it.
+        app.exec("controller.learn", json!({"target": {"type": "channel-pan", "channel": ch + 1}}));
+        ports.sent.borrow_mut().extend([("Keys", [0xB0, 10, 0]), ("Keys", [0xB1, 64, 127]), ("Keys", [0xE1, 0x7F, 0x7F])]);
+        app.midi_input();
+        assert!(app.session.project.controllers.iter().any(|l| (l.channel, l.cc) == (0, 10)));
+        assert_eq!((app.pedal, app.bent), (true, Some(ch)));
+        play(&mut app, [0xB1, 64, 0]);
+        play(&mut app, [0xE1, 0, 0x40]);
         // Remote control off, they play again.
         app.exec("options.midiRemote", json!({"on": false}));
         play(&mut app, [0xB0, 64, 127]);

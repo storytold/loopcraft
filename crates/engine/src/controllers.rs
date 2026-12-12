@@ -152,6 +152,11 @@ impl Controllers {
         })
     }
 
+    /// The controller the last link was learned from: it does not take the next one in line.
+    pub fn learned(&self) -> Option<(u8, u8)> {
+        self.learned
+    }
+
     /// Another project: what was tweaked and what waited were the old one's.
     pub(crate) fn forget(&mut self) {
         (self.last_tweaked, self.learned, self.linking) = (None, None, None);
