@@ -112,6 +112,19 @@ left chooses what the stems show (**Velocity**, **Pan** or **Fine pitch**) and o
 
 Notes are shaded by velocity; **View ▸ Velocity shading** switches that off.
 
+## From the browser
+
+Drag a MIDI file or a pattern out of the [browser](browser.md) onto the grid. A line marks the snap
+line at or before the pointer (hold <kbd>Alt</kbd> to place freely), and the notes go into the
+pattern shown, for the channel shown, starting there:
+
+- **A MIDI file:** its notes. A file of several tracks or channels opens the
+  [import dialog](files.md) set to **Into pattern**, to take one part or all of them.
+- **A pattern:** the notes that pattern holds for the channel shown, its start on the line. A
+  pattern with no notes for the channel cannot be dropped.
+
+Anything else shows no drop. Each drop is one step to undo.
+
 ## From the keyboard
 
 With the keyboard on the grid (<kbd>Tab</kbd> to it, or <kbd>Ctrl</kbd>+<kbd>F6</kbd> to the piano
@@ -128,4 +141,3 @@ or shorter. The full table is under [Keyboard and screen readers](interface.md#k
   are the pointer's.
 - Arpeggiate works on chords; on single notes it changes nothing.
 - No per-note filter or release settings.
-- Nothing can be dropped onto the piano roll from the browser.

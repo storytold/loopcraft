@@ -485,6 +485,9 @@ pub(crate) struct Drag {
     pub payload: DragPayload,
     label: String,
     drop: Option<(&'static str, Value)>,
+    /// Whether a panel under the pointer answered this frame, taking the drop or turning it down:
+    /// either way what it covers (a mixer strip behind it) is not offered the drop.
+    claimed: bool,
 }
 
 pub struct LoopcraftApp {
@@ -1302,27 +1305,29 @@ impl LoopcraftApp {
 
     /// Starts a drag out of the browser.
     pub(crate) fn start_drag(&mut self, payload: DragPayload, label: &str) {
-        self.drag = Some(Drag { payload, label: label.to_string(), drop: None });
+        self.drag = Some(Drag { payload, label: label.to_string(), drop: None, claimed: false });
     }
 
     /// A panel under a drag out of the browser says what letting go there would do. Returns whether
-    /// that is anything, for the panel to mark the place.
+    /// that is anything, for the panel to mark the place. Nothing means no drop there at all.
     pub(crate) fn offer_drop(&mut self, offer: impl FnOnce(&DragPayload) -> Option<(&'static str, Value)>) -> bool {
         let Some(drag) = &mut self.drag else { return false };
+        drag.claimed = true;
         drag.drop = offer(&drag.payload);
         drag.drop.is_some()
     }
 
     /// The drag out of the browser, once the panels have made their offers: its lettering follows
     /// the pointer, letting go runs the offer and Esc lets it fall. The mixer makes no offer of
-    /// its own: an effect goes to the track whose controls are under the pointer.
+    /// its own: an effect goes to the track whose controls are under the pointer, unless a panel in
+    /// front of them answered for the place.
     fn finish_drag(&mut self, ctx: &egui::Context) {
         let Some(mut drag) = self.drag.take() else { return };
         let (pos, down, cancel) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.key_pressed(egui::Key::Escape)));
         let Some(pos) = pos.filter(|_| !cancel) else { return };
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag")));
         let mut drop = drag.drop.take();
-        if drop.is_none() {
+        if !std::mem::take(&mut drag.claimed) {
             let strips = self.widgets.iter().filter_map(|(id, rect)| Some((id.strip_prefix("mixer.")?.split('.').next()?.parse::<usize>().ok()?, *rect)));
             let strip = strips.fold(std::collections::BTreeMap::new(), |mut all, (i, rect)| {
                 all.entry(i).and_modify(|strip: &mut Rect| *strip = strip.union(rect)).or_insert(rect);

@@ -1,8 +1,8 @@
 # Browser
 
 What you can do here: see what the project holds, find instruments and effects, browse your own
-folders of sounds, hear a file before you use it, and drag things into the rack, the playlist and
-the mixer.
+folders of sounds, hear a file before you use it, and drag things into the rack, the playlist, the
+piano roll and the mixer.
 
 Show or hide it with <kbd>Alt</kbd>+<kbd>F8</kbd>.
 
@@ -70,11 +70,11 @@ matches in the project, the plugins and your folders. <kbd>Esc</kbd> or the cros
 | An instrument | The rack | A new channel |
 | An effect | A mixer strip | The effect in that track's next free slot |
 | A MIDI file | The rack or the playlist grid | A channel for each of its tracks, with their patterns and clips (the project keeps its tempo) |
-| A MIDI file | The piano roll's grid | Its notes for the channel shown, in the pattern shown; a file of several tracks asks which |
+| A MIDI file | The piano roll's grid | Its notes for the channel shown, in the pattern shown, from the snap line at or before the pointer; a file of several tracks asks which |
+| A pattern (PROJECT tab) | The piano roll's grid | Its notes for the channel shown, pasted into the pattern shown with its start on the snap line at or before the pointer (a pattern with none for that channel cannot be dropped) |
 
 ## Known limits
 
-- Only a MIDI file can be dropped onto the piano roll.
 - Automation clips are not listed in the browser.
 - Favourites, tags, folders and the plugin list are kept per user, not per project.
 - A tag is kept by a pattern's or channel's place in the list: it stays with the place, not with

@@ -133,8 +133,9 @@ click on a MIDI file in the browser shows the same line in the hint bar.)
 From the browser a MIDI file can also be dragged: onto the **channel rack** or the **playlist** it
 is added to the project at once (on the playlist its clips start on the track and at the bar under
 the pointer), and the project keeps its tempo; onto the **piano roll** its notes go into the pattern
-shown, for the channel shown. A file of several tracks dragged onto the piano roll opens the dialog
-set to Into pattern, to choose one or all.
+shown, for the channel shown, the file's start on the snap line at or before the pointer. A file of
+several tracks dragged onto the piano roll opens the dialog set to Into pattern and to that place,
+to choose one or all.
 
 What becomes of what is in a MIDI file:
 

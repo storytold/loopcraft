@@ -354,6 +354,27 @@ fn a_pattern_or_a_midi_file_dropped_on_the_piano_roll_lands_on_the_grid_line_in_
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn what_the_piano_roll_turns_down_does_not_fall_through_to_a_mixer_behind_it() {
+    crate::rig::scratch_data();
+    let mut session = Session::default();
+    session.view = loopcraft_engine::View { channel_rack: false, playlist: false, mixer: true, piano_roll: true, ..session.view.clone() };
+    let mut rig = rig(session);
+    // Windows: the mixer maximised, the piano roll floating in front of it.
+    rig.run("view.layout", json!({"tiled": false}));
+    rig.h.state_mut().session.view.floating = loopcraft_engine::views::Floating { piano_roll: true, ..loopcraft_engine::views::Floating::default() };
+    rig.frames(2);
+    rig.run("view.pianoRoll", json!({"open": true}));
+    rig.frames(3);
+    // A point of the piano roll's grid with a mixer strip's controls behind it.
+    let grid = rig.rect("piano.grid");
+    let strips: Vec<egui::Rect> = rig.app().last_widgets.iter().filter(|(id, _)| id.starts_with("mixer.")).map(|(_, rect)| *rect).collect();
+    let behind = strips.iter().map(|strip| strip.intersect(grid)).find(|both| both.is_positive()).expect("the piano roll covers a mixer strip");
+    let before = rig.app().session.project.clone();
+    rig.send("ui.drag", json!({"from": "browser.plugin.reverb", "to": [behind.center().x, behind.center().y]}));
+    assert!(*rig.app().session.project == *before, "the effect went to the covered mixer");
+}
+
 /// The transport's lead-in and place (to a thousandth of a tick), and whether Record is armed, as
 /// the app last saw them.
 fn transport(rig: &Rig) -> (bool, f64, loopcraft_engine::recopts::LeadIn, bool) {
