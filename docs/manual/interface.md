@@ -320,12 +320,16 @@ jumping to a marker; it leaves <kbd>Space</kbd> to the transport.
 ### Screen readers
 
 On Windows, macOS and Linux a screen reader hears each control's role, name, state and value:
-"Kick, channel 1, step 5, button, pressed", "Insert 1, volume, slider, -6.0 dB". Buttons, switches,
+"Step 5, button, pressed", "Volume, slider, -6.0 dB". Buttons, switches,
 sliders, tabs, menu entries, drop-downs, the browser's tree and text fields are all told, and the
 reader's own "press", "increase" and "decrease" work on them. The hint bar's text is each
 control's description.
 
-A step of the rack is told with its place in the row ("step 5 of 16") and whether it is on.
+A row of the channel rack is a group named by its channel ("Kick, channel 1"), a strip of the
+mixer one named by its track ("Insert 1"), and the page a window shows (a sampler's Sample, Amp or
+Filter) one named as its tab: a reader says the group as the keyboard comes into it, and the
+controls in it by what they are there ("Audible", "Panning", "Volume", "Step 5"). A step of the
+rack is told with its place in the row ("step 5 of 16") and whether it is on.
 
 The piano roll and the playlist are drawings. Each says what it holds ("Piano roll, 12 notes of
 Lead in Pattern 3, 2 selected"), and every note or clip in sight is listed with its pitch or name,

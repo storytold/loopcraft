@@ -443,10 +443,17 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
     top += tabs;
 
     let cell_at = |column: usize, row: usize| Rect::from_min_size(pos2(rect.left() + 6.0 + CELL.x * column as f32, top + CELL.y * row as f32), CELL);
+    // The page in sight is a group to a screen reader, named as its tab is, its knobs within it.
+    let knobs = Rect::from_min_size(pos2(rect.left() + 6.0, top), vec2(rect.width() - 12.0, CELL.y * rows as f32));
+    let mut paged = pages.get(page).map(|(name, _)| widgets::group(app, ui, egui::Id::new((&tag, "page", page)), knobs, || (*name).to_string()));
+    let knob_ui = match paged.as_mut() {
+        Some(page_ui) => page_ui,
+        None => &mut *ui,
+    };
     for (i, (column, row)) in shown.iter().copied().zip(cells.iter().copied()) {
         let Some(listed) = params.get(i) else { continue };
         let (id, d) = if kit { pads::knob(&tag, i, listed) } else { (format!("{tag}.{}", listed.id), *listed) };
-        if let Some(v) = control(app, ui, cell_at(column, row), &id, &d, plugin.get(i), false, Some(automation_target(project, target, i))) {
+        if let Some(v) = control(app, knob_ui, cell_at(column, row), &id, &d, plugin.get(i), false, Some(automation_target(project, target, i))) {
             set_param(app, target, &id, listed.id, v);
         }
     }
