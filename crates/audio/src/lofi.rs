@@ -2,7 +2,8 @@
 //! wanders slowly and quivers fast, which bends the pitch; the tape saturates, passes a narrower
 //! band, and hisses; the record crackles, each tick a rare impulse ringing in a small resonator.
 //! The noise is drawn from generators that start the same in every chain, so two renders of a
-//! song are the same.
+//! song are the same. The hiss and the crackle are the sound of the tape or record running, and
+//! it runs while the song plays: with the transport stopped only what comes in is heard.
 
 use std::f32::consts::{SQRT_2, TAU};
 
@@ -20,6 +21,8 @@ const TICK: f32 = 0.5;
 /// Ticks a second at full crackle, and where they ring, in Hz.
 const TICKS: f32 = 30.0;
 const TICK_HZ: f32 = 3000.0;
+/// Seconds the hiss and the crackle take to come in as the song starts and to go as it stops.
+const SPIN: f32 = 0.02;
 
 pub(crate) struct LoFi {
     lines: [DelayLine; 2],
@@ -31,6 +34,8 @@ pub(crate) struct LoFi {
     hiss: Noise,
     crackle: Noise,
     ring: Svf,
+    /// How far the medium is up to speed, from 0 (stopped: no noise) to 1 (running).
+    running: f32,
 }
 
 impl LoFi {
@@ -44,6 +49,7 @@ impl LoFi {
             hiss: Noise(0x1F2E_3D4C),
             crackle: Noise(0x5A69_7887),
             ring: Svf::default(),
+            running: 0.0,
         }
     }
 
@@ -66,14 +72,17 @@ impl LoFi {
         let top = (top < 19999.0).then(|| Svf::coefs(svf_g(top, sr), SQRT_2));
         let bottom = (age > 0.0).then(|| Svf::coefs(svf_g(20.0 + age * 180.0, sr), SQRT_2));
         let (chance, ring, wet) = (crackle * TICKS / sr, Svf::coefs(svf_g(TICK_HZ, sr), 0.5), p.get(lf::MIX));
+        // The medium runs while the song moves, and comes up to speed or stops in a moment.
+        let (spin, step) = (if ctx.song.tps > 0.0 { 1.0 } else { 0.0 }, 1.0 / (SPIN * sr).max(1.0));
         ctx.run(l, r, |_, a, b| {
             self.wow = fract(self.wow + WOW.0 / sr);
             self.flutter = fract(self.flutter + FLUTTER.0 / sr);
+            self.running = if self.running < spin { (self.running + step).min(spin) } else { (self.running - step).max(spin) };
             // No wear, no delay: the swing is all on the late side of the frame just written.
             let delay = 1.0 + wow * (1.0 + (self.wow * TAU).sin()) + flutter * (1.0 + (self.flutter * TAU).sin());
             // A tick now and then, of any size either way, ringing on in the resonator.
             let tick = if self.crackle.next() * 0.5 + 0.5 < chance { self.crackle.next() } else { 0.0 };
-            let noise = self.hiss.next() * hiss + self.ring.step(tick, 0.5, ring).1 * crackle * TICK;
+            let noise = (self.hiss.next() * hiss + self.ring.step(tick * self.running, 0.5, ring).1 * crackle * TICK) * self.running;
             let mut out = [a, b];
             for ((x, line), [high, low]) in out.iter_mut().zip(&mut self.lines).zip(&mut self.band) {
                 line.write(*x);

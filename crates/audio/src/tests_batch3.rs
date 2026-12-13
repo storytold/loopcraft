@@ -319,7 +319,7 @@ fn vowel_filter_peaks_at_the_formants_of_its_vowel() {
 fn lofi_wobbles_the_pitch_narrows_the_band_and_adds_as_much_hiss_as_asked() {
     // Everything off: the sound as it came.
     let clean = [(lf::WOW, 0.0), (lf::FLUTTER, 0.0), (lf::SATURATION, 0.0), (lf::BANDWIDTH, 20000.0), (lf::HISS, 0.0), (lf::CRACKLE, 0.0)];
-    let lofi = |set: &[(usize, f32)], input: &[f32]| through(plugin_with(PluginKind::LoFi, &[&clean[..], set].concat()), input);
+    let lofi = |set: &[(usize, f32)], input: &[f32]| playing(&plugin_with(PluginKind::LoFi, &[&clean[..], set].concat()), input, 512);
     let tone = sine(1000.0, 0.5, 4 * 44100);
     assert!(lofi(&[], &tone) == tone);
 
@@ -336,6 +336,13 @@ fn lofi_wobbles_the_pitch_narrows_the_band_and_adds_as_much_hiss_as_asked() {
     let hiss = |amount: f32| rms(&lofi(&[(lf::HISS, amount)], &silence));
     assert!(hiss(0.0) == 0.0 && hiss(1.0) > 0.005 && hiss(1.0) < 0.02 && (hiss(1.0) / hiss(0.5) - 2.0).abs() < 0.05, "{} {}", hiss(1.0), hiss(0.5));
     assert!((hiss(0.25) / hiss(0.5) - 0.5).abs() < 0.02);
+    // The tape runs with the song: standing still, all the wear there is makes no sound of its own.
+    let worn = plugin_with(PluginKind::LoFi, &[(lf::HISS, 1.0), (lf::CRACKLE, 1.0), (lf::AGE, 1.0)]);
+    let ([still, _], _) = chain_run(|_| worn.clone(), [&silence, &silence], None, 0.0, 512);
+    assert!(still.iter().all(|s| *s == 0.0));
+    // It comes up to speed as the song starts, in a moment and without a click.
+    let ([moving, _], _) = chain_run(|_| worn.clone(), [&silence, &silence], None, TPS, 512);
+    assert!(rms(&moving[..22050]) > 0.005 && moving[..64].iter().all(|s| s.abs() < 0.05));
     // Crackle: rare ticks, most of the time nothing; the same ones in every render.
     let crackle = lofi(&[(lf::CRACKLE, 1.0)], &vec![0.0; 4 * 44100]);
     let loud = crackle.iter().filter(|s| s.abs() > 0.01).count();
@@ -355,7 +362,7 @@ fn lofi_wobbles_the_pitch_narrows_the_band_and_adds_as_much_hiss_as_asked() {
     // (Against the middle of the band, which the saturation has made louder.)
     let ends = |x: &[f32]| [density(x, 8000.0, 10000.0), density(x, 20.0, 60.0)].map(|end| end / density(x, 500.0, 1000.0));
     assert!(ends(&aged)[0] < ends(&noise)[0] * 0.5 && ends(&aged)[1] < ends(&noise)[1] * 0.5, "{:?} {:?}", ends(&aged), ends(&noise));
-    assert!(rms(&through(plugin_with(PluginKind::LoFi, &[&clean[..], &[(lf::AGE, 1.0)]].concat()), &silence)) > 0.001, "an old tape hisses");
+    assert!(rms(&playing(&plugin_with(PluginKind::LoFi, &[&clean[..], &[(lf::AGE, 1.0)]].concat()), &silence, 512)) > 0.001, "an old tape hisses");
     // Full-scale noise at every extreme stays bounded.
     for age in [0.0, 1.0] {
         let all: Vec<(usize, f32)> = PluginKind::LoFi.params().iter().enumerate().map(|(i, d)| (i, if i == lf::AGE { age } else { d.max })).collect();
@@ -827,11 +834,12 @@ fn a_song_of_the_new_kinds_is_the_same_in_every_render_and_allocates_nothing_onc
     let mut r = Renderer::new(smart, bank, 24000.0);
     let mut block = vec![0.0f32; 2 * 24000];
     (0..12).for_each(|_| r.render(&mut block));
-    // The stutter and everything on the strings' track; the lo-fi hisses on, into what comes after it.
-    assert_eq!(r.effects_asleep(), 4);
+    // Every one of them: with the song stopped, the lo-fi's tape stands still and does not hiss.
+    assert_eq!(r.effects_asleep(), 8);
     r.note_on(strings, 60, 1.0);
     r.render(&mut block);
-    assert!(r.effects_asleep() == 1 && peak(&block) > 0.01);
+    // The strings' track and the master wake; the first track's three sleep on.
+    assert!(r.effects_asleep() == 3 && peak(&block) > 0.01, "{}", r.effects_asleep());
 }
 
 /// Prints what the heavier of the new kinds cost: `cargo test --release -p loopcraft-audio batch3_cost -- --ignored --nocapture`.
