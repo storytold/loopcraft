@@ -489,9 +489,12 @@ fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let state: Insert = serde_json::from_value(json).map_err(|e| not_a_state(e.to_string()))?;
     let effects = state.effects.len().min(MAX_EFFECTS);
+    let at = index(p, "insert", s.insert)?;
     adopt(insert_mut(s, p)?, state);
-    reslot(s, index(p, "insert", s.insert)?, |_| None);
-    Ok(json!({"effects": effects}))
+    reslot(s, at, |_| None);
+    // The files its effects play (a reverb's impulse response) are read, or reported.
+    let given: Vec<_> = s.project.mixer.get(at).map_or(Vec::new(), |insert| insert.effects.iter().map(|slot| slot.plugin.clone()).collect());
+    Ok(json!({"effects": effects, "warnings": s.load_impulses(&given)}))
 }
 
 fn layout(s: &mut Session, p: &Value) -> Result<Value> {
@@ -737,7 +740,7 @@ mod tests {
         let path = saved["path"].as_str().unwrap().to_string();
         assert!(path.ends_with("drums.loopmix") && s.revision == revision, "saving changes nothing in the project");
         s.insert = 6;
-        assert_eq!(run(&mut s, "mixer.loadState", json!({"path": path})), json!({"effects": 1}));
+        assert_eq!(run(&mut s, "mixer.loadState", json!({"path": path})), json!({"effects": 1, "warnings": []}));
         let (from, to) = (&s.project.mixer[1], &s.project.mixer[6]);
         assert_eq!((&to.name, to.volume, &to.effects, to.muted, &to.sends), (&from.name, from.volume, &from.effects, false, &Vec::new()));
         run(&mut s, "edit.undo", json!({}));
@@ -760,6 +763,57 @@ mod tests {
         assert!(s.execute("mixer.loadState", &json!({"path": dir.join("none.loopmix").to_str().unwrap()})).is_err());
         assert!(s.execute("mixer.loadState", &json!({})).is_err() && s.execute("mixer.saveState", &json!({"insert": 999, "path": path})).is_err());
         assert_eq!(s.project, before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_track_state_brings_its_impulse_response_into_a_fresh_session() {
+        use loopcraft_audiofile::{WavFormat, encode_wav};
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        let dir = std::env::temp_dir().join(format!("loopcraft-mixer-impulse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut echo = vec![0.0f32; 1600];
+        echo[800] = 0.5;
+        let wav = encode_wav(&loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![echo] }, WavFormat::Float32);
+        let file = dir.join("echo.wav");
+        std::fs::write(&file, &wav).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "convolution"}));
+        run(&mut s, "mixer.effect", json!({"insert": 1, "slot": 0, "sample": file.to_str().unwrap()}));
+        let state = dir.join("verb.loopmix");
+        run(&mut s, "mixer.saveState", json!({"insert": 1, "path": state.to_str().unwrap()}));
+
+        // A fresh session reads the file the state's reverb plays.
+        let mut fresh = Session::default();
+        assert_eq!(run(&mut fresh, "mixer.loadState", json!({"insert": 2, "path": state.to_str().unwrap()}))["warnings"], json!([]));
+        assert_eq!(fresh.sample(file.to_str().unwrap()).map(|a| a.sample_rate), Some(8000));
+        // A file that is gone is reported, and the reverb plays its synthesised space.
+        std::fs::remove_file(&file).unwrap();
+        let mut gone = Session::default();
+        let warnings = run(&mut gone, "mixer.loadState", json!({"insert": 2, "path": state.to_str().unwrap()}))["warnings"].clone();
+        assert!(warnings.as_array().is_some_and(|w| w.len() == 1 && w[0].as_str().is_some_and(|w| w.contains("echo.wav"))), "{warnings}");
+        // A file that claims a rate no response is read at is reported as well.
+        let mut wild = wav.clone();
+        // (The rate is 12 bytes into the format chunk.)
+        let rate = wild.windows(4).position(|w| w == b"fmt ").unwrap() + 12;
+        wild[rate..rate + 4].copy_from_slice(&4_000_000_000u32.to_le_bytes());
+        std::fs::write(&file, &wild).unwrap();
+        let mut odd = Session::default();
+        let warnings = run(&mut odd, "mixer.loadState", json!({"insert": 2, "path": state.to_str().unwrap()}))["warnings"].clone();
+        assert!(warnings.as_array().is_some_and(|w| w.len() == 1 && w[0].as_str().is_some_and(|w| w.contains("sample rate"))), "{warnings}");
+        // So is one that was in the bank already (a sampler's, say), once.
+        let mut cached = Session::default();
+        cached.add_sample(file.to_str().unwrap(), loopcraft_dsp::AudioBuffer { sample_rate: 1, channels: vec![vec![0.5; 10]] });
+        let warnings = run(&mut cached, "mixer.loadState", json!({"insert": 2, "path": state.to_str().unwrap()}))["warnings"].clone();
+        assert!(warnings.as_array().is_some_and(|w| w.len() == 1 && w[0].as_str().is_some_and(|w| w.contains("sample rate"))), "{warnings}");
+        cached.add_sample("silent.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 10]] });
+        let warnings = run(&mut cached, "mixer.effect", json!({"insert": 2, "slot": 0, "sample": "silent.wav"}))["warnings"].clone();
+        assert!(warnings.as_array().is_some_and(|w| w.len() == 1 && w[0].as_str().is_some_and(|w| w.contains("silence"))), "{warnings}");
+        // And a project opened with such a response in the bank says so too.
+        let mut opened = Session::default();
+        opened.add_sample("silent.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 10]] });
+        let warnings = opened.replace_project((*cached.project).clone(), None);
+        assert!(warnings.iter().filter(|w| w.starts_with("silent.wav: ") && w.contains("silence")).count() == 1, "{warnings:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

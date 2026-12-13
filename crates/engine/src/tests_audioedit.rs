@@ -217,6 +217,34 @@ fn an_effect_renders_over_the_selection_with_its_tail_now_or_as_a_job() {
 }
 
 #[test]
+fn no_effect_renders_at_a_rate_far_outside_the_usual() {
+    let mut s = Session::default();
+    s.add_sample("odd.wav", AudioBuffer { sample_rate: 1, channels: vec![vec![0.5; 100]] });
+    let plugin = Plugin { sample: "odd.wav".into(), ..Plugin::new(PluginKind::Sampler) };
+    let i = s.edit().add_channel(Channel { plugin, ..Channel::default() });
+    run(&mut s, "audio.edit", json!({"channel": i}));
+    for kind in ["convolution", "reverb"] {
+        let refused = s.execute("audio.op", &json!({"op": "effect", "kind": kind, "from": 0, "to": 100}));
+        assert!(matches!(&refused, Err(crate::Error::BadParam(m)) if m.contains("1 Hz")), "{refused:?}");
+    }
+    assert_eq!(shown(&s).sample_rate, 1);
+
+    // Nor at a rate an effect's impulse response would take megabytes of filter to reach.
+    let mut s = Session::default();
+    s.add_sample("clip.wav", AudioBuffer { sample_rate: 4001, channels: vec![vec![0.5; 100]] });
+    s.add_sample("far.wav", AudioBuffer { sample_rate: 384_000, channels: vec![vec![0.5; 100]] });
+    let plugin = Plugin { sample: "clip.wav".into(), ..Plugin::new(PluginKind::Sampler) };
+    let i = s.edit().add_channel(Channel { plugin, ..Channel::default() });
+    run(&mut s, "audio.edit", json!({"channel": i}));
+    run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "convolution"}));
+    run(&mut s, "mixer.effect", json!({"insert": 1, "slot": 0, "sample": "far.wav"}));
+    let refused = s.execute("audio.op", &json!({"op": "effect", "insert": 1, "slot": 0, "from": 0, "to": 100}));
+    assert!(matches!(&refused, Err(crate::Error::BadParam(m)) if m.contains("far.wav")), "{refused:?}");
+    run(&mut s, "mixer.effect", json!({"insert": 1, "slot": 0, "sample": ""}));
+    run(&mut s, "audio.op", json!({"op": "effect", "insert": 1, "slot": 0, "from": 0, "to": 100}));
+}
+
+#[test]
 fn the_envelope_and_the_markers_ride_along_and_markers_make_pads() {
     let (mut s, dir, i) = session("marks");
     run(&mut s, "audio.envelope", json!({"points": [[0, 0], [8000, -60], [4000, -6.0206]]}));

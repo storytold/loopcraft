@@ -956,23 +956,43 @@ mod tests {
         rig.frames(8);
     }
 
+    /// The control a screen reader finds by its role and name; `Kick, channel 1 › Step 5` is the
+    /// control named `Step 5` in the group named `Kick, channel 1`.
+    fn find<'a>(rig: &'a Rig, role: Role, label: &'a str) -> egui_kittest::Node<'a> {
+        match label.split_once(" › ") {
+            Some((group, label)) => rig.h.get_by_role_and_label(Role::Group, group).get_by_role_and_label(role, label),
+            None => rig.h.get_by_role_and_label(role, label),
+        }
+    }
+
     /// Puts the keyboard on a control the way a screen reader does.
     fn focus(rig: &mut Rig, role: Role, label: &str) {
-        rig.h.get_by_role_and_label(role, label).focus();
+        find(rig, role, label).focus();
         rig.frames(3);
     }
 
-    /// The name of the control that has the keyboard, as a screen reader says it.
+    /// The name of the control that has the keyboard, as a screen reader says it: after the name
+    /// of the group it is in, if it is in one (`Kick, channel 1 › Step 5`).
     fn focused(rig: &Rig) -> String {
-        rig.h.query_by(|node| node.is_focused() && node.role() != Role::Window).and_then(|node| node.accesskit_node().label()).unwrap_or_default()
+        let Some(node) = rig.h.query_by(|node| node.is_focused() && node.role() != Role::Window) else { return String::new() };
+        let node = node.accesskit_node();
+        let label = node.label().unwrap_or_default();
+        let mut up = node.parent();
+        while let Some(parent) = up {
+            if parent.role() == Role::Group {
+                return format!("{} › {label}", parent.label().unwrap_or_default());
+            }
+            up = parent.parent();
+        }
+        label
     }
 
     fn toggled(rig: &Rig, role: Role, label: &str) -> Option<Toggled> {
-        rig.h.get_by_role_and_label(role, label).accesskit_node().toggled()
+        find(rig, role, label).accesskit_node().toggled()
     }
 
     fn click(rig: &mut Rig, role: Role, label: &str) {
-        rig.h.get_by_role_and_label(role, label).click_accesskit();
+        find(rig, role, label).click_accesskit();
         rig.frames(4);
     }
 
@@ -990,19 +1010,19 @@ mod tests {
         click(&mut rig, Role::Button, "Stop");
         assert!(!rig.app().transport.playing);
 
-        // A step of the rack says whose it is and whether it is on.
-        let step = "Kick, channel 1, step 5";
+        // A step of the rack is in its row's group, and says whether it is on.
+        let step = "Kick, channel 1 › Step 5";
         assert_eq!(toggled(&rig, Role::Button, step), Some(Toggled::False));
         click(&mut rig, Role::Button, step);
         assert_eq!(toggled(&rig, Role::Button, step), Some(Toggled::True));
         let project = rig.app().session.project.clone();
         assert_eq!(project.patterns[0].notes[&project.channels[0].id][0].start, 4 * TICKS);
         // A light is a switch; its hit area is no smaller than the least there is room for.
-        assert_eq!(toggled(&rig, Role::Switch, "Kick, audible"), Some(Toggled::True));
+        assert_eq!(toggled(&rig, Role::Switch, "Kick, channel 1 › Audible"), Some(Toggled::True));
         assert!(rig.rect("rack.0.mute").size().min_elem() >= crate::widgets::MIN_HIT);
 
         // A mixer fader is a slider that reads in decibels, and takes a step when asked to.
-        let fader = rig.h.get_by_role_and_label(Role::Slider, "Insert 1, volume");
+        let fader = find(&rig, Role::Slider, "Insert 1 › Volume");
         assert_eq!(
             (fader.value().as_deref(), fader.accesskit_node().numeric_value(), fader.accesskit_node().max_numeric_value()),
             (Some("+0.0 dB"), Some(80.0), Some(100.0))
@@ -1010,10 +1030,10 @@ mod tests {
         let (target_node, target_tree) = fader.accesskit_node().locate();
         rig.h.event(Event::AccessKitActionRequest(ActionRequest { action: Action::Increment, target_node, target_tree, data: None }));
         rig.frames(3);
-        assert_eq!(rig.h.get_by_role_and_label(Role::Slider, "Insert 1, volume").value().as_deref(), Some("+0.2 dB"));
+        assert_eq!(find(&rig, Role::Slider, "Insert 1 › Volume").value().as_deref(), Some("+0.2 dB"));
 
         // The channel's button opens its instrument, whose knobs are sliders named by their parameter, with its value.
-        click(&mut rig, Role::Button, "Kick, channel 1");
+        click(&mut rig, Role::Button, "Kick, channel 1 › Open instrument");
         let knob = loopcraft_project::PluginKind::DrumSynth.params().iter().find(|param| param.choices.is_empty()).unwrap();
         let knobs: Vec<_> = rig.h.query_all_by_role_and_label(Role::Slider, knob.name).collect();
         let told = knobs.first().unwrap_or_else(|| panic!("no slider called {}", knob.name));
@@ -1106,18 +1126,18 @@ mod tests {
         press(&mut rig, none, Key::Delete);
         assert!((fader(&rig) - 0.8).abs() < 1e-4);
         let volume = |rig: &Rig| rig.app().session.project.channels[0].volume;
-        focus(&mut rig, Role::Slider, "Kick, volume");
+        focus(&mut rig, Role::Slider, "Kick, channel 1 › Volume");
         press(&mut rig, none, Key::End);
         assert_eq!(volume(&rig), 1.0);
         press(&mut rig, Modifiers::COMMAND, Key::ArrowDown);
-        assert!((volume(&rig) - 0.9).abs() < 1e-4 && focused(&rig) == "Kick, volume");
+        assert!((volume(&rig) - 0.9).abs() < 1e-4 && focused(&rig) == "Kick, channel 1 › Volume");
 
         // Elsewhere the arrows go to the neighbour: along a row of steps, and down to the next row.
-        focus(&mut rig, Role::Button, "Kick, channel 1, step 1");
+        focus(&mut rig, Role::Button, "Kick, channel 1 › Step 1");
         press(&mut rig, none, Key::ArrowRight);
-        assert_eq!(focused(&rig), "Kick, channel 1, step 2");
+        assert_eq!(focused(&rig), "Kick, channel 1 › Step 2");
         press(&mut rig, none, Key::ArrowDown);
-        assert_eq!(focused(&rig), "Clap, channel 2, step 2");
+        assert_eq!(focused(&rig), "Clap, channel 2 › Step 2");
         press(&mut rig, none, Key::Enter);
         let project = rig.app().session.project.clone();
         assert_eq!(project.patterns[0].notes[&project.channels[1].id][0].start, TICKS);
@@ -1136,20 +1156,20 @@ mod tests {
         assert_eq!(rig.app().focus.panel_at, Some((from + panels - 2) % panels + 1));
 
         // Shift+F10 opens the focused control's menu with the keyboard on its first entry; Escape closes it and goes back.
-        focus(&mut rig, Role::Button, "Kick, channel 1");
+        focus(&mut rig, Role::Button, "Kick, channel 1 › Open instrument");
         press(&mut rig, Modifiers::SHIFT, Key::F10);
         assert!(
             rig.has("rack.0.menu.rename")
                 && rig.h.get_by(|node| node.is_focused() && node.role() == Role::MenuItem).accesskit_node().label().as_deref() == Some("Rename…")
         );
         press(&mut rig, none, Key::Escape);
-        assert!(!rig.has("rack.0.menu.rename") && focused(&rig) == "Kick, channel 1");
+        assert!(!rig.has("rack.0.menu.rename") && focused(&rig) == "Kick, channel 1 › Open instrument");
 
         // Enter opens the instrument and the keyboard goes into its window; Escape closes it and goes back.
         press(&mut rig, none, Key::Enter);
-        assert!(rig.app().plugin_windows.len() == 1 && !focused(&rig).is_empty() && focused(&rig) != "Kick, channel 1", "{}", focused(&rig));
+        assert!(rig.app().plugin_windows.len() == 1 && !focused(&rig).is_empty() && focused(&rig) != "Kick, channel 1 › Open instrument", "{}", focused(&rig));
         press(&mut rig, none, Key::Escape);
-        assert!(rig.app().plugin_windows.is_empty() && focused(&rig) == "Kick, channel 1", "{}", focused(&rig));
+        assert!(rig.app().plugin_windows.is_empty() && focused(&rig) == "Kick, channel 1 › Open instrument", "{}", focused(&rig));
         // On a control of a docked panel Escape only lets go: the window in front closes at the next.
         press(&mut rig, none, Key::Enter);
         focus(&mut rig, Role::Button, "Stop");
@@ -1271,20 +1291,20 @@ mod tests {
         let mut rig = rig();
         let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
         // Tab from a row's controls goes to its steps, and from those to the next row: two stops a row.
-        focus(&mut rig, Role::Switch, "Kick, audible");
+        focus(&mut rig, Role::Switch, "Kick, channel 1 › Audible");
         press(&mut rig, none, Key::Tab);
         assert_eq!(at(&rig), "rack.0.step0");
         // Along the steps: Right a step, Ctrl+Right a beat; the step says where it is in its row.
         press(&mut rig, none, Key::ArrowRight);
         press(&mut rig, Modifiers::COMMAND, Key::ArrowRight);
         assert_eq!(at(&rig), "rack.0.step5");
-        let step = rig.h.get_by_role_and_label(Role::Button, "Kick, channel 1, step 6");
+        let step = find(&rig, Role::Button, "Kick, channel 1 › Step 6");
         assert_eq!(
             (step.accesskit_node().position_in_set(), step.accesskit_node().size_of_set(), step.accesskit_node().toggled()),
             (Some(6), Some(16), Some(Toggled::False))
         );
         press(&mut rig, none, Key::Space);
-        assert_eq!(toggled(&rig, Role::Button, "Kick, channel 1, step 6"), Some(Toggled::True));
+        assert_eq!(toggled(&rig, Role::Button, "Kick, channel 1 › Step 6"), Some(Toggled::True));
         // Home and End are the ends of the row, where the arrows stay; Down is the same step of the next row.
         press(&mut rig, none, Key::Home);
         assert_eq!(at(&rig), "rack.0.step0");
@@ -1323,7 +1343,7 @@ mod tests {
 
         // The mixer: Left and Right are the same control of the next strip, to the last one, which is scrolled to.
         let last = rig.app().session.project.mixer.len() - 1;
-        focus(&mut rig, Role::Slider, "Insert 1, volume");
+        focus(&mut rig, Role::Slider, "Insert 1 › Volume");
         press(&mut rig, none, Key::ArrowLeft);
         assert_eq!(at(&rig), "mixer.0.volume");
         for _ in 0..last {
@@ -1337,7 +1357,7 @@ mod tests {
         let before = gain(&rig);
         press(&mut rig, none, Key::ArrowUp);
         assert!(gain(&rig) > before && at(&rig) == format!("mixer.{last}.volume"));
-        focus(&mut rig, Role::Switch, &format!("Insert {last}, audible"));
+        focus(&mut rig, Role::Switch, &format!("Insert {last} › Audible"));
         press(&mut rig, none, Key::ArrowUp);
         assert_eq!(at(&rig), format!("mixer.{last}.select"));
         press(&mut rig, none, Key::ArrowLeft);
@@ -1625,5 +1645,66 @@ mod tests {
         assert_eq!(Nudge::By(STEP).of(0.5, 0.0), 0.51);
         assert_eq!((Nudge::By(-400.0).of(0.5, 0.0), Nudge::Max.of(0.5, 0.0), Nudge::Default.of(0.5, 0.8)), (0.0, 1.0, 0.8));
         assert_eq!((Nudge::To(f32::NAN).of(0.5, 0.0), Nudge::To(7.0).of(0.5, 0.0)), (0.5, 1.0));
+    }
+
+    #[test]
+    fn a_rack_row_a_mixer_strip_and_a_page_are_groups_with_their_controls_in_them() {
+        let mut rig = rig();
+        // The ids an agent drives the controls by are what they were.
+        for id in
+            ["rack.0.mute", "rack.0.pan", "rack.0.volume", "rack.0.insert", "rack.0.name", "rack.0.select", "rack.0.step4", "mixer.1.volume", "mixer.1.pan"]
+        {
+            assert!(rig.has(id), "{id}");
+        }
+        // The labels of a group's controls, in the order a screen reader comes to them.
+        let children = |rig: &Rig, group: &str| -> Vec<(Role, String)> {
+            let group = rig.h.get_by_role_and_label(Role::Group, group);
+            let mut found = Vec::new();
+            let mut todo: Vec<_> = group.accesskit_node().children().collect();
+            todo.reverse();
+            while let Some(node) = todo.pop() {
+                if let Some(label) = node.label() {
+                    found.push((node.role(), label));
+                }
+                todo.extend(node.children().collect::<Vec<_>>().into_iter().rev());
+            }
+            found
+        };
+        // A channel rack row: the group is the channel, its controls say what they are within it.
+        let row = children(&rig, "Kick, channel 1");
+        for want in
+            [(Role::Switch, "Audible"), (Role::Slider, "Panning"), (Role::Slider, "Volume"), (Role::Button, "Open instrument"), (Role::Button, "Selected")]
+        {
+            assert!(row.iter().any(|(role, label)| *role == want.0 && label == want.1), "{want:?} in {row:?}");
+        }
+        let steps: Vec<&str> = row.iter().filter(|(_, label)| label.starts_with("Step ")).map(|(_, label)| label.as_str()).collect();
+        assert_eq!(steps.len(), 16, "{row:?}");
+        assert_eq!((steps[0], steps[15]), ("Step 1", "Step 16"));
+        assert!(row.iter().all(|(_, label)| !label.contains("Kick,")), "no control repeats its owner: {row:?}");
+        // A mixer strip, the master's too.
+        for track in ["Master", "Insert 1"] {
+            let strip = children(&rig, track);
+            for want in [(Role::Button, "Select track"), (Role::Switch, "Audible"), (Role::Slider, "Panning"), (Role::Slider, "Volume")] {
+                assert!(strip.iter().any(|(role, label)| *role == want.0 && label == want.1), "{want:?} in {strip:?}");
+            }
+        }
+        // With a track selected, the master's routing switch is named by where the sound comes from.
+        rig.run("mixer.select", json!({"insert": 1}));
+        rig.frames(3);
+        let master = children(&rig, "Master");
+        assert!(master.iter().any(|(role, label)| *role == Role::Switch && label == "Route from Insert 1"), "{master:?}");
+        // Two rows are two groups: a step is found by its row.
+        assert_eq!(
+            rig.h.get_by_role_and_label(Role::Group, "Clap, channel 2").get_by_role_and_label(Role::Button, "Step 1").accesskit_node().toggled(),
+            Some(Toggled::False)
+        );
+
+        // The page in sight of a sampler's window is a group named as its tab.
+        let added = rig.run("channel.add", json!({"kind": "sampler"}))["channel"].as_u64().unwrap();
+        rig.frames(2);
+        rig.click(&format!("rack.{added}.name"));
+        rig.frames(4);
+        let page = children(&rig, "Sample");
+        assert!(page.iter().any(|(role, _)| *role == Role::Slider), "{page:?}");
     }
 }

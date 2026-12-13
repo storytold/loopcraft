@@ -24,7 +24,7 @@ use loopcraft_project::{Bars, ClipSource, EffectSlot, Plugin, PluginKind, Projec
 use crate::fx::{FxChain, kinds};
 use crate::pdc::{Pdc, Plan};
 use crate::perform::Lane;
-use crate::{Impulses, LeadIn, Load, Renderer, automation_at, sane_rate};
+use crate::{Impulses, LeadIn, Load, Renderer, SampleBank, automation_at, sane_rate};
 
 /// The frames per block the scratch is made for at least: what the offline renders and most
 /// devices ask for. A device that asks for more has it grow once (and counted).
@@ -190,6 +190,8 @@ impl Live {
 pub struct Basis {
     project: Arc<Project>,
     impulses: Arc<Impulses>,
+    /// The files the impulse responses are made from.
+    bank: Arc<SampleBank>,
     rate: f32,
     /// How many inserts the renderer has scratch and effect chains for, the frames per block its
     /// scratch holds, and the spans and slides it has room for.
@@ -228,7 +230,8 @@ impl Basis {
     pub fn retune(&self, rate: f32) -> Staged {
         let rate = sane_rate(rate);
         let (fx, pdc, scratch) = self.fit(&self.project, rate);
-        let impulses = if self.impulses.rate() == rate { self.impulses.clone() } else { Arc::new(Impulses::build(&self.project, rate, &self.impulses)) };
+        let impulses =
+            if self.impulses.rate() == rate { self.impulses.clone() } else { Arc::new(Impulses::build(&self.project, &self.bank, rate, &self.impulses)) };
         Staged { fx, pdc, scratch, rate: Some((rate, impulses)), project: None, lanes: None }
     }
 
@@ -282,6 +285,7 @@ impl Renderer {
         Basis {
             project: self.project.clone(),
             impulses: self.impulses.clone(),
+            bank: self.bank.clone(),
             rate: self.sample_rate,
             inserts: self.mix.bufs.len(),
             block: self.mix.bufs.first().map_or(0, |sides| sides[0].capacity()).max(MIN_BLOCK),

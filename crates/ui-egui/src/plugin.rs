@@ -182,7 +182,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         return installed(app, ui, target, hosted);
     }
     let params = plugin.kind.params();
-    let (filed, eq, measured) = (plugin.kind.takes_sample(), plugin.kind == PluginKind::ParametricEq, plugin.kind == PluginKind::Analyser);
+    let (filed, eq, measured) = (plugin.kind.takes_file(), plugin.kind == PluginKind::ParametricEq, plugin.kind == PluginKind::Analyser);
     let tag = format!("plugin.{target:?}");
     // The page in sight, of a plugin that has pages: which one is the window's own business.
     let (pages, turned) = (plugin.kind.pages(), egui::Id::new((&tag, "page")));
@@ -301,12 +301,32 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
 
     if filed {
         let wave = Rect::from_min_size(pos2(rect.left() + 6.0, top), vec2(rect.width() - 12.0, WAVE_H));
+        // A host without a file picker (the web app) has no files to give an effect.
+        let pickable = app.picker.is_some();
         let (what, a, tip) = match plugin.kind {
             PluginKind::SoundFont => ("SoundFont", "a SoundFont", "SoundFont: click to load an .sf2 file"),
+            PluginKind::Convolution if pickable => (
+                "Impulse response",
+                "an impulse response",
+                "Impulse response: click to load an audio file, or drop one from the browser; right-click to go back to the synthesised space",
+            ),
+            PluginKind::Convolution => (
+                "Impulse response",
+                "an impulse response",
+                "Impulse response: loading one from a file is in the desktop app; right-click to go back to the synthesised space",
+            ),
             _ => ("Sample", "a sample", "Sample: click to load an audio file"),
         };
         let resp = widgets::hit(app, ui, &format!("{tag}.sample"), wave, Sense::click(), tip);
         widgets::lcd(&p, wave, "", 10.0, t::TEXT(), Align2::LEFT_TOP);
+        // An audio file from the browser, let go over an effect's display, becomes its file.
+        if let Place::Effect(insert, slot) = target
+            && app.drag.is_some()
+            && ui.rect_contains_pointer(wave)
+            && app.offer_drop(|payload| payload.on_effect(plugin.kind, insert, slot))
+        {
+            p.rect_stroke(wave, 3.0, egui::Stroke::new(1.5, t::ACCENT()), egui::StrokeKind::Inside);
+        }
         let inner = wave.shrink(3.0);
         let shown = if plugin.kind == PluginKind::SoundFont {
             app.session.soundfont(&plugin.sample).map(|sf| {
@@ -316,25 +336,45 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
                 p.text(wave.center(), Align2::CENTER_CENTER, format!("{} / {}  {name}", index + 1, sf.presets.len()), t::display(13.0), t::TEXT());
             })
         } else {
-            app.session.sample(&plugin.sample).map(|buf| {
+            // A response the reverb cannot play is not drawn as if it played: the hint says so.
+            let playable = |buf: &&std::sync::Arc<AudioBuffer>| plugin.kind != PluginKind::Convolution || loopcraft_audio::unplayable_impulse(buf).is_none();
+            app.session.sample(&plugin.sample).filter(playable).map(|buf| {
                 waveform(&p, inner, buf);
                 match plugin.kind {
                     PluginKind::Sampler => sample_regions(&p, inner, plugin, buf.frames() as f32 / buf.sample_rate.max(1) as f32),
+                    PluginKind::Convolution => {}
                     _ => slice_marks(&p, inner, &app.session.slice_frames(plugin), buf.frames()),
                 }
             })
         };
         if shown.is_none() {
-            let hint = if plugin.sample.is_empty() { format!("Click to load {a}") } else { format!("{what} not found — click to replace") };
+            let hint = match (plugin.sample.is_empty(), target) {
+                (true, Place::Effect(..)) if pickable => format!("Synthesised space — click to load {a}"),
+                (true, Place::Effect(..)) => format!("Synthesised space — {a} loads from a file in the desktop app"),
+                (true, _) => format!("Click to load {a}"),
+                (false, Place::Effect(..)) if app.session.sample(&plugin.sample).is_some() => {
+                    format!("{what} cannot be played — the synthesised space plays")
+                }
+                (false, Place::Effect(..)) => format!("{what} not found — the synthesised space plays"),
+                (false, _) => format!("{what} not found — click to replace"),
+            };
             p.text(wave.center(), Align2::CENTER_CENTER, hint, font(11.0), t::TEXT_DIM());
         }
         let file = std::path::Path::new(&plugin.sample).file_name().and_then(|f| f.to_str()).unwrap_or("");
         p.text(wave.left_top() + vec2(5.0, 3.0), Align2::LEFT_TOP, file, font(10.0), t::ACCENT());
-        if resp.clicked()
-            && let Place::Channel(i) = target
-            && let Some(path) = app.pick(FileDialog::ImportAudio)
-        {
-            app.exec("channel.sample", json!({"channel": i, "path": path}));
+        // An effect's file goes back to none with a right-click.
+        let picked = if resp.secondary_clicked() && matches!(target, Place::Effect(..)) {
+            Some(String::new())
+        } else if resp.clicked() {
+            app.pick(FileDialog::ImportAudio)
+        } else {
+            None
+        };
+        if let Some(path) = picked {
+            let _ = match target {
+                Place::Channel(i) => app.exec("channel.sample", json!({"channel": i, "path": path})),
+                Place::Effect(insert, slot) => app.exec("mixer.effect", json!({"insert": insert, "slot": slot, "sample": path})),
+            };
         }
         // The sampler's region, and its loop while it loops, are dragged by their handles.
         if let (PluginKind::Sampler, Some(())) = (plugin.kind, shown) {
@@ -403,10 +443,17 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
     top += tabs;
 
     let cell_at = |column: usize, row: usize| Rect::from_min_size(pos2(rect.left() + 6.0 + CELL.x * column as f32, top + CELL.y * row as f32), CELL);
+    // The page in sight is a group to a screen reader, named as its tab is, its knobs within it.
+    let knobs = Rect::from_min_size(pos2(rect.left() + 6.0, top), vec2(rect.width() - 12.0, CELL.y * rows as f32));
+    let mut paged = pages.get(page).map(|(name, _)| widgets::group(app, ui, egui::Id::new((&tag, "page", page)), knobs, || (*name).to_string()));
+    let knob_ui = match paged.as_mut() {
+        Some(page_ui) => page_ui,
+        None => &mut *ui,
+    };
     for (i, (column, row)) in shown.iter().copied().zip(cells.iter().copied()) {
         let Some(listed) = params.get(i) else { continue };
         let (id, d) = if kit { pads::knob(&tag, i, listed) } else { (format!("{tag}.{}", listed.id), *listed) };
-        if let Some(v) = control(app, ui, cell_at(column, row), &id, &d, plugin.get(i), false, Some(automation_target(project, target, i))) {
+        if let Some(v) = control(app, knob_ui, cell_at(column, row), &id, &d, plugin.get(i), false, Some(automation_target(project, target, i))) {
             set_param(app, target, &id, listed.id, v);
         }
     }
@@ -934,6 +981,19 @@ mod tests {
         assert_eq!(follow(&then, &s.project, clap), Some(clap));
         let then = run(&mut s, "channel.remove", json!({"channel": 3}));
         assert_eq!(follow(&then, &s.project, clap), None);
+    }
+
+    #[test]
+    fn an_impulse_response_that_cannot_be_played_is_reported_in_the_hint_bar() {
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default());
+        app.exec("mixer.addEffect", json!({"insert": 1, "kind": "convolution"}));
+        app.exec("mixer.effect", json!({"insert": 1, "slot": 0, "sample": "no/such/room.wav"}));
+        assert!(app.status.contains("room.wav"), "a missing file: {}", app.status);
+        app.session.add_sample("odd.wav", AudioBuffer { sample_rate: 1, channels: vec![vec![0.5; 10]] });
+        app.exec("mixer.effect", json!({"insert": 1, "slot": 0, "sample": "odd.wav"}));
+        assert!(app.status.contains("odd.wav") && app.status.contains("sample rate"), "a cached file it cannot play: {}", app.status);
+        app.exec("mixer.effect", json!({"insert": 1, "slot": 0, "sample": ""}));
+        assert!(app.status.is_empty(), "the synthesised space: {}", app.status);
     }
 
     #[test]

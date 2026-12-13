@@ -809,7 +809,7 @@ impl Voice {
     /// a block from then on, so a parameter that is automated or turned by hand moves a held note.
     /// Oscillators and filters keep their state: the tone moves, nothing restarts.
     /// shortcut: the tone moves in steps of a block and only for the Triple Osc, Bass Line, FM,
-    /// SuperSaw and the Wavetable's position, LFO and filter (every other instrument still reads
+    /// SuperSaw, the Wavetable's position, LFO and filter and the String Ensemble's vibrato depth (every other instrument still reads
     /// its parameters as a note starts); ramp inside the block if a sweep is heard to step.
     pub fn follow(&mut self, ch: &Channel) {
         const SPREAD: [f32; 7] = [-0.11, -0.063, -0.02, 0.0, 0.02, 0.063, 0.11];
@@ -861,6 +861,7 @@ impl Voice {
                 }
                 (filter.1, filter.2) = low_pass(1, 2);
             }
+            (Source::Strings(ensemble), PluginKind::Strings) => ensemble.follow(p),
             (Source::Sample(_), PluginKind::Sampler) => {
                 if let Some(sculpt) = &mut self.sculpt {
                     sculpt.follow(p);

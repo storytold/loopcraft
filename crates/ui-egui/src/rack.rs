@@ -412,11 +412,14 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
         let cell = |x: f32, w: f32, h: f32| Rect::from_min_size(pos2(rect.left() + x, cy - h / 2.0), vec2(w, h));
         let id = |what: &str| format!("rack.{i}.{what}");
+        // To a screen reader a row is a group named by its channel, and its controls are named
+        // by what they are within it.
+        let row_rect = Rect::from_x_y_ranges(rect.x_range(), cy - ROW / 2.0..=cy + ROW / 2.0);
+        let row_ui = widgets::group(app, ui, egui::Id::new(("rack.row", ch.id)), row_rect, || format!("{}, channel {}", ch.name, i + 1));
+        let ui = &row_ui;
 
         let resp = widgets::led(app, ui, &id("mute"), cell(10.0, 15.0, 15.0), project.channel_audible(i), "Mute / solo: click to mute, right-click to solo");
-        // To a screen reader every control of a row leads with the channel's name.
-        let named = |what: &str| format!("{}, {what}", ch.name);
-        widgets::access(app, ui, resp.id, |node| node.set_label(named("audible")));
+        widgets::access(app, ui, resp.id, |node| node.set_label("Audible"));
         app.focus.cell(ui, resp.id, control(0));
         if resp.clicked() {
             app.exec("channel.set", json!({"channels": targets(i), "muted": !ch.muted}));
@@ -430,7 +433,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
         app.focus.cell(ui, egui::Id::new(id("pan")), control(1).slider());
         widgets::access(app, ui, egui::Id::new(id("pan")), |node| {
-            node.set_label(named("panning"));
+            node.set_label("Panning");
             node.set_value(mixer::pan_reading(ch.pan));
         });
         mixer::target_menu(app, ui, &id("pan"), json!({"type": "channel-pan", "channel": ch.id}));
@@ -440,7 +443,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
         app.focus.cell(ui, egui::Id::new(id("volume")), control(2).slider());
         widgets::access(app, ui, egui::Id::new(id("volume")), |node| {
-            node.set_label(named("volume"));
+            node.set_label("Volume");
             node.set_value(format!("{:.0}%", ch.volume * 100.0));
         });
         mixer::target_menu(app, ui, &id("volume"), json!({"type": "channel-volume", "channel": ch.id}));
@@ -479,7 +482,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let hint = "Channel: click to open the instrument, drag up or down to move it, right-click for more";
         let resp = widgets::hit(app, ui, &id("name"), name, Sense::click_and_drag(), hint);
         app.focus.cell(ui, resp.id, control(4));
-        widgets::access(app, ui, resp.id, |node| node.set_label(format!("{}, channel {}", ch.name, i + 1)));
+        widgets::access(app, ui, resp.id, |node| node.set_label("Open instrument"));
         // The lettering leaves the right end to the light that shows the channel playing.
         let lettering = p.with_clip_rect(Rect::from_min_max(name.min + vec2(2.0, 2.0), name.max - vec2(14.0, 2.0)));
         let sink = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
@@ -609,7 +612,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let resp = widgets::hit(app, ui, &id("select"), cell(222.0, STEPS_X - 222.0, 22.0), Sense::click(), hint);
         app.focus.cell(ui, resp.id, control(5));
         widgets::access(app, ui, resp.id, |node| {
-            node.set_label(named("selected"));
+            node.set_label("Selected");
             node.set_toggled(selected.contains(&i).into());
         });
         let picked: Option<Vec<usize>> = if resp.secondary_clicked() {
@@ -655,9 +658,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     "Step: click or drag across to switch on, with the right button to switch off",
                 );
                 app.focus.cell(ui, resp.id, Cell::at(stepped, step as usize, row).stop(stepped.with(row)).stride(beats.beat));
-                // "Kick, channel 1, step 5", of 16, on or off.
+                // "Step 5", of 16, on or off, in the row's group.
                 widgets::access(app, ui, resp.id, |node| {
-                    node.set_label(format!("{}, channel {}, step {}", ch.name, i + 1, step + 1));
+                    node.set_label(format!("Step {}", step + 1));
                     node.set_position_in_set(step as usize + 1);
                     node.set_size_of_set(steps as usize);
                     node.set_toggled(on.into());
