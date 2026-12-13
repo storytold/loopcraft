@@ -169,6 +169,7 @@ fn grid() -> egui::Id {
 pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let rect = ui.available_rect_before_wrap();
     ui.allocate_rect(rect, Sense::hover());
+    app.mixer_under_drag(ui.layer_id());
     let p = ui.painter().clone();
     p.rect_filled(rect, 0.0, t::MIXER());
     let (strips, fx) = rect.split_left_right_at_x(rect.right() - FX_W);

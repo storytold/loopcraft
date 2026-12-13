@@ -369,26 +369,41 @@ fn what_the_piano_roll_turns_down_does_not_fall_through_to_a_mixer_behind_it() {
     rig.h.state_mut().browser_tab = 2;
     rig.h.state_mut().browser_closed.extend(["generators", "presets"]);
     rig.frames(3);
-    // A point of the piano roll's grid with a mixer strip's controls behind it.
-    let grid = rig.rect("piano.grid");
+    // Points of the piano roll's grid, keyboard and ruler, each with a mixer strip's controls behind it.
     let strip = |id: &str| id.strip_prefix("mixer.")?.split('.').next()?.parse::<usize>().ok();
-    let (insert, behind) = rig
-        .app()
-        .last_widgets
-        .iter()
-        .find_map(|(id, rect)| Some((strip(id)?, rect.intersect(grid))).filter(|(_, both)| both.is_positive()))
-        .expect("the piano roll covers a mixer strip");
-    let to = json!([behind.center().x, behind.center().y]);
+    let points: Vec<(&str, usize, serde_json::Value)> = ["piano.grid", "piano.keys", "piano.ruler"]
+        .into_iter()
+        .map(|part| {
+            let over = rig.rect(part);
+            let (insert, behind) = rig
+                .app()
+                .last_widgets
+                .iter()
+                .find_map(|(id, rect)| Some((strip(id)?, rect.intersect(over))).filter(|(_, both)| both.is_positive()))
+                .unwrap_or_else(|| panic!("{part} covers no mixer strip"));
+            (part, insert, json!([behind.center().x, behind.center().y]))
+        })
+        .collect();
     let before = rig.app().session.project.clone();
-    rig.send("ui.drag", json!({"from": "browser.plugin.reverb", "to": to}));
-    assert!(*rig.app().session.project == *before, "the effect went to the covered mixer");
+    for (part, _, to) in &points {
+        rig.send("ui.drag", json!({"from": "browser.plugin.reverb", "to": to}));
+        assert!(*rig.app().session.project == *before, "the effect let go over {part} went to the covered mixer");
+    }
 
-    // With the piano roll gone, the same drop is the strip's.
+    // With the piano roll gone, the same drops are the strips'.
     rig.run("view.pianoRoll", json!({"open": false}));
     rig.frames(3);
-    rig.send("ui.drag", json!({"from": "browser.plugin.reverb", "to": to}));
-    let effects: Vec<_> = rig.app().session.project.mixer[insert].effects.iter().map(|fx| fx.plugin.kind).collect();
-    assert_eq!(effects, [loopcraft_project::PluginKind::Reverb], "{}", rig.app().status);
+    for (part, insert, to) in &points {
+        let had = rig.app().session.project.mixer[*insert].effects.len();
+        rig.send("ui.drag", json!({"from": "browser.plugin.reverb", "to": to}));
+        let effects = &rig.app().session.project.mixer[*insert].effects;
+        assert_eq!(
+            (effects.len(), effects.last().map(|fx| fx.plugin.kind)),
+            (had + 1, Some(loopcraft_project::PluginKind::Reverb)),
+            "under {part}: {}",
+            rig.app().status
+        );
+    }
 }
 
 /// The transport's lead-in and place (to a thousandth of a tick), and whether Record is armed, as
