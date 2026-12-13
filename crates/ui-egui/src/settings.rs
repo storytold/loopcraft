@@ -866,10 +866,12 @@ fn keyboard(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
 }
 
 fn general(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) {
-    // The first follows the system's text scale.
+    // The last follows the system's text scale (after the sizes, so that each keeps its id: .7 is 200%).
     let system = Sight::of(&prefs::Prefs::default(), app.settings.system).scale;
-    let scales: Vec<(String, Value)> = std::iter::once((format!("Follow system ({:.0}%)", system * 100.0), Value::Null))
-        .chain([0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0].iter().map(|s| (format!("{:.0}%", s * 100.0), json!(s))))
+    let scales: Vec<(String, Value)> = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0]
+        .iter()
+        .map(|s| (format!("{:.0}%", s * 100.0), json!(s)))
+        .chain(std::iter::once((format!("Follow system ({:.0}%)", system * 100.0), Value::Null)))
         .collect();
     let hint = "The size of everything on screen; Follow system takes the operating system's text size";
     choice(app, ui, "settings.general.scale", rows.next(ui, "Interface scale"), "ui_scale", current, &scales, hint);

@@ -39,8 +39,11 @@ reads UI Automation directly, which is what the tree is published as), then NVDA
   back; `options.set` takes `null` for the same). The desktop app reads them as it starts and every
   few seconds after, off the interface thread (`apps/loopcraft/src/system_settings.rs`): on
   Windows the contrast theme, Text size and Animation effects; on macOS Increase contrast and
-  Reduce motion (it has no text size for every app); on Linux and the BSDs the desktop's
-  high-contrast switch, text scaling factor and animations, through `gsettings`. What applies is
+  Reduce motion (it has no text size for every app); on Linux and the BSDs what the desktop
+  tells the Settings portal (contrast, reduced motion), else the desktop's own: KDE's animation
+  speed, and on GNOME and the desktops built on it the high-contrast switch, text scaling factor
+  and animations. The web build follows the browser's `prefers-reduced-motion`, `forced-colors`
+  and `prefers-contrast` (`apps/loopcraft-web/src/sight.rs`); browsers report no text size. What applies is
   worked out in `crates/ui-egui/src/settings.rs` (`Sight::of`), tested with the system's values fed
   in (`settings::tests::scale_contrast_and_motion_follow_the_system_unless_set_in_settings`).
 - Automation ids and `ui.widgets` are unchanged: what agents drive is what assistive technology
@@ -122,6 +125,7 @@ their drawing is their hit area:
 3. Groups in the tree (a rack row, a mixer strip, a window's page) instead of names that repeat the owner.
 4. The Menu key (the windowing layer does not deliver it), and Alt alone to reach the menu bar
    (F10 does, and Alt with a menu's letter; Alt+T is Add time marker until it is rebound).
-5. The web build: it paints into a canvas and publishes no accessibility tree, and does not follow
-   the browser's contrast and reduced-motion preferences.
-6. Localisation of names and hints.
+5. Following the system's own high-contrast, text-scale and reduced-motion settings instead of
+   asking in the settings window.
+6. The web build: it paints into a canvas and publishes no accessibility tree.
+7. Localisation of names and hints.
