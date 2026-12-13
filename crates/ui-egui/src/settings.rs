@@ -50,6 +50,10 @@ pub(crate) struct State {
     sight_seen: Option<(u64, SystemSight, Option<f32>)>,
     /// The window's own scale apart from the text size, where it carries that.
     window_scale: WindowScale,
+    /// When (input time, seconds) the workspace began waiting for the system's first answer.
+    system_wait: Option<f64>,
+    /// The workspace has been drawn: the system's settings no longer hold it back.
+    workspace_drawn: bool,
     /// Audio output, audio input, MIDI input and MIDI output names, listed when a device tab opens and on Rescan.
     devices: Option<[Vec<String>; 4]>,
     /// The command or script whose shortcut cell is waiting for a key combination.
@@ -85,6 +89,8 @@ impl State {
             system: SystemSight::default(),
             sight_seen: Some((prefs::revision(), SystemSight::default(), None)),
             window_scale: WindowScale::default(),
+            system_wait: None,
+            workspace_drawn: false,
             devices: None,
             capture: None,
             search: String::new(),
@@ -259,6 +265,45 @@ pub(crate) fn follow(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool)
     apply_sight(app, ctx, initial)
 }
 
+/// The longest the workspace waits for the system's first answer before it is drawn without it,
+/// in seconds: a reader that stalls must not hide it.
+const FIRST_ANSWER_SECS: f64 = 1.0;
+
+/// The workspace is not to be drawn in this pass, and a frame to draw it in is asked for. Until it
+/// is first drawn: while the system's first answer is on its way (see [`awaiting_system`]), and
+/// when that answer has just `rescaled` the interface, which takes from the next pass (this one was
+/// measured for the old zoom). After, the scale is applied by discarding the pass ([`apply_sight`]).
+pub(crate) fn hold_workspace(app: &mut LoopcraftApp, ctx: &egui::Context, rescaled: bool) -> bool {
+    if app.settings.workspace_drawn {
+        return false;
+    }
+    if awaiting_system(app, ctx) {
+        return true;
+    }
+    if rescaled {
+        ctx.request_repaint();
+        return true;
+    }
+    app.settings.workspace_drawn = true;
+    false
+}
+
+/// The system's first answer is on its way (see [`SystemSettingsHost::waiting`]), and has been for
+/// less than [`FIRST_ANSWER_SECS`]. A frame is asked for when the wait is up; the answer wakes one
+/// itself.
+fn awaiting_system(app: &mut LoopcraftApp, ctx: &egui::Context) -> bool {
+    if !app.settings.system_host.as_ref().is_some_and(|host| host.waiting()) {
+        return false;
+    }
+    let now = ctx.input(|input| input.time);
+    let left = *app.settings.system_wait.get_or_insert(now) + FIRST_ANSWER_SECS - now;
+    if left <= 0.0 {
+        return false;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+    true
+}
+
 /// [`follow`] without asking the system again: what the preferences changed to since.
 fn apply_sight(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool) -> bool {
     let system = app.settings.system;
@@ -266,7 +311,7 @@ fn apply_sight(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool) -> bo
     let native = ctx.native_pixels_per_point().filter(|_| system.text_scale_in_window);
     let now = (prefs::revision(), system, native);
     // (A window scale that may be a new base is looked at again until it settles.)
-    if app.settings.sight_seen == Some(now) && app.settings.window_scale.since.is_none() {
+    if app.settings.sight_seen == Some(now) && app.settings.window_scale.candidate.is_none() {
         return false;
     }
     app.settings.sight_seen = Some(now);
@@ -280,7 +325,7 @@ fn apply_sight(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool) -> bo
         Some(reading) => {
             let time = ctx.input(|input| input.time);
             let carried = text_in_window(native, reading, time, &mut app.settings.window_scale);
-            if let Some(since) = app.settings.window_scale.since {
+            if let Some((_, since)) = app.settings.window_scale.candidate {
                 // Settled without waiting for input.
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64((since + SETTLE_SECS - time).max(0.0)));
             }
@@ -317,8 +362,9 @@ const SETTLE_SECS: f64 = 10.0;
 struct WindowScale {
     /// What it was when the window's scale and the settings last agreed.
     base: Option<f64>,
-    /// Since when (input time, seconds) the window's scale has looked like another whole base.
-    since: Option<f64>,
+    /// Another whole base the window's scale has looked like, and since when (input time,
+    /// seconds) it has looked like that one.
+    candidate: Option<(f64, f64)>,
 }
 
 /// The text size the window's own scale carries this frame, where the window system puts it
@@ -331,24 +377,30 @@ struct WindowScale {
 /// lasted [`SETTLE_SECS`]: then it is the display's scale that changed.
 fn text_in_window(native: Option<f32>, reading: f64, now: f64, scale: &mut WindowScale) -> f64 {
     let Some(native) = native.map(f64::from).filter(|native| native.is_finite() && *native > 0.0) else {
-        scale.since = None;
+        scale.candidate = None;
         return reading;
     };
     let whole = native / reading;
     let integral = whole.round() >= 1.0 && (whole - whole.round()).abs() < 0.02;
     match scale.base {
         Some(base) if (whole - base).abs() < 0.02 => {
-            scale.since = None;
+            scale.candidate = None;
             reading
         }
         Some(base) if !integral => {
-            scale.since = None;
+            scale.candidate = None;
             native / base
         }
         Some(base) => {
-            let since = *scale.since.get_or_insert(now);
+            let candidate = whole.round();
+            // Timed from when this base first showed: another one starts the wait again.
+            let since = match scale.candidate {
+                Some((seen, since)) if seen == candidate => since,
+                _ => now,
+            };
+            scale.candidate = Some((candidate, since));
             if now - since >= SETTLE_SECS {
-                *scale = WindowScale { base: Some(whole.round()), since: None };
+                *scale = WindowScale { base: Some(candidate), candidate: None };
                 reading
             } else {
                 native / base
@@ -1852,6 +1904,91 @@ mod tests {
         assert!(toolbar_text.contains(&lettering), "toolbar lettering: {toolbar_text:?}");
         t::set_sight(false, false);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_workspace_waits_for_the_systems_first_answer_for_a_moment_at_most() {
+        /// Reads on a thread of its own, as the desktop's does: waiting until its first answer.
+        struct Late(Rc<RefCell<Option<SystemSight>>>, bool);
+        impl SystemSettingsHost for Late {
+            fn poll(&mut self) -> Option<SystemSight> {
+                let answer = self.0.borrow_mut().take();
+                self.1 |= answer.is_some();
+                answer
+            }
+            fn waiting(&self) -> bool {
+                !self.1
+            }
+        }
+        let dir = sandbox("system-late");
+        // A frame at input time `time` on a window whose own scale is `native`: its pixels per
+        // point, and whether the workspace was drawn.
+        let pass = |app: &mut LoopcraftApp, ctx: &egui::Context, time: f64, native: f32| {
+            let mut input = egui::RawInput { time: Some(time), ..egui::RawInput::default() };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(native);
+            ctx.begin_pass(input);
+            let mut ui = egui::Ui::new(ctx.clone(), egui::Id::new("pass"), egui::UiBuilder::new().max_rect(ctx.content_rect()));
+            app.frame(&mut ui);
+            let ppp = ctx.pixels_per_point();
+            let mut output = ctx.end_pass();
+            output.textures_delta.clear();
+            (ppp, !output.shapes.is_empty())
+        };
+
+        // The answer comes after the first frames would have been drawn: none of them is, and the
+        // first drawn has the scale and the contrast.
+        t::set_sight(false, false);
+        let ctx = egui::Context::default();
+        let says = Rc::new(RefCell::new(None));
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(Late(says.clone(), false))).with_context(&ctx);
+        for time in [0.0, 0.1, 0.2] {
+            assert!(!pass(&mut app, &ctx, time, 1.0).1, "drawn at {time} s, before the answer");
+        }
+        *says.borrow_mut() = Some(SystemSight { high_contrast: Some(true), text_scale: Some(1.5), reduce_motion: Some(true), text_scale_in_window: false });
+        let drawn = [0.3, 0.4].map(|time| pass(&mut app, &ctx, time, 1.0)).into_iter().find(|(_, drawn)| *drawn);
+        assert_eq!(drawn, Some((1.5, true)));
+        assert!(t::high_contrast() && !t::eases());
+
+        // On an X11 desktop whose window scale carries a text size of 200%, set to 100% here: the
+        // first frame drawn is at 100%, not twice that.
+        app.exec("options.set", json!({"ui_scale": 1.0, "high_contrast": null, "reduce_motion": null}));
+        t::set_sight(false, false);
+        let ctx = egui::Context::default();
+        let says = Rc::new(RefCell::new(None));
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(Late(says.clone(), false))).with_context(&ctx);
+        assert!(!pass(&mut app, &ctx, 0.0, 2.0).1);
+        *says.borrow_mut() = Some(SystemSight { text_scale: Some(2.0), text_scale_in_window: true, ..SystemSight::default() });
+        let drawn = [0.1, 0.2].map(|time| pass(&mut app, &ctx, time, 2.0)).into_iter().find(|(_, drawn)| *drawn);
+        assert_eq!(drawn, Some((1.0, true)));
+
+        // A reader that never answers holds the workspace back for a moment, not for good.
+        let ctx = egui::Context::default();
+        let mut app =
+            LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(Late(Rc::new(RefCell::new(None)), false))).with_context(&ctx);
+        assert!(!pass(&mut app, &ctx, 5.0, 1.0).1);
+        assert!(!pass(&mut app, &ctx, 5.0 + FIRST_ANSWER_SECS / 2.0, 1.0).1);
+        assert!(pass(&mut app, &ctx, 5.0 + FIRST_ANSWER_SECS, 1.0).1);
+        assert!(pass(&mut app, &ctx, 6.0 + FIRST_ANSWER_SECS, 1.0).1);
+        app.exec("options.set", json!({"ui_scale": null}));
+        t::set_sight(false, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_settle_wait_starts_again_for_each_new_candidate_base() {
+        let mut scale = WindowScale::default();
+        // Text at 100% on a window at 1:1.
+        assert_eq!(text_in_window(Some(1.0), 1.0, 0.0, &mut scale), 1.0);
+        // The window's scale looks like a base of 2 for most of the wait, then like 3: the wait
+        // for 3 starts when it shows, so neither is taken before its own wait is over.
+        assert_eq!(text_in_window(Some(2.0), 1.0, 1.0, &mut scale), 2.0);
+        assert_eq!(text_in_window(Some(2.0), 1.0, 1.0 + SETTLE_SECS * 0.9, &mut scale), 2.0);
+        assert_eq!(text_in_window(Some(3.0), 1.0, 1.0 + SETTLE_SECS, &mut scale), 3.0);
+        assert_eq!(text_in_window(Some(3.0), 1.0, 1.0 + SETTLE_SECS * 1.5, &mut scale), 3.0);
+        assert_eq!(scale.base, Some(1.0));
+        // Its own wait over, the base is 3, and the window carries the text size read.
+        assert_eq!(text_in_window(Some(3.0), 1.0, 1.0 + SETTLE_SECS * 2.0, &mut scale), 1.0);
+        assert_eq!(scale, WindowScale { base: Some(3.0), candidate: None });
     }
 
     #[test]

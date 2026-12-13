@@ -212,6 +212,12 @@ pub trait SystemSettingsHost {
     /// What the settings say now, when that differs from what was last answered (the first call
     /// answers whatever is known). Called every frame: reading the system belongs elsewhere.
     fn poll(&mut self) -> Option<SystemSight>;
+    /// The first reading is still on its way (not: it came, and found nothing). The workspace is
+    /// first drawn once it is in, so it is not first seen at a scale and contrast nobody chose;
+    /// a reader that stalls holds it back for a moment at most.
+    fn waiting(&self) -> bool {
+        false
+    }
 }
 
 /// Installed plugins' own editors, supplied by hosts that load plugins
@@ -2742,11 +2748,12 @@ impl LoopcraftApp {
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // Before anything is drawn: the theme's high contrast, reduce motion and scale as the
-        // preferences and the system's settings have them now. A scale that arrives during the
-        // first pass (the system's, read on its own thread) takes from the next one, which this
-        // pass was not measured for: the workspace is first drawn there, at that scale.
-        if settings::follow(self, &ctx, false) && ctx.cumulative_pass_nr() == 0 {
-            ctx.request_repaint();
+        // preferences and the system's settings have them now. The workspace is first drawn once
+        // the system's first answer is in (or has been waited for a moment), and at the scale it
+        // brings: one that arrives in a pass takes from the next, which this pass was not
+        // measured for.
+        let rescaled = settings::follow(self, &ctx, false);
+        if settings::hold_workspace(self, &ctx, rescaled) {
             return;
         }
         self.record_pass();

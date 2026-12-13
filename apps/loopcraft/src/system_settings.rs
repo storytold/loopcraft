@@ -28,6 +28,8 @@ const EVERY: Duration = Duration::from_secs(3);
 pub struct SystemSettings {
     /// What the settings said, each time they changed; none where the thread could not be started.
     changes: Option<Receiver<SystemSight>>,
+    /// The first reading has been handed over.
+    answered: bool,
 }
 
 impl SystemSettings {
@@ -50,14 +52,22 @@ impl SystemSettings {
                 std::thread::sleep(EVERY);
             }
         });
-        SystemSettings { changes: watching.is_ok().then_some(rx) }
+        SystemSettings { changes: watching.is_ok().then_some(rx), answered: false }
     }
 }
 
 impl SystemSettingsHost for SystemSettings {
     fn poll(&mut self) -> Option<SystemSight> {
         // Only the latest matters.
-        self.changes.as_ref().and_then(|changes| changes.try_iter().last())
+        let latest = self.changes.as_ref().and_then(|changes| changes.try_iter().last());
+        self.answered |= latest.is_some();
+        latest
+    }
+
+    fn waiting(&self) -> bool {
+        // The thread always hands over its first reading, whatever it found; without one there
+        // is nothing to wait for.
+        self.changes.is_some() && !self.answered
     }
 }
 
@@ -409,13 +419,22 @@ mod tests {
     #[test]
     fn only_the_latest_change_is_answered_then_nothing() {
         let (tx, rx) = mpsc::channel();
-        let mut host = SystemSettings { changes: Some(rx) };
+        let mut host = SystemSettings { changes: Some(rx), answered: false };
         assert_eq!(host.poll(), None, "nothing read yet");
+        assert!(host.waiting(), "the first reading is on its way");
         let (first, later) =
             (SystemSight { high_contrast: Some(true), ..SystemSight::default() }, SystemSight { text_scale: Some(1.5), ..SystemSight::default() });
         tx.send(first).unwrap();
         tx.send(later).unwrap();
         assert_eq!((host.poll(), host.poll()), (Some(later), None));
+        assert!(!host.waiting());
+        // A first reading that found nothing is an answer all the same; no reader, nothing to wait for.
+        let (tx, rx) = mpsc::channel();
+        let mut host = SystemSettings { changes: Some(rx), answered: false };
+        tx.send(SystemSight::default()).unwrap();
+        assert_eq!(host.poll(), Some(SystemSight::default()));
+        assert!(!host.waiting());
+        assert!(!SystemSettings { changes: None, answered: false }.waiting());
     }
 
     #[test]
