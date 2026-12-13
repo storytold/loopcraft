@@ -41,8 +41,8 @@ reads UI Automation directly, which is what the tree is published as), then NVDA
   Windows the contrast theme, Text size and Animation effects; on macOS Increase contrast and
   Reduce motion (it has no text size for every app); on Linux and the BSDs what the desktop
   tells the Settings portal (contrast, reduced motion), else the desktop's own: KDE's animation
-  speed, and on GNOME and the desktops built on it the high-contrast switch, text scaling factor
-  and animations. The web build follows the browser's `prefers-reduced-motion`, `forced-colors`
+  speed; Cinnamon's high-contrast theme, text scaling factor and desktop effects; and on GNOME
+  and the desktops built on it the high-contrast switch, text scaling factor and animations. The web build follows the browser's `prefers-reduced-motion`, `forced-colors`
   and `prefers-contrast` (`apps/loopcraft-web/src/sight.rs`); browsers report no text size. What applies is
   worked out in `crates/ui-egui/src/settings.rs` (`Sight::of`), tested with the system's values fed
   in (`settings::tests::scale_contrast_and_motion_follow_the_system_unless_set_in_settings`).

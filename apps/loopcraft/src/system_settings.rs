@@ -7,8 +7,9 @@
 //! - macOS: Accessibility ▸ Display ▸ Increase contrast and Reduce motion (`defaults`). macOS has
 //!   no text size for every app, so the interface scale stays as it comes there.
 //! - Linux and the BSDs: what the desktop tells the Settings portal (contrast, reduced motion),
-//!   else the active desktop's own: KDE's animation speed, GNOME's (and the desktops built on it)
-//!   high-contrast switch, text scaling factor and animations.
+//!   else the active desktop's own: KDE's animation speed; Cinnamon's high-contrast theme, text
+//!   scaling factor and desktop effects; GNOME's (and the desktops built on it) high-contrast
+//!   switch, text scaling factor and animations.
 //!
 //! The settings are read on a thread of its own, as the window opens and every few seconds
 //! after; a change is handed over a channel and wakes the window, so the interface thread never
@@ -98,8 +99,13 @@ fn desktop(current: &str, run: impl Fn(&[&str]) -> Option<String>) -> SystemSigh
     };
     let names: Vec<String> = current.split(':').map(str::to_ascii_lowercase).collect();
     let is = |any: &[&str]| names.iter().any(|name| any.contains(&name.as_str()));
-    let gnome = is(&["gnome", "unity", "budgie", "cinnamon", "pantheon", "ubuntu"]);
+    let gnome = is(&["gnome", "unity", "budgie", "pantheon", "ubuntu"]);
+    // Linux Mint names its session X-Cinnamon; Cinnamon keeps its own schemas.
+    let cinnamon = is(&["cinnamon", "x-cinnamon"]);
     let gsettings = |schema: &str, key: &str| if gnome { run(&["gsettings", "get", schema, key]) } else { None };
+    let cinnamon_settings = |schema: &str, key: &str| if cinnamon { run(&["gsettings", "get", schema, key]) } else { None };
+    // Cinnamon's high contrast is its high-contrast theme (gsettings prints the name quoted).
+    let cinnamon_contrast = || cinnamon_settings("org.cinnamon.desktop.interface", "gtk-theme").map(|theme| theme.contains("HighContrast"));
     // KDE switches animations off by making them take no time.
     let kde_motion = || {
         if !is(&["kde"]) {
@@ -111,10 +117,17 @@ fn desktop(current: &str, run: impl Fn(&[&str]) -> Option<String>) -> SystemSigh
         Some(factor.trim().parse::<f64>().is_ok_and(|factor| factor == 0.0))
     };
     SystemSight {
-        high_contrast: portal("contrast").or_else(|| gsettings("org.gnome.desktop.a11y.interface", "high-contrast").as_deref().and_then(boolean)),
-        text_scale: gsettings("org.gnome.desktop.interface", "text-scaling-factor").as_deref().and_then(number),
+        high_contrast: portal("contrast")
+            .or_else(cinnamon_contrast)
+            .or_else(|| gsettings("org.gnome.desktop.a11y.interface", "high-contrast").as_deref().and_then(boolean)),
+        text_scale: cinnamon_settings("org.cinnamon.desktop.interface", "text-scaling-factor")
+            .or_else(|| gsettings("org.gnome.desktop.interface", "text-scaling-factor"))
+            .as_deref()
+            .and_then(number),
         reduce_motion: portal("reduced-motion")
             .or_else(kde_motion)
+            // Cinnamon: desktop effects and window animations off.
+            .or_else(|| cinnamon_settings("org.cinnamon", "desktop-effects").as_deref().and_then(boolean).map(|on| !on))
             .or_else(|| gsettings("org.gnome.desktop.interface", "enable-animations").as_deref().and_then(boolean).map(|on| !on)),
     }
 }
@@ -188,6 +201,30 @@ mod tests {
         assert_eq!(desktop("KDE", answers(&normal, &asked)), SystemSight { high_contrast: None, text_scale: None, reduce_motion: Some(false) });
         // Nothing installed at all: nothing known.
         assert_eq!(desktop("XFCE", answers(&[], &asked)), SystemSight::default());
+    }
+
+    #[test]
+    fn cinnamon_is_read_from_its_own_schemas_under_either_session_name() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        // Linux Mint: no GNOME schemas, no portal preference; a larger text size, the high-contrast
+        // theme and the desktop effects off.
+        let mint = [
+            ("gsettings get org.cinnamon.desktop.interface text-scaling-factor", "1.3\n"),
+            ("gsettings get org.cinnamon.desktop.interface gtk-theme", "'HighContrast'\n"),
+            ("gsettings get org.cinnamon desktop-effects", "false\n"),
+        ];
+        for session in ["X-Cinnamon", "Cinnamon"] {
+            asked.borrow_mut().clear();
+            assert_eq!(
+                desktop(session, answers(&mint, &asked)),
+                SystemSight { high_contrast: Some(true), text_scale: Some(1.3), reduce_motion: Some(true) },
+                "{session}"
+            );
+            assert!(asked.borrow().iter().all(|command| !command.contains("org.gnome")), "{session}: {:?}", asked.borrow());
+        }
+        // The everyday theme, effects on.
+        let plain = [("gsettings get org.cinnamon.desktop.interface gtk-theme", "'Mint-Y'\n"), ("gsettings get org.cinnamon desktop-effects", "true\n")];
+        assert_eq!(desktop("X-Cinnamon", answers(&plain, &asked)), SystemSight { high_contrast: Some(false), text_scale: None, reduce_motion: Some(false) });
     }
 
     #[test]

@@ -233,7 +233,7 @@ impl Sight {
 
 /// Applies the preferences when they have changed (or the system's settings, where they follow
 /// them), and ends a test tone that has run its time.
-fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
+pub(crate) fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
     if let Some((_, channel)) = app.settings.tone.filter(|(until, _)| app.now >= *until) {
         app.settings.tone = None;
         app.exec("channel.noteOff", json!({"channel": channel, "key": loopcraft_project::ROOT_KEY}));
@@ -1530,6 +1530,50 @@ mod tests {
         let ctx = egui::Context::default();
         sync(&mut bare, &ctx);
         assert_eq!(applied(&ctx), (1.0, false, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_the_system_says_is_applied_before_the_workspace_is_drawn() {
+        /// Answers what the test put in, once: ready before the frame, as the browser's media
+        /// queries are.
+        struct Ready(Rc<RefCell<Option<SystemSight>>>);
+        impl SystemSettingsHost for Ready {
+            fn poll(&mut self) -> Option<SystemSight> {
+                self.0.borrow_mut().take()
+            }
+        }
+        let dir = sandbox("system-first-frame");
+        t::set_sight(false, false);
+        // The toolbar's lettering with high contrast; without it, it is not white.
+        let lettering = egui::Color32::WHITE;
+        assert_ne!(t::TEXT(), lettering);
+        let says = Rc::new(RefCell::new(None));
+        let ready = Ready(says.clone());
+        let harness = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0));
+        let mut h = harness.build_eframe(|_| LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(ready)));
+        for _ in 0..3 {
+            h.step();
+        }
+        assert!(!t::high_contrast());
+        // The system's answer is there as the frame begins: that very frame draws with it.
+        *says.borrow_mut() = Some(SystemSight { high_contrast: Some(true), text_scale: None, reduce_motion: Some(true) });
+        h.step();
+        assert!(t::high_contrast() && !t::eases());
+        // The toolbar, drawn first, is already lettered in high contrast.
+        let toolbar_text: Vec<egui::Color32> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.pos.y < t::TOOLBAR_H => Some(text.galley.job.sections.iter().map(|s| s.format.color).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        // (Lettering in white is high contrast's alone; some displays keep their colour in both.)
+        assert!(toolbar_text.contains(&lettering), "toolbar lettering: {toolbar_text:?}");
+        t::set_sight(false, false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -345,7 +345,7 @@ is where the cursor stands: "C5, bar 2 beat 3", "track 2, bar 5 beat 1".
   whenever they change: high contrast follows the system's contrast theme (Windows), Increase
   contrast (macOS) or the desktop's contrast preference (Linux); reduce motion follows Animation
   effects (Windows), Reduce motion (macOS) or the desktop's animations (Linux); interface scale
-  follows the system's text size (Windows, GNOME; macOS has none for every app, so it stays at
+  follows the system's text size (Windows, GNOME, Cinnamon; macOS has none for every app, so it stays at
   100% there). In the browser, high contrast and reduce motion follow the browser's contrast and
   reduced-motion preferences. Setting one in the settings window makes it yours: it no longer
   follows the system. Its **Follow system** light (or **Follow system** at the end of the
