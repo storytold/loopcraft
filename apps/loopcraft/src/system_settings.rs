@@ -9,7 +9,8 @@
 //! - Linux and the BSDs: what the desktop tells the Settings portal (contrast, reduced motion),
 //!   else the active desktop's own: KDE's animation speed; Cinnamon's high-contrast theme, text
 //!   scaling factor and desktop effects; GNOME's (and the desktops built on it) high-contrast
-//!   switch, text scaling factor and animations.
+//!   switch, text scaling factor and animations. In the Flatpak those desktop tools run on the
+//!   host (`flatpak-spawn --host`), where the desktop's settings are.
 //!
 //! The settings are read on a thread of its own, as the window opens and every few seconds
 //! after; a change is handed over a channel and wakes the window, so the interface thread never
@@ -76,7 +77,9 @@ fn read() -> SystemSight {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read() -> SystemSight {
-    desktop(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(), said)
+    // A Flatpak names itself in this file; it may run the desktop's own tools on the host.
+    let sandboxed = std::path::Path::new("/.flatpak-info").exists();
+    desktop(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(), sandboxed, said)
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -88,8 +91,13 @@ fn read() -> SystemSight {
 /// asking its tools through `run`: the Settings portal first (desktop-neutral; it says only what
 /// it has a preference for), then the desktop's own. GNOME's schemas are asked only on GNOME and
 /// the desktops built on it, where they are the desktop's settings.
+///
+/// `sandboxed` is the Flatpak: there the desktop's own tools (gsettings, kreadconfig) would read
+/// the sandbox's defaults, so they are run on the host (`flatpak-spawn --host`, which the
+/// package may already talk to); the portal is asked from inside, as it is meant to be.
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
-fn desktop(current: &str, run: impl Fn(&[&str]) -> Option<String>) -> SystemSight {
+fn desktop(current: &str, sandboxed: bool, run: impl Fn(&[&str]) -> Option<String>) -> SystemSight {
+    let host = |command: &[&str]| if sandboxed { run(&[&["flatpak-spawn", "--host"][..], command].concat()) } else { run(command) };
     let read = |namespace: &str, key: &str| {
         let args = ["gdbus", "call", "--session", "--timeout", "2", "--dest", "org.freedesktop.portal.Desktop"];
         let call = ["--object-path", "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.portal.Settings.ReadOne", namespace, key];
@@ -102,8 +110,8 @@ fn desktop(current: &str, run: impl Fn(&[&str]) -> Option<String>) -> SystemSigh
     let gnome = is(&["gnome", "unity", "budgie", "pantheon", "ubuntu"]);
     // Linux Mint names its session X-Cinnamon; Cinnamon keeps its own schemas.
     let cinnamon = is(&["cinnamon", "x-cinnamon"]);
-    let gsettings = |schema: &str, key: &str| if gnome { run(&["gsettings", "get", schema, key]) } else { None };
-    let cinnamon_settings = |schema: &str, key: &str| if cinnamon { run(&["gsettings", "get", schema, key]) } else { None };
+    let gsettings = |schema: &str, key: &str| if gnome { host(&["gsettings", "get", schema, key]) } else { None };
+    let cinnamon_settings = |schema: &str, key: &str| if cinnamon { host(&["gsettings", "get", schema, key]) } else { None };
     // Cinnamon's high contrast is its high-contrast theme (gsettings prints the name quoted).
     let cinnamon_contrast = || cinnamon_settings("org.cinnamon.desktop.interface", "gtk-theme").map(|theme| theme.contains("HighContrast"));
     // KDE switches animations off by making them take no time.
@@ -112,31 +120,32 @@ fn desktop(current: &str, run: impl Fn(&[&str]) -> Option<String>) -> SystemSigh
             return None;
         }
         let key = ["--file", "kdeglobals", "--group", "KDE", "--key", "AnimationDurationFactor"];
-        let factor = run(&[&["kreadconfig6"][..], &key[..]].concat()).or_else(|| run(&[&["kreadconfig5"][..], &key[..]].concat()))?;
+        let factor = host(&[&["kreadconfig6"][..], &key[..]].concat()).or_else(|| host(&[&["kreadconfig5"][..], &key[..]].concat()))?;
         // Unset (printed as nothing) is the default speed.
         Some(factor.trim().parse::<f64>().is_ok_and(|factor| factor == 0.0))
     };
-    // The text size the desktop's portal passes on from its own settings: in a sandbox (the
-    // Flatpak) gsettings reads the sandbox's defaults, not the desktop's.
-    let portal_scale = || {
-        let namespaces: &[&str] = match (cinnamon, gnome) {
-            (true, _) => &["org.cinnamon.desktop.interface", "org.gnome.desktop.interface"],
-            (false, true) => &["org.gnome.desktop.interface"],
-            _ => &[],
-        };
-        namespaces.iter().find_map(|namespace| read(namespace, "text-scaling-factor").as_deref().and_then(portal_number))
+    // A setting of the desktop's own schemas, as its portal passes it on (GNOME's does; Cinnamon's
+    // XApp backend passes on none, so there the desktop's own tool on the host answers).
+    let portal_scale = |namespace: &str| read(namespace, "text-scaling-factor").as_deref().and_then(portal_number);
+    let text_scale = if cinnamon {
+        portal_scale("org.cinnamon.desktop.interface")
+            .or_else(|| cinnamon_settings("org.cinnamon.desktop.interface", "text-scaling-factor").as_deref().and_then(number))
+            .or_else(|| portal_scale("org.gnome.desktop.interface"))
+    } else if gnome {
+        portal_scale("org.gnome.desktop.interface").or_else(|| gsettings("org.gnome.desktop.interface", "text-scaling-factor").as_deref().and_then(number))
+    } else {
+        None
     };
+    // GNOME's portal before the standard key (GNOME 46) passes on its animations switch.
+    let gnome_portal_motion =
+        || if gnome { read("org.gnome.desktop.interface", "enable-animations").as_deref().and_then(portal_boolean).map(|on| !on) } else { None };
     SystemSight {
         high_contrast: portal("contrast")
             .or_else(cinnamon_contrast)
             .or_else(|| gsettings("org.gnome.desktop.a11y.interface", "high-contrast").as_deref().and_then(boolean)),
-        text_scale: portal_scale().or_else(|| {
-            cinnamon_settings("org.cinnamon.desktop.interface", "text-scaling-factor")
-                .or_else(|| gsettings("org.gnome.desktop.interface", "text-scaling-factor"))
-                .as_deref()
-                .and_then(number)
-        }),
+        text_scale,
         reduce_motion: portal("reduced-motion")
+            .or_else(gnome_portal_motion)
             .or_else(kde_motion)
             // Cinnamon: desktop effects and window animations off.
             .or_else(|| cinnamon_settings("org.cinnamon", "desktop-effects").as_deref().and_then(boolean).map(|on| !on))
@@ -173,8 +182,20 @@ fn number(said: &str) -> Option<f64> {
 /// (`<double 1.25>`).
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn portal_number(said: &str) -> Option<f64> {
+    number(portal_value(said)?)
+}
+
+/// A switch in a portal's answer as gdbus prints it: `(<<false>>,)`.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn portal_boolean(said: &str) -> Option<bool> {
+    boolean(portal_value(said)?)
+}
+
+/// What is inside the innermost `<…>` of a portal's answer.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn portal_value(said: &str) -> Option<&str> {
     let inner = &said[said.rfind('<')? + 1..];
-    number(&inner[..inner.find('>')?])
+    Some(&inner[..inner.find('>')?])
 }
 
 /// The number in a portal's answer as gdbus prints it: `(<uint32 1>,)`, or `(<<uint32 1>>,)`.
@@ -213,15 +234,15 @@ mod tests {
         // Plasma: the portal says more contrast; animations are off in KDE's own settings.
         let plasma =
             [("org.freedesktop.appearance contrast", "(<uint32 1>,)"), ("kreadconfig6 --file kdeglobals --group KDE --key AnimationDurationFactor", "0\n")];
-        let sight = desktop("KDE", answers(&plasma, &asked));
+        let sight = desktop("KDE", false, answers(&plasma, &asked));
         assert_eq!(sight, SystemSight { high_contrast: Some(true), text_scale: None, reduce_motion: Some(true) });
         assert!(asked.borrow().iter().all(|command| !command.starts_with("gsettings")), "GNOME is not asked off GNOME: {:?}", asked.borrow());
         // Animations at their speed, and a portal with no preference, say off and nothing.
         let normal =
             [("org.freedesktop.appearance contrast", "(<uint32 0>,)"), ("kreadconfig6 --file kdeglobals --group KDE --key AnimationDurationFactor", "1\n")];
-        assert_eq!(desktop("KDE", answers(&normal, &asked)), SystemSight { high_contrast: None, text_scale: None, reduce_motion: Some(false) });
+        assert_eq!(desktop("KDE", false, answers(&normal, &asked)), SystemSight { high_contrast: None, text_scale: None, reduce_motion: Some(false) });
         // Nothing installed at all: nothing known.
-        assert_eq!(desktop("XFCE", answers(&[], &asked)), SystemSight::default());
+        assert_eq!(desktop("XFCE", false, answers(&[], &asked)), SystemSight::default());
     }
 
     #[test]
@@ -237,7 +258,7 @@ mod tests {
         for session in ["X-Cinnamon", "Cinnamon"] {
             asked.borrow_mut().clear();
             assert_eq!(
-                desktop(session, answers(&mint, &asked)),
+                desktop(session, false, answers(&mint, &asked)),
                 SystemSight { high_contrast: Some(true), text_scale: Some(1.3), reduce_motion: Some(true) },
                 "{session}"
             );
@@ -245,7 +266,10 @@ mod tests {
         }
         // The everyday theme, effects on.
         let plain = [("gsettings get org.cinnamon.desktop.interface gtk-theme", "'Mint-Y'\n"), ("gsettings get org.cinnamon desktop-effects", "true\n")];
-        assert_eq!(desktop("X-Cinnamon", answers(&plain, &asked)), SystemSight { high_contrast: Some(false), text_scale: None, reduce_motion: Some(false) });
+        assert_eq!(
+            desktop("X-Cinnamon", false, answers(&plain, &asked)),
+            SystemSight { high_contrast: Some(false), text_scale: None, reduce_motion: Some(false) }
+        );
     }
 
     #[test]
@@ -256,19 +280,59 @@ mod tests {
             ("ReadOne org.gnome.desktop.interface text-scaling-factor", "(<<1.5>>,)\n"),
             ("gsettings get org.gnome.desktop.interface text-scaling-factor", "1.0\n"),
         ];
-        assert_eq!(desktop("GNOME", answers(&gnome, &asked)).text_scale, Some(1.5));
+        assert_eq!(desktop("GNOME", false, answers(&gnome, &asked)).text_scale, Some(1.5));
         let mint = [
             ("ReadOne org.cinnamon.desktop.interface text-scaling-factor", "(<1.2>,)\n"),
             ("gsettings get org.cinnamon.desktop.interface text-scaling-factor", "1.0\n"),
         ];
-        assert_eq!(desktop("X-Cinnamon", answers(&mint, &asked)).text_scale, Some(1.2));
+        assert_eq!(desktop("X-Cinnamon", false, answers(&mint, &asked)).text_scale, Some(1.2));
         // A Cinnamon portal that passes on only GNOME's namespace.
         let mint = [("ReadOne org.gnome.desktop.interface text-scaling-factor", "(<1.4>,)\n")];
-        assert_eq!(desktop("X-Cinnamon", answers(&mint, &asked)).text_scale, Some(1.4));
+        assert_eq!(desktop("X-Cinnamon", false, answers(&mint, &asked)).text_scale, Some(1.4));
         // Off GNOME and Cinnamon the portal is not asked for a text size.
         asked.borrow_mut().clear();
-        assert_eq!(desktop("KDE", answers(&gnome, &asked)).text_scale, None);
+        assert_eq!(desktop("KDE", false, answers(&gnome, &asked)).text_scale, None);
         assert!(asked.borrow().iter().all(|command| !command.contains("text-scaling-factor")), "{:?}", asked.borrow());
+    }
+
+    #[test]
+    fn in_the_flatpak_the_desktops_own_settings_are_read_on_the_host() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        // Linux Mint: the XApp portal passes on neither text size (asking is an error, so no
+        // answer); gsettings in the sandbox has its defaults, on the host the desktop's.
+        let mint = [
+            ("flatpak-spawn --host gsettings get org.cinnamon.desktop.interface text-scaling-factor", "1.3\n"),
+            ("flatpak-spawn --host gsettings get org.cinnamon desktop-effects", "false\n"),
+            ("gsettings get org.cinnamon.desktop.interface text-scaling-factor", "1.0\n"),
+            ("gsettings get org.cinnamon desktop-effects", "true\n"),
+        ];
+        let sight = desktop("X-Cinnamon", true, answers(&mint, &asked));
+        assert_eq!((sight.text_scale, sight.reduce_motion), (Some(1.3), Some(true)));
+        assert!(
+            asked.borrow().iter().filter(|command| command.contains("gsettings")).all(|command| command.starts_with("flatpak-spawn --host gsettings")),
+            "{:?}",
+            asked.borrow()
+        );
+        // Outside the sandbox the same tools run as they are.
+        asked.borrow_mut().clear();
+        assert_eq!(desktop("X-Cinnamon", false, answers(&mint, &asked)).text_scale, Some(1.0));
+        assert!(asked.borrow().iter().all(|command| !command.starts_with("flatpak-spawn")), "{:?}", asked.borrow());
+        // KDE's own settings too.
+        let plasma = [("flatpak-spawn --host kreadconfig6 --file kdeglobals --group KDE --key AnimationDurationFactor", "0\n")];
+        assert_eq!(desktop("KDE", true, answers(&plasma, &asked)).reduce_motion, Some(true));
+    }
+
+    #[test]
+    fn gnome_46_tells_its_animations_through_the_portal() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        // No standard reduced-motion key yet; animations off on the host, on in the sandbox.
+        let gnome = [
+            ("ReadOne org.gnome.desktop.interface enable-animations", "(<<false>>,)\n"),
+            ("gsettings get org.gnome.desktop.interface enable-animations", "true\n"),
+        ];
+        assert_eq!(desktop("GNOME", true, answers(&gnome, &asked)).reduce_motion, Some(true));
+        let on = [("ReadOne org.gnome.desktop.interface enable-animations", "(<true>,)\n")];
+        assert_eq!(desktop("GNOME", true, answers(&on, &asked)).reduce_motion, Some(false));
     }
 
     #[test]
@@ -279,12 +343,12 @@ mod tests {
             ("gsettings get org.gnome.desktop.interface text-scaling-factor", "1.25\n"),
             ("gsettings get org.gnome.desktop.interface enable-animations", "false\n"),
         ];
-        let sight = desktop("ubuntu:GNOME", answers(&gnome, &asked));
+        let sight = desktop("ubuntu:GNOME", false, answers(&gnome, &asked));
         assert_eq!(sight, SystemSight { high_contrast: Some(true), text_scale: Some(1.25), reduce_motion: Some(true) });
         // The portal's preference comes first.
         let portal =
             [("org.freedesktop.appearance reduced-motion", "(<uint32 1>,)"), ("gsettings get org.gnome.desktop.interface enable-animations", "true\n")];
-        assert_eq!(desktop("GNOME", answers(&portal, &asked)).reduce_motion, Some(true));
+        assert_eq!(desktop("GNOME", false, answers(&portal, &asked)).reduce_motion, Some(true));
     }
 
     #[test]
