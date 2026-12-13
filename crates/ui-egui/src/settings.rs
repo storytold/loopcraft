@@ -250,7 +250,15 @@ pub(crate) fn follow(app: &mut LoopcraftApp, ctx: &egui::Context) {
     }
     app.settings.sight_seen = Some(now);
     let sight = Sight::of(&app.session.prefs(), app.settings.system);
-    ctx.set_zoom_factor(sight.scale as f32);
+    let zoom = sight.scale as f32;
+    if ctx.cumulative_pass_nr() == 0 {
+        // Before the first pass the zoom is set outright: the host measures the window's first
+        // input at it. (Set the usual way, the first pass would rescale the bounds of a pass
+        // before it, and there is none: the window would be laid out far too wide.)
+        ctx.options_mut(|options| options.zoom_factor = zoom);
+    } else {
+        ctx.set_zoom_factor(zoom);
+    }
     if (sight.high_contrast, sight.reduce_motion) != (t::high_contrast(), !t::eases()) {
         t::set_sight(sight.high_contrast, sight.reduce_motion);
         t::install(ctx);
@@ -1591,20 +1599,25 @@ mod tests {
         let first = toolbar(&h);
         assert!(h.ctx.zoom_factor() == 1.5 && t::high_contrast() && !t::eases() && first.contains(&lettering), "first frame: {first:?}");
         drop(h);
-        // The very first pass is laid out at that scale: two thirds as many points across.
-        let first_pass = |ctx: &egui::Context| {
-            ctx.begin_pass(egui::RawInput::default());
-            let width = ctx.content_rect().width();
-            ctx.end_pass().textures_delta.clear();
-            width
-        };
-        let unscaled = first_pass(&egui::Context::default());
+        // The very first pass, as a window host runs it: the window (1400×900 pixels at one pixel
+        // a point) is measured at the zoom the app has before it, and the workspace is laid out
+        // in exactly that, at the scale: nothing beyond the window's right edge.
         t::set_sight(false, false);
         let ctx = egui::Context::default();
         let says = Rc::new(RefCell::new(Some(all)));
-        let _app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(Ready(says))).with_context(&ctx);
-        let width = first_pass(&ctx);
-        assert!((width - unscaled / 1.5).abs() < 1.0 && t::high_contrast(), "the first pass was {width} of {unscaled} points wide");
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(Ready(says))).with_context(&ctx);
+        assert_eq!(ctx.zoom_factor(), 1.5, "set before the window is first measured");
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 900.0) / ctx.zoom_factor());
+        ctx.begin_pass(egui::RawInput { screen_rect: Some(window), ..Default::default() });
+        let content = ctx.content_rect();
+        let mut ui = egui::Ui::new(ctx.clone(), egui::Id::new("first pass"), egui::UiBuilder::new().max_rect(content));
+        app.frame(&mut ui);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        assert!((content.width() - 1400.0 / 1.5).abs() < 0.5 && (content.height() - 600.0).abs() < 0.5, "the first pass was laid out in {content:?}");
+        let widest = output.shapes.iter().map(|shape| shape.clip_rect.max.x).fold(0.0, f32::max);
+        assert!(widest > 0.0 && widest <= window.max.x + 0.5, "drawn to x = {widest}, the window ends at {}", window.max.x);
+        assert!(t::high_contrast());
 
         // Arriving later: the frame that begins with it draws with it.
         t::set_sight(false, false);

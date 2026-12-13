@@ -338,7 +338,8 @@ is where the cursor stands: "C5, bar 2 beat 3", "track 2, bar 5 beat 1".
   outline around each control.
 - **Reduce motion** stops fades, easing and smooth scrolling; meters show the level as it is
   instead of falling back slowly.
-- **Interface scale** enlarges everything, up to 200%. When the window gets too narrow for the
+- **Interface scale** enlarges everything: up to 200% from its list, and up to 250% when it follows
+  a larger system text size (the most it goes to either way). When the window gets too narrow for the
   toolbar, the groups at its right end are left out whole; **View ▸ Toolbars** chooses which
   groups to keep. A tool window or dialog too large for the workspace scrolls.
 - Out of the box all three follow the operating system's own settings, as LoopCraft starts and
