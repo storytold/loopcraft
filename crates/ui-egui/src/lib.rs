@@ -1517,6 +1517,7 @@ impl LoopcraftApp {
     /// What the keyboards do this frame. A shortcut cell that is waiting for its combination
     /// takes the computer keyboard whole.
     fn keyboards(&mut self, ctx: &egui::Context) {
+        self.forget_said();
         if !settings::capture(self, ctx) {
             self.shortcuts(ctx);
             focus::keys(self, ctx);

@@ -1499,6 +1499,11 @@ mod tests {
             (rig.app().piano.selected.clone(), grid(&rig)),
             (vec![0], "1 note selected. C#0, bar 2 beat 1 step 3, on a note 4 steps long, 1 selected".into())
         );
+        // To another channel and back, the project untouched: the selection and what was said are gone for good.
+        let channel = rig.app().session.channel;
+        rig.run("channel.select", json!({"channel": channel + 1}));
+        rig.run("channel.select", json!({"channel": channel}));
+        assert_eq!((rig.app().piano.selected.clone(), grid(&rig)), (vec![], "C#0, bar 2 beat 1 step 3, on a note 4 steps long".into()));
         press(&mut rig, none, Key::Delete);
         assert_eq!((notes(&rig), grid(&rig)), (vec![], "1 note deleted. C#0, bar 2 beat 1 step 3".into()));
         press(&mut rig, ctrl, Key::Z);

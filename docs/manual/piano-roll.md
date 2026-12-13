@@ -135,7 +135,11 @@ are the grid's: they run only while it has the keyboard, and a key given to one 
 from no command elsewhere. <kbd>Tab</kbd>, <kbd>Shift</kbd>+<kbd>Tab</kbd> and <kbd>Esc</kbd>
 cannot be given to them: they take the keyboard off the grid. A key given to one of them that
 was another's second key (a move with <kbd>Ctrl</kbd>, <kbd>+</kbd>, <kbd>Backspace</kbd>) runs
-the new command there from then on, and the shortcut editor says so. A move that would take a
+the new command there from then on, and the shortcut editor says so. (In the editor, bare
+<kbd>Backspace</kbd> and <kbd>Delete</kbd> clear the shortcut being edited, as for every command:
+to give one of them to another grid command, run the `options.shortcut` command from a script,
+the command line or an agent, with `{"command": "pianoRoll.shorten", "shortcut": "Backspace"}`;
+see [Agents](agents.md).) A move that would take a
 note off the grid moves none of them. What
 each key did is said with the cursor's place ("Note added. C5, bar 1 beat 1, on a note 2 steps
 long"), so a screen reader speaks it. The rest is under

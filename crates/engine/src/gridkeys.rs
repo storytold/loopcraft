@@ -5,7 +5,7 @@
 //! shortcuts are the grid's own: they run only while the grid has the keyboard, and a combination
 //! bound to one of them is taken from no command elsewhere ([`on_grid`]).
 
-use loopcraft_project::{MAX_TICK, Note, STEP};
+use loopcraft_project::{MAX_TICK, Note, PPQ, STEP};
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, need, note_indexes, notes_mut, num, tick};
@@ -71,8 +71,9 @@ pub fn bindings(shortcut_of: impl Fn(&str) -> String) -> Vec<(String, &'static s
     bound.into_iter().chain(far).chain(also).collect()
 }
 
-/// The most a press moves or stretches by: 64 quarter notes, five octaves.
-const MAX_GRID: f64 = 96.0 * 64.0;
+/// The most a press moves or stretches by: the longest bar a time signature makes (32/1: 32 whole
+/// notes), five octaves.
+const MAX_GRID: f64 = (PPQ * 4 * 32) as f64;
 const MAX_SEMITONES: f64 = 60.0;
 
 /// The point the cursor stands on.
@@ -239,6 +240,18 @@ mod tests {
         run(&mut s, "note.set", json!({"index": 0, "len": 4}));
         run(&mut s, "pianoRoll.lengthen", json!({"start": start, "key": 60}));
         assert_eq!(notes(&s), [(start, 60, 12)]);
+    }
+
+    #[test]
+    fn a_bar_of_the_longest_time_signature_is_moved_and_stretched_whole() {
+        let mut s = Session::default();
+        run(&mut s, "pattern.timeSignature", json!({"name": "32/1"}));
+        let bar = s.project.bar_ticks();
+        assert_eq!(bar, 12_288);
+        run(&mut s, "pianoRoll.addNote", json!({"start": 0, "key": 60, "len": 48}));
+        run(&mut s, "pianoRoll.moveRight", json!({"start": 0, "key": 60, "grid": bar}));
+        run(&mut s, "pianoRoll.lengthen", json!({"start": bar, "key": 60, "grid": bar}));
+        assert_eq!(notes(&s), [(bar, 60, 48 + bar)]);
     }
 
     #[test]

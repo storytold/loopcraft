@@ -831,6 +831,13 @@ mod tests {
         ctx.end_pass().textures_delta.clear();
     }
 
+    /// Lets go of `key`: pressed again, it is a new press, not a repeat.
+    fn release(ctx: &egui::Context, key: Key) {
+        let events = vec![Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE }];
+        ctx.begin_pass(egui::RawInput { events, ..Default::default() });
+        ctx.end_pass().textures_delta.clear();
+    }
+
     #[test]
     fn a_shortcut_cell_takes_the_next_combination_without_running_anything() {
         let dir = sandbox("keys");
@@ -873,6 +880,27 @@ mod tests {
             press(&mut app, &ctx, key, Modifiers::NONE);
             assert_eq!((app.settings.capture, prefs::shortcut_of("transport.panic")), (None, String::new()));
         }
+
+        // A piano roll grid command: one of another's second combinations moves to it, and the notice says so;
+        // Tab is refused there and the shortcut stays; Backspace clears it, as for every command.
+        app.settings.capture = Some("pianoRoll.addNote");
+        press(&mut app, &ctx, Key::ArrowRight, ctrl | Modifiers::ALT);
+        assert_eq!(prefs::shortcut_of("pianoRoll.addNote"), "Ctrl+Alt+Right");
+        assert!(app.notice.contains("Ctrl+Alt+Right no longer runs Move notes right"), "{}", app.notice);
+        // (Backspace and Delete are still held from above.)
+        release(&ctx, Key::Backspace);
+        release(&ctx, Key::Delete);
+        app.settings.capture = Some("pianoRoll.addNote");
+        press(&mut app, &ctx, Key::Backspace, Modifiers::NONE);
+        assert_eq!(prefs::shortcut_of("pianoRoll.addNote"), "");
+        app.exec("options.shortcut", json!({"command": "pianoRoll.addNote"}));
+        app.settings.capture = Some("pianoRoll.deleteNotes");
+        press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert!(prefs::shortcut_of("pianoRoll.deleteNotes") == "Delete" && app.status.contains("Tab"), "{}", app.status);
+        app.settings.capture = Some("pianoRoll.deleteNotes");
+        press(&mut app, &ctx, Key::Delete, Modifiers::NONE);
+        assert_eq!(prefs::shortcut_of("pianoRoll.deleteNotes"), "", "{:?}", app.settings.capture);
+        app.exec("options.shortcut", json!({"command": "pianoRoll.deleteNotes"}));
 
         // Closing the window ends the wait: the keys are the app's again.
         app.settings.capture = Some("file.new");

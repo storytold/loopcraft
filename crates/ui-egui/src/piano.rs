@@ -156,7 +156,8 @@ pub(crate) struct View {
     anchor: Option<(u32, u8)>,
     /// What the last grid command run from the keyboard did ("Note added"), told before the
     /// cursor's place until the cursor moves on, and only while the project, the pattern and the
-    /// channel are as that command left them (`Said::of`): an undo or another pattern lets it go.
+    /// channel are as that command left them: an undo or another pattern lets it go for good
+    /// ([`LoopcraftApp::forget_said`]).
     pub said: Option<(String, Said)>,
 }
 
@@ -167,6 +168,16 @@ impl LoopcraftApp {
     /// Where the piano roll stands now, to tell whether what was said still holds.
     fn said_of(&self) -> Said {
         (self.session.revision, self.session.pattern, self.session.channel)
+    }
+
+    /// Lets go of what the grid's last key said once the project, the pattern or the channel has
+    /// changed since. Run every frame, shown or not: going to another channel and back does not
+    /// bring it back.
+    pub(crate) fn forget_said(&mut self) {
+        let now = self.said_of();
+        if self.piano.said.as_ref().is_some_and(|(_, then)| *then != now) {
+            self.piano.said = None;
+        }
     }
 }
 
@@ -996,8 +1007,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let top = y_of(f32::from(pitch));
         let at = Rect::from_min_max(pos2(x_of(tick as f32), top), pos2(x_of(tick.saturating_add(tool_grid) as f32), top + key_h));
         g.rect_stroke(at, 2.0, Stroke::new(2.0, t::FOCUS()), egui::StrokeKind::Inside);
-        let value = cursor_value(app, (tick, pitch), project.beat_ticks(), bar);
-        widgets::access(app, ui, resp.id, |node| node.set_value(value));
+        // (Worked out only when a screen reader or an agent asks.)
+        let beat = project.beat_ticks();
+        widgets::access(app, ui, resp.id, |node| node.set_value(cursor_value(app, (tick, pitch), beat, bar)));
     }
     let note_at = |pos: Pos2| notes.iter().enumerate().rev().find(|(_, n)| note_rect(n).contains(pos));
     // A ghost note that can be grabbed: unlocked, and with none of this channel's notes over it.
