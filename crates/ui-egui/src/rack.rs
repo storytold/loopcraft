@@ -482,7 +482,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let hint = "Channel: click to open the instrument, drag up or down to move it, right-click for more";
         let resp = widgets::hit(app, ui, &id("name"), name, Sense::click_and_drag(), hint);
         app.focus.cell(ui, resp.id, control(4));
-        widgets::access(app, ui, resp.id, |node| node.set_label(ch.name.as_str()));
+        widgets::access(app, ui, resp.id, |node| node.set_label("Open instrument"));
         // The lettering leaves the right end to the light that shows the channel playing.
         let lettering = p.with_clip_rect(Rect::from_min_max(name.min + vec2(2.0, 2.0), name.max - vec2(14.0, 2.0)));
         let sink = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };

@@ -325,10 +325,11 @@ sliders, tabs, menu entries, drop-downs, the browser's tree and text fields are 
 reader's own "press", "increase" and "decrease" work on them. The hint bar's text is each
 control's description.
 
-A row of the channel rack is a group named by its channel ("Kick, channel 1"), a strip of the
-mixer one named by its track ("Insert 1"), and the page a window shows (a sampler's Sample, Amp or
-Filter) one named as its tab: a reader says the group as the keyboard comes into it, and the
-controls in it by what they are there ("Audible", "Panning", "Volume", "Step 5"). A step of the
+In the accessibility tree a row of the channel rack is a group named by its channel ("Kick,
+channel 1"), a strip of the mixer one named by its track ("Insert 1"), and the page a window shows
+(a sampler's Sample, Amp or Filter) one named as its tab. The controls are inside their group and
+named by what they are there ("Audible", "Panning", "Volume", "Open instrument", "Select track",
+"Step 5"). A step of the
 rack is told with its place in the row ("step 5 of 16") and whether it is on.
 
 The piano roll and the playlist are drawings. Each says what it holds ("Piano roll, 12 notes of

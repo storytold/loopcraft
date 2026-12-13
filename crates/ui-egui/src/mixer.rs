@@ -239,7 +239,7 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, i: usize, rect: Rect, m: &Metrics)
     );
     app.focus.cell(ui, head_resp.id, cell(i, 0));
     widgets::access(app, ui, head_resp.id, |node| {
-        node.set_label(insert_name(&app.session, i));
+        node.set_label("Select track");
         node.set_selected(selected);
     });
     if head_resp.clicked() {
@@ -481,6 +481,8 @@ fn send(app: &mut LoopcraftApp, ui: &Ui, i: usize, center: Pos2) {
         let lamp = Rect::from_center_size(center, vec2(13.0, 13.0));
         let resp = widgets::led(app, ui, &id, lamp, src.to_master, &format!("{name} to master: click to switch the route on or off, right-click for routing"));
         app.focus.cell(ui, resp.id, cell(i, 5));
+        // In the master's group: where it goes is the group, what comes is the name.
+        widgets::access(app, ui, resp.id, |node| node.set_label(format!("Route from {name}")));
         if resp.clicked() {
             app.exec("mixer.route", json!({"insert": from, "to_master": !src.to_master}));
         }

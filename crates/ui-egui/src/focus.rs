@@ -1033,7 +1033,7 @@ mod tests {
         assert_eq!(find(&rig, Role::Slider, "Insert 1 › Volume").value().as_deref(), Some("+0.2 dB"));
 
         // The channel's button opens its instrument, whose knobs are sliders named by their parameter, with its value.
-        click(&mut rig, Role::Button, "Kick, channel 1 › Kick");
+        click(&mut rig, Role::Button, "Kick, channel 1 › Open instrument");
         let knob = loopcraft_project::PluginKind::DrumSynth.params().iter().find(|param| param.choices.is_empty()).unwrap();
         let knobs: Vec<_> = rig.h.query_all_by_role_and_label(Role::Slider, knob.name).collect();
         let told = knobs.first().unwrap_or_else(|| panic!("no slider called {}", knob.name));
@@ -1156,20 +1156,20 @@ mod tests {
         assert_eq!(rig.app().focus.panel_at, Some((from + panels - 2) % panels + 1));
 
         // Shift+F10 opens the focused control's menu with the keyboard on its first entry; Escape closes it and goes back.
-        focus(&mut rig, Role::Button, "Kick, channel 1 › Kick");
+        focus(&mut rig, Role::Button, "Kick, channel 1 › Open instrument");
         press(&mut rig, Modifiers::SHIFT, Key::F10);
         assert!(
             rig.has("rack.0.menu.rename")
                 && rig.h.get_by(|node| node.is_focused() && node.role() == Role::MenuItem).accesskit_node().label().as_deref() == Some("Rename…")
         );
         press(&mut rig, none, Key::Escape);
-        assert!(!rig.has("rack.0.menu.rename") && focused(&rig) == "Kick, channel 1 › Kick");
+        assert!(!rig.has("rack.0.menu.rename") && focused(&rig) == "Kick, channel 1 › Open instrument");
 
         // Enter opens the instrument and the keyboard goes into its window; Escape closes it and goes back.
         press(&mut rig, none, Key::Enter);
-        assert!(rig.app().plugin_windows.len() == 1 && !focused(&rig).is_empty() && focused(&rig) != "Kick, channel 1 › Kick", "{}", focused(&rig));
+        assert!(rig.app().plugin_windows.len() == 1 && !focused(&rig).is_empty() && focused(&rig) != "Kick, channel 1 › Open instrument", "{}", focused(&rig));
         press(&mut rig, none, Key::Escape);
-        assert!(rig.app().plugin_windows.is_empty() && focused(&rig) == "Kick, channel 1 › Kick", "{}", focused(&rig));
+        assert!(rig.app().plugin_windows.is_empty() && focused(&rig) == "Kick, channel 1 › Open instrument", "{}", focused(&rig));
         // On a control of a docked panel Escape only lets go: the window in front closes at the next.
         press(&mut rig, none, Key::Enter);
         focus(&mut rig, Role::Button, "Stop");
@@ -1672,7 +1672,9 @@ mod tests {
         };
         // A channel rack row: the group is the channel, its controls say what they are within it.
         let row = children(&rig, "Kick, channel 1");
-        for want in [(Role::Switch, "Audible"), (Role::Slider, "Panning"), (Role::Slider, "Volume"), (Role::Button, "Kick"), (Role::Button, "Selected")] {
+        for want in
+            [(Role::Switch, "Audible"), (Role::Slider, "Panning"), (Role::Slider, "Volume"), (Role::Button, "Open instrument"), (Role::Button, "Selected")]
+        {
             assert!(row.iter().any(|(role, label)| *role == want.0 && label == want.1), "{want:?} in {row:?}");
         }
         let steps: Vec<&str> = row.iter().filter(|(_, label)| label.starts_with("Step ")).map(|(_, label)| label.as_str()).collect();
@@ -1682,10 +1684,15 @@ mod tests {
         // A mixer strip, the master's too.
         for track in ["Master", "Insert 1"] {
             let strip = children(&rig, track);
-            for want in [(Role::Button, track), (Role::Switch, "Audible"), (Role::Slider, "Panning"), (Role::Slider, "Volume")] {
+            for want in [(Role::Button, "Select track"), (Role::Switch, "Audible"), (Role::Slider, "Panning"), (Role::Slider, "Volume")] {
                 assert!(strip.iter().any(|(role, label)| *role == want.0 && label == want.1), "{want:?} in {strip:?}");
             }
         }
+        // With a track selected, the master's routing switch is named by where the sound comes from.
+        rig.run("mixer.select", json!({"insert": 1}));
+        rig.frames(3);
+        let master = children(&rig, "Master");
+        assert!(master.iter().any(|(role, label)| *role == Role::Switch && label == "Route from Insert 1"), "{master:?}");
         // Two rows are two groups: a step is found by its row.
         assert_eq!(
             rig.h.get_by_role_and_label(Role::Group, "Clap, channel 2").get_by_role_and_label(Role::Button, "Step 1").accesskit_node().toggled(),

@@ -21,10 +21,8 @@ reads UI Automation directly, which is what the tree is published as), then NVDA
   its hint, the whole hint as its description, and its shortcut when the hint names one. The helpers
   that know more say more (`knob` is a slider with a value, `led` a switch, a lit key a pressed
   button, `dropdown` a combo box with its choice, `menu_entry` a menu item), and call sites add what
-  only they know through `widgets::access`: which of many it is ("Step 5"), a value in its own
-  units ("-6.0 dB", "30% left"). A rack row, a mixer strip and a window's page are groups
-  (`widgets::group`): their controls are its children in the tree, so a name says what the control
-  is within the group ("Volume" in "Kick, channel 1"), not whose it is.
+  only they know through `widgets::access`: whose control it is ("Kick, channel 1, step 5"), a value
+  in its own units ("-6.0 dB", "30% left").
 - The desktop app is built with eframe's `accesskit` feature: UI Automation on Windows,
   NSAccessibility on macOS, AT-SPI on Linux and FreeBSD.
 - **It costs nothing until someone listens.** egui builds the tree only while assistive technology
@@ -56,7 +54,7 @@ An idle app asks for no frame either way (`perf::an_idle_app_stops_painting_and_
 | Criterion | State | Notes |
 |---|---|---|
 | 1.1.1 Non-text content | Mostly | Icon buttons, lights, knobs and faders have names. The scope, the meters, waveforms and envelope drawings have none |
-| 1.3.1 Info and relationships | Partly | Roles, states and values are told, and a step its place in its row ("5 of 16"). A rack row, a mixer strip and a window's page are groups with their controls in them (tested: `focus::tests::a_rack_row_a_mixer_strip_and_a_page_are_groups_with_their_controls_in_them`). The rest of the tree is flat |
+| 1.3.1 Info and relationships | Partly | Roles, states and values are told, and a step its place in its row ("5 of 16"). The tree is flat: a rack row or a mixer strip is not a group, so each control's name leads with its owner instead |
 | 1.3.2 Meaningful sequence | Yes | Focus and reading order are the order the controls are laid out in: menus, toolbar, browser, then each window |
 | 1.4.1 Use of colour | Partly | A lit step, light or key is also told as pressed or on. On screen, a step that is on differs from one that is off by brightness alone |
 | 1.4.3 Contrast, text (4.5:1) | With **High contrast** | Tested for lettering and dim lettering on every panel token in all three themes (`theme::tests::high_contrast_meets_wcag_aa_and_the_focus_ring_shows_on_every_panel`). Without it, dim lettering in Charcoal is as low as 3.7:1 on the lighter keys |
