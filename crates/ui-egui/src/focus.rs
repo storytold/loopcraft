@@ -1457,6 +1457,26 @@ mod tests {
     }
 
     #[test]
+    fn a_shift_range_after_a_written_note_was_moved_starts_where_the_cursor_is() {
+        let mut rig = rig();
+        let (none, shift, alt) = (Modifiers::NONE, Modifiers::SHIFT, Modifiers::ALT);
+        rig.run("view.pianoRoll", json!({"open": true}));
+        rig.run("note.add", json!({"start": TICKS, "key": 60, "len": TICKS}));
+        rig.h.get_by_label_contains("Piano roll,").focus();
+        rig.frames(3);
+        // Written at step 1 and moved two steps right, over the note at step 2 and past it.
+        press(&mut rig, none, Key::Insert);
+        press(&mut rig, alt, Key::ArrowRight);
+        press(&mut rig, alt, Key::ArrowRight);
+        assert_eq!(notes(&rig), [(TICKS, 60, TICKS), (2 * TICKS, 60, 2 * TICKS)]);
+        // Shift+Right selects from where the cursor stands, not from where the note was written: Delete spares the note between.
+        press(&mut rig, shift, Key::ArrowRight);
+        assert_eq!(rig.app().piano.selected.len(), 1);
+        press(&mut rig, none, Key::Delete);
+        assert_eq!(notes(&rig), [(TICKS, 60, TICKS)]);
+    }
+
+    #[test]
     fn overlapping_notes_are_edited_one_at_a_time_and_a_resize_at_its_limit_says_so() {
         let mut rig = rig();
         let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);

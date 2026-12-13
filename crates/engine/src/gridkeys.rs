@@ -118,7 +118,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let len = tick(p, "len").unwrap_or(2 * STEP).max(1);
     let vel = num(p, "vel").map_or(Note::default().vel, |v| v.clamp(0.0, 1.0) as f32);
     let notes = notes_mut(s, p)?;
-    if let Some(i) = notes.iter().position(|n| (n.start, n.key) == at) {
+    // (Of several that start there, the one [`top`] gives: the last, drawn over the others.)
+    if let Some(i) = notes.iter().rposition(|n| (n.start, n.key) == at) {
         return Ok(json!({"indexes": [i], "added": false}));
     }
     notes.push(Note { start: at.0, key: at.1, len, vel, ..Note::default() });
@@ -259,6 +260,21 @@ mod tests {
         assert_eq!(run(&mut s, "pianoRoll.deleteNotes", json!({"start": 24, "key": 60}))["removed"], 1);
         assert_eq!(notes(&s), [(0, 60, 24)]);
         assert_eq!((reserved("Esc").is_some(), reserved("Shift+Esc")), (true, None));
+    }
+
+    #[test]
+    fn of_two_notes_that_start_together_insert_and_enter_answer_with_the_same_one() {
+        let mut s = Session::default();
+        run(&mut s, "note.add", json!({"start": 0, "key": 60, "len": 96}));
+        run(&mut s, "note.add", json!({"start": 0, "key": 60, "len": 24}));
+        let at = json!({"start": 0, "key": 60});
+        assert_eq!(run(&mut s, "pianoRoll.addNote", at.clone()), json!({"indexes": [1], "added": false}));
+        assert_eq!(run(&mut s, "pianoRoll.selectNote", at.clone())["indexes"], json!([1]));
+        // What the grid tells of the cursor's note is that one too, and Delete takes that one.
+        let id = s.project.channels[s.channel].id;
+        assert_eq!(top(&s.project.patterns[0].notes[&id], (0, 60)), Some(1));
+        run(&mut s, "pianoRoll.deleteNotes", at);
+        assert_eq!(notes(&s), [(0, 60, 96)]);
     }
 
     #[test]

@@ -306,12 +306,42 @@ fn velocity(s: &mut Session, p: &Value) -> Result<Value> {
     commit(s, prefs.clamped())
 }
 
-/// `shortcut` in its one spelling (`Ctrl+Shift+Alt+Key`), or `None` when it is not modifiers and
-/// a key. Whether the key exists is the frontend's to say: the engine knows no keyboards.
-fn spelled(shortcut: &str) -> Option<String> {
+/// `shortcut` in its one spelling (`Ctrl+Shift+Alt+Key`, the key by its one name: [`key_name`]),
+/// or `None` when it is not modifiers and a key. Whether the key exists is the frontend's to say:
+/// the engine knows no keyboards.
+pub fn spelled(shortcut: &str) -> Option<String> {
     let mut held: Vec<&str> = shortcut.split('+').collect();
     let key = held.pop().filter(|k| !k.is_empty() && k.len() <= 16 && k.chars().all(|c| c.is_ascii_alphanumeric()) && !MODIFIERS.contains(k))?;
-    held.iter().all(|m| MODIFIERS.contains(m)).then(|| MODIFIERS.into_iter().filter(|m| held.contains(m)).chain([key]).collect::<Vec<_>>().join("+"))
+    let key = key_name(key);
+    held.iter().all(|m| MODIFIERS.contains(m)).then(|| MODIFIERS.into_iter().filter(|m| held.contains(m)).chain([key.as_str()]).collect::<Vec<_>>().join("+"))
+}
+
+/// The one name of a key that the keyboard also knows by others: `ArrowLeft` is `Left`, `Esc`
+/// `Escape`, `Return` `Enter`, `a` and `KeyA` are `A`, `Numpad1` is `1`. Two spellings of one
+/// combination must compare equal, or a shortcut could be given a key another already has.
+fn key_name(key: &str) -> String {
+    let other = match key {
+        "ArrowLeft" => "Left",
+        "ArrowRight" => "Right",
+        "ArrowUp" => "Up",
+        "ArrowDown" => "Down",
+        "Esc" => "Escape",
+        "Equal" => "Equals",
+        "Grave" => "Backtick",
+        "Return" | "NumpadEnter" => "Enter",
+        "NumpadComma" => "Comma",
+        _ => "",
+    };
+    let one = |s: &str| s.len() == 1;
+    if !other.is_empty() {
+        other.to_string()
+    } else if let Some(letter) = Some(key.strip_prefix("Key").unwrap_or(key)).filter(|l| one(l) && l.chars().all(|c| c.is_ascii_alphabetic())) {
+        letter.to_ascii_uppercase()
+    } else if let Some(digit) = key.strip_prefix("Numpad").filter(|d| one(d) && d.chars().all(|c| c.is_ascii_digit())) {
+        digit.to_string()
+    } else {
+        key.to_string()
+    }
 }
 
 fn own_shortcut(id: &str) -> Option<&'static str> {
@@ -632,6 +662,15 @@ pub(crate) mod tests {
         let out = bind(s, json!({"command": "pianoRoll.addNote", "shortcut": "Backspace"})).unwrap();
         assert_eq!(out["shadowed"], json!([{"shortcut": "Backspace", "command": "pianoRoll.deleteNotes"}]));
         bind(s, json!({"command": "pianoRoll.addNote"})).unwrap();
+        // Another name for a key is the same combination: Alt+ArrowLeft is Move notes left's Alt+Left, and moves to Delete.
+        let out = bind(s, json!({"command": "pianoRoll.deleteNotes", "shortcut": "Alt+ArrowLeft"})).unwrap();
+        assert_eq!((&out["unbound"], shortcut_of("pianoRoll.deleteNotes")), (&json!(["pianoRoll.moveLeft"]), "Alt+Left".into()));
+        bind(s, json!({"command": "pianoRoll.deleteNotes"})).unwrap();
+        bind(s, json!({"command": "pianoRoll.moveLeft"})).unwrap();
+        assert_eq!(
+            (spelled("Ctrl+a"), spelled("Shift+KeyQ"), spelled("Numpad7"), spelled("Return")),
+            (Some("Ctrl+A".into()), Some("Shift+Q".into()), Some("7".into()), Some("Enter".into()))
+        );
         for tab in ["Tab", "Shift+Tab", "Escape", "Esc"] {
             let Err(Error::BadParam(why)) = bind(s, json!({"command": "pianoRoll.deleteNotes", "shortcut": tab})) else { panic!("{tab} was accepted") };
             assert!(why.contains("grid"), "{why}");

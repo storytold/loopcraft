@@ -154,6 +154,10 @@ pub(crate) struct View {
     /// Shift and the arrows began ([`keyboard`]).
     pub cursor: (u32, u8),
     anchor: Option<(u32, u8)>,
+    /// A selection the cursor's next plain move lets go, as it stood when made: the note Insert
+    /// wrote, or a Shift range once a grid command has acted on it (a new Shift range then starts
+    /// where the cursor is, not where the old one began).
+    passing: Option<Vec<usize>>,
     /// What the last grid command run from the keyboard did ("Note added"), told before the
     /// cursor's place until the cursor moves on, and only while the project, the pattern and the
     /// channel are as that command left them: an undo or another pattern lets it go for good
@@ -198,6 +202,7 @@ impl Default for View {
             lane: Lane::default(),
             cursor: (0, loopcraft_project::ROOT_KEY),
             anchor: None,
+            passing: None,
             said: None,
         }
     }
@@ -264,12 +269,17 @@ fn keyboard(
             // (As the key before left them.)
             let project = app.session.project.clone();
             let notes = project.patterns.get(pattern).and_then(|pattern| pattern.notes.get(&id)).map_or(&[][..], Vec::as_slice);
+            app.piano.passing = None;
             let from = *app.piano.anchor.get_or_insert((tick, pitch));
             let (first, last, keys) = (from.0.min(to.0), from.0.max(to.0).saturating_add(step), from.1.min(to.1)..=from.1.max(to.1));
             let inside = |n: &Note| keys.contains(&n.key) && n.start < last && n.start.saturating_add(n.len) > first;
             app.piano.selected = notes.iter().enumerate().filter(|(_, n)| inside(n)).map(|(i, _)| i).collect();
-        } else if app.piano.anchor.take().is_some() {
-            app.piano.selected.clear();
+        } else {
+            // (A selection made otherwise since, by the mouse or by Enter, stays.)
+            let passing = app.piano.passing.take().is_some_and(|was| was == app.piano.selected);
+            if app.piano.anchor.take().is_some() || passing {
+                app.piano.selected.clear();
+            }
         }
         (app.piano.cursor, app.piano.said) = (to, None);
     }
@@ -280,6 +290,10 @@ fn keyboard(
 /// an octave.
 fn grid_command(app: &mut LoopcraftApp, command: &str, far: bool, (channel, pattern): (usize, usize), (step, bar): (u32, u32)) {
     let (tick, pitch) = app.piano.cursor;
+    // A Shift range that a command acts on is done: the next Shift move starts one where the cursor is.
+    if app.piano.anchor.take().is_some() {
+        app.piano.passing = Some(app.piano.selected.clone());
+    }
     let mut params = json!({"channel": channel, "pattern": pattern, "start": tick, "key": pitch});
     let writes = matches!(command, "pianoRoll.addNote" | "pianoRoll.selectNote");
     if !writes && !app.piano.selected.is_empty() {
@@ -298,12 +312,10 @@ fn grid_command(app: &mut LoopcraftApp, command: &str, far: bool, (channel, patt
     let said = match command {
         _ if writes => {
             // A note just written is the selection, so the keys after it act on it alone, even where it
-            // overlaps another; like a selection made with Shift, a plain arrow lets it go.
+            // overlaps another; a plain arrow lets it go. (What Enter selects stays.)
             let added = out["added"] == true;
             app.piano.selected = picked.clone();
-            if added {
-                app.piano.anchor = Some(app.piano.cursor);
-            }
+            app.piano.passing = added.then(|| picked.clone());
             if added { "Note added".to_string() } else { format!("{} selected", count(picked.len())) }
         }
         "pianoRoll.deleteNotes" => {
