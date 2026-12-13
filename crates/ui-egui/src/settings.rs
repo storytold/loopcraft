@@ -44,9 +44,13 @@ pub(crate) struct State {
     /// Where the system's accessibility settings come from, and what they last said.
     system_host: Option<Box<dyn SystemSettingsHost>>,
     system: SystemSight,
-    /// The preferences revision and system settings that interface scale, high contrast and
-    /// reduce motion were last applied from; `None` applies them before the next frame is drawn.
-    sight_seen: Option<(u64, SystemSight)>,
+    /// The preferences revision, system settings and (where it carries the text size) window
+    /// scale that interface scale, high contrast and reduce motion were last applied from; `None`
+    /// applies them before the next frame is drawn.
+    sight_seen: Option<(u64, SystemSight, Option<f32>)>,
+    /// The window's own scale apart from the text size, where it carries that (see
+    /// [`text_in_window`]): what it was when the two last agreed.
+    window_base: Option<f64>,
     /// Audio output, audio input, MIDI input and MIDI output names, listed when a device tab opens and on Rescan.
     devices: Option<[Vec<String>; 4]>,
     /// The command or script whose shortcut cell is waiting for a key combination.
@@ -80,7 +84,8 @@ impl State {
             midi_out_applied: None,
             system_host: None,
             system: SystemSight::default(),
-            sight_seen: Some((prefs::revision(), SystemSight::default())),
+            sight_seen: Some((prefs::revision(), SystemSight::default(), None)),
+            window_base: None,
             devices: None,
             capture: None,
             search: String::new(),
@@ -257,22 +262,36 @@ pub(crate) fn follow(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool)
 
 /// [`follow`] without asking the system again: what the preferences changed to since.
 fn apply_sight(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool) -> bool {
-    let now = (prefs::revision(), app.settings.system);
+    let system = app.settings.system;
+    // Where the window's scale carries the text size, it is part of what the zoom answers to.
+    let native = ctx.native_pixels_per_point().filter(|_| system.text_scale_in_window);
+    let now = (prefs::revision(), system, native);
     if app.settings.sight_seen == Some(now) {
         return false;
     }
     app.settings.sight_seen = Some(now);
-    let sight = Sight::of(&app.session.prefs(), app.settings.system);
-    // Where the window system already scales the window by the text size (X11 desktops that
-    // turn it into the Xft DPI), the zoom is the rest of it: the text size counts once, and a
-    // scale set in Settings is what the user sees.
-    let in_display = app.settings.system.text_scale_in_display.filter(|scale| scale.is_finite() && *scale > 0.0).unwrap_or(1.0);
-    let zoom = (sight.scale / in_display) as f32;
+    let prefs = app.session.prefs();
+    let sight = Sight::of(&prefs, system);
+    let reading = system.text_scale.filter(|scale| scale.is_finite() && *scale > 0.0).filter(|_| system.text_scale_in_window);
+    let zoom = match reading {
+        // The window is already scaled by the text size it carries: the zoom is the rest, so the
+        // text size counts once and a scale set in Settings is the size seen, whichever of the
+        // window and the settings hears of a change first.
+        Some(reading) => {
+            let carried = text_in_window(native, reading, &mut app.settings.window_base);
+            let target = if prefs.ui_scale.is_some() { sight.scale } else { carried.clamp(0.5, 2.5) };
+            (target / carried) as f32
+        }
+        None => sight.scale as f32,
+    };
     let rescaled = zoom != ctx.zoom_factor();
     if initial {
         ctx.options_mut(|options| options.zoom_factor = zoom);
     } else if rescaled {
         ctx.set_zoom_factor(zoom);
+        // What this pass would draw is at the old zoom (and, when the window's scale just changed
+        // under it, at a size nobody chose): it is drawn again at the new one before it is shown.
+        ctx.request_discard("interface scale");
     }
     if (sight.high_contrast, sight.reduce_motion) != (t::high_contrast(), !t::eases()) {
         t::set_sight(sight.high_contrast, sight.reduce_motion);
@@ -280,6 +299,24 @@ fn apply_sight(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool) -> bo
         ctx.request_repaint();
     }
     rescaled && !initial
+}
+
+/// The text size the window's own scale carries this frame, where the window system puts it
+/// there: `reading` is what the system's settings say, `native` the window's scale. The two hear
+/// of a change apart (the window from the window system at once, the settings from a reader that
+/// polls), so the window's scale is what is drawn at: what it has over its scale apart from text.
+/// That (`base`) is a whole number on these desktops, learnt whenever the two agree and kept while
+/// they do not.
+fn text_in_window(native: Option<f32>, reading: f64, base: &mut Option<f64>) -> f64 {
+    let Some(native) = native.map(f64::from).filter(|native| native.is_finite() && *native > 0.0) else {
+        return reading;
+    };
+    let whole = native / reading;
+    if whole.round() >= 1.0 && (whole - whole.round()).abs() < 0.02 {
+        *base = Some(whole.round());
+        return reading;
+    }
+    base.map_or(reading, |base| native / base)
 }
 
 /// Applies the preferences when they have changed (interface scale, high contrast and reduce
@@ -1535,7 +1572,7 @@ mod tests {
             ctx.end_pass().textures_delta.clear();
             (ctx.zoom_factor(), t::high_contrast(), !t::eases())
         };
-        let all = |scale| SystemSight { high_contrast: Some(true), text_scale: Some(scale), reduce_motion: Some(true), text_scale_in_display: None };
+        let all = |scale| SystemSight { high_contrast: Some(true), text_scale: Some(scale), reduce_motion: Some(true), text_scale_in_window: false };
 
         // Out of the box each follows the system, from the first frame.
         tell(all(1.5));
@@ -1543,7 +1580,7 @@ mod tests {
         follow(&mut app, &ctx, false);
         assert_eq!(applied(&ctx), (1.5, true, true));
         // And when the system changes; what it does not report is as it comes.
-        tell(SystemSight { high_contrast: Some(false), text_scale: Some(1.25), reduce_motion: None, text_scale_in_display: None });
+        tell(SystemSight { high_contrast: Some(false), text_scale: Some(1.25), reduce_motion: None, text_scale_in_window: false });
         follow(&mut app, &ctx, false);
         assert_eq!(applied(&ctx), (1.25, false, false));
         // A text scale out of range is brought into it; one that is no number is none.
@@ -1569,25 +1606,6 @@ mod tests {
         follow(&mut app, &ctx, false);
         assert_eq!(applied(&ctx), (2.0, true, true));
 
-        // Where the window's own scale already has the text size in it (X11 desktops), it counts
-        // once: the zoom is the rest, at launch and when Large Text changes.
-        let x11 = |scale| SystemSight { text_scale: Some(scale), text_scale_in_display: Some(scale), ..SystemSight::default() };
-        tell(x11(1.25));
-        follow(&mut app, &ctx, false);
-        assert_eq!(applied(&ctx).0, 1.0);
-        tell(x11(1.5));
-        follow(&mut app, &ctx, false);
-        assert_eq!(applied(&ctx).0, 1.0);
-        // A scale set in Settings is what is seen, whatever the window already has.
-        app.exec("options.set", json!({"ui_scale": 1.0}));
-        follow(&mut app, &ctx, false);
-        assert_eq!(applied(&ctx).0, (1.0_f64 / 1.5) as f32);
-        tell(x11(1.25));
-        app.exec("options.set", json!({"ui_scale": 2.0}));
-        follow(&mut app, &ctx, false);
-        assert_eq!(applied(&ctx).0, 1.6);
-        app.exec("options.set", json!({"ui_scale": null}));
-
         // Without a host, the saved settings and the system are left alone (tests and snapshots
         // look the same on every machine).
         t::set_sight(false, false);
@@ -1595,6 +1613,77 @@ mod tests {
         let ctx = egui::Context::default();
         follow(&mut bare, &ctx, false);
         assert_eq!(applied(&ctx), (1.0, false, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn where_the_window_carries_the_text_size_it_counts_once_and_a_set_scale_holds_through_a_change() {
+        /// Answers what the test last put in, once.
+        struct System(Rc<RefCell<Option<SystemSight>>>);
+        impl SystemSettingsHost for System {
+            fn poll(&mut self) -> Option<SystemSight> {
+                self.0.borrow_mut().take()
+            }
+        }
+        let dir = sandbox("window-scale");
+        let ctx = egui::Context::default();
+        let says = Rc::new(RefCell::new(None));
+        let tell = |scale| *says.borrow_mut() = Some(SystemSight { text_scale: Some(scale), text_scale_in_window: true, ..SystemSight::default() });
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(System(says.clone())));
+        // A frame as the host runs it, at the window's own scale `native`: a pass, run again when
+        // it is discarded. The pixels per point of the pass that is shown.
+        let shown = |app: &mut LoopcraftApp, native: f32| {
+            let mut ppp = 0.0;
+            for _ in 0..2 {
+                let mut input = egui::RawInput::default();
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(native);
+                ctx.begin_pass(input);
+                follow(app, &ctx, false);
+                ppp = ctx.pixels_per_point();
+                let again = ctx.will_discard();
+                ctx.end_pass().textures_delta.clear();
+                if !again {
+                    break;
+                }
+            }
+            ppp
+        };
+        let near = |shown: f32, want: f32| assert!((shown - want).abs() < 1e-4, "shown at {shown}, want {want}");
+
+        // Set to 100% in Settings, with text at 100% on a window at 1:1.
+        app.exec("options.set", json!({"ui_scale": 1.0}));
+        tell(1.0);
+        near(shown(&mut app, 1.0), 1.0);
+        // Large Text to 150%: the window hears first (its scale is now 1.5), the settings reader
+        // later. Every frame shown in between is at the 100% that was set.
+        near(shown(&mut app, 1.5), 1.0);
+        near(shown(&mut app, 1.5), 1.0);
+        tell(1.5);
+        near(shown(&mut app, 1.5), 1.0);
+        // Back to 125%, the reader hearing first this time.
+        tell(1.25);
+        near(shown(&mut app, 1.5), 1.0);
+        near(shown(&mut app, 1.25), 1.0);
+        // The window's scale apart from text changes (to 2): what was set is 100% of that.
+        near(shown(&mut app, 2.5), 2.0);
+        // Set to 200%: twice that, the text size counted once.
+        app.exec("options.set", json!({"ui_scale": 2.0}));
+        near(shown(&mut app, 2.5), 4.0);
+
+        // Following the system, the text size is what the window carries, and follows it at once.
+        app.exec("options.set", json!({"ui_scale": null}));
+        near(shown(&mut app, 2.5), 2.5);
+        near(shown(&mut app, 3.0), 3.0);
+        tell(1.5);
+        near(shown(&mut app, 3.0), 3.0);
+        // As the system's own scale it goes as far as 250%: beyond, the rest is taken off.
+        tell(3.0);
+        near(shown(&mut app, 6.0), 5.0);
+
+        // Where the window does not carry the text size, its scale is left as it is and the zoom
+        // is the whole of the text size.
+        *says.borrow_mut() = Some(SystemSight { text_scale: Some(1.25), ..SystemSight::default() });
+        near(shown(&mut app, 2.0), 2.5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1626,7 +1715,7 @@ mod tests {
                 .flatten()
                 .collect()
         };
-        let all = SystemSight { high_contrast: Some(true), text_scale: Some(1.5), reduce_motion: Some(true), text_scale_in_display: None };
+        let all = SystemSight { high_contrast: Some(true), text_scale: Some(1.5), reduce_motion: Some(true), text_scale_in_window: false };
 
         // Known before the app starts (as a browser's preferences are): the first frame drawn
         // already has the scale and the contrast.
