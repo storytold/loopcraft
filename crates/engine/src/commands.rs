@@ -210,11 +210,19 @@ pub const CORE: &[Command] = &[
     ),
     cmd("automation.removePoint", "Delete automation point", "", "", "automation, index", automation_remove_point),
     cmd("automation.remove", "Delete automation clip", "", "", "automation", automation_remove),
+    cmd("automation.favorite", "Star automation clip", "", "", "automation, on? (toggles when omitted)", automation_favorite),
     cmd("mixer.set", "Mixer track settings", "", "", "insert?, name?, volume? (0–2, 1 = 0 dB), pan?, muted?, solo?, color?", mixer_set),
     cmd("mixer.select", "Select mixer track", "", "", "insert", mixer_select),
     cmd("mixer.addEffect", "Add effect", "", "", "insert?, kind (plugin id)", mixer_add_effect),
     cmd("mixer.removeEffect", "Remove effect", "", "", "insert?, slot", mixer_remove_effect),
-    cmd("mixer.effect", "Effect settings", "", "", "insert?, slot, enabled?, mix? (0–1), smart_disable?, param? (id or index) + value?", mixer_effect),
+    cmd(
+        "mixer.effect",
+        "Effect settings",
+        "",
+        "",
+        "insert?, slot, enabled?, mix? (0–1), smart_disable?, param? (id or index) + value?, sample? (the convolution reverb's impulse response file; empty for the synthesised space)",
+        mixer_effect,
+    ),
     cmd("view.browser", "Browser", "View/Browser", "Alt+F8", "open?", |s, p| toggle(s, p, |v| &mut v.browser)),
     cmd("view.channelRack", "Channel rack", "View/Channel rack", "F6", "open?", |s, p| toggle(s, p, |v| &mut v.channel_rack)),
     cmd("view.pianoRoll", "Piano roll", "View/Piano roll", "F7", "open?", |s, p| toggle(s, p, |v| &mut v.piano_roll)),
@@ -908,6 +916,15 @@ fn mixer_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let effects = &mut insert_mut(s, p)?.effects;
     let i = slot_index(p, effects.len())?;
     let Some(slot) = effects.get_mut(i) else { return Err(missing("effect slot", i)) };
+    let sample = match p.get("sample") {
+        None => None,
+        Some(_) if !slot.plugin.kind.takes_file() => return Err(Error::BadParam(format!("the {} plays no file", slot.plugin.kind.label()))),
+        Some(path) => Some(
+            path.as_str()
+                .filter(|path| path.len() <= loopcraft_project::MAX_PATH)
+                .ok_or_else(|| Error::BadParam("'sample' must be a file path (empty for none)".into()))?,
+        ),
+    };
     if let Some(e) = flag(p, "enabled") {
         slot.enabled = e;
     }
@@ -918,7 +935,10 @@ fn mixer_effect(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("param").is_some() {
         set_plugin_param(&mut slot.plugin, p)?;
     }
-    Ok(Value::Null)
+    let Some(path) = sample else { return Ok(Value::Null) };
+    slot.plugin.sample = path.to_string();
+    let given = [slot.plugin.clone()];
+    Ok(json!({"warnings": s.load_impulses(&given)}))
 }
 
 // ---- view ----
@@ -1312,4 +1332,19 @@ fn automation_remove(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     Ok(Value::Null)
+}
+
+/// Stars an automation clip for the browser's Favourites, or takes its star off. The star is the
+/// clip's own, so it moves with it when an earlier clip is deleted.
+fn automation_favorite(s: &mut Session, p: &Value) -> Result<Value> {
+    let i = p.get("automation").and_then(whole).ok_or_else(|| Error::BadParam("'automation' (a non-negative integer) is required".into()))?;
+    let starred = s.project.automation.get(i).ok_or_else(|| missing("automation clip", i))?.favorite;
+    let on = match p.get("on") {
+        None => !starred,
+        Some(on) => on.as_bool().ok_or_else(|| Error::BadParam("'on' must be true or false".into()))?,
+    };
+    if let Some(clip) = s.edit().automation.get_mut(i) {
+        clip.favorite = on;
+    }
+    Ok(json!({"automation": i, "on": on}))
 }

@@ -17,8 +17,30 @@ The exact parameters, ranges and defaults of each effect are in the generated
 | Effect | What it is |
 |---|---|
 | [Reverb](_generated/effects.md#reverb) | Room size, damping, wet and dry levels |
-| [Convolution Reverb](_generated/effects.md#convolution-reverb) | Synthesised rooms, halls, plates and springs, with size, decay, pre-delay and low and high cuts. A change of space, size or decay fades to the new response in a twentieth of a second; the mix is how much goes in, so turning it down lets the tail ring out |
+| [Convolution Reverb](_generated/effects.md#convolution-reverb) | Synthesised rooms, halls, plates and springs, or an impulse response from an audio file, with size, decay, pre-delay and low and high cuts. A change of space, size or decay fades to the new response in a twentieth of a second; the mix is how much goes in, so turning it down lets the tail ring out |
 | [Delay](_generated/effects.md#delay) | Echo with feedback, optionally ping-pong between the sides |
+
+### Impulse responses from files
+
+The Convolution Reverb can play a recorded space instead of a synthesised one. In its window, click
+the display under the presets and choose an audio file, or drag an audio file from the browser and
+let go over the display. Right-click the display to go back to the synthesised space. Loading an
+impulse response from a file is in the desktop app; the web app plays the synthesised spaces.
+
+- A mono file plays on both sides; a stereo file keeps its own balance between them, and a silent
+  side stays silent.
+- The file is resampled to the output rate and cut at **Decay** (at most 4 seconds), fading out
+  over the last tenth. **Pre-delay**, the low and high cuts and the mix work on it as on a
+  synthesised space; **Space** and **Size** apply only to the synthesised one. A Decay that ends
+  before the first sound in the file leaves the reverb silent until you lengthen it.
+- The file travels with the project like a sampler's: a zipped package carries it, and a saved
+  mixer track state (`.loopmix`) points to it.
+- A file that is missing, cannot be read, holds only silence, has a sample rate outside 4 to
+  384 kHz or cannot be resampled to the output rate is reported in the hint bar when it is loaded or the project or track state opens, the
+  display says the synthesised space plays, and the reverb plays it instead.
+- The audio editor does not apply effects to audio at a sample rate outside 4 to 384 kHz, nor a
+  Convolution Reverb whose file is at a rate too far from the audio's to resample it to (a
+  384 kHz response on 4 kHz audio, say).
 
 ## Tone
 
@@ -181,7 +203,8 @@ you change it.
   others while the automation plays. A Maximizer with look-ahead placed before a sidechained
   Compressor on the same track makes the compressor react early by the look-ahead.
 - No third-party effects.
-- The Convolution Reverb does not load impulse responses from files.
+- An impulse response file is cut at the Decay setting, so the reverb plays at most its first
+  4 seconds.
 - The Stutter was given its automation clip for this manual but not played under it, and the
   Vocoder was not tried with a carrier from a sidechain send.
 - The effects were checked by loading them and setting their parameters, not by ear. The look-ahead,

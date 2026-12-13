@@ -863,6 +863,16 @@ impl Project {
         std::iter::once(&mut self.clips).chain(self.arrangements.iter_mut().map(|a| &mut a.clips))
     }
 
+    /// Every plugin of the project: the channels' instruments, then the mixer tracks' effects.
+    pub fn plugins(&self) -> impl Iterator<Item = &Plugin> {
+        self.channels.iter().map(|c| &c.plugin).chain(self.mixer.iter().flat_map(|i| &i.effects).map(|slot| &slot.plugin))
+    }
+
+    /// [`Project::plugins`], to change them.
+    pub fn plugins_mut(&mut self) -> impl Iterator<Item = &mut Plugin> {
+        self.channels.iter_mut().map(|c| &mut c.plugin).chain(self.mixer.iter_mut().flat_map(|i| &mut i.effects).map(|slot| &mut slot.plugin))
+    }
+
     /// Whether a channel is audible given every channel's mute and solo state.
     pub fn channel_audible(&self, index: usize) -> bool {
         let any_solo = self.channels.iter().any(|c| c.solo);

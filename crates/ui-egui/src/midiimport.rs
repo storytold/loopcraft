@@ -55,6 +55,21 @@ fn import(app: &mut LoopcraftApp, dialog: &Dialog) -> bool {
     app.status.is_empty()
 }
 
+/// What the hint bar says after an import (`file.importMidi`'s answer `out`) when something of
+/// the file was left out or warned about: each count of what was dropped, then the warnings.
+/// None for an import that brought in everything.
+pub(crate) fn report(out: &serde_json::Value) -> Option<String> {
+    let dropped: Vec<String> =
+        out["dropped"].as_object().into_iter().flatten().map(|(what, count)| format!("{} {what}", count.as_u64().unwrap_or(0))).collect();
+    let warnings: Vec<&str> = out["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).collect();
+    let mut said = Vec::new();
+    if !dropped.is_empty() {
+        said.push(format!("left out {}", dropped.join(", ")));
+    }
+    said.extend(warnings.iter().map(|w| w.to_string()));
+    (!said.is_empty()).then(|| format!("MIDI import: {}", said.join("; ")))
+}
+
 /// Paints the dialog and applies what is clicked to its options. Returns whether the dialog is
 /// done with (imported or cancelled).
 fn body(app: &mut LoopcraftApp, ui: &mut Ui, dialog: &mut Dialog) -> bool {
@@ -208,6 +223,9 @@ mod tests {
         let session = &rig.app().session;
         let notes = &session.project.patterns[0].notes[&session.project.channels[session.channel].id];
         assert_eq!((notes.iter().map(|n| (n.start, n.key)).collect::<Vec<_>>(), session.view.midi_import.is_none()), (vec![(0, 60), (384, 64)], true));
+        // The part's volume and pan have no place in a pattern: the hint bar says they were left out.
+        rig.frames(1);
+        assert_eq!(rig.app().notice, "MIDI import: left out 2 controller changes a pattern has no place for");
 
         // Added to the project by markers: two channels, a pattern and a clip from each marker on.
         rig.h.state_mut().open_file(&path, "midi");
@@ -231,6 +249,8 @@ mod tests {
         rig.click("confirm.dontsave");
         let session = &rig.app().session;
         assert_eq!((session.project.channels.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), session.song_mode), (vec!["Kick", "Lead"], true));
+        // (Everything of the file came in: there is nothing to say.)
+        assert!(rig.app().notice.is_empty(), "{}", rig.app().notice);
         rig.h.state_mut().open_file(&path, "midi");
         rig.frames(3);
         rig.click("midiImport.cancel");
@@ -252,6 +272,15 @@ mod tests {
         rig.click(&row(&rig, "tune.mid"));
         assert_eq!(rig.app().hint_shown, "tune.mid · 2 tracks · 4 notes · 0:02 · 130 BPM · 4/4");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_report_says_what_was_left_out_and_the_warnings() {
+        assert_eq!(report(&json!({"notes": 4, "dropped": {}, "warnings": []})), None);
+        assert_eq!(
+            report(&json!({"dropped": {"modulation (CC 1)": 2, "pitch bend": 1}, "warnings": ["the file is in 3/4: the project stays in 4/4"]})).as_deref(),
+            Some("MIDI import: left out 2 modulation (CC 1), 1 pitch bend; the file is in 3/4: the project stays in 4/4")
+        );
     }
 
     #[test]
@@ -289,6 +318,8 @@ mod tests {
         drop(&mut app, crate::DragPayload::File(alone, "midi".into()).on_piano(2)).unwrap();
         let (project, pattern) = (&app.session.project, app.session.pattern);
         assert_eq!((project.patterns[pattern].notes[&project.channels[2].id].len(), app.session.view.midi_import.is_none()), (2, true));
+        // Its volume and pan have no place in a pattern: the hint bar says they were left out.
+        assert_eq!(app.notice, "MIDI import: left out 2 controller changes a pattern has no place for");
 
         // Anything else is nothing to the piano roll, and as it was to the rack and the playlist.
         let audio = crate::DragPayload::File("a.wav".into(), "audio".into());

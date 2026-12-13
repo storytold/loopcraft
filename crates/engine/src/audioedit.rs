@@ -660,10 +660,21 @@ fn effect(
     } else if p.get("version").and_then(Value::as_u64) != Some(version) {
         return Err(Error::BadParam("the sample was edited while the effect rendered: run it again".into()));
     }
+    // The effects run at the audio's own rate: one far outside the usual is not rendered at.
+    if !loopcraft_audio::IMPULSE_RATES.contains(&buf.sample_rate) {
+        let (lo, hi) = (loopcraft_audio::IMPULSE_RATES.start(), loopcraft_audio::IMPULSE_RATES.end());
+        return Err(Error::BadParam(format!("effects cannot be applied to audio at {} Hz: its rate must be {lo} to {hi} Hz", buf.sample_rate)));
+    }
+    // Nor is a reverb's impulse response taken to a rate it cannot be resampled to.
+    for path in slots.iter().filter(|slot| slot.plugin.kind == PluginKind::Convolution).flat_map(|slot| slot.plugin.files()) {
+        if let Some(why) = s.sample(path).and_then(|ir| loopcraft_audio::impulse_rate_problem(ir.sample_rate, buf.sample_rate)) {
+            return Err(Error::BadParam(format!("{path}: {why}")));
+        }
+    }
     let tail = num(p, "tail").map_or(0.0, |t| if t.is_finite() { t.clamp(0.0, 30.0) as f32 } else { 0.0 });
     let tempo = s.project.tempo;
-    let input = edit::cut(buf, from, to);
-    let out = jobs::run(s, &asked, format!("Effect: {name}"), Some("audio.op"), |_| Ok(EffectJob(Some(FxRender::new(slots, input, tail, tempo)))))?;
+    let (input, bank) = (edit::cut(buf, from, to), s.bank());
+    let out = jobs::run(s, &asked, format!("Effect: {name}"), Some("audio.op"), |_| Ok(EffectJob(Some(FxRender::new(slots, input, tail, tempo, &bank)))))?;
     let Some(rendered) = out.audio else { return Ok(Err(out.value)) };
     // What follows the selection, under the tail.
     let under = edit::cut(buf, to, (from + rendered.frames()).min(buf.frames()));

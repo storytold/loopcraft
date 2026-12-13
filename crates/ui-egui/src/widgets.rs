@@ -57,6 +57,22 @@ pub fn access(app: &LoopcraftApp, ui: &Ui, id: egui::Id, tell: impl FnOnce(&mut 
     }
 }
 
+/// A group of controls as assistive technology is told of one (a channel rack row, a mixer strip, a
+/// window's page): the controls registered through the `Ui` this returns are its children in the
+/// tree, so their names say only what they are within it ("Volume" in the group "Kick, channel 1").
+/// `salt` tells it from its siblings; `name` runs only while a screen reader is listening. The
+/// group lays nothing out: `ui` goes on where it was, and automation ids are the controls' own.
+pub fn group(app: &LoopcraftApp, ui: &mut Ui, salt: egui::Id, rect: Rect, name: impl FnOnce() -> String) -> Ui {
+    let group = ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(rect));
+    // The tree knows a `Ui` by its unique id.
+    access(app, &group, group.unique_id(), |node| {
+        node.set_role(Role::Group);
+        node.set_label(name());
+        node.set_bounds(focus::bounds(rect));
+    });
+    group
+}
+
 /// Something costly to make that the frames after this one need again (a waveform's envelope, a
 /// pattern's miniature): kept in egui's memory under `name` and `key`, and let go once a whole
 /// frame has passed without it being asked for. A key that names its source by address keeps the

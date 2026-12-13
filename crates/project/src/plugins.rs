@@ -332,11 +332,13 @@ pub mod drum_pads {
 
 /// Convolution Reverb parameter indexes.
 pub mod convolution {
-    /// Which synthesised space: room, hall, plate or spring.
+    /// Which synthesised space: room, hall, plate or spring. A response loaded from a file
+    /// ([`super::Plugin::sample`]) plays instead, and this one when that file cannot be read.
     pub const IMPULSE: usize = 0;
     /// How far apart the early reflections lie and how slowly the tail builds.
     pub const SIZE: usize = 1;
-    /// Seconds until the tail has fallen by 60 dB, which is also where the response ends.
+    /// Seconds until the tail has fallen by 60 dB, which is also where the response ends. A
+    /// response from a file is cut there, fading out over its last tenth.
     pub const DECAY: usize = 2;
     pub const PRE_DELAY: usize = 3;
     /// Filters on the reverberated signal; at the end of its range a cut is out of the path.
@@ -1214,6 +1216,12 @@ impl PluginKind {
         matches!(self, PluginKind::Sampler | PluginKind::SoundFont | PluginKind::Slicer | PluginKind::Granular)
     }
 
+    /// Whether [`Plugin::sample`] names a file the plugin plays: those of [`PluginKind::takes_sample`],
+    /// and the Convolution Reverb's impulse response, which has a synthesised one without it.
+    pub fn takes_file(self) -> bool {
+        self.takes_sample() || self == PluginKind::Convolution
+    }
+
     /// Whether the plugin plays files ([`Plugin::files`]) and is silent without them.
     pub fn plays_files(self) -> bool {
         self.takes_sample() || self == PluginKind::DrumPads
@@ -1428,6 +1436,7 @@ pub struct Plugin {
     #[serde(default)]
     pub params: Vec<f32>,
     /// Sampler, Slicer and Granular: path of the audio file. SoundFont Player: path of the `.sf2` file.
+    /// Convolution Reverb: the audio file it plays as its impulse response; empty for a synthesised one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sample: String,
     /// Drum Pads: the path of each pad's audio file, by pad; empty for a pad that has none.
@@ -1455,15 +1464,16 @@ impl Plugin {
         self.hosted.as_deref().map_or(self.kind.label(), |h| h.name.as_str())
     }
 
-    /// Every file the plugin plays: [`Plugin::sample`] of a kind that takes one, and the pads' of the Drum Pads.
+    /// Every file the plugin plays: [`Plugin::sample`] of a kind that takes one ([`PluginKind::takes_file`]),
+    /// and the pads' of the Drum Pads.
     pub fn files(&self) -> impl Iterator<Item = &String> {
-        let one = self.kind.takes_sample().then_some(&self.sample);
+        let one = self.kind.takes_file().then_some(&self.sample);
         one.into_iter().chain(self.samples.iter().filter(|_| self.kind == PluginKind::DrumPads)).filter(|path| !path.is_empty())
     }
 
     /// [`Plugin::files`], to point them somewhere else.
     pub fn files_mut(&mut self) -> impl Iterator<Item = &mut String> {
-        let (one, pads) = (self.kind.takes_sample(), self.kind == PluginKind::DrumPads);
+        let (one, pads) = (self.kind.takes_file(), self.kind == PluginKind::DrumPads);
         one.then_some(&mut self.sample).into_iter().chain(self.samples.iter_mut().filter(move |_| pads)).filter(|path| !path.is_empty())
     }
 
