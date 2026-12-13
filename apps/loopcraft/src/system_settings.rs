@@ -90,13 +90,13 @@ fn read() -> SystemSight {
 /// the desktops built on it, where they are the desktop's settings.
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn desktop(current: &str, run: impl Fn(&[&str]) -> Option<String>) -> SystemSight {
-    let portal = |key: &str| {
+    let read = |namespace: &str, key: &str| {
         let args = ["gdbus", "call", "--session", "--timeout", "2", "--dest", "org.freedesktop.portal.Desktop"];
-        let call =
-            ["--object-path", "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.portal.Settings.ReadOne", "org.freedesktop.appearance", key];
-        // 1 is "more contrast" or "reduced motion"; 0 is no preference, which says nothing.
-        run(&[&args[..], &call[..]].concat()).as_deref().and_then(portal_uint).filter(|value| *value == 1).map(|_| true)
+        let call = ["--object-path", "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.portal.Settings.ReadOne", namespace, key];
+        run(&[&args[..], &call[..]].concat())
     };
+    // 1 is "more contrast" or "reduced motion"; 0 is no preference, which says nothing.
+    let portal = |key: &str| read("org.freedesktop.appearance", key).as_deref().and_then(portal_uint).filter(|value| *value == 1).map(|_| true);
     let names: Vec<String> = current.split(':').map(str::to_ascii_lowercase).collect();
     let is = |any: &[&str]| names.iter().any(|name| any.contains(&name.as_str()));
     let gnome = is(&["gnome", "unity", "budgie", "pantheon", "ubuntu"]);
@@ -116,14 +116,26 @@ fn desktop(current: &str, run: impl Fn(&[&str]) -> Option<String>) -> SystemSigh
         // Unset (printed as nothing) is the default speed.
         Some(factor.trim().parse::<f64>().is_ok_and(|factor| factor == 0.0))
     };
+    // The text size the desktop's portal passes on from its own settings: in a sandbox (the
+    // Flatpak) gsettings reads the sandbox's defaults, not the desktop's.
+    let portal_scale = || {
+        let namespaces: &[&str] = match (cinnamon, gnome) {
+            (true, _) => &["org.cinnamon.desktop.interface", "org.gnome.desktop.interface"],
+            (false, true) => &["org.gnome.desktop.interface"],
+            _ => &[],
+        };
+        namespaces.iter().find_map(|namespace| read(namespace, "text-scaling-factor").as_deref().and_then(portal_number))
+    };
     SystemSight {
         high_contrast: portal("contrast")
             .or_else(cinnamon_contrast)
             .or_else(|| gsettings("org.gnome.desktop.a11y.interface", "high-contrast").as_deref().and_then(boolean)),
-        text_scale: cinnamon_settings("org.cinnamon.desktop.interface", "text-scaling-factor")
-            .or_else(|| gsettings("org.gnome.desktop.interface", "text-scaling-factor"))
-            .as_deref()
-            .and_then(number),
+        text_scale: portal_scale().or_else(|| {
+            cinnamon_settings("org.cinnamon.desktop.interface", "text-scaling-factor")
+                .or_else(|| gsettings("org.gnome.desktop.interface", "text-scaling-factor"))
+                .as_deref()
+                .and_then(number)
+        }),
         reduce_motion: portal("reduced-motion")
             .or_else(kde_motion)
             // Cinnamon: desktop effects and window animations off.
@@ -157,6 +169,14 @@ fn number(said: &str) -> Option<f64> {
     said.strip_prefix("double ").unwrap_or(said).trim().parse::<f64>().ok().filter(|scale| scale.is_finite() && *scale > 0.0)
 }
 
+/// The scale in a portal's answer as gdbus prints it: `(<1.25>,)`, `(<<1.25>>,)` or with its type
+/// (`<double 1.25>`).
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn portal_number(said: &str) -> Option<f64> {
+    let inner = &said[said.rfind('<')? + 1..];
+    number(&inner[..inner.find('>')?])
+}
+
 /// The number in a portal's answer as gdbus prints it: `(<uint32 1>,)`, or `(<<uint32 1>>,)`.
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn portal_uint(said: &str) -> Option<u32> {
@@ -173,6 +193,7 @@ mod tests {
         assert_eq!(["1\n", "true\n", "0", " false ", "", "yes", "2"].map(boolean), [Some(true), Some(true), Some(false), Some(false), None, None, None]);
         assert_eq!(["1.25\n", "double 1.5", "1", "", "NaN", "-1", "0", "big"].map(number), [Some(1.25), Some(1.5), Some(1.0), None, None, None, None, None]);
         assert_eq!(["(<uint32 1>,)\n", "(<<uint32 0>>,)", "()", "Error: no such key"].map(portal_uint), [Some(1), Some(0), None, None]);
+        assert_eq!(["(<1.25>,)\n", "(<<1.5>>,)", "(<double 2.0>,)", "()", "(<0.0>,)"].map(portal_number), [Some(1.25), Some(1.5), Some(2.0), None, None]);
     }
 
     /// A desktop whose tools answer from `known` (a command's words joined by spaces); anything
@@ -220,11 +241,34 @@ mod tests {
                 SystemSight { high_contrast: Some(true), text_scale: Some(1.3), reduce_motion: Some(true) },
                 "{session}"
             );
-            assert!(asked.borrow().iter().all(|command| !command.contains("org.gnome")), "{session}: {:?}", asked.borrow());
+            assert!(asked.borrow().iter().all(|command| !command.starts_with("gsettings get org.gnome")), "{session}: {:?}", asked.borrow());
         }
         // The everyday theme, effects on.
         let plain = [("gsettings get org.cinnamon.desktop.interface gtk-theme", "'Mint-Y'\n"), ("gsettings get org.cinnamon desktop-effects", "true\n")];
         assert_eq!(desktop("X-Cinnamon", answers(&plain, &asked)), SystemSight { high_contrast: Some(false), text_scale: None, reduce_motion: Some(false) });
+    }
+
+    #[test]
+    fn in_a_sandbox_the_text_size_is_the_one_the_portal_passes_on() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        // The Flatpak: gsettings answers the sandbox's own default; the portal, the desktop's.
+        let gnome = [
+            ("ReadOne org.gnome.desktop.interface text-scaling-factor", "(<<1.5>>,)\n"),
+            ("gsettings get org.gnome.desktop.interface text-scaling-factor", "1.0\n"),
+        ];
+        assert_eq!(desktop("GNOME", answers(&gnome, &asked)).text_scale, Some(1.5));
+        let mint = [
+            ("ReadOne org.cinnamon.desktop.interface text-scaling-factor", "(<1.2>,)\n"),
+            ("gsettings get org.cinnamon.desktop.interface text-scaling-factor", "1.0\n"),
+        ];
+        assert_eq!(desktop("X-Cinnamon", answers(&mint, &asked)).text_scale, Some(1.2));
+        // A Cinnamon portal that passes on only GNOME's namespace.
+        let mint = [("ReadOne org.gnome.desktop.interface text-scaling-factor", "(<1.4>,)\n")];
+        assert_eq!(desktop("X-Cinnamon", answers(&mint, &asked)).text_scale, Some(1.4));
+        // Off GNOME and Cinnamon the portal is not asked for a text size.
+        asked.borrow_mut().clear();
+        assert_eq!(desktop("KDE", answers(&gnome, &asked)).text_scale, None);
+        assert!(asked.borrow().iter().all(|command| !command.contains("text-scaling-factor")), "{:?}", asked.borrow());
     }
 
     #[test]

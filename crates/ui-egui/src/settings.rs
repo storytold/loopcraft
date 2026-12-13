@@ -245,10 +245,18 @@ impl Sight {
 /// would rescale the bounds of a pass before it, and there is none.) Otherwise a new zoom takes
 /// from the next pass, and the answer is whether one was set: what is drawn in this pass is laid
 /// out at the old one.
+///
+/// This is the one place the system's settings are asked for: the whole frame (the Settings
+/// window included) is drawn from what they said as it began.
 pub(crate) fn follow(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool) -> bool {
     if let Some(system) = app.settings.system_host.as_mut().and_then(|host| host.poll()) {
         app.settings.system = system;
     }
+    apply_sight(app, ctx, initial)
+}
+
+/// [`follow`] without asking the system again: what the preferences changed to since.
+fn apply_sight(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool) -> bool {
     let now = (prefs::revision(), app.settings.system);
     if app.settings.sight_seen == Some(now) {
         return false;
@@ -285,7 +293,7 @@ fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
         app.settings.opening = false;
         app.settings.opened = Some(opened);
     }
-    follow(app, ctx, false);
+    apply_sight(app, ctx, false);
     let revision = prefs::revision();
     if app.settings.seen == Some(revision) {
         return;
@@ -376,6 +384,11 @@ fn pick(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, value: &Value, op
     // A device that is saved but not plugged in keeps its name on show.
     let shown = options.iter().find(|o| &o.1 == value).map_or_else(|| format!("{} (not connected)", value.as_str().unwrap_or("?")), |o| o.0.clone());
     widgets::label(p, Rect::from_min_max(rect.min + vec2(8.0, 0.0), rect.max - vec2(20.0, 0.0)), &shown, 12.0, t::TEXT());
+    // Told as what it is, with the choice it shows.
+    widgets::access(app, ui, resp.id, |node| {
+        node.set_role(egui::accesskit::Role::ComboBox);
+        node.set_value(shown.as_str());
+    });
     let tip = rect.right_center() - vec2(12.0, -2.5);
     p.add(egui::Shape::convex_polygon(vec![tip - vec2(4.0, 5.0), tip + vec2(4.0, -5.0), tip], t::TEXT_DIM(), egui::Stroke::NONE));
     let mut picked = None;
@@ -900,7 +913,7 @@ fn general(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) {
         .map(|s| (format!("{:.0}%", s * 100.0), json!(s)))
         .chain(std::iter::once((format!("Follow system ({:.0}%)", system * 100.0), Value::Null)))
         .collect();
-    let hint = "The size of everything on screen; Follow system takes the operating system's text size";
+    let hint = "Interface scale: the size of everything on screen; Follow system takes the operating system's text size";
     choice(app, ui, "settings.general.scale", rows.next(ui, "Interface scale"), "ui_scale", current, &scales, hint);
     let every: Vec<(String, Value)> =
         [5u32, 15, 30, 60, 120, 300].iter().map(|s| (if *s < 60 { format!("Every {s} seconds") } else { format!("Every {} min", s / 60) }, json!(s))).collect();
@@ -1521,33 +1534,33 @@ mod tests {
         // Out of the box each follows the system, from the first frame.
         tell(all(1.5));
         let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(System(says.clone())));
-        sync(&mut app, &ctx);
+        follow(&mut app, &ctx, false);
         assert_eq!(applied(&ctx), (1.5, true, true));
         // And when the system changes; what it does not report is as it comes.
         tell(SystemSight { high_contrast: Some(false), text_scale: Some(1.25), reduce_motion: None });
-        sync(&mut app, &ctx);
+        follow(&mut app, &ctx, false);
         assert_eq!(applied(&ctx), (1.25, false, false));
         // A text scale out of range is brought into it; one that is no number is none.
         tell(all(9.0));
-        sync(&mut app, &ctx);
+        follow(&mut app, &ctx, false);
         assert_eq!(applied(&ctx), (2.5, true, true));
         tell(SystemSight { text_scale: Some(f64::NAN), ..SystemSight::default() });
-        sync(&mut app, &ctx);
+        follow(&mut app, &ctx, false);
         assert_eq!(applied(&ctx), (1.0, false, false));
 
         // What is set in Settings wins, whatever the system says later.
         app.exec("options.set", json!({"ui_scale": 1.1, "high_contrast": false, "reduce_motion": false}));
         tell(all(2.0));
-        sync(&mut app, &ctx);
+        follow(&mut app, &ctx, false);
         assert_eq!(applied(&ctx), (1.1, false, false));
         app.exec("options.set", json!({"high_contrast": true}));
         tell(SystemSight::default());
-        sync(&mut app, &ctx);
+        follow(&mut app, &ctx, false);
         assert_eq!(applied(&ctx), (1.1, true, false));
         // Handed back, each follows the system again.
         tell(all(2.0));
         app.exec("options.set", json!({"ui_scale": null, "high_contrast": null, "reduce_motion": null}));
-        sync(&mut app, &ctx);
+        follow(&mut app, &ctx, false);
         assert_eq!(applied(&ctx), (2.0, true, true));
 
         // Without a host, the saved settings and the system are left alone (tests and snapshots
@@ -1555,7 +1568,7 @@ mod tests {
         t::set_sight(false, false);
         let mut bare = LoopcraftApp::new(loopcraft_engine::Session::default());
         let ctx = egui::Context::default();
-        sync(&mut bare, &ctx);
+        follow(&mut bare, &ctx, false);
         assert_eq!(applied(&ctx), (1.0, false, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1663,6 +1676,54 @@ mod tests {
         assert!(t::high_contrast() && !t::eases());
         let toolbar_text = toolbar(&h);
         assert!(toolbar_text.contains(&lettering), "toolbar lettering: {toolbar_text:?}");
+        t::set_sight(false, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_frame_is_drawn_from_one_answer_of_the_system_and_the_zoom_keys_are_left_alone() {
+        /// Answers from a queue, one entry a call, and counts the calls.
+        struct Queue(Rc<RefCell<(Vec<Option<SystemSight>>, usize)>>);
+        impl SystemSettingsHost for Queue {
+            fn poll(&mut self) -> Option<SystemSight> {
+                let mut queue = self.0.borrow_mut();
+                queue.1 += 1;
+                if queue.0.is_empty() { None } else { queue.0.remove(0) }
+            }
+        }
+        let dir = sandbox("system-one-answer");
+        t::set_sight(false, false);
+        let ctx = egui::Context::default();
+        let queue = Rc::new(RefCell::new((Vec::new(), 0)));
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(Queue(queue.clone()))).with_context(&ctx);
+        // The Settings window is open: it is drawn after the workspace, from the same answer.
+        app.session.view.settings = Some(Tab::General);
+        let pass = |app: &mut LoopcraftApp, events: Vec<egui::Event>| {
+            ctx.begin_pass(egui::RawInput { events, ..Default::default() });
+            let mut ui = egui::Ui::new(ctx.clone(), egui::Id::new("pass"), egui::UiBuilder::new().max_rect(ctx.content_rect()));
+            app.frame(&mut ui);
+            ctx.end_pass().textures_delta.clear();
+        };
+        pass(&mut app, Vec::new());
+        // Nothing as the frame begins; high contrast if asked again later in it.
+        let contrast = SystemSight { high_contrast: Some(true), ..SystemSight::default() };
+        *queue.borrow_mut() = (vec![None, Some(contrast)], 0);
+        pass(&mut app, Vec::new());
+        assert_eq!(queue.borrow().1, 1, "asked once a frame");
+        assert!(!t::high_contrast(), "nothing changed as the frame began");
+        *queue.borrow_mut() = (vec![Some(contrast)], 0);
+        pass(&mut app, Vec::new());
+        assert!(t::high_contrast());
+
+        // Ctrl and plus, or Ctrl and 0, do not change the scale behind the setting's back.
+        let zoom = ctx.zoom_factor();
+        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        for key in [egui::Key::Plus, egui::Key::Equals, egui::Key::Num0, egui::Key::Minus] {
+            let stroke = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: ctrl };
+            pass(&mut app, vec![egui::Event::ModifiersChanged(ctrl), stroke(true), stroke(false)]);
+            pass(&mut app, Vec::new());
+        }
+        assert_eq!(ctx.zoom_factor(), zoom);
         t::set_sight(false, false);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -790,6 +790,9 @@ impl LoopcraftApp {
         theme::install_fonts(ctx);
         theme::set(self.session.view.theme);
         theme::install(ctx);
+        // The interface scale is LoopCraft's (Settings, or the system's): egui's own zoom keys
+        // would change it behind the setting's back.
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
         // Interface scale, high contrast and reduce motion as known now, before the first pass.
         settings::follow(&mut self, ctx, true);
         self.styled = true;
