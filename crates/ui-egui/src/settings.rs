@@ -48,9 +48,8 @@ pub(crate) struct State {
     /// scale that interface scale, high contrast and reduce motion were last applied from; `None`
     /// applies them before the next frame is drawn.
     sight_seen: Option<(u64, SystemSight, Option<f32>)>,
-    /// The window's own scale apart from the text size, where it carries that (see
-    /// [`text_in_window`]): what it was when the two last agreed.
-    window_base: Option<f64>,
+    /// The window's own scale apart from the text size, where it carries that.
+    window_scale: WindowScale,
     /// Audio output, audio input, MIDI input and MIDI output names, listed when a device tab opens and on Rescan.
     devices: Option<[Vec<String>; 4]>,
     /// The command or script whose shortcut cell is waiting for a key combination.
@@ -85,7 +84,7 @@ impl State {
             system_host: None,
             system: SystemSight::default(),
             sight_seen: Some((prefs::revision(), SystemSight::default(), None)),
-            window_base: None,
+            window_scale: WindowScale::default(),
             devices: None,
             capture: None,
             search: String::new(),
@@ -266,7 +265,8 @@ fn apply_sight(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool) -> bo
     // Where the window's scale carries the text size, it is part of what the zoom answers to.
     let native = ctx.native_pixels_per_point().filter(|_| system.text_scale_in_window);
     let now = (prefs::revision(), system, native);
-    if app.settings.sight_seen == Some(now) {
+    // (A window scale that may be a new base is looked at again until it settles.)
+    if app.settings.sight_seen == Some(now) && app.settings.window_scale.since.is_none() {
         return false;
     }
     app.settings.sight_seen = Some(now);
@@ -278,7 +278,12 @@ fn apply_sight(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool) -> bo
         // text size counts once and a scale set in Settings is the size seen, whichever of the
         // window and the settings hears of a change first.
         Some(reading) => {
-            let carried = text_in_window(native, reading, &mut app.settings.window_base);
+            let time = ctx.input(|input| input.time);
+            let carried = text_in_window(native, reading, time, &mut app.settings.window_scale);
+            if let Some(since) = app.settings.window_scale.since {
+                // Settled without waiting for input.
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64((since + SETTLE_SECS - time).max(0.0)));
+            }
             let target = if prefs.ui_scale.is_some() { sight.scale } else { carried.clamp(0.5, 2.5) };
             (target / carried) as f32
         }
@@ -301,22 +306,60 @@ fn apply_sight(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool) -> bo
     rescaled && !initial
 }
 
+/// How long the window's scale may disagree with the settings before the disagreement is taken
+/// for a new scale apart from text, in seconds: well past the time a settings reader takes to hear
+/// of a change of the text size (the desktop app's reads every 3 s).
+const SETTLE_SECS: f64 = 10.0;
+
+/// The window's own scale apart from the text size, where it carries that (see
+/// [`text_in_window`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct WindowScale {
+    /// What it was when the window's scale and the settings last agreed.
+    base: Option<f64>,
+    /// Since when (input time, seconds) the window's scale has looked like another whole base.
+    since: Option<f64>,
+}
+
 /// The text size the window's own scale carries this frame, where the window system puts it
-/// there: `reading` is what the system's settings say, `native` the window's scale. The two hear
-/// of a change apart (the window from the window system at once, the settings from a reader that
-/// polls), so the window's scale is what is drawn at: what it has over its scale apart from text.
-/// That (`base`) is a whole number on these desktops, learnt whenever the two agree and kept while
-/// they do not.
-fn text_in_window(native: Option<f32>, reading: f64, base: &mut Option<f64>) -> f64 {
+/// there: `reading` is what the system's settings say, `native` the window's scale and `now` the
+/// input time. The two hear of a change apart (the window from the window system at once, the
+/// settings from a reader that polls), so the window's scale is what is drawn at: what it has over
+/// its scale apart from text. That base is a whole number on these desktops, learnt when the two
+/// agree. While they disagree it is kept, even where the window's scale is a whole other multiple
+/// of the reading (the text size doubled, the reader not told yet), until the disagreement has
+/// lasted [`SETTLE_SECS`]: then it is the display's scale that changed.
+fn text_in_window(native: Option<f32>, reading: f64, now: f64, scale: &mut WindowScale) -> f64 {
     let Some(native) = native.map(f64::from).filter(|native| native.is_finite() && *native > 0.0) else {
+        scale.since = None;
         return reading;
     };
     let whole = native / reading;
-    if whole.round() >= 1.0 && (whole - whole.round()).abs() < 0.02 {
-        *base = Some(whole.round());
-        return reading;
+    let integral = whole.round() >= 1.0 && (whole - whole.round()).abs() < 0.02;
+    match scale.base {
+        Some(base) if (whole - base).abs() < 0.02 => {
+            scale.since = None;
+            reading
+        }
+        Some(base) if !integral => {
+            scale.since = None;
+            native / base
+        }
+        Some(base) => {
+            let since = *scale.since.get_or_insert(now);
+            if now - since >= SETTLE_SECS {
+                *scale = WindowScale { base: Some(whole.round()), since: None };
+                reading
+            } else {
+                native / base
+            }
+        }
+        None if integral => {
+            scale.base = Some(whole.round());
+            reading
+        }
+        None => reading,
     }
-    base.map_or(reading, |base| native / base)
 }
 
 /// Applies the preferences when they have changed (interface scale, high contrast and reduce
@@ -1630,12 +1673,15 @@ mod tests {
         let says = Rc::new(RefCell::new(None));
         let tell = |scale| *says.borrow_mut() = Some(SystemSight { text_scale: Some(scale), text_scale_in_window: true, ..SystemSight::default() });
         let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(System(says.clone())));
+        let clock = std::cell::Cell::new(0.0);
         // A frame as the host runs it, at the window's own scale `native`: a pass, run again when
         // it is discarded. The pixels per point of the pass that is shown.
         let shown = |app: &mut LoopcraftApp, native: f32| {
             let mut ppp = 0.0;
+            // Frames half a second apart.
+            clock.set(clock.get() + 0.5);
             for _ in 0..2 {
-                let mut input = egui::RawInput::default();
+                let mut input = egui::RawInput { time: Some(clock.get()), ..egui::RawInput::default() };
                 input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(native);
                 ctx.begin_pass(input);
                 follow(app, &ctx, false);
@@ -1654,6 +1700,16 @@ mod tests {
         app.exec("options.set", json!({"ui_scale": 1.0}));
         tell(1.0);
         near(shown(&mut app, 1.0), 1.0);
+        // Text size doubled to 200%: the window hears first, and its scale (2) looks just like a
+        // display at twice the scale. Every frame until the reader hears is at the 100% set.
+        for _ in 0..8 {
+            near(shown(&mut app, 2.0), 1.0);
+        }
+        tell(2.0);
+        near(shown(&mut app, 2.0), 1.0);
+        tell(1.0);
+        near(shown(&mut app, 2.0), 1.0);
+        near(shown(&mut app, 1.0), 1.0);
         // Large Text to 150%: the window hears first (its scale is now 1.5), the settings reader
         // later. Every frame shown in between is at the 100% that was set.
         near(shown(&mut app, 1.5), 1.0);
@@ -1664,7 +1720,11 @@ mod tests {
         tell(1.25);
         near(shown(&mut app, 1.5), 1.0);
         near(shown(&mut app, 1.25), 1.0);
-        // The window's scale apart from text changes (to 2): what was set is 100% of that.
+        // The display's scale changes (to 2), and the text size does not: the size holds while
+        // that could still be a text size on its way, then what was set is 100% of the new scale.
+        near(shown(&mut app, 2.5), 1.0);
+        clock.set(clock.get() + SETTLE_SECS);
+        near(shown(&mut app, 2.5), 2.0);
         near(shown(&mut app, 2.5), 2.0);
         // Set to 200%: twice that, the text size counted once.
         app.exec("options.set", json!({"ui_scale": 2.0}));
