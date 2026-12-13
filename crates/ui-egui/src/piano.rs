@@ -297,8 +297,13 @@ fn grid_command(app: &mut LoopcraftApp, command: &str, far: bool, (channel, patt
     let lengthen = command == "pianoRoll.lengthen";
     let said = match command {
         _ if writes => {
+            // A note just written is the selection, so the keys after it act on it alone, even where it
+            // overlaps another; like a selection made with Shift, a plain arrow lets it go.
             let added = out["added"] == true;
-            app.piano.selected = if added { Vec::new() } else { picked.clone() };
+            app.piano.selected = picked.clone();
+            if added {
+                app.piano.anchor = Some(app.piano.cursor);
+            }
             if added { "Note added".to_string() } else { format!("{} selected", count(picked.len())) }
         }
         "pianoRoll.deleteNotes" => {
@@ -314,9 +319,11 @@ fn grid_command(app: &mut LoopcraftApp, command: &str, far: bool, (channel, patt
             app.piano.note_len = (i64::from(app.piano.note_len) + longer).clamp(i64::from(step), i64::from(MAX_TICK)) as u32;
             format!("New notes {} long", focus::length(app.piano.note_len, bar))
         }
-        "pianoRoll.lengthen" | "pianoRoll.shorten" => match out["lens"].as_array().map(Vec::as_slice) {
-            Some([len]) => format!("Note {} long", focus::length(len.as_u64().unwrap_or(0) as u32, bar)),
-            _ => format!("{} {}", count(picked.len()), if lengthen { "lengthened" } else { "shortened" }),
+        // Told by what changed: at the shortest, or at the end of the grid, nothing did.
+        "pianoRoll.lengthen" | "pianoRoll.shorten" => match (out["changed"].as_u64().unwrap_or(0) as usize, out["lens"].as_array().map(Vec::as_slice)) {
+            (0, _) => format!("Cannot {} further", if lengthen { "lengthen" } else { "shorten" }),
+            (_, Some([len])) => format!("Note {} long", focus::length(len.as_u64().unwrap_or(0) as u32, bar)),
+            (changed, _) => format!("{} {}", count(changed), if lengthen { "lengthened" } else { "shortened" }),
         },
         _ if picked.is_empty() => "No note here".to_string(),
         _ if out["moved"] != true => "Cannot move further".to_string(),
@@ -340,7 +347,8 @@ fn cursor_value(app: &LoopcraftApp, (tick, pitch): (u32, u8), beat: u32, bar: u3
     let holds = app.piano.said.as_ref().filter(|(_, then)| *then == app.said_of());
     let mut value = holds.map_or(String::new(), |(said, _)| format!("{said}. "));
     value += &format!("{}, {}", key_name(pitch), focus::beat_place(tick, beat, bar));
-    if let Some(n) = notes.iter().find(|n| n.key == pitch && (n.start..n.start.saturating_add(n.len.max(1))).contains(&tick)) {
+    // (The note the keys act on there, where notes overlap.)
+    if let Some(n) = gridkeys::top(notes, (tick, pitch)).and_then(|i| notes.get(i)) {
         value += &format!(", on a note {} long", focus::length(n.len, bar));
     }
     if !app.piano.selected.is_empty() {

@@ -117,11 +117,12 @@ Notes are shaded by velocity; **View ▸ Velocity shading** switches that off.
 With the keyboard on the grid (<kbd>Tab</kbd> to it, or <kbd>Ctrl</kbd>+<kbd>F6</kbd> to the piano
 roll and <kbd>Tab</kbd> on), a cursor a snap step wide stands on one key. The arrows move it
 (<kbd>Ctrl</kbd>: a bar, an octave) and <kbd>Shift</kbd>+arrows select. The editing keys act on
-the selection, or else on the note under the cursor:
+the selection, or else on the note under the cursor (where notes on that key overlap, the one that
+started last):
 
 | Key | Command | What it does |
 |---|---|---|
-| <kbd>Insert</kbd> | Add note at cursor (`pianoRoll.addNote`) | Writes a note at the cursor, as long as the last one drawn |
+| <kbd>Insert</kbd> | Add note at cursor (`pianoRoll.addNote`) | Writes a note at the cursor, as long as the last one drawn, and selects it until the cursor moves |
 | <kbd>Enter</kbd> | Select note at cursor (`pianoRoll.selectNote`) | Selects the note under the cursor; where there is none, writes one |
 | <kbd>Alt</kbd>+<kbd>←</kbd> <kbd>→</kbd> | Move notes left, right (`pianoRoll.moveLeft`, `pianoRoll.moveRight`) | A snap step earlier or later, the cursor going along; with <kbd>Ctrl</kbd> as well, a bar |
 | <kbd>Alt</kbd>+<kbd>↑</kbd> <kbd>↓</kbd> | Move notes up, down (`pianoRoll.moveUp`, `pianoRoll.moveDown`) | A semitone; with <kbd>Ctrl</kbd> as well, an octave |

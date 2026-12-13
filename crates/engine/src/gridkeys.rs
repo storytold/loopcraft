@@ -14,7 +14,10 @@ use crate::{Result, Session};
 /// What every one of them is addressed with.
 macro_rules! at {
     ($rest:literal) => {
-        concat!("channel?, pattern?, start (ticks), key, indexes? (the selection: acted on instead of the notes that sound at start on key)", $rest)
+        concat!(
+            "channel?, pattern?, start (ticks), key, indexes? (the selection: acted on instead of the note that sounds at start on key, the latest to start where several do)",
+            $rest
+        )
     };
 }
 
@@ -46,9 +49,11 @@ pub fn on_grid(id: &str) -> bool {
 /// The combinations no grid command can have: Tab and Shift+Tab take the keyboard off the grid,
 /// Escape lets go of it, and none of them can also edit notes on the way.
 pub fn reserved(shortcut: &str) -> Option<&'static str> {
-    match shortcut {
-        "Tab" | "Shift+Tab" => Some("Tab and Shift+Tab move the keyboard off the grid"),
-        "Escape" => Some("Escape lets go of the grid"),
+    // (Esc is the same key as Escape to the keyboard.)
+    let (held, key) = shortcut.rsplit_once('+').unwrap_or(("", shortcut));
+    match (held, if key == "Esc" { "Escape" } else { key }) {
+        ("" | "Shift", "Tab") => Some("Tab and Shift+Tab move the keyboard off the grid"),
+        ("", "Escape") => Some("Escape lets go of the grid"),
         _ => None,
     }
 }
@@ -83,9 +88,16 @@ fn point(p: &Value) -> Result<(u32, u8)> {
 }
 
 /// The notes that sound at `start` on `key`, by index.
-fn under(notes: &[Note], (start, key): (u32, u8)) -> Vec<usize> {
+fn under(notes: &[Note], at: (u32, u8)) -> Vec<usize> {
+    top(notes, at).into_iter().collect()
+}
+
+/// The note under the cursor at `start` on `key`: of those that sound there, the one that started
+/// last (where two start together, the one drawn over the other). Where notes overlap, the keys
+/// act on that one alone: the one just written, the one the cursor stands at the head of.
+pub fn top(notes: &[Note], (start, key): (u32, u8)) -> Option<usize> {
     let sounds = |n: &Note| n.key == key && (n.start..n.start.saturating_add(n.len.max(1))).contains(&start);
-    notes.iter().enumerate().filter(|(_, n)| sounds(n)).map(|(i, _)| i).collect()
+    notes.iter().enumerate().filter(|(_, n)| sounds(n)).max_by_key(|(i, n)| (n.start, *i)).map(|(i, _)| i)
 }
 
 /// The notes a command acts on: the selection when given, else what sounds under the cursor.
@@ -151,13 +163,17 @@ fn stretch(s: &mut Session, p: &Value, by: i64) -> Result<Value> {
     let step = grid(p);
     let notes = notes_mut(s, p)?;
     let picked = group(notes, p)?;
+    let mut changed = 0;
     for &i in &picked {
         let Some(n) = notes.get_mut(i) else { continue };
         let longest = MAX_TICK.saturating_sub(n.start).max(1);
-        n.len = if by > 0 { n.len.saturating_add(step).min(longest).max(n.len) } else { n.len.saturating_sub(step).max(n.len.min(step)) };
+        let len = if by > 0 { n.len.saturating_add(step).min(longest).max(n.len) } else { n.len.saturating_sub(step).max(n.len.min(step)) };
+        changed += usize::from(len != n.len);
+        n.len = len;
     }
     let lens: Vec<u32> = picked.iter().filter_map(|i| notes.get(*i)).map(|n| n.len).collect();
-    Ok(json!({"indexes": picked, "lens": lens}))
+    // `changed`: how many of them are another length now (none, at the shortest or the end of the grid).
+    Ok(json!({"indexes": picked, "lens": lens, "changed": changed}))
 }
 
 /// Deletes the selection, or what sounds at the cursor.
@@ -227,6 +243,22 @@ mod tests {
             assert!(s.execute(id, &p).is_err(), "{id} {p}");
         }
         assert_eq!(s.project, kept);
+    }
+
+    #[test]
+    fn where_notes_overlap_the_cursor_acts_on_the_latest_to_start_and_a_resize_counts_what_changed() {
+        let mut s = Session::default();
+        run(&mut s, "pianoRoll.addNote", json!({"start": 0, "key": 60, "len": 48}));
+        run(&mut s, "pianoRoll.addNote", json!({"start": 24, "key": 60, "len": 48}));
+        assert_eq!(run(&mut s, "pianoRoll.selectNote", json!({"start": 30, "key": 60}))["indexes"], json!([1]));
+        assert_eq!(run(&mut s, "pianoRoll.selectNote", json!({"start": 10, "key": 60}))["indexes"], json!([0]));
+        // At the shortest, a resize changes nothing and says so; of two, only the one that changed counts.
+        assert_eq!(run(&mut s, "pianoRoll.shorten", json!({"start": 30, "key": 60}))["changed"], 1);
+        assert_eq!(run(&mut s, "pianoRoll.shorten", json!({"start": 30, "key": 60}))["changed"], 0);
+        assert_eq!(run(&mut s, "pianoRoll.shorten", json!({"start": 0, "key": 0, "indexes": [0, 1]}))["changed"], 1);
+        assert_eq!(run(&mut s, "pianoRoll.deleteNotes", json!({"start": 24, "key": 60}))["removed"], 1);
+        assert_eq!(notes(&s), [(0, 60, 24)]);
+        assert_eq!((reserved("Esc").is_some(), reserved("Shift+Esc")), (true, None));
     }
 
     #[test]

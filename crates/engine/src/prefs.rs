@@ -632,7 +632,7 @@ pub(crate) mod tests {
         let out = bind(s, json!({"command": "pianoRoll.addNote", "shortcut": "Backspace"})).unwrap();
         assert_eq!(out["shadowed"], json!([{"shortcut": "Backspace", "command": "pianoRoll.deleteNotes"}]));
         bind(s, json!({"command": "pianoRoll.addNote"})).unwrap();
-        for tab in ["Tab", "Shift+Tab", "Escape"] {
+        for tab in ["Tab", "Shift+Tab", "Escape", "Esc"] {
             let Err(Error::BadParam(why)) = bind(s, json!({"command": "pianoRoll.deleteNotes", "shortcut": tab})) else { panic!("{tab} was accepted") };
             assert!(why.contains("grid"), "{why}");
         }

@@ -283,8 +283,8 @@ any focused control:
 |---|---|---|
 | <kbd>←</kbd> <kbd>→</kbd> | A snap step earlier or later; with <kbd>Ctrl</kbd> a bar | The same |
 | <kbd>↑</kbd> <kbd>↓</kbd> | A key up or down; with <kbd>Ctrl</kbd> an octave | A track up or down |
-| <kbd>Insert</kbd> | Writes a note at the cursor, as long as the last one drawn | Places the selected pattern (or automation clip); on a clip, selects it |
-| <kbd>Enter</kbd> | Selects the note under the cursor; where there is none, writes one | As <kbd>Insert</kbd> |
+| <kbd>Insert</kbd> | Writes a note at the cursor, as long as the last one drawn, and selects it until the cursor moves | Places the selected pattern (or automation clip); on a clip, selects it |
+| <kbd>Enter</kbd> | Selects the note under the cursor (where notes overlap, the one that started last); where there is none, writes one | As <kbd>Insert</kbd> |
 | <kbd>Delete</kbd> or <kbd>Backspace</kbd> | Removes the selection, else the note under the cursor | Removes the selection, else the clip under the cursor |
 | <kbd>Shift</kbd>+arrows | Selects the notes between where the cursor stood and where it goes | Selects the clips likewise |
 | <kbd>Alt</kbd>+arrows | Moves the selection (else the note under the cursor) a snap step or a semitone, and the cursor with it; with <kbd>Ctrl</kbd> as well, a bar or an octave | Moves the clips likewise |

@@ -1457,6 +1457,46 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_notes_are_edited_one_at_a_time_and_a_resize_at_its_limit_says_so() {
+        let mut rig = rig();
+        let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+        rig.run("view.pianoRoll", json!({"open": true}));
+        let grid = |rig: &Rig| rig.h.get_by_label_contains("Piano roll,").value().unwrap_or_default();
+        rig.h.get_by_label_contains("Piano roll,").focus();
+        rig.frames(3);
+        // Two notes two steps long, a step apart, overlap: Delete takes the one just written and leaves the other.
+        press(&mut rig, none, Key::Insert);
+        press(&mut rig, none, Key::ArrowRight);
+        press(&mut rig, none, Key::Insert);
+        assert_eq!(notes(&rig), [(0, 60, 2 * TICKS), (TICKS, 60, 2 * TICKS)]);
+        press(&mut rig, none, Key::Delete);
+        assert_eq!(notes(&rig), [(0, 60, 2 * TICKS)]);
+        // Where both sound, Enter selects the one the cursor stands at the head of, alone.
+        press(&mut rig, none, Key::Insert);
+        press(&mut rig, none, Key::ArrowRight);
+        press(&mut rig, none, Key::ArrowLeft);
+        press(&mut rig, none, Key::Enter);
+        assert_eq!(
+            (rig.app().piano.selected.clone(), grid(&rig)),
+            (vec![1], "1 note selected. C5, bar 1 beat 1 step 2, on a note 2 steps long, 1 selected".into())
+        );
+        // Shortened to a step, it can go no shorter, and the grid says so instead of claiming a change.
+        press(&mut rig, none, Key::Minus);
+        assert!(grid(&rig).starts_with("Note 1 step long."), "{}", grid(&rig));
+        let steps = rig.app().session.history().0.len();
+        press(&mut rig, none, Key::Minus);
+        assert!(grid(&rig).starts_with("Cannot shorten further."), "{}", grid(&rig));
+        assert_eq!((notes(&rig), rig.app().session.history().0.len()), (vec![(0, 60, 2 * TICKS), (TICKS, 60, TICKS)], steps));
+        // Of two selected, only the one that changed is counted.
+        press(&mut rig, shift, Key::ArrowLeft);
+        assert_eq!(rig.app().piano.selected.len(), 2);
+        press(&mut rig, none, Key::Minus);
+        assert!(grid(&rig).starts_with("1 note shortened."), "{}", grid(&rig));
+        press(&mut rig, none, Key::Minus);
+        assert!(grid(&rig).starts_with("Cannot shorten further."), "{}", grid(&rig));
+    }
+
+    #[test]
     fn a_note_is_written_moved_resized_and_deleted_with_keys_alone_each_step_told_and_undone() {
         let mut rig = rig();
         let (none, alt, ctrl) = (Modifiers::NONE, Modifiers::ALT, Modifiers::COMMAND);
@@ -1466,11 +1506,14 @@ mod tests {
         rig.frames(3);
         // Insert writes a note at the cursor, and the grid says so with where it is.
         press(&mut rig, none, Key::Insert);
-        assert_eq!((notes(&rig), grid(&rig)), (vec![(0, 60, 2 * TICKS)], "Note added. C5, bar 1 beat 1, on a note 2 steps long".into()));
+        assert_eq!((notes(&rig), grid(&rig)), (vec![(0, 60, 2 * TICKS)], "Note added. C5, bar 1 beat 1, on a note 2 steps long, 1 selected".into()));
         // Alt and the arrows move it a step or a semitone, with Ctrl a bar or an octave; the cursor goes along.
         press(&mut rig, alt, Key::ArrowRight);
         press(&mut rig, alt, Key::ArrowUp);
-        assert_eq!((notes(&rig), grid(&rig)), (vec![(TICKS, 61, 2 * TICKS)], "1 note moved. C#5, bar 1 beat 1 step 2, on a note 2 steps long".into()));
+        assert_eq!(
+            (notes(&rig), grid(&rig)),
+            (vec![(TICKS, 61, 2 * TICKS)], "1 note moved. C#5, bar 1 beat 1 step 2, on a note 2 steps long, 1 selected".into())
+        );
         press(&mut rig, alt | ctrl, Key::ArrowRight);
         press(&mut rig, alt | ctrl, Key::ArrowDown);
         assert_eq!((notes(&rig), rig.app().piano.cursor), (vec![(384 + TICKS, 49, 2 * TICKS)], (384 + TICKS, 49)));
@@ -1486,7 +1529,7 @@ mod tests {
         press(&mut rig, none, Key::Minus);
         assert_eq!(
             (notes(&rig), grid(&rig)),
-            (vec![(384 + TICKS, 1, 3 * TICKS)], "Note 3 steps long. C#0, bar 2 beat 1 step 2, on a note 3 steps long".into())
+            (vec![(384 + TICKS, 1, 3 * TICKS)], "Note 3 steps long. C#0, bar 2 beat 1 step 2, on a note 3 steps long, 1 selected".into())
         );
         // Every key was a step of its own to undo, by Ctrl+Z on the grid; what the key said goes with it.
         press(&mut rig, ctrl, Key::Z);
