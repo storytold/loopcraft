@@ -387,6 +387,28 @@ fn an_echo_in_the_tail_is_held_for_its_ticks_at_the_tempo_the_song_ended_at() {
 }
 
 #[test]
+fn an_echo_in_the_tail_keeps_the_tempo_of_a_clip_that_ends_with_the_song() {
+    // The beat-long note at 58.59375 BPM (a tick is 256 frames to the bit), set by a tempo clip
+    // over the song (the stored tempo is 120): the song ends after 1.024 s, on the edge of a
+    // 256-frame block, and the clip with it. Its echo at 2.048 s is held a beat at the clip's
+    // tempo (to 3.072 s), not at the stored tempo past the clip's end (to 2.56 s).
+    let set = [("mono", 1.0), ("porta", 5.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
+    let (p, bank) = project(PluginKind::TripleOsc, &[], &set, vec![Note { key: 48, start: 0, len: 96, ..Note::default() }]);
+    let mut p = (*p).clone();
+    let (low, high) = loopcraft_project::TEMPO_RANGE;
+    let points = vec![loopcraft_project::AutoPoint::at(0, (58.59375 - low) / (high - low))];
+    p.automation.push(loopcraft_project::AutomationClip { target: Target::Tempo, points, ..Default::default() });
+    let index = p.automation.len() - 1;
+    p.clips.push(Clip { track: 1, start: 0, len: 96, offset: 0, source: ClipSource::Automation { index }, muted: false, group: 0, audio: Default::default() });
+    let once = |r: &mut Renderer| r.looping = false;
+    let out = live(Arc::new(p), bank, 256, 3.4, (0.0, &once));
+    let first = level(&out, 0.1, 0.4);
+    assert!(level(&out, 1.3, 1.9) < 0.05 * first, "the song has ended: {}", level(&out, 1.3, 1.9));
+    assert!(level(&out, 2.6, 2.9) > 0.5 * first, "the echo is still held: {} of {first}", level(&out, 2.6, 2.9));
+    assert!(level(&out, 3.2, 3.4) < 0.05 * first, "and ends a beat on: {}", level(&out, 3.2, 3.4));
+}
+
+#[test]
 fn an_export_rings_on_through_a_silent_gap_to_a_waiting_echo() {
     // A short note that ends the song, echoed two beats on (at 1 s): the export's tail goes on
     // through the silence between them and has the echo.

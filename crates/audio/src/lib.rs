@@ -1299,6 +1299,17 @@ impl Renderer {
     }
 
     fn advance(&mut self, channels: &[Channel], frames: usize, tps: f64) {
+        // A song that ended with the block before stops here, before the tempo past its end (its
+        // last tempo clip has run out there) takes over: what rings on in its tail, and what
+        // starts there ([`Waiting`]), keeps the tempo it ended at.
+        if !self.looping
+            && self.lead.is_none()
+            && let (_, Some(end)) = self.wrap()
+            && self.pos >= end
+        {
+            self.playing = false;
+            return;
+        }
         // A tempo change keeps held notes and audio clips their length in ticks.
         if self.tps > 0.0 && self.tps != tps {
             for v in self.voices.iter_mut().filter(|v| v.gate.is_finite()) {
