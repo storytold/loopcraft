@@ -790,6 +790,8 @@ impl LoopcraftApp {
         theme::install_fonts(ctx);
         theme::set(self.session.view.theme);
         theme::install(ctx);
+        // Interface scale, high contrast and reduce motion as known now, before the first pass.
+        settings::follow(&mut self, ctx);
         self.styled = true;
         self.fonts_ready = true;
         self
@@ -2738,7 +2740,7 @@ impl LoopcraftApp {
         self.record_audio();
         // Before anything is drawn: the theme's high contrast, reduce motion and scale as the
         // preferences and the system's settings have them now.
-        settings::sync(self, &ctx);
+        settings::follow(self, &ctx);
         let full = ui.max_rect();
         let (bar, mut ws) = full.split_top_bottom_at_y(full.top() + t::TOOLBAR_H);
         workspace::desk(ui.painter(), ws);

@@ -349,7 +349,9 @@ is where the cursor stands: "C5, bar 2 beat 3", "track 2, bar 5 beat 1".
   100% there). In the browser, high contrast and reduce motion follow the browser's contrast and
   reduced-motion preferences. Setting one in the settings window makes it yours: it no longer
   follows the system. Its **Follow system** light (or **Follow system** at the end of the
-  interface scale list) hands it back.
+  interface scale list) hands it back. Settings saved by an earlier LoopCraft do not say whether
+  100%, high contrast off or reduce motion off were chosen or simply left alone, so those follow
+  the system after the update; any other value you had set is kept.
 
 ## Known limits
 

@@ -83,10 +83,12 @@ pub const COMMANDS: &[Command] = &[
 
 /// What the preferences file says of its own shape. Before 2 there was another default theme:
 /// a file from then starts on Charcoal once; before 3 the desk was laid out as windows by
-/// default: a file from then starts tiled once. After that the user's choice holds again.
-/// (Interface scale, high contrast and reduce motion that a file names hold as set; one it does
-/// not name follows the system.)
-pub const PREFS_VERSION: u32 = 3;
+/// default: a file from then starts tiled once. Before 4 interface scale, high contrast and reduce
+/// motion could not follow the system, and every file written named them: one from then that has
+/// them as they came (100%, off, off) follows the system for each, since nothing in it tells a
+/// value chosen from one left alone; one set otherwise holds. After that the user's choice holds
+/// again.
+pub const PREFS_VERSION: u32 = 4;
 
 /// A page of the settings window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,9 +525,15 @@ impl Prefs {
         if self.version < 2 {
             self.theme = Theme::Charcoal;
         }
-        if self.version < PREFS_VERSION {
-            (self.version, self.layout) = (PREFS_VERSION, views::Layout::Tiled);
+        if self.version < 3 {
+            self.layout = views::Layout::Tiled;
         }
+        if self.version < 4 {
+            self.ui_scale = self.ui_scale.filter(|scale| *scale != 1.0);
+            self.high_contrast = self.high_contrast.filter(|on| *on);
+            self.reduce_motion = self.reduce_motion.filter(|on| *on);
+        }
+        self.version = self.version.max(PREFS_VERSION);
         self.buffer_size = or_default(self.buffer_size, 16, 8192);
         self.sample_rate = or_default(self.sample_rate, 8000, 192_000);
         self.input_channel = self.input_channel.min(MAX_INPUT_CHANNEL);
@@ -1258,20 +1266,34 @@ pub(crate) mod tests {
             store(None);
             assert_eq!((stored().theme, stored().layout, stored().version), (theme, layout, PREFS_VERSION));
         }
-        // Interface scale, high contrast and reduce motion a file names hold as set (100% and off
-        // included: they may have been chosen); one it does not name, or names as null, follows
-        // the system.
+        // Before version 4 every file named interface scale, high contrast and reduce motion (an
+        // ordinary exit wrote them all): as they came (100%, off, off), each follows the system
+        // now, set otherwise it holds. From version 4 on what a file names holds, 100% and off
+        // included; what it does not name, or names as null, follows the system.
         let sight = |prefs: Prefs| (prefs.ui_scale, prefs.high_contrast, prefs.reduce_motion);
         for (file, wanted) in [
-            (&br#"{"version": 3, "ui_scale": 1.0, "high_contrast": false, "reduce_motion": false}"#[..], (Some(1.0), Some(false), Some(false))),
+            (&br#"{"version": 3, "ui_scale": 1.0, "high_contrast": false, "reduce_motion": false}"#[..], (None, None, None)),
             (br#"{"version": 2, "ui_scale": 1.5, "high_contrast": true, "reduce_motion": true}"#, (Some(1.5), Some(true), Some(true))),
-            (br#"{"version": 3, "theme": "dark"}"#, (None, None, None)),
-            (br#"{"version": 3, "ui_scale": null, "high_contrast": null}"#, (None, None, None)),
+            (br#"{"version": 3, "ui_scale": 1.0, "high_contrast": true, "reduce_motion": false}"#, (None, Some(true), None)),
+            (br#"{"version": 4, "ui_scale": 1.0, "high_contrast": false, "reduce_motion": false}"#, (Some(1.0), Some(false), Some(false))),
+            (br#"{"version": 4, "theme": "dark"}"#, (None, None, None)),
+            (br#"{"version": 4, "ui_scale": null, "high_contrast": null}"#, (None, None, None)),
         ] {
             std::fs::write(&path, file).unwrap();
             store(None);
             assert_eq!(sight(stored()), wanted, "{}", String::from_utf8_lossy(file));
         }
+        // A whole file as version 3 wrote it on exit: the three follow the system, the rest is kept.
+        let mut old = json!(Prefs { metronome: true, autosave_secs: 60, theme: Theme::Light, layout: Windows, ..Prefs::default() });
+        for (key, value) in [("version", json!(3)), ("ui_scale", json!(1.0)), ("high_contrast", json!(false)), ("reduce_motion", json!(false))] {
+            old[key] = value;
+        }
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        store(None);
+        let read = stored();
+        assert_eq!(sight(read.clone()), (None, None, None));
+        assert_eq!(read, Prefs { metronome: true, autosave_secs: 60, theme: Theme::Light, layout: Windows, ..Prefs::default() });
+        assert_eq!(read.version, PREFS_VERSION);
         // null hands a setting back to the system.
         let mut follows = Session::default();
         follows.execute("options.set", &json!({"ui_scale": 2.0, "high_contrast": true, "reduce_motion": false})).unwrap();

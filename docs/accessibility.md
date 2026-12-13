@@ -34,18 +34,6 @@ reads UI Automation directly, which is what the tree is published as), then NVDA
   are walked the same way) and the cursors of the piano roll and the playlist. The Enter or Space
   that presses a control is spent on it: the list or window it opens takes the keyboard but not
   that key (tested).
-- **High contrast**, **Reduce motion** and **Interface scale** follow the system's own settings
-  until the user sets them in Settings ▸ General (each has a **Follow system** choice that hands it
-  back; `options.set` takes `null` for the same). The desktop app reads them as it starts and every
-  few seconds after, off the interface thread (`apps/loopcraft/src/system_settings.rs`): on
-  Windows the contrast theme, Text size and Animation effects; on macOS Increase contrast and
-  Reduce motion (it has no text size for every app); on Linux and the BSDs what the desktop
-  tells the Settings portal (contrast, reduced motion), else the desktop's own: KDE's animation
-  speed; Cinnamon's high-contrast theme, text scaling factor and desktop effects; and on GNOME
-  and the desktops built on it the high-contrast switch, text scaling factor and animations. The web build follows the browser's `prefers-reduced-motion`, `forced-colors`
-  and `prefers-contrast` (`apps/loopcraft-web/src/sight.rs`); browsers report no text size. What applies is
-  worked out in `crates/ui-egui/src/settings.rs` (`Sight::of`), tested with the system's values fed
-  in (`settings::tests::scale_contrast_and_motion_follow_the_system_unless_set_in_settings`).
 - Automation ids and `ui.widgets` are unchanged: what agents drive is what assistive technology
   reads, and `ui.widgets` gives each control's value as a screen reader is told it (the transport's
   position, a fader, a meter's peak, a read-out), worked out only in the frame that answers it.
@@ -69,14 +57,14 @@ An idle app asks for no frame either way (`perf::an_idle_app_stops_painting_and_
 | 1.3.1 Info and relationships | Partly | Roles, states and values are told, and a step its place in its row ("5 of 16"). The tree is flat: a rack row or a mixer strip is not a group, so each control's name leads with its owner instead |
 | 1.3.2 Meaningful sequence | Yes | Focus and reading order are the order the controls are laid out in: menus, toolbar, browser, then each window |
 | 1.4.1 Use of colour | Partly | A lit step, light or key is also told as pressed or on. On screen, a step that is on differs from one that is off by brightness alone |
-| 1.4.3 Contrast, text (4.5:1) | With **High contrast** (on by itself when the system's contrast setting is) | Tested for lettering and dim lettering on every panel token in all three themes (`theme::tests::high_contrast_meets_wcag_aa_and_the_focus_ring_shows_on_every_panel`). Without it, dim lettering in Charcoal is as low as 3.7:1 on the lighter keys |
-| 1.4.4 Resize text | Yes | **Interface scale** to 200% (250% from `options.set`), or the system's text size. At 200% in a 1920×1080 window the toolbar leaves out the groups that do not fit, and a tool window or dialog too large for the workspace (the riff machine, the audio and automation editors, the welcome window) scrolls (tested: `tests_journeys::tool_windows_and_dialogs_fit_a_1920x1080_window_at_twice_the_interface_scale`) |
+| 1.4.3 Contrast, text (4.5:1) | With **High contrast** | Tested for lettering and dim lettering on every panel token in all three themes (`theme::tests::high_contrast_meets_wcag_aa_and_the_focus_ring_shows_on_every_panel`). Without it, dim lettering in Charcoal is as low as 3.7:1 on the lighter keys |
+| 1.4.4 Resize text | Yes | **Interface scale** to 200% (250% from `options.set`). At 200% in a 1920×1080 window the toolbar leaves out the groups that do not fit, and a tool window or dialog too large for the workspace (the riff machine, the audio and automation editors, the welcome window) scrolls (tested: `tests_journeys::tool_windows_and_dialogs_fit_a_1920x1080_window_at_twice_the_interface_scale`) |
 | 1.4.11 Non-text contrast (3:1) | With **High contrast** | Control outlines, the accent and the lights, tested as above. The focus ring is at least 3:1 on every panel with or without it |
 | 1.4.13 Content on hover | Yes | Hints show in the hint bar, not in pop-ups over the content |
 | 2.1.1 Keyboard | Mostly | Every registered control can be focused and pressed; sliders turn from the arrows; the menu bar opens with F10 or Alt and a letter; drum pads are struck by Enter or Space; the lines on a sampler's or a pad's waveform move by the arrows. Notes and clips are written, selected, moved, lengthened and removed with a cursor on the grid. Not from the keyboard: the edge of a note or clip that a drag takes hold of (its start), fades and gain handles, automation points in the playlist, the velocity lane, the ruler's time selection, and drag-only handles (the dock divider) |
 | 2.1.2 No keyboard trap | Yes | Tab leaves every panel; Ctrl+F6 goes round them (to the tab in front, where two share a place); Escape lets go; closing a window or a menu gives the keyboard back to what opened it (tested) |
 | 2.1.4 Character key shortcuts | Yes | Every shortcut can be rebound or removed, and the typing keyboard can be switched off. Letters jump to a menu's entries only while the keyboard is in that menu |
-| 2.3.3 Animation from interactions (AAA) | With **Reduce motion** (on by itself when the system's animations are off) | No fades, easing or smooth scrolling. The playhead and the meters still move: they are the information |
+| 2.3.3 Animation from interactions (AAA) | With **Reduce motion** | No fades, easing or smooth scrolling. The playhead and the meters still move: they are the information |
 | 2.4.3 Focus order | Yes | Registration order, panel by panel |
 | 2.4.7 Focus visible | Yes | A two-pixel ring in the theme's `FOCUS` colour over a dark seam, around painted controls and egui's own (menu entries) alike, and around the cursor of the piano roll and the playlist; a text field is outlined in the same colour. The ring is the keyboard's: pressing a control with the mouse draws none (tested) |
 | 2.5.5 Target size (AAA; 2.2 asks 24 px) | Partly | See below |

@@ -44,6 +44,9 @@ pub(crate) struct State {
     /// Where the system's accessibility settings come from, and what they last said.
     system_host: Option<Box<dyn SystemSettingsHost>>,
     system: SystemSight,
+    /// The preferences revision and system settings that interface scale, high contrast and
+    /// reduce motion were last applied from; `None` applies them before the next frame is drawn.
+    sight_seen: Option<(u64, SystemSight)>,
     /// Audio output, audio input, MIDI input and MIDI output names, listed when a device tab opens and on Rescan.
     devices: Option<[Vec<String>; 4]>,
     /// The command or script whose shortcut cell is waiting for a key combination.
@@ -77,6 +80,7 @@ impl State {
             midi_out_applied: None,
             system_host: None,
             system: SystemSight::default(),
+            sight_seen: Some((prefs::revision(), SystemSight::default())),
             devices: None,
             capture: None,
             search: String::new(),
@@ -90,7 +94,7 @@ impl State {
     /// For hosts with a real user: the saved preferences apply from the first frame, audio included.
     pub fn attach(&mut self, host: Box<dyn AudioSettingsHost>) {
         self.host = Some(host);
-        self.seen = None;
+        (self.seen, self.sight_seen) = (None, None);
     }
 
     /// The MIDI input ports the saved preferences switch on open from the first frame.
@@ -109,7 +113,7 @@ impl State {
     /// first frame, where the user did not set them.
     pub fn attach_system(&mut self, host: Box<dyn SystemSettingsHost>) {
         self.system_host = Some(host);
-        self.seen = None;
+        (self.seen, self.sight_seen) = (None, None);
     }
 
     pub fn persistent(&self) -> bool {
@@ -231,9 +235,32 @@ impl Sight {
     }
 }
 
-/// Applies the preferences when they have changed (or the system's settings, where they follow
-/// them), and ends a test tone that has run its time.
-pub(crate) fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
+/// Applies interface scale, high contrast and reduce motion as the preferences and the system's
+/// settings have them now, when either changed. Called before anything of a frame is drawn, and
+/// from [`LoopcraftApp::with_context`] before the first pass, so that what is known then (the
+/// saved preferences, a browser's preferences) is how the first frame looks: a zoom takes from
+/// the pass after it is set.
+pub(crate) fn follow(app: &mut LoopcraftApp, ctx: &egui::Context) {
+    if let Some(system) = app.settings.system_host.as_mut().and_then(|host| host.poll()) {
+        app.settings.system = system;
+    }
+    let now = (prefs::revision(), app.settings.system);
+    if app.settings.sight_seen == Some(now) {
+        return;
+    }
+    app.settings.sight_seen = Some(now);
+    let sight = Sight::of(&app.session.prefs(), app.settings.system);
+    ctx.set_zoom_factor(sight.scale as f32);
+    if (sight.high_contrast, sight.reduce_motion) != (t::high_contrast(), !t::eases()) {
+        t::set_sight(sight.high_contrast, sight.reduce_motion);
+        t::install(ctx);
+        ctx.request_repaint();
+    }
+}
+
+/// Applies the preferences when they have changed (interface scale, high contrast and reduce
+/// motion through [`follow`]), and ends a test tone that has run its time.
+fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
     if let Some((_, channel)) = app.settings.tone.filter(|(until, _)| app.now >= *until) {
         app.settings.tone = None;
         app.exec("channel.noteOff", json!({"channel": channel, "key": loopcraft_project::ROOT_KEY}));
@@ -246,25 +273,13 @@ pub(crate) fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
         app.settings.opening = false;
         app.settings.opened = Some(opened);
     }
-    if let Some(system) = app.settings.system_host.as_mut().and_then(|host| host.poll())
-        && system != app.settings.system
-    {
-        app.settings.system = system;
-        app.settings.seen = None;
-    }
+    follow(app, ctx);
     let revision = prefs::revision();
     if app.settings.seen == Some(revision) {
         return;
     }
     app.settings.seen = Some(revision);
     let prefs = app.session.prefs();
-    let sight = Sight::of(&prefs, app.settings.system);
-    ctx.set_zoom_factor(sight.scale as f32);
-    if (sight.high_contrast, sight.reduce_motion) != (t::high_contrast(), !t::eases()) {
-        t::set_sight(sight.high_contrast, sight.reduce_motion);
-        t::install(ctx);
-        ctx.request_repaint();
-    }
     app.settings.autosave_secs = f64::from(prefs.autosave_secs);
     if app.settings.midi_applied.as_ref() != Some(&prefs.midi_inputs)
         && let Some(midi) = app.settings.midi.as_mut()
@@ -1548,6 +1563,51 @@ mod tests {
         // The toolbar's lettering with high contrast; without it, it is not white.
         let lettering = egui::Color32::WHITE;
         assert_ne!(t::TEXT(), lettering);
+        // The colours of the toolbar's lettering in the frame just drawn. (Lettering in white is
+        // high contrast's alone; some displays keep their colour in both.)
+        let toolbar = |h: &egui_kittest::Harness<'_, LoopcraftApp>| -> Vec<egui::Color32> {
+            h.output()
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.pos.y < t::TOOLBAR_H => Some(text.galley.job.sections.iter().map(|s| s.format.color).collect::<Vec<_>>()),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        };
+        let all = SystemSight { high_contrast: Some(true), text_scale: Some(1.5), reduce_motion: Some(true) };
+
+        // Known before the app starts (as a browser's preferences are): the first frame drawn
+        // already has the scale and the contrast.
+        let says = Rc::new(RefCell::new(Some(all)));
+        let ready = Ready(says.clone());
+        let harness = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0));
+        let mut h =
+            harness.build_eframe(|cc| LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(ready)).with_context(&cc.egui_ctx));
+        while h.output().shapes.is_empty() {
+            h.step();
+        }
+        let first = toolbar(&h);
+        assert!(h.ctx.zoom_factor() == 1.5 && t::high_contrast() && !t::eases() && first.contains(&lettering), "first frame: {first:?}");
+        drop(h);
+        // The very first pass is laid out at that scale: two thirds as many points across.
+        let first_pass = |ctx: &egui::Context| {
+            ctx.begin_pass(egui::RawInput::default());
+            let width = ctx.content_rect().width();
+            ctx.end_pass().textures_delta.clear();
+            width
+        };
+        let unscaled = first_pass(&egui::Context::default());
+        t::set_sight(false, false);
+        let ctx = egui::Context::default();
+        let says = Rc::new(RefCell::new(Some(all)));
+        let _app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(Ready(says))).with_context(&ctx);
+        let width = first_pass(&ctx);
+        assert!((width - unscaled / 1.5).abs() < 1.0 && t::high_contrast(), "the first pass was {width} of {unscaled} points wide");
+
+        // Arriving later: the frame that begins with it draws with it.
+        t::set_sight(false, false);
         let says = Rc::new(RefCell::new(None));
         let ready = Ready(says.clone());
         let harness = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0));
@@ -1556,22 +1616,10 @@ mod tests {
             h.step();
         }
         assert!(!t::high_contrast());
-        // The system's answer is there as the frame begins: that very frame draws with it.
-        *says.borrow_mut() = Some(SystemSight { high_contrast: Some(true), text_scale: None, reduce_motion: Some(true) });
+        *says.borrow_mut() = Some(SystemSight { text_scale: None, ..all });
         h.step();
         assert!(t::high_contrast() && !t::eases());
-        // The toolbar, drawn first, is already lettered in high contrast.
-        let toolbar_text: Vec<egui::Color32> = h
-            .output()
-            .shapes
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.pos.y < t::TOOLBAR_H => Some(text.galley.job.sections.iter().map(|s| s.format.color).collect::<Vec<_>>()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        // (Lettering in white is high contrast's alone; some displays keep their colour in both.)
+        let toolbar_text = toolbar(&h);
         assert!(toolbar_text.contains(&lettering), "toolbar lettering: {toolbar_text:?}");
         t::set_sight(false, false);
         let _ = std::fs::remove_dir_all(&dir);
