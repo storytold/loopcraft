@@ -1003,15 +1003,25 @@ impl Renderer {
         self.play_note(channels, channel, &note, at, tps, None);
     }
 
+    /// Whether something sounds, or starts within the next `frames` ([`Waiting`]): a render's
+    /// tail goes on through a silent gap before an echo that comes in it.
+    pub(crate) fn sounds_within(&self, frames: usize) -> bool {
+        !self.voices.is_empty() || self.waiting.peek().is_some_and(|w| w.frame < self.clock.saturating_add(frames as u64))
+    }
+
     /// Starts what waits ([`Waiting`]) before frame `upto` of the renderer's clock, in the order
     /// of their frames, each on its channel wherever the rack has moved it (none if it is gone)
-    /// and held for its ticks at the tempo playing now.
+    /// and held for its ticks at the tempo playing now: for what the song played that starts in
+    /// its tail, the tempo it last played at; for a key played with the song stopped, the tempo
+    /// it was played at.
     fn play_later(&mut self, channels: &[Channel], upto: u64) {
         while let Some(w) = self.waiting.peek().filter(|w| w.frame < upto).copied() {
             self.waiting.pop();
             if let Some(index) = channels.iter().position(|ch| ch.id == w.channel) {
                 let e = Event { channel: index, ..w.event };
-                let tps = if self.playing && self.tps > 0.0 { self.tps } else { w.tps };
+                // (Only a key a player holds has `played`: the song's notes have none.)
+                let song = w.played.is_none();
+                let tps = if (self.playing || song) && self.tps > 0.0 { self.tps } else { w.tps };
                 self.start(channels, &e, w.frame.saturating_sub(self.clock) as usize, e.len / tps, w.played, w.seed);
             }
         }

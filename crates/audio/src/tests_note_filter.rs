@@ -369,6 +369,37 @@ fn a_waiting_echo_is_held_for_its_ticks_at_the_tempo_it_starts_at() {
 }
 
 #[test]
+fn an_echo_in_the_tail_is_held_for_its_ticks_at_the_tempo_the_song_ended_at() {
+    // The same beat-long note, the song ending with it: the tempo halves at 0.3 s and the song
+    // ends at 0.7 s, before its echo at 1 s, which is held a beat at the tempo the song ended at.
+    let set = [("mono", 1.0), ("porta", 5.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
+    let (p, bank) = project(PluginKind::TripleOsc, &[], &set, vec![Note { key: 48, start: 0, len: 96, ..Note::default() }]);
+    let slower = Arc::new(Project { tempo: 60.0, ..(*p).clone() });
+    let slow = move |r: &mut Renderer| {
+        r.set_project(slower.clone());
+        r.looping = false;
+    };
+    let out = live(p, bank, 256, 2.4, (0.3, &slow));
+    let first = level(&out, 0.1, 0.3);
+    assert!(level(&out, 0.85, 0.98) < 0.05 * first, "the song has ended: {}", level(&out, 0.85, 0.98));
+    assert!(level(&out, 1.6, 1.9) > 0.5 * first, "the echo is still held: {} of {first}", level(&out, 1.6, 1.9));
+    assert!(level(&out, 2.1, 2.4) < 0.05 * first, "and ends a beat on: {}", level(&out, 2.1, 2.4));
+}
+
+#[test]
+fn an_export_rings_on_through_a_silent_gap_to_a_waiting_echo() {
+    // A short note that ends the song, echoed two beats on (at 1 s): the export's tail goes on
+    // through the silence between them and has the echo.
+    let set = [("mono", 1.0), ("porta", 5.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
+    let (p, bank) = project(PluginKind::TripleOsc, &[], &set, vec![Note { key: 48, start: 0, len: 24, ..Note::default() }]);
+    let out = render_offline(p, bank, SR, PlayMode::Song, 3.0).channels[0].clone();
+    assert!(out.len() > (1.1 * SR as f32) as usize, "the export stops at {} s", out.len() as f32 / SR as f32);
+    let first = level(&out, 0.02, 0.1);
+    assert!(level(&out, 0.5, 0.95) < 0.05 * first, "a silent gap: {}", level(&out, 0.5, 0.95));
+    assert!(level(&out, 1.02, 1.1) > 0.5 * first, "the echo is heard: {} of {first}", level(&out, 1.02, 1.1));
+}
+
+#[test]
 fn a_waiting_echo_follows_its_channel_when_the_rack_is_reordered() {
     // A note whose echo is two beats on; half a beat in, the channel swaps places with a silent
     // one, which holds a long note of its own all the while.
