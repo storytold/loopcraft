@@ -298,6 +298,9 @@ impl Renderer {
             self.sample_rate = *rate;
             std::mem::swap(&mut self.impulses, impulses);
             self.retain_voices(|_| false);
+            // What waited to start was timed at the old rate: it goes with them.
+            self.later.clear();
+            self.handoffs.clear();
         }
         if let Some((project, live, bars)) = &mut staged.project {
             std::mem::swap(&mut self.project, project);

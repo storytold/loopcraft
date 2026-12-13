@@ -113,14 +113,25 @@ const MAX_HANDOFFS: usize = MAX_VOICES * MAX_EVENTS;
 /// The most notes whose echoes and arpeggio steps wait to be started ([`Later`]). Past that a
 /// note's are all started as it starts, as on any other channel.
 const MAX_LATER: usize = 8192;
+/// The most channels (the note's own and those layered under it) whose events one waiting note keeps.
+const MAX_WAITING: usize = 8;
+/// The most waiting events started in one stretch of a block in their order ([`Due`]); past
+/// that the rest start as they are found.
+const MAX_DUE: usize = 8192;
 
-/// A note of a mono channel with portamento (and no layers), whose echoes and arpeggio steps
-/// are started block by block as their frames come rather than all as it starts: which held
-/// note each glides into, and so whose filter it takes over, is settled as it sounds, and
-/// distant echoes never crowd out the filters of the notes about to start.
+/// A note whose events on mono channels with portamento (its own channel's, and those of the
+/// channels layered under it) are started block by block as their frames come rather than all
+/// as it starts: which held note each glides into, and so whose filter it takes over, is settled
+/// as it sounds, in order with the notes that start around it, and distant echoes never crowd
+/// out the filters of the notes about to start. Channels go by their ids, so a rack edit in
+/// between moves them along, and a removed channel's are let go.
 #[derive(Clone, Copy)]
 struct Later {
-    channel: usize,
+    /// The [`Channel::id`] of the channel it was played on, and of the first `count` channels
+    /// whose events wait here.
+    root: u32,
+    waiting: [u32; MAX_WAITING],
+    count: usize,
     note: Played,
     /// Its chord, for an arpeggio: the first `tones`.
     chord: [Tone; MAX_CHORD],
@@ -133,12 +144,37 @@ struct Later {
     until: u64,
 }
 
-/// Whether the notes of `channel` start their echoes and arpeggio steps as their time comes ([`Later`]).
-fn later(channels: &[Channel], channel: usize) -> bool {
-    channels.get(channel).is_some_and(|ch| {
-        let s = &ch.settings;
-        ch.plugin.kind != PluginKind::HostedInstrument && s.mono() && s.porta() > 0.0 && s.layer.is_empty()
-    })
+/// Whether what `ch` plays after a note starts waits for its frame ([`Later`]): a mono channel
+/// with portamento, where a note can glide into the one before it.
+fn waits(ch: &Channel) -> bool {
+    let s = &ch.settings;
+    ch.plugin.kind != PluginKind::HostedInstrument && s.mono() && s.porta() > 0.0
+}
+
+/// An event of a waiting note ([`Later`]) due in the stretch being played: started in the order
+/// of their frames (on the renderer's clock), then of their finding.
+#[derive(Clone, Copy)]
+struct Due {
+    frame: u64,
+    order: usize,
+    event: Event,
+    gate: f64,
+    played: Option<(usize, u8)>,
+    seed: u32,
+}
+
+/// Puts `handoff` into `queue` (earliest first, after those due by then), which holds at most
+/// `room`: when it is full, the one due last makes way for an earlier one.
+fn queue_handoff(queue: &mut Vec<Handoff>, room: usize, handoff: Handoff) {
+    if queue.len() >= room {
+        if queue.last().is_some_and(|last| last.at > handoff.at) {
+            queue.pop();
+        } else {
+            return;
+        }
+    }
+    let place = queue.partition_point(|h| h.at <= handoff.at);
+    queue.insert(place, handoff);
 }
 
 /// A legato note's filter shifts (cutoff, resonance), waiting for the frame of the renderer's
@@ -219,6 +255,8 @@ pub struct Renderer {
     /// frames of the block being rendered (0 between blocks), what is started now.
     later: Vec<Later>,
     horizon: usize,
+    /// Scratch: the waiting notes' events due in the stretch being played, with room for [`MAX_DUE`].
+    due: Vec<Due>,
     /// What finished voices held on the heap, for the notes to come.
     spare: Spare,
     /// Note scratch: what the note being started becomes on its channel, and the keys of its chord.
@@ -351,6 +389,7 @@ impl Renderer {
             clock: 0,
             later: Vec::with_capacity(MAX_LATER),
             horizon: 0,
+            due: Vec::with_capacity(MAX_DUE),
             spare: Spare::new(MAX_VOICES),
             events: Vec::with_capacity(MAX_EVENTS),
             chord: Vec::with_capacity(MAX_CHORD),
@@ -831,57 +870,82 @@ impl Renderer {
         channel::expand(channels, channel, note, &self.chord, &mut events);
         // In the order they sound, so each finds the notes before it.
         events.sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
-        // On a mono channel with portamento what starts after this block waits for its own
-        // ([`Later`]); what starts with the note starts now, between blocks too (a key pressed).
+        // On mono channels with portamento what it becomes waits for its frame ([`Later`]), to be
+        // started in order with the notes around it as the stretch is played. A key pressed
+        // between blocks starts what starts with it at once.
         let start = self.clock + at as u64;
-        let horizon = (self.clock + self.horizon as u64).max(start + 1);
-        let wait = later(channels, channel) && self.later.len() < MAX_LATER;
-        let mut waiting = false;
+        let until = if self.horizon > 0 { start } else { start + 1 };
+        let (mut waiting, mut count) = ([0; MAX_WAITING], 0);
+        if self.later.len() < MAX_LATER {
+            for ch in events.iter().filter_map(|e| channels.get(e.channel)).filter(|ch| waits(ch)) {
+                let known = waiting.get(..count).unwrap_or_default().contains(&ch.id);
+                if let Some(slot) = waiting.get_mut(count).filter(|_| !known) {
+                    *slot = ch.id;
+                    count += 1;
+                }
+            }
+        }
+        let waits_here = |e: &Event| channels.get(e.channel).is_some_and(|ch| waiting.get(..count).unwrap_or_default().contains(&ch.id));
+        let mut left = false;
         for e in &events {
             let frame = start + (e.at / tps) as u64;
-            if wait && frame >= horizon {
-                waiting = true;
+            if waits_here(e) && frame >= until {
+                left = true;
                 continue;
             }
             // What a voice draws at random it draws from the note it comes from, and where in that it is.
             self.start(channels, e, frame.saturating_sub(self.clock) as usize, e.len / tps, played, note.seed.wrapping_add(e.at as u32));
         }
         self.events = events;
-        if waiting {
+        if let Some(root) = channels.get(channel).map(|ch| ch.id).filter(|_| left) {
             let mut chord = [Tone::of(0); MAX_CHORD];
             let tones = self.chord.len().min(MAX_CHORD);
             for (slot, tone) in chord.iter_mut().zip(&self.chord) {
                 *slot = *tone;
             }
-            self.later.push(Later { channel, note: *note, chord, tones, start, tps, played, until: horizon });
+            self.later.push(Later { root, waiting, count, note: *note, chord, tones, start, tps, played, until });
         }
     }
 
-    /// Starts what the waiting notes ([`Later`]) become in the block being rendered, and lets go
-    /// of those with nothing more to start.
-    fn play_later(&mut self, channels: &[Channel]) {
-        let end = self.clock + self.horizon as u64;
-        let (mut later, mut events) = (std::mem::take(&mut self.later), std::mem::take(&mut self.events));
+    /// Starts what the waiting notes ([`Later`]) become before frame `upto` of the renderer's
+    /// clock, in the order of their frames, and lets go of those with nothing more to start (or
+    /// whose channel is gone).
+    fn play_later(&mut self, channels: &[Channel], upto: u64) {
+        let (mut later, mut events, mut due) = (std::mem::take(&mut self.later), std::mem::take(&mut self.events), std::mem::take(&mut self.due));
+        due.clear();
+        let mut order = 0;
         later.retain_mut(|l| {
+            // The channel it was played on, wherever the rack has moved it since.
+            let Some(root) = channels.iter().position(|ch| ch.id == l.root) else { return false };
             events.clear();
-            channel::expand(channels, l.channel, &l.note, l.chord.get(..l.tones).unwrap_or_default(), &mut events);
-            events.sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
+            channel::expand(channels, root, &l.note, l.chord.get(..l.tones).unwrap_or_default(), &mut events);
+            let ids = l.waiting.get(..l.count).unwrap_or_default();
             let mut more = false;
-            for e in events.iter().filter(|e| e.channel == l.channel) {
+            for e in events.iter().filter(|e| channels.get(e.channel).is_some_and(|ch| ids.contains(&ch.id))) {
                 let frame = l.start + (e.at / l.tps) as u64;
                 if frame < l.until {
                     continue;
                 }
-                if frame >= end {
+                if frame >= upto {
                     more = true;
                     continue;
                 }
-                self.start(channels, e, frame.saturating_sub(self.clock) as usize, e.len / l.tps, l.played, l.note.seed.wrapping_add(e.at as u32));
+                let d = Due { frame, order, event: *e, gate: e.len / l.tps, played: l.played, seed: l.note.seed.wrapping_add(e.at as u32) };
+                order += 1;
+                if due.len() < MAX_DUE {
+                    due.push(d);
+                } else {
+                    self.start(channels, e, frame.saturating_sub(self.clock) as usize, d.gate, d.played, d.seed);
+                }
             }
-            l.until = end;
+            l.until = l.until.max(upto);
             more
         });
-        (self.later, self.events) = (later, events);
+        due.sort_unstable_by(|a, b| a.frame.cmp(&b.frame).then(a.order.cmp(&b.order)));
+        for d in &due {
+            self.start(channels, &d.event, d.frame.saturating_sub(self.clock) as usize, d.gate, d.played, d.seed);
+        }
+        (self.later, self.events, self.due) = (later, events, due);
     }
 
     /// Starts the voice of `e` at block frame `at`, held for `gate` frames, and ends what it cuts
@@ -909,10 +973,7 @@ impl Renderer {
             v.legato(at, f32::from(e.key) + e.fine - f32::from(v.key), frames, gate, played);
             // Its filter waits for its frame, after those due by then: of two at one frame the later wins.
             let handoff = Handoff { voice: v.id, at: self.clock + at as u64, shift: (e.cutoff, e.resonance) };
-            if self.handoffs.len() < MAX_HANDOFFS {
-                let place = self.handoffs.partition_point(|h| h.at <= handoff.at);
-                self.handoffs.insert(place, handoff);
-            }
+            queue_handoff(&mut self.handoffs, MAX_HANDOFFS, handoff);
             return;
         }
         // A waiting note that cuts this one off does so when its time comes.
@@ -1111,6 +1172,8 @@ impl Renderer {
                 }
             }
         }
+        // What waits ([`Later`]) and the notes just started, in the order they fall in the stretch.
+        self.play_later(channels, self.clock + delay(t1) as u64);
         // Once every note of this stretch has its voice, so a slide also bends the ones it starts with.
         for &(ch, at, key, frames) in &slides {
             for v in self.voices.iter_mut().filter(|v| v.channel == ch && v.held_at(at)) {
@@ -1325,12 +1388,13 @@ impl Renderer {
         let moving = self.playing && self.lead.is_none();
         let (at, metre) = (self.pos, self.metre(self.pos));
         let song = more::Song { pos: at - f64::from(metre.tick), tps: if moving { self.ticks_per_sample(tempo) } else { 0.0 }, bar: f64::from(metre.len) };
-        // What the notes before started for this block (their echoes and steps), then the notes it starts.
+        // The notes the block starts, each stretch with what waits for it ([`Later`]); then what
+        // waits for the rest of the block, the whole of it when the song stands still.
         self.horizon = frames;
-        self.play_later(channels);
         if self.playing {
             self.advance(channels, frames, self.ticks_per_sample(tempo));
         }
+        self.play_later(channels, self.clock + frames as u64);
         // The master pitch is worked out once a block; a change of it is a line across the block.
         let (from, to) = (self.pitch, live.master_ratio());
         let glide = (to - from) / frames.max(1) as f32;

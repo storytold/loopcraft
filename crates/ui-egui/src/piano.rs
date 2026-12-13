@@ -1201,8 +1201,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let resp = widgets::hit(app, ui, "piano.lane", lane, Sense::click_and_drag(), &format!("{label}: drag a note's handle up or down"));
     // The note a press edits is picked as it lands and kept for the drag. The notes of a chord
     // share a start: of those, the selected one, else the one whose handle is nearest the pointer.
+    // It is picked where the pointer went down, however far it has moved by the time the drag is
+    // known; where the pointer is now sets the value.
     let pressed = resp.interact_pointer_pos().filter(|_| resp.clicked() || resp.dragged());
-    if let Some(pos) = pressed.filter(|_| resp.clicked() || resp.drag_started() || app.piano.lane_note.is_none()) {
+    let origin = ui.input(|i| i.pointer.press_origin());
+    if let Some(pos) = pressed.filter(|_| resp.clicked() || resp.drag_started() || app.piano.lane_note.is_none()).map(|now| origin.unwrap_or(now)) {
         let near = |n: &Note| (x_of(n.start as f32) - pos.x).abs();
         let closest = notes.iter().map(near).filter(|d| *d < 10.0).min_by(f32::total_cmp);
         let selected = &app.piano.selected;
@@ -1318,11 +1321,16 @@ mod tests {
 
     /// Presses at `from`, moves to `to` over a few frames and lets go there.
     fn drag(h: &mut Harness<'_, LoopcraftApp>, from: Pos2, to: Pos2) {
+        drag_in(h, from, to, 4);
+    }
+
+    /// [`drag`] in `steps` moves: in one, the drag is first seen where it already ends.
+    fn drag_in(h: &mut Harness<'_, LoopcraftApp>, from: Pos2, to: Pos2, steps: usize) {
         h.event(egui::Event::PointerMoved(from));
         h.event(egui::Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
         h.run_steps(2);
-        for step in 1..=4 {
-            h.event(egui::Event::PointerMoved(from + (to - from) * (step as f32 / 4.0)));
+        for step in 1..=steps {
+            h.event(egui::Event::PointerMoved(from + (to - from) * (step as f32 / steps as f32)));
             h.run_steps(1);
         }
         h.event(egui::Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
@@ -1354,6 +1362,16 @@ mod tests {
         drag(&mut h, at(after[1]), at(0.2));
         let last = vels(&h);
         assert!(last[0] < 0.3 && last[1] == after[1], "{last:?}");
+        // Handles close together, the first move straight past the other one: the note pressed
+        // on is the one that moves.
+        for (i, vel) in [(0, 0.5), (1, 0.56)] {
+            h.state_mut().exec("note.props", json!({"indexes": [i], "velocity": vel}));
+        }
+        h.state_mut().piano.selected.clear();
+        h.run_steps(2);
+        drag_in(&mut h, at(0.5), at(0.9), 1);
+        let close = vels(&h);
+        assert!(close[0] > 0.8 && close[1] == 0.56, "{close:?}");
     }
 
     #[test]

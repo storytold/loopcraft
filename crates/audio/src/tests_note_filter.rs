@@ -191,7 +191,8 @@ fn distant_echoes_of_many_channels_never_crowd_out_a_notes_filter() {
     // (Each is held through all its echoes, so every echo glides into the channel's one voice.)
     let notes = |end: u32| (0..end).map(|i| Note { key: 48 + (i % 5) as u8, start: i, len: 17 * 192, cutoff: -0.6, ..Note::default() });
     let crowd = || notes(190);
-    let song = |last: f32| {
+    // Layered or not: each channel may have a layer under it, muted, which plays nothing.
+    let song = |last: f32, layered: bool| {
         let notes = notes(150).chain([
             Note { key: 60, start: 170, len: 17 * 192, cutoff: last, ..Note::default() },
             Note { key: 48, start: 600, len: 1, muted: true, ..Note::default() },
@@ -208,28 +209,109 @@ fn distant_echoes_of_many_channels_never_crowd_out_a_notes_filter() {
             let id = p.channels[ch].id;
             p.patterns[0].notes.insert(id, crowd().collect());
         }
+        if layered {
+            let child = p.add_channel(Channel { muted: true, plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() });
+            let child = p.channels[child].id;
+            for ch in p.channels.iter_mut().filter(|ch| ch.settings.mono()) {
+                ch.settings.layer = vec![child];
+            }
+        }
         (Arc::new(p), bank)
     };
-    let play = |last: f32| {
-        let (p, bank) = song(last);
-        render_offline(p, bank, SR, PlayMode::Song, 0.0).channels[0].clone()
-    };
-    let (open, dull) = (play(0.0), play(-0.6));
-    // The last note (from 0.885 s) and its first echo (from 1.885 s), each until the crowd's next echoes.
-    for from in [0.9, 1.9] {
-        let (heard, shut) = (brightness_in(&open, from, from + 0.09), brightness_in(&dull, from, from + 0.09));
-        assert!(heard > 1.3 * shut, "{from}s: the last note's open filter: {shut} {heard}");
+    for layered in [false, true] {
+        let play = |last: f32| {
+            let (p, bank) = song(last, layered);
+            render_offline(p, bank, SR, PlayMode::Song, 0.0).channels[0].clone()
+        };
+        let (open, dull) = (play(0.0), play(-0.6));
+        // The last note (from 0.885 s) and its first echo (from 1.885 s), each until the crowd's next echoes.
+        for from in [0.9, 1.9] {
+            let (heard, shut) = (brightness_in(&open, from, from + 0.09), brightness_in(&dull, from, from + 0.09));
+            assert!(heard > 1.3 * shut, "layered {layered}, {from}s: the last note's open filter: {shut} {heard}");
+        }
+        // Played live, block by block, none of it goes to the heap.
+        let (p, bank) = song(0.0, layered);
+        let mut r = Renderer::new(p, bank, SR as f32);
+        r.mode = PlayMode::Song;
+        r.play();
+        let mut buf = vec![0.0f32; 256 * 2];
+        for _ in 0..3 * SR as usize / 256 {
+            r.render(&mut buf);
+        }
+        assert_eq!(r.load.allocations, 0, "layered {layered}");
     }
-    // Played live, block by block, none of it goes to the heap.
-    let (p, bank) = song(0.0);
+}
+
+/// The left side of `p` played live from the start, `block` frames at a time, for `secs`
+/// seconds; `midway` is done to the renderer after `at` seconds.
+fn live(p: Arc<Project>, bank: Arc<SampleBank>, block: usize, secs: f32, (at, midway): (f32, &dyn Fn(&mut Renderer))) -> Vec<f32> {
     let mut r = Renderer::new(p, bank, SR as f32);
     r.mode = PlayMode::Song;
     r.play();
-    let mut buf = vec![0.0f32; 256 * 2];
-    for _ in 0..3 * SR as usize / 256 {
+    let (mut buf, mut left) = (vec![0.0f32; block * 2], Vec::new());
+    let mut done = false;
+    while left.len() < (secs * SR as f32) as usize {
+        if !done && left.len() >= (at * SR as f32) as usize {
+            midway(&mut r);
+            done = true;
+        }
         r.render(&mut buf);
+        left.extend(buf.iter().step_by(2));
     }
-    assert_eq!(r.load.allocations, 0);
+    left
+}
+
+/// The loudness of `left` from `from` to `to` seconds.
+fn level(left: &[f32], from: f32, to: f32) -> f32 {
+    let part = &left[(from * SR as f32) as usize..(to * SR as f32) as usize];
+    (part.iter().map(|s| s * s).sum::<f32>() / part.len().max(1) as f32).sqrt()
+}
+
+#[test]
+fn a_waiting_echo_and_a_new_note_in_one_block_go_in_the_order_they_sound() {
+    // A long note whose echo (two beats on) waits; a short note glides in just before the echo
+    // and ends before it, so the echo starts a note of its own. With 8192 frames a block the
+    // short note (tick 170) and the echo (tick 192) fall in one block; with 64, in different ones.
+    let set = [("mono", 1.0), ("porta", 5.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
+    let notes = vec![Note { key: 48, start: 0, len: 200, ..Note::default() }, Note { key: 55, start: 170, len: 10, ..Note::default() }];
+    let (p, bank) = project(PluginKind::TripleOsc, &[], &set, notes);
+    let nothing: &dyn Fn(&mut Renderer) = &|_| {};
+    let (one, apart) = (live(p.clone(), bank.clone(), 8192, 1.6, (0.0, nothing)), live(p, bank, 64, 1.6, (0.0, nothing)));
+    // The echo starts at 1 s, a fresh note: as loud as the first from its start, in both.
+    let held = level(&one, 0.2, 0.4);
+    for out in [&one, &apart] {
+        assert!(level(out, 1.0, 1.05) > 0.8 * held, "the echo sounds from its start: {} of {held}", level(out, 1.0, 1.05));
+    }
+    assert!((level(&one, 1.0, 1.1) / level(&apart, 1.0, 1.1) - 1.0).abs() < 0.05, "the block size changes nothing");
+}
+
+#[test]
+fn a_waiting_echo_follows_its_channel_when_the_rack_is_reordered() {
+    // A note whose echo is two beats on; half a beat in, the channel swaps places with a silent one.
+    let set = [("mono", 1.0), ("porta", 5.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
+    let (p, bank) = project(PluginKind::TripleOsc, &[], &set, vec![Note { key: 48, start: 0, len: 100, ..Note::default() }]);
+    let mut p = (*p).clone();
+    p.add_channel(Channel { volume: 0.0, plugin: Plugin::new(PluginKind::Fm), ..Channel::default() });
+    let mut moved = p.clone();
+    let n = moved.channels.len();
+    moved.channels.swap(n - 2, n - 1);
+    let moved = Arc::new(moved);
+    let swap = move |r: &mut Renderer| r.set_project(moved.clone());
+    let out = live(Arc::new(p), bank, 256, 1.6, (0.25, &swap));
+    assert!(level(&out, 1.05, 1.4) > 0.5 * level(&out, 0.1, 0.2), "the echo plays on its own channel: {}", level(&out, 1.05, 1.4));
+}
+
+#[test]
+fn a_full_handoff_queue_lets_the_latest_go_for_an_earlier_one() {
+    let h = |at: u64| Handoff { voice: 1, at, shift: (0.0, 0.0) };
+    let mut queue = Vec::with_capacity(2);
+    for at in [30, 10] {
+        queue_handoff(&mut queue, 2, h(at));
+    }
+    queue_handoff(&mut queue, 2, h(20));
+    assert_eq!(queue.iter().map(|h| h.at).collect::<Vec<_>>(), [10, 20], "the one due last made way");
+    queue_handoff(&mut queue, 2, h(40));
+    assert_eq!(queue.iter().map(|h| h.at).collect::<Vec<_>>(), [10, 20], "a later one waits its turn elsewhere or not at all");
 }
 
 #[test]
