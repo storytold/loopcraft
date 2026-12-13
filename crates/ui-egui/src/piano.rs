@@ -163,6 +163,8 @@ pub(crate) struct View {
     /// channel are as that command left them: an undo or another pattern lets it go for good
     /// ([`LoopcraftApp::forget_said`]).
     pub said: Option<(String, Said)>,
+    /// The pattern and channel the cursor's Shift range (`anchor`) and `passing` belong to.
+    keys_in: (usize, usize),
 }
 
 /// The project revision, pattern and channel a grid command's words were said in.
@@ -175,12 +177,17 @@ impl LoopcraftApp {
     }
 
     /// Lets go of what the grid's last key said once the project, the pattern or the channel has
-    /// changed since. Run every frame, shown or not: going to another channel and back does not
-    /// bring it back.
+    /// changed since, and of the cursor's Shift range and passing selection once the pattern or
+    /// the channel has: the next Shift range on the new notes starts where the cursor is. Run every
+    /// frame, shown or not: going to another channel and back brings none of it back.
     pub(crate) fn forget_said(&mut self) {
         let now = self.said_of();
         if self.piano.said.as_ref().is_some_and(|(_, then)| *then != now) {
             self.piano.said = None;
+        }
+        let here = (now.1, now.2);
+        if self.piano.keys_in != here {
+            (self.piano.anchor, self.piano.passing, self.piano.keys_in) = (None, None, here);
         }
     }
 }
@@ -204,6 +211,7 @@ impl Default for View {
             anchor: None,
             passing: None,
             said: None,
+            keys_in: (0, 0),
         }
     }
 }

@@ -307,18 +307,74 @@ fn velocity(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `shortcut` in its one spelling (`Ctrl+Shift+Alt+Key`, the key by its one name: [`key_name`]),
-/// or `None` when it is not modifiers and a key. Whether the key exists is the frontend's to say:
-/// the engine knows no keyboards.
+/// or `None` when it is not modifiers and a key of the keyboard ([`key_names`]). Only the one
+/// names are kept, so two spellings of one combination always compare equal: a key the keyboard
+/// knows by a name this does not is refused rather than let a shortcut take a key another has.
 pub fn spelled(shortcut: &str) -> Option<String> {
     let mut held: Vec<&str> = shortcut.split('+').collect();
     let key = held.pop().filter(|k| !k.is_empty() && k.len() <= 16 && k.chars().all(|c| c.is_ascii_alphanumeric()) && !MODIFIERS.contains(k))?;
-    let key = key_name(key);
+    let key = Some(key_name(key)).filter(|key| key_names().contains(key))?;
     held.iter().all(|m| MODIFIERS.contains(m)).then(|| MODIFIERS.into_iter().filter(|m| held.contains(m)).chain([key.as_str()]).collect::<Vec<_>>().join("+"))
 }
 
-/// The one name of a key that the keyboard also knows by others: `ArrowLeft` is `Left`, `Esc`
-/// `Escape`, `Return` `Enter`, `a` and `KeyA` are `A`, `Numpad1` is `1`. Two spellings of one
-/// combination must compare equal, or a shortcut could be given a key another already has.
+/// The keys a shortcut can be made of, each by its one name: the names the keyboard (egui's
+/// `Key::name`) gives them, as far as they are letters and digits of at most 16.
+pub fn key_names() -> Vec<String> {
+    const NAMED: [&str; 45] = [
+        "Down",
+        "Left",
+        "Right",
+        "Up",
+        "Escape",
+        "Tab",
+        "Backspace",
+        "Enter",
+        "Insert",
+        "Delete",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+        "Copy",
+        "Cut",
+        "Paste",
+        "Space",
+        "Colon",
+        "Comma",
+        "Minus",
+        "Period",
+        "Plus",
+        "Equals",
+        "Semicolon",
+        "OpenBracket",
+        "CloseBracket",
+        "OpenCurlyBracket",
+        "Backtick",
+        "Backslash",
+        "Slash",
+        "Pipe",
+        "Questionmark",
+        "Exclamationmark",
+        "Quote",
+        "BrowserBack",
+        "ShiftLeft",
+        "ShiftRight",
+        "ControlLeft",
+        "ControlRight",
+        "AltLeft",
+        "AltRight",
+        "SuperLeft",
+        "SuperRight",
+        "IntlBackslash",
+    ];
+    let digits = ('0'..='9').chain('A'..='Z').map(String::from);
+    NAMED.into_iter().map(String::from).chain(digits).chain((1..=35).map(|f| format!("F{f}"))).collect()
+}
+
+/// The one name of a key that the keyboard also knows by others (`ArrowLeft` is `Left`, `Esc`
+/// `Escape`, `Help` `Insert`, `a`, `KeyA` and `Digit1` are `A` and `1`, `NumpadEqual` is `Equals`).
+/// Two spellings of one combination must compare equal, or a shortcut could be given a key another
+/// already has.
 fn key_name(key: &str) -> String {
     let other = match key {
         "ArrowLeft" => "Left",
@@ -326,10 +382,17 @@ fn key_name(key: &str) -> String {
         "ArrowUp" => "Up",
         "ArrowDown" => "Down",
         "Esc" => "Escape",
-        "Equal" => "Equals",
-        "Grave" => "Backtick",
+        "Help" => "Insert",
+        "Equal" | "NumpadEqual" => "Equals",
+        "Grave" | "Backquote" => "Backtick",
+        "BracketLeft" => "OpenBracket",
+        "BracketRight" => "CloseBracket",
         "Return" | "NumpadEnter" => "Enter",
         "NumpadComma" => "Comma",
+        "NumpadAdd" => "Plus",
+        "NumpadSubtract" => "Minus",
+        "NumpadDecimal" => "Period",
+        "NumpadDivide" => "Slash",
         _ => "",
     };
     let one = |s: &str| s.len() == 1;
@@ -337,7 +400,7 @@ fn key_name(key: &str) -> String {
         other.to_string()
     } else if let Some(letter) = Some(key.strip_prefix("Key").unwrap_or(key)).filter(|l| one(l) && l.chars().all(|c| c.is_ascii_alphabetic())) {
         letter.to_ascii_uppercase()
-    } else if let Some(digit) = key.strip_prefix("Numpad").filter(|d| one(d) && d.chars().all(|c| c.is_ascii_digit())) {
+    } else if let Some(digit) = key.strip_prefix("Numpad").or_else(|| key.strip_prefix("Digit")).filter(|d| one(d) && d.chars().all(|c| c.is_ascii_digit())) {
         digit.to_string()
     } else {
         key.to_string()
@@ -671,6 +734,15 @@ pub(crate) mod tests {
             (spelled("Ctrl+a"), spelled("Shift+KeyQ"), spelled("Numpad7"), spelled("Return")),
             (Some("Ctrl+A".into()), Some("Shift+Q".into()), Some("7".into()), Some("Enter".into()))
         );
+        // Help is Insert, NumpadEqual is Equals: each takes the key from the command that had it.
+        for (other, holder, own) in [("Help", "pianoRoll.addNote", "Insert"), ("NumpadEqual", "pianoRoll.lengthen", "Equals")] {
+            let out = bind(s, json!({"command": "pianoRoll.deleteNotes", "shortcut": other})).unwrap();
+            assert_eq!((&out["unbound"], shortcut_of("pianoRoll.deleteNotes")), (&json!([holder]), own.to_string()), "{other}");
+            bind(s, json!({"command": "pianoRoll.deleteNotes"})).unwrap();
+            bind(s, json!({"command": holder})).unwrap();
+        }
+        // A name for no key the keyboard has is refused: it could be another name for one that is taken.
+        assert!(matches!(bind(s, json!({"command": "pianoRoll.deleteNotes", "shortcut": "Ctrl+Hyperspace"})), Err(Error::BadParam(_))));
         for tab in ["Tab", "Shift+Tab", "Escape", "Esc"] {
             let Err(Error::BadParam(why)) = bind(s, json!({"command": "pianoRoll.deleteNotes", "shortcut": tab})) else { panic!("{tab} was accepted") };
             assert!(why.contains("grid"), "{why}");

@@ -1384,8 +1384,13 @@ mod tests {
 
     /// (start, key, len) of the first channel's notes in the first pattern, in order.
     fn notes(rig: &Rig) -> Vec<(u32, u8, u32)> {
+        notes_of(rig, 0)
+    }
+
+    /// (start, key, len) of channel `channel`'s notes in the first pattern, in order.
+    fn notes_of(rig: &Rig, channel: usize) -> Vec<(u32, u8, u32)> {
         let project = &rig.app().session.project;
-        let mut notes: Vec<_> = project.patterns[0].notes.get(&project.channels[0].id).into_iter().flatten().map(|n| (n.start, n.key, n.len)).collect();
+        let mut notes: Vec<_> = project.patterns[0].notes.get(&project.channels[channel].id).into_iter().flatten().map(|n| (n.start, n.key, n.len)).collect();
         notes.sort_unstable();
         notes
     }
@@ -1474,6 +1479,27 @@ mod tests {
         assert_eq!(rig.app().piano.selected.len(), 1);
         press(&mut rig, none, Key::Delete);
         assert_eq!(notes(&rig), [(TICKS, 60, TICKS)]);
+    }
+
+    #[test]
+    fn a_shift_range_does_not_follow_the_cursor_to_another_channel() {
+        let mut rig = rig();
+        let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+        rig.run("view.pianoRoll", json!({"open": true}));
+        rig.run("note.add", json!({"channel": 1, "start": TICKS, "key": 60, "len": TICKS}));
+        rig.h.get_by_label_contains("Piano roll,").focus();
+        rig.frames(3);
+        // A range from step 1 to step 4 on the first channel.
+        for _ in 0..3 {
+            press(&mut rig, shift, Key::ArrowRight);
+        }
+        // On the next channel, Shift+Right selects from step 4 on, not back to step 1: Delete spares its note at step 2.
+        rig.run("channel.select", json!({"channel": 1}));
+        rig.frames(3);
+        press(&mut rig, shift, Key::ArrowRight);
+        assert!(rig.app().piano.selected.is_empty());
+        press(&mut rig, none, Key::Delete);
+        assert_eq!(notes_of(&rig, 1), [(TICKS, 60, TICKS)]);
     }
 
     #[test]

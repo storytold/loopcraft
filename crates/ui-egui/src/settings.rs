@@ -851,12 +851,39 @@ mod tests {
         }
         // Every other name this keyboard takes for a key is spelled as that key's own name, so two
         // spellings of one combination compare equal.
-        // (A name longer than the engine takes is no shortcut at all.)
-        for key in Key::ALL.iter().filter(|key| key.name().len() <= 16) {
+        // The engine takes the keys of this keyboard, by their names, and no others. (A name longer
+        // than the engine takes is no shortcut at all.)
+        let usable = |name: &str| name.len() <= 16 && name.chars().all(|c| c.is_ascii_alphanumeric());
+        let mut ours: Vec<String> = Key::ALL.iter().map(|key| key.name().to_string()).filter(|name| usable(name)).collect();
+        let mut engine = prefs::key_names();
+        ours.sort();
+        engine.sort();
+        assert_eq!(ours, engine);
+        const OTHERS: [&str; 18] = [
+            "Esc",
+            "Help",
+            "Equal",
+            "NumpadEqual",
+            "Grave",
+            "Backquote",
+            "BracketLeft",
+            "BracketRight",
+            "Return",
+            "NumpadEnter",
+            "NumpadComma",
+            "NumpadAdd",
+            "NumpadSubtract",
+            "NumpadDecimal",
+            "NumpadDivide",
+            "ArrowLeft",
+            "ArrowUp",
+            "Numpad1",
+        ];
+        for key in Key::ALL.iter().filter(|key| usable(key.name())) {
             let name = key.name();
-            let others = [name.to_lowercase(), format!("Arrow{name}"), format!("Key{name}"), format!("Numpad{name}"), name.to_string()];
-            let others = others.into_iter().chain(["Esc", "Equal", "Grave", "Return", "NumpadEnter", "NumpadComma"].map(String::from));
-            for other in others.filter(|o| Key::from_name(o) == Some(*key) && o.chars().all(|c| c.is_ascii_alphanumeric())) {
+            let others = [name.to_lowercase(), format!("Arrow{name}"), format!("Key{name}"), format!("Numpad{name}"), format!("Digit{name}"), name.to_string()];
+            let others = others.into_iter().chain(OTHERS.map(String::from));
+            for other in others.filter(|o| Key::from_name(o) == Some(*key) && usable(o)) {
                 assert_eq!(prefs::spelled(&format!("Alt+{other}")), Some(format!("Alt+{name}")), "{other}");
             }
         }
