@@ -365,14 +365,30 @@ fn what_the_piano_roll_turns_down_does_not_fall_through_to_a_mixer_behind_it() {
     rig.h.state_mut().session.view.floating = loopcraft_engine::views::Floating { piano_roll: true, ..loopcraft_engine::views::Floating::default() };
     rig.frames(2);
     rig.run("view.pianoRoll", json!({"open": true}));
+    // The effects at the top of the Plugins tab, whatever else the plugin database lists.
+    rig.h.state_mut().browser_tab = 2;
+    rig.h.state_mut().browser_closed.extend(["generators", "presets"]);
     rig.frames(3);
     // A point of the piano roll's grid with a mixer strip's controls behind it.
     let grid = rig.rect("piano.grid");
-    let strips: Vec<egui::Rect> = rig.app().last_widgets.iter().filter(|(id, _)| id.starts_with("mixer.")).map(|(_, rect)| *rect).collect();
-    let behind = strips.iter().map(|strip| strip.intersect(grid)).find(|both| both.is_positive()).expect("the piano roll covers a mixer strip");
+    let strip = |id: &str| id.strip_prefix("mixer.")?.split('.').next()?.parse::<usize>().ok();
+    let (insert, behind) = rig
+        .app()
+        .last_widgets
+        .iter()
+        .find_map(|(id, rect)| Some((strip(id)?, rect.intersect(grid))).filter(|(_, both)| both.is_positive()))
+        .expect("the piano roll covers a mixer strip");
+    let to = json!([behind.center().x, behind.center().y]);
     let before = rig.app().session.project.clone();
-    rig.send("ui.drag", json!({"from": "browser.plugin.reverb", "to": [behind.center().x, behind.center().y]}));
+    rig.send("ui.drag", json!({"from": "browser.plugin.reverb", "to": to}));
     assert!(*rig.app().session.project == *before, "the effect went to the covered mixer");
+
+    // With the piano roll gone, the same drop is the strip's.
+    rig.run("view.pianoRoll", json!({"open": false}));
+    rig.frames(3);
+    rig.send("ui.drag", json!({"from": "browser.plugin.reverb", "to": to}));
+    let effects: Vec<_> = rig.app().session.project.mixer[insert].effects.iter().map(|fx| fx.plugin.kind).collect();
+    assert_eq!(effects, [loopcraft_project::PluginKind::Reverb], "{}", rig.app().status);
 }
 
 /// The transport's lead-in and place (to a thousandth of a tick), and whether Record is armed, as
