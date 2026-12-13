@@ -514,6 +514,22 @@ fn controllers_follow_their_midi_channel_across_tracks_and_merged_channels_keep_
     let curves: Vec<_> = p.automation.iter().map(|a| a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>()).collect();
     assert_eq!(curves, [vec![(0, volume), (1000, volume * 10.0 / 127.0), (1001, volume)]], "{out}");
     assert!(out["warnings"].as_array().is_none_or(|w| w.is_empty()), "{out}");
+    // The same where what moves is not heard: a short rise of the volume, then the expression
+    // moving on and on while the volume is down. The rise is kept, and the expression makes no
+    // point (with or without an expression of the playing before the rise).
+    for early in [false, true] {
+        let mut changes = vec![control(0, 0, cc::VOLUME, 0), control(96, 0, cc::VOLUME, 100), control(192, 0, cc::VOLUME, 0)];
+        changes.extend(early.then(|| control(50, 0, cc::EXPRESSION, 127)));
+        changes.extend((0..repeats).map(|t| control(193 + t, 0, cc::EXPRESSION, (t % 100) as i16 + 20)));
+        changes.sort_by_key(|c| c.tick);
+        let muted = Smf { tracks: vec![Track { notes: vec![note(0, 384, 60, 100, 0)], changes, ..Track::default() }], ..Smf::default() };
+        let mut s = Session::default();
+        let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "muted.mid", &muted), "mode": "newProject"}));
+        let p = &*s.project;
+        let curves: Vec<_> = p.automation.iter().map(|a| a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>()).collect();
+        assert_eq!(curves, [vec![(0, 0.0), (96, 100.0 / 127.0), (192, 0.0)]], "early {early}: {out}");
+        assert!(out["warnings"].as_array().is_none_or(|w| w.is_empty()), "{out}");
+    }
 
     // Into one pattern, a track of two channels and a track that plays its second: the second
     // channel's change is counted once, not once for each part that brings in its notes.

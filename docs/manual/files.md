@@ -282,7 +282,8 @@ longer have any.
   with the playlist full is the curve dropped and counted. Its clip is as long
   as the imported patterns' clips, and runs on past them only to the bar of a change that comes
   after them.
-- A controller sent again at the value it already has moves nothing and makes no point. When a
+- A change that leaves the level where it was makes no point: a controller sent again at the value
+  it already has, or the expression moving while the volume is down. When a
   curve still changes more often than a clip holds, every so many changes are kept, and the last,
   and a warning says so.
 - When a merged channel holds more notes than one import brings in, the MIDI channel whose

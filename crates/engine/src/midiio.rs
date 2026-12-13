@@ -454,14 +454,31 @@ const VOLUME: usize = 0;
 const PAN: usize = 1;
 const MODULATION: usize = 2;
 
-/// Where the controllers of a curve change in a channel's playing, made once for every part that
-/// follows the channel: at each tick where one changes, what the playing has set each controller to
-/// by then (none where it has not set it yet: the part's own start holds there). Held to the points
-/// a clip holds (every so many, and the last); `had` is how many there were, with the start.
+/// Where a curve changes in a channel's playing, made once for every part that follows the
+/// channel. Until the playing has set every controller of the curve (`head`), a part's own start
+/// holds for the ones it has not: there, at each tick where the playing changes what it says, what
+/// it has set each controller to by then. Only one of the volume curve's two controllers moves
+/// there, and the other scales it: a part hears each of those changes, or (scaled by nothing)
+/// none. From then on (`tail`) the curve is the same for every part: its level, wherever it
+/// changes (where the controllers move but the level stays, as when the expression moves while the
+/// volume is down, there is no point).
 #[derive(Default)]
 struct Lane {
-    points: Vec<(u32, State)>,
-    had: usize,
+    head: Vec<(u32, State)>,
+    tail: Vec<(u32, f32)>,
+}
+
+/// The level of lane `lane` when its controllers say `s` (none: at rest, the volume at `rest`):
+/// the volume (CC 7 times the expression, CC 11), the pan (CC 10, in -1..1) or the modulation
+/// wheel (CC 1, in 0..1).
+fn heard(lane: usize, s: &State, rest: f32) -> f32 {
+    let value = |n: u8| slot(n).and_then(|i| s.get(i).copied().flatten());
+    let level = |value: Option<u8>, none: f32| value.map_or(none, |v| f32::from(v) / 127.0);
+    match lane {
+        VOLUME => level(value(cc::VOLUME), rest) * level(value(cc::EXPRESSION), 1.0),
+        PAN => value(cc::PAN).map_or(0.0, |v| ((f32::from(v) - 64.0) / 63.0).clamp(-1.0, 1.0)),
+        _ => level(value(cc::MODULATION), 0.0),
+    }
 }
 
 /// Where the controllers `ccs` of `play` change what they say: at each tick (the last of the
@@ -487,12 +504,21 @@ fn states<'a>(play: &'a [Control], ccs: &'a [u8]) -> impl Iterator<Item = (u32, 
 }
 
 impl Lane {
-    fn of(play: &[Control], ccs: &[u8]) -> Lane {
-        let changes = states(play, ccs).count();
-        let every = every(changes + 1);
-        let last = changes.saturating_sub(1);
-        let points = states(play, ccs).enumerate().filter(|(i, _)| (i + 1) % every == 0 || *i == last).map(|(_, point)| point).collect();
-        Lane { points, had: changes + 1 }
+    fn of(play: &[Control], lane: usize, rest: f32) -> Lane {
+        let ccs = LANES.get(lane).copied().unwrap_or_default();
+        let all_set = |s: &State| ccs.iter().filter_map(|n| slot(*n)).all(|i| s.get(i).copied().flatten().is_some());
+        let (mut head, mut tail): (Vec<(u32, State)>, Vec<(u32, f32)>) = (Vec::new(), Vec::new());
+        for (tick, s) in states(play, ccs) {
+            if !tail.is_empty() || all_set(&s) {
+                let level = heard(lane, &s, rest);
+                if tail.last().is_none_or(|last: &(u32, f32)| last.1 != level) {
+                    tail.push((tick, level));
+                }
+            } else {
+                head.push((tick, s));
+            }
+        }
+        Lane { head, tail }
     }
 }
 
@@ -509,6 +535,8 @@ struct Feed {
     /// How many changes of each controller the playing has, and its lanes.
     play_counts: [usize; 4],
     lanes: [Lane; 3],
+    /// A channel's volume at rest.
+    rest: f32,
     /// The last setting of each controller of all the tracks.
     all: Settled,
     /// The first channel whose playing is the same as this one's.
@@ -544,7 +572,8 @@ impl Feed {
                 self.play_counts.get_mut(i).into_iter().for_each(|count| *count += 1);
             }
         }
-        self.lanes = LANES.map(|ccs| Lane::of(&self.play, ccs));
+        self.rest = Channel::default().volume;
+        self.lanes = std::array::from_fn(|lane| Lane::of(&self.play, lane, self.rest));
         self.play = Vec::new();
     }
 
@@ -578,39 +607,50 @@ impl Feed {
         self.count(&self.masks(tracks), only)
     }
 
-    /// The curve of lane `lane` for a part that starts at `state`, in units by `units`: the level
-    /// at the start (where `state` has none, what `units` makes of none: the channel's default),
-    /// then a point wherever the playing changes it, at its tick. None when none of its
-    /// controllers is set.
-    fn curve(&self, lane: usize, start: State, units: impl Fn(State) -> f32) -> Option<Curve> {
-        let (ccs, lane) = (LANES.get(lane)?, self.lanes.get(lane)?);
+    /// The curve of lane `index` for a part that starts at `start`: the level at the start (where
+    /// `start` has none, at rest), then a point wherever the level changes, at its tick. Where the
+    /// level changes more often than a clip holds, every so many of those points and the last.
+    /// None when none of its controllers is set. (Its work is the points kept, not the file's.)
+    fn curve(&self, index: usize, start: State) -> Option<Curve> {
+        let (ccs, lane) = (LANES.get(index)?, self.lanes.get(index)?);
         let set = |values: &State| ccs.iter().filter_map(|n| slot(*n)).any(|i| values.get(i).copied().flatten().is_some());
-        if !set(&start) && lane.points.is_empty() {
+        if !set(&start) && lane.head.is_empty() && lane.tail.is_empty() {
             return None;
         }
-        let mut points = vec![(0, units(start))];
-        for (tick, values) in &lane.points {
+        let level = |values: &State| {
             let values: State = std::array::from_fn(|i| values.get(i).copied().flatten().or_else(|| start.get(i).copied().flatten()));
-            let point = (*tick, units(values));
-            match points.last_mut() {
-                Some(last) if last.0 == point.0 => *last = point,
-                _ => points.push(point),
-            }
-        }
-        points.dedup_by(|later, earlier| later.1 == earlier.1);
-        Some((points, lane.had))
+            heard(index, &values, self.rest)
+        };
+        let first = level(&start);
+        let head = |i: usize| lane.head.get(i).map(|(tick, values)| (*tick, level(values)));
+        // The head's changes are all heard or (when its first two are one level) none are.
+        let heads = match (head(0), head(1)) {
+            (Some(a), Some(b)) if a.1 == b.1 => 1,
+            _ => lane.head.len(),
+        };
+        // Where the start, the head and the tail meet at one level, the later is no change.
+        let skip_head = usize::from(head(0).is_some_and(|(_, level)| level == first));
+        let before_tail = heads.checked_sub(1).and_then(head).map_or(first, |(_, level)| level);
+        let skip_tail = usize::from(lane.tail.first().is_some_and(|(_, level)| *level == before_tail));
+        let (in_head, in_tail) = (heads - skip_head.min(heads), lane.tail.len() - skip_tail.min(lane.tail.len()));
+        let points = 1 + in_head + in_tail;
+        let at = |i: usize| match i {
+            0 => Some((0, first)),
+            i if i <= in_head => head(i - 1 + skip_head),
+            i => lane.tail.get(i - 1 - in_head + skip_tail).copied(),
+        };
+        let every = every(points);
+        let kept = (0..points - 1).step_by(every).chain(std::iter::once(points - 1));
+        let mut curve: Vec<(u32, f32)> = kept.filter_map(at).collect();
+        // (Ticks of the playing come after the start, each once; what thinning kept may meet at one level.)
+        curve.dedup_by(|later, earlier| later.1 == earlier.1);
+        Some((curve, points))
     }
 
     /// The curves a part that starts at `state` follows: its volume, its pan (in -1..1) and the
     /// modulation wheel (in 0..1).
     fn curves(&self, state: State) -> Curves {
-        let value = |values: &State, n: u8| slot(n).and_then(|i| values.get(i).copied().flatten());
-        let level = |value: Option<u8>, none: f32| value.map_or(none, |v| f32::from(v) / 127.0);
-        Curves {
-            volume: self.curve(VOLUME, state, |s| level(value(&s, cc::VOLUME), Channel::default().volume) * level(value(&s, cc::EXPRESSION), 1.0)),
-            pan: self.curve(PAN, state, |s| value(&s, cc::PAN).map_or(0.0, |v| ((f32::from(v) - 64.0) / 63.0).clamp(-1.0, 1.0))),
-            wheel: self.curve(MODULATION, state, |s| level(value(&s, cc::MODULATION), 0.0)),
-        }
+        Curves { volume: self.curve(VOLUME, state), pan: self.curve(PAN, state), wheel: self.curve(MODULATION, state) }
     }
 }
 
