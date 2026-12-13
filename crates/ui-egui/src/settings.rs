@@ -263,7 +263,11 @@ fn apply_sight(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool) -> bo
     }
     app.settings.sight_seen = Some(now);
     let sight = Sight::of(&app.session.prefs(), app.settings.system);
-    let zoom = sight.scale as f32;
+    // Where the window system already scales the window by the text size (X11 desktops that
+    // turn it into the Xft DPI), the zoom is the rest of it: the text size counts once, and a
+    // scale set in Settings is what the user sees.
+    let in_display = app.settings.system.text_scale_in_display.filter(|scale| scale.is_finite() && *scale > 0.0).unwrap_or(1.0);
+    let zoom = (sight.scale / in_display) as f32;
     let rescaled = zoom != ctx.zoom_factor();
     if initial {
         ctx.options_mut(|options| options.zoom_factor = zoom);
@@ -432,7 +436,9 @@ fn system_toggle(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, (key, na
     if resp.clicked() {
         app.exec("options.set", json!({key: if follows { json!(on) } else { Value::Null }}));
     }
-    widgets::label(ui.painter(), Rect::from_min_max(pos2(lamp.right() + 6.0, rect.top()), rect.max), "Follow system", 12.0, t::TEXT_DIM());
+    // Its state in words as well as in light.
+    let (state, colour) = if follows { ("Follow system: on", t::TEXT()) } else { ("Follow system: off", t::TEXT_DIM()) };
+    widgets::label(ui.painter(), Rect::from_min_max(pos2(lamp.right() + 6.0, rect.top()), rect.max), state, 12.0, colour);
 }
 
 fn numbers(values: &[u32], default: &str, unit: &str) -> Vec<(String, Value)> {
@@ -1529,7 +1535,7 @@ mod tests {
             ctx.end_pass().textures_delta.clear();
             (ctx.zoom_factor(), t::high_contrast(), !t::eases())
         };
-        let all = |scale| SystemSight { high_contrast: Some(true), text_scale: Some(scale), reduce_motion: Some(true) };
+        let all = |scale| SystemSight { high_contrast: Some(true), text_scale: Some(scale), reduce_motion: Some(true), text_scale_in_display: None };
 
         // Out of the box each follows the system, from the first frame.
         tell(all(1.5));
@@ -1537,7 +1543,7 @@ mod tests {
         follow(&mut app, &ctx, false);
         assert_eq!(applied(&ctx), (1.5, true, true));
         // And when the system changes; what it does not report is as it comes.
-        tell(SystemSight { high_contrast: Some(false), text_scale: Some(1.25), reduce_motion: None });
+        tell(SystemSight { high_contrast: Some(false), text_scale: Some(1.25), reduce_motion: None, text_scale_in_display: None });
         follow(&mut app, &ctx, false);
         assert_eq!(applied(&ctx), (1.25, false, false));
         // A text scale out of range is brought into it; one that is no number is none.
@@ -1562,6 +1568,25 @@ mod tests {
         app.exec("options.set", json!({"ui_scale": null, "high_contrast": null, "reduce_motion": null}));
         follow(&mut app, &ctx, false);
         assert_eq!(applied(&ctx), (2.0, true, true));
+
+        // Where the window's own scale already has the text size in it (X11 desktops), it counts
+        // once: the zoom is the rest, at launch and when Large Text changes.
+        let x11 = |scale| SystemSight { text_scale: Some(scale), text_scale_in_display: Some(scale), ..SystemSight::default() };
+        tell(x11(1.25));
+        follow(&mut app, &ctx, false);
+        assert_eq!(applied(&ctx).0, 1.0);
+        tell(x11(1.5));
+        follow(&mut app, &ctx, false);
+        assert_eq!(applied(&ctx).0, 1.0);
+        // A scale set in Settings is what is seen, whatever the window already has.
+        app.exec("options.set", json!({"ui_scale": 1.0}));
+        follow(&mut app, &ctx, false);
+        assert_eq!(applied(&ctx).0, (1.0_f64 / 1.5) as f32);
+        tell(x11(1.25));
+        app.exec("options.set", json!({"ui_scale": 2.0}));
+        follow(&mut app, &ctx, false);
+        assert_eq!(applied(&ctx).0, 1.6);
+        app.exec("options.set", json!({"ui_scale": null}));
 
         // Without a host, the saved settings and the system are left alone (tests and snapshots
         // look the same on every machine).
@@ -1601,7 +1626,7 @@ mod tests {
                 .flatten()
                 .collect()
         };
-        let all = SystemSight { high_contrast: Some(true), text_scale: Some(1.5), reduce_motion: Some(true) };
+        let all = SystemSight { high_contrast: Some(true), text_scale: Some(1.5), reduce_motion: Some(true), text_scale_in_display: None };
 
         // Known before the app starts (as a browser's preferences are): the first frame drawn
         // already has the scale and the contrast.

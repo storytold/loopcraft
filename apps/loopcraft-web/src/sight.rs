@@ -54,6 +54,6 @@ impl SystemSettingsHost for BrowserSight {
             (None, None) => None,
             (forced, more) => Some(forced.unwrap_or(false) || more.unwrap_or(false)),
         };
-        Some(SystemSight { high_contrast, text_scale: None, reduce_motion: matches(&self.reduce_motion) })
+        Some(SystemSight { high_contrast, text_scale: None, reduce_motion: matches(&self.reduce_motion), text_scale_in_display: None })
     }
 }

@@ -347,9 +347,10 @@ is where the cursor stands: "C5, bar 2 beat 3", "track 2, bar 5 beat 1".
   contrast (macOS) or the desktop's contrast preference (Linux); reduce motion follows Animation
   effects (Windows), Reduce motion (macOS) or the desktop's animations (Linux); interface scale
   follows the system's text size (Windows, GNOME, Cinnamon; macOS has none for every app, so it stays at
-  100% there). In the browser, high contrast and reduce motion follow the browser's contrast and
+  100% there). On X11, GNOME and Cinnamon already enlarge every window by the text size, so
+  LoopCraft counts it once: an interface scale you set is the size you see. In the browser, high contrast and reduce motion follow the browser's contrast and
   reduced-motion preferences. Setting one in the settings window makes it yours: it no longer
-  follows the system. Its **Follow system** light (or **Follow system** at the end of the
+  follows the system. Its **Follow system** light, labelled *on* or *off* (or **Follow system** at the end of the
   interface scale list) hands it back. Settings saved by an earlier LoopCraft do not say whether
   100%, high contrast off or reduce motion off were chosen or simply left alone, so those follow
   the system after the update; any other value you had set is kept.

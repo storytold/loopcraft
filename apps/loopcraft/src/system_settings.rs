@@ -66,20 +66,22 @@ fn read() -> SystemSight {
         high_contrast: AccessibilitySettings::new().and_then(|settings| settings.HighContrast()).ok(),
         text_scale: view.as_ref().and_then(|view| view.TextScaleFactor().ok()),
         reduce_motion: view.as_ref().and_then(|view| view.AnimationsEnabled().ok()).map(|on| !on),
+        text_scale_in_display: None,
     }
 }
 
 #[cfg(target_os = "macos")]
 fn read() -> SystemSight {
     let universal = |key: &str| said(&["defaults", "read", "com.apple.universalaccess", key]).as_deref().and_then(boolean);
-    SystemSight { high_contrast: universal("increaseContrast"), text_scale: None, reduce_motion: universal("reduceMotion") }
+    SystemSight { high_contrast: universal("increaseContrast"), text_scale: None, reduce_motion: universal("reduceMotion"), text_scale_in_display: None }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read() -> SystemSight {
     // A Flatpak names itself in this file; it may run the desktop's own tools on the host.
     let sandboxed = std::path::Path::new("/.flatpak-info").exists();
-    desktop(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(), sandboxed, said)
+    let current = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    in_display(desktop(&current, sandboxed, said), &current, |name| std::env::var(name).ok())
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -150,7 +152,28 @@ fn desktop(current: &str, sandboxed: bool, run: impl Fn(&[&str]) -> Option<Strin
             // Cinnamon: desktop effects and window animations off.
             .or_else(|| cinnamon_settings("org.cinnamon", "desktop-effects").as_deref().and_then(boolean).map(|on| !on))
             .or_else(|| gsettings("org.gnome.desktop.interface", "enable-animations").as_deref().and_then(boolean).map(|on| !on)),
+        text_scale_in_display: None,
     }
+}
+
+/// Marks the text scale as already in the window's own scale where the window system put it
+/// there: on X11, GNOME's and Cinnamon's settings daemons turn the text size into the Xft DPI,
+/// which the window toolkit reads as the window's scale (unless `WINIT_X11_SCALE_FACTOR` sets it
+/// outright). Wayland and the other desktops keep the two apart. `var` reads the environment.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn in_display(mut sight: SystemSight, current: &str, var: impl Fn(&str) -> Option<String>) -> SystemSight {
+    let set = |name: &str| var(name).is_some_and(|value| !value.is_empty());
+    let x11 = match var("WINIT_UNIX_BACKEND").as_deref() {
+        Some("x11") => true,
+        Some("wayland") => false,
+        _ => !set("WAYLAND_DISPLAY") && set("DISPLAY"),
+    };
+    let xsettings = ["gnome", "unity", "budgie", "pantheon", "ubuntu", "cinnamon", "x-cinnamon"];
+    let daemon = current.split(':').any(|name| xsettings.contains(&name.to_ascii_lowercase().as_str()));
+    if x11 && daemon && !set("WINIT_X11_SCALE_FACTOR") {
+        sight.text_scale_in_display = sight.text_scale;
+    }
+    sight
 }
 
 /// What `command` prints, where it runs and succeeds.
@@ -235,12 +258,15 @@ mod tests {
         let plasma =
             [("org.freedesktop.appearance contrast", "(<uint32 1>,)"), ("kreadconfig6 --file kdeglobals --group KDE --key AnimationDurationFactor", "0\n")];
         let sight = desktop("KDE", false, answers(&plasma, &asked));
-        assert_eq!(sight, SystemSight { high_contrast: Some(true), text_scale: None, reduce_motion: Some(true) });
+        assert_eq!(sight, SystemSight { high_contrast: Some(true), text_scale: None, reduce_motion: Some(true), text_scale_in_display: None });
         assert!(asked.borrow().iter().all(|command| !command.starts_with("gsettings")), "GNOME is not asked off GNOME: {:?}", asked.borrow());
         // Animations at their speed, and a portal with no preference, say off and nothing.
         let normal =
             [("org.freedesktop.appearance contrast", "(<uint32 0>,)"), ("kreadconfig6 --file kdeglobals --group KDE --key AnimationDurationFactor", "1\n")];
-        assert_eq!(desktop("KDE", false, answers(&normal, &asked)), SystemSight { high_contrast: None, text_scale: None, reduce_motion: Some(false) });
+        assert_eq!(
+            desktop("KDE", false, answers(&normal, &asked)),
+            SystemSight { high_contrast: None, text_scale: None, reduce_motion: Some(false), text_scale_in_display: None }
+        );
         // Nothing installed at all: nothing known.
         assert_eq!(desktop("XFCE", false, answers(&[], &asked)), SystemSight::default());
     }
@@ -259,7 +285,7 @@ mod tests {
             asked.borrow_mut().clear();
             assert_eq!(
                 desktop(session, false, answers(&mint, &asked)),
-                SystemSight { high_contrast: Some(true), text_scale: Some(1.3), reduce_motion: Some(true) },
+                SystemSight { high_contrast: Some(true), text_scale: Some(1.3), reduce_motion: Some(true), text_scale_in_display: None },
                 "{session}"
             );
             assert!(asked.borrow().iter().all(|command| !command.starts_with("gsettings get org.gnome")), "{session}: {:?}", asked.borrow());
@@ -268,7 +294,7 @@ mod tests {
         let plain = [("gsettings get org.cinnamon.desktop.interface gtk-theme", "'Mint-Y'\n"), ("gsettings get org.cinnamon desktop-effects", "true\n")];
         assert_eq!(
             desktop("X-Cinnamon", false, answers(&plain, &asked)),
-            SystemSight { high_contrast: Some(false), text_scale: None, reduce_motion: Some(false) }
+            SystemSight { high_contrast: Some(false), text_scale: None, reduce_motion: Some(false), text_scale_in_display: None }
         );
     }
 
@@ -344,11 +370,33 @@ mod tests {
             ("gsettings get org.gnome.desktop.interface enable-animations", "false\n"),
         ];
         let sight = desktop("ubuntu:GNOME", false, answers(&gnome, &asked));
-        assert_eq!(sight, SystemSight { high_contrast: Some(true), text_scale: Some(1.25), reduce_motion: Some(true) });
+        assert_eq!(sight, SystemSight { high_contrast: Some(true), text_scale: Some(1.25), reduce_motion: Some(true), text_scale_in_display: None });
         // The portal's preference comes first.
         let portal =
             [("org.freedesktop.appearance reduced-motion", "(<uint32 1>,)"), ("gsettings get org.gnome.desktop.interface enable-animations", "true\n")];
         assert_eq!(desktop("GNOME", false, answers(&portal, &asked)).reduce_motion, Some(true));
+    }
+
+    #[test]
+    fn on_x11_gnome_and_cinnamon_already_scale_the_window_by_the_text_size() {
+        let read = SystemSight { text_scale: Some(1.25), ..SystemSight::default() };
+        let env =
+            |vars: &'static [(&'static str, &'static str)]| move |name: &str| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string());
+        let x11: &[(&str, &str)] = &[("DISPLAY", ":0")];
+        let in_window = |current, vars| in_display(read, current, env(vars)).text_scale_in_display;
+        for current in ["X-Cinnamon", "Cinnamon", "ubuntu:GNOME", "GNOME"] {
+            assert_eq!(in_window(current, x11), Some(1.25), "{current}");
+        }
+        // Wayland keeps the two apart, as do the desktops whose text size is no DPI.
+        assert_eq!(in_window("X-Cinnamon", &[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-0")]), None);
+        assert_eq!(in_window("KDE", x11), None);
+        assert_eq!(in_window("XFCE", x11), None);
+        // Asked to, the toolkit runs on X11 under Wayland too; or is told the window's scale outright.
+        assert_eq!(in_window("GNOME", &[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0"), ("WINIT_UNIX_BACKEND", "x11")]), Some(1.25));
+        assert_eq!(in_window("GNOME", &[("DISPLAY", ":0"), ("WINIT_X11_SCALE_FACTOR", "1")]), None);
+        // The rest of what was read is as it was.
+        let whole = in_display(read, "GNOME", env(x11));
+        assert_eq!(whole, SystemSight { text_scale_in_display: Some(1.25), ..read });
     }
 
     #[test]

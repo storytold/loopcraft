@@ -198,6 +198,10 @@ pub struct SystemSight {
     pub high_contrast: Option<bool>,
     /// How much larger the system draws its text (1.0 is as it comes).
     pub text_scale: Option<f64>,
+    /// How much of that the window system already puts in the window's own scale (X11 desktops
+    /// that turn their text size into the Xft DPI): the interface is zoomed only by the rest, so
+    /// the text scale counts once.
+    pub text_scale_in_display: Option<f64>,
     /// Animations are switched off, or "reduce motion" is on.
     pub reduce_motion: Option<bool>,
 }
