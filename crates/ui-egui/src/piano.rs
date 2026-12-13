@@ -156,6 +156,8 @@ pub(crate) struct View {
     /// The project the selection was made or kept in: see [`Held`].
     pub held: Held,
     pub lane: Lane,
+    /// The note whose handle a drag in the lane edits, picked as it began.
+    lane_note: Option<usize>,
     /// Rows the tool strip took last frame: it wraps when the window is too narrow for one.
     strip_rows: usize,
     /// The keyboard's cursor on the grid (a tick and a key), and where a selection made with
@@ -179,6 +181,7 @@ impl Default for View {
             strip_rows: 1,
             held: Held::default(),
             lane: Lane::default(),
+            lane_note: None,
             cursor: (0, loopcraft_project::ROOT_KEY),
             anchor: None,
         }
@@ -1196,9 +1199,26 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     });
     app.piano.lane = shown.unwrap_or(kind);
     let resp = widgets::hit(app, ui, "piano.lane", lane, Sense::click_and_drag(), &format!("{label}: drag a note's handle up or down"));
-    if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.clicked() || resp.dragged())
-        && let Some((i, _)) =
-            notes.iter().enumerate().map(|(i, n)| (i, (x_of(n.start as f32) - pos.x).abs())).filter(|(_, d)| *d < 10.0).min_by(|a, b| a.1.total_cmp(&b.1))
+    // The note a press edits is picked as it lands and kept for the drag. The notes of a chord
+    // share a start: of those, the selected one, else the one whose handle is nearest the pointer.
+    let pressed = resp.interact_pointer_pos().filter(|_| resp.clicked() || resp.dragged());
+    if let Some(pos) = pressed.filter(|_| resp.clicked() || resp.drag_started() || app.piano.lane_note.is_none()) {
+        let near = |n: &Note| (x_of(n.start as f32) - pos.x).abs();
+        let closest = notes.iter().map(near).filter(|d| *d < 10.0).min_by(f32::total_cmp);
+        let selected = &app.piano.selected;
+        app.piano.lane_note = closest.and_then(|closest| {
+            let rank = |i: usize, n: &Note| (!selected.contains(&i), (lane_y(kind.frac(n).clamp(0.0, 1.0)) - pos.y).abs());
+            notes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| near(n) <= closest + 0.5)
+                .map(|(i, n)| (i, rank(i, n)))
+                .min_by(|a, b| a.1.0.cmp(&b.1.0).then(a.1.1.total_cmp(&b.1.1)))
+                .map(|(i, _)| i)
+        });
+    }
+    if let Some(pos) = pressed
+        && let Some(i) = app.piano.lane_note.filter(|i| *i < notes.len())
     {
         let frac = ((lane.bottom() - pos.y) / (lane.height() - 6.0)).clamp(0.0, 1.0);
         // Near the centre line, pan and pitch settle on it.
@@ -1207,6 +1227,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         // One undo step per drag.
         params["drag"] = json!(app.drag_key(name));
         app.exec(command, params);
+    }
+    if !resp.dragged() {
+        app.piano.lane_note = None;
     }
 
     match pick {
@@ -1291,6 +1314,46 @@ mod tests {
         let session = &h.state().session;
         let id = session.project.channels[session.channel].id;
         session.project.patterns[0].notes.get(&id).into_iter().flatten().map(|n| (n.start, n.len, n.key)).collect()
+    }
+
+    /// Presses at `from`, moves to `to` over a few frames and lets go there.
+    fn drag(h: &mut Harness<'_, LoopcraftApp>, from: Pos2, to: Pos2) {
+        h.event(egui::Event::PointerMoved(from));
+        h.event(egui::Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+        for step in 1..=4 {
+            h.event(egui::Event::PointerMoved(from + (to - from) * (step as f32 / 4.0)));
+            h.run_steps(1);
+        }
+        h.event(egui::Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+    }
+
+    #[test]
+    fn the_lane_edits_the_chord_note_whose_handle_is_dragged_or_the_selected_one() {
+        let mut h = harness();
+        for (key, vel) in [(60, 0.9), (64, 0.3)] {
+            h.state_mut().exec("note.add", json!({"start": 96, "key": key, "len": 48, "vel": vel}));
+        }
+        h.run_steps(2);
+        let vels = |h: &Harness<'_, LoopcraftApp>| {
+            let session = &h.state().session;
+            let id = session.project.channels[session.channel].id;
+            session.project.patterns[0].notes.get(&id).into_iter().flatten().map(|n| n.vel).collect::<Vec<f32>>()
+        };
+        assert_eq!(vels(&h), [0.9, 0.3]);
+        let (grid, lane) = (rect_of(&h, "piano.grid"), rect_of(&h, "piano.lane"));
+        let at = |frac: f32| pos2(grid.left() + 96.0, lane.bottom() - (lane.height() - 6.0) * frac);
+        // The low handle, dragged up through the high one: the soft note alone moves, all the way.
+        h.state_mut().piano.selected.clear();
+        drag(&mut h, at(0.3), at(0.95));
+        let after = vels(&h);
+        assert!(after[0] == 0.9 && after[1] > 0.9, "{after:?}");
+        // With a note of the chord selected, the lane edits that one wherever on the stem it is pressed.
+        h.state_mut().piano.selected = vec![0];
+        drag(&mut h, at(after[1]), at(0.2));
+        let last = vels(&h);
+        assert!(last[0] < 0.3 && last[1] == after[1], "{last:?}");
     }
 
     #[test]

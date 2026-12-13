@@ -182,6 +182,57 @@ fn every_filter_of_a_crowd_of_echoed_legato_notes_is_heard_and_nothing_is_alloca
 }
 
 #[test]
+fn distant_echoes_of_many_channels_never_crowd_out_a_notes_filter() {
+    // Fourteen mono channels of dull notes a tick apart, each echoed sixteen times two beats
+    // apart: over 40,000 legato notes to come, more than all the filters that can wait at once.
+    // Thirteen are silent and go on to tick 190; on the one heard, whose notes stop at tick 150,
+    // a last note starts at tick 170, between echoes.
+    let glide = [("mono", 1.0), ("porta", 5.0), ("echoes", 16.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
+    // (Each is held through all its echoes, so every echo glides into the channel's one voice.)
+    let notes = |end: u32| (0..end).map(|i| Note { key: 48 + (i % 5) as u8, start: i, len: 17 * 192, cutoff: -0.6, ..Note::default() });
+    let crowd = || notes(190);
+    let song = |last: f32| {
+        let notes = notes(150).chain([
+            Note { key: 60, start: 170, len: 17 * 192, cutoff: last, ..Note::default() },
+            Note { key: 48, start: 600, len: 1, muted: true, ..Note::default() },
+        ]);
+        let (p, bank) = project(PluginKind::TripleOsc, &[], &glide, notes.collect());
+        let mut p = (*p).clone();
+        for _ in 0..13 {
+            let mut silent = Channel { volume: 0.0, ..Channel::default() };
+            silent.plugin = Plugin::new(PluginKind::TripleOsc);
+            for (id, value) in glide {
+                assert!(silent.settings.set(id, value));
+            }
+            let ch = p.add_channel(silent);
+            let id = p.channels[ch].id;
+            p.patterns[0].notes.insert(id, crowd().collect());
+        }
+        (Arc::new(p), bank)
+    };
+    let play = |last: f32| {
+        let (p, bank) = song(last);
+        render_offline(p, bank, SR, PlayMode::Song, 0.0).channels[0].clone()
+    };
+    let (open, dull) = (play(0.0), play(-0.6));
+    // The last note (from 0.885 s) and its first echo (from 1.885 s), each until the crowd's next echoes.
+    for from in [0.9, 1.9] {
+        let (heard, shut) = (brightness_in(&open, from, from + 0.09), brightness_in(&dull, from, from + 0.09));
+        assert!(heard > 1.3 * shut, "{from}s: the last note's open filter: {shut} {heard}");
+    }
+    // Played live, block by block, none of it goes to the heap.
+    let (p, bank) = song(0.0);
+    let mut r = Renderer::new(p, bank, SR as f32);
+    r.mode = PlayMode::Song;
+    r.play();
+    let mut buf = vec![0.0f32; 256 * 2];
+    for _ in 0..3 * SR as usize / 256 {
+        r.render(&mut buf);
+    }
+    assert_eq!(r.load.allocations, 0);
+}
+
+#[test]
 fn each_tone_of_an_arpeggiated_chord_plays_with_its_own_notes_filter() {
     // A two-note chord arpeggiated a tone every four steps (half a second): the low tone first.
     let arp = [("arp", 1.0), ("arp_rate", 8.0)];

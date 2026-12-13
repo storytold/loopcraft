@@ -340,7 +340,8 @@ impl Renderer {
             + mix.waiting.capacity()
             + mix.spans.capacity()
             + mix.slides.capacity();
-        let notes = self.voices.capacity() + self.events.capacity() + self.chord.capacity() + self.clicks.capacity();
+        let notes =
+            self.voices.capacity() + self.events.capacity() + self.chord.capacity() + self.clicks.capacity() + self.handoffs.capacity() + self.later.capacity();
         scratch + notes + self.fx.capacity() + self.peaks.capacity() + self.scope.capacity()
     }
 

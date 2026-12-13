@@ -106,9 +106,40 @@ const MAX_VOICES: usize = 256;
 /// The most keys of a chord an arpeggio runs over.
 const MAX_CHORD: usize = 16;
 /// The most legato notes' filters that wait at once for the voices they glide into: every note
-/// of a full renderer's worth ([`MAX_VOICES`]) with all it becomes ([`MAX_EVENTS`]). Past that,
-/// as past the voice limit, a new one is let go.
+/// of a full renderer's worth ([`MAX_VOICES`]) with all it becomes ([`MAX_EVENTS`]). Only those
+/// due in the block wait there for a note whose echoes and steps start as their time comes
+/// ([`Later`]); past the limit, as past the voice limit, a new one is let go.
 const MAX_HANDOFFS: usize = MAX_VOICES * MAX_EVENTS;
+/// The most notes whose echoes and arpeggio steps wait to be started ([`Later`]). Past that a
+/// note's are all started as it starts, as on any other channel.
+const MAX_LATER: usize = 8192;
+
+/// A note of a mono channel with portamento (and no layers), whose echoes and arpeggio steps
+/// are started block by block as their frames come rather than all as it starts: which held
+/// note each glides into, and so whose filter it takes over, is settled as it sounds, and
+/// distant echoes never crowd out the filters of the notes about to start.
+#[derive(Clone, Copy)]
+struct Later {
+    channel: usize,
+    note: Played,
+    /// Its chord, for an arpeggio: the first `tones`.
+    chord: [Tone; MAX_CHORD],
+    tones: usize,
+    /// The frame of the renderer's clock it starts at, and its ticks a frame then.
+    start: u64,
+    tps: f64,
+    played: Option<(usize, u8)>,
+    /// What it becomes before this frame has been started.
+    until: u64,
+}
+
+/// Whether the notes of `channel` start their echoes and arpeggio steps as their time comes ([`Later`]).
+fn later(channels: &[Channel], channel: usize) -> bool {
+    channels.get(channel).is_some_and(|ch| {
+        let s = &ch.settings;
+        ch.plugin.kind != PluginKind::HostedInstrument && s.mono() && s.porta() > 0.0 && s.layer.is_empty()
+    })
+}
 
 /// A legato note's filter shifts (cutoff, resonance), waiting for the frame of the renderer's
 /// clock (`at`) at which they take over the voice (`voice`, its [`Voice::id`]) it glides into.
@@ -184,6 +215,10 @@ pub struct Renderer {
     /// [`MAX_HANDOFFS`] made before the first block; and the frames rendered so far, their clock.
     handoffs: Vec<Handoff>,
     clock: u64,
+    /// The notes whose echoes and steps are still to start, with room for [`MAX_LATER`]; and the
+    /// frames of the block being rendered (0 between blocks), what is started now.
+    later: Vec<Later>,
+    horizon: usize,
     /// What finished voices held on the heap, for the notes to come.
     spare: Spare,
     /// Note scratch: what the note being started becomes on its channel, and the keys of its chord.
@@ -314,6 +349,8 @@ impl Renderer {
             next_voice: 1,
             handoffs: Vec::with_capacity(MAX_HANDOFFS),
             clock: 0,
+            later: Vec::with_capacity(MAX_LATER),
+            horizon: 0,
             spare: Spare::new(MAX_VOICES),
             events: Vec::with_capacity(MAX_EVENTS),
             chord: Vec::with_capacity(MAX_CHORD),
@@ -531,6 +568,7 @@ impl Renderer {
         // What an arpeggio or an echo had still to play is never heard.
         self.retain_voices(|v| v.delay == 0);
         self.handoffs.clear();
+        self.later.clear();
         for v in &mut self.voices {
             v.release(true);
         }
@@ -570,6 +608,7 @@ impl Renderer {
         let played = Some((channel, key));
         // What its arpeggio and echoes had still to play goes with it.
         self.retain_voices(|v| v.played != played || v.delay == 0);
+        self.later.retain(|l| l.played != played);
         for v in self.voices.iter_mut().filter(|v| v.played == played && v.gate.is_infinite()) {
             v.release(false);
         }
@@ -792,11 +831,57 @@ impl Renderer {
         channel::expand(channels, channel, note, &self.chord, &mut events);
         // In the order they sound, so each finds the notes before it.
         events.sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
+        // On a mono channel with portamento what starts after this block waits for its own
+        // ([`Later`]); what starts with the note starts now, between blocks too (a key pressed).
+        let start = self.clock + at as u64;
+        let horizon = (self.clock + self.horizon as u64).max(start + 1);
+        let wait = later(channels, channel) && self.later.len() < MAX_LATER;
+        let mut waiting = false;
         for e in &events {
+            let frame = start + (e.at / tps) as u64;
+            if wait && frame >= horizon {
+                waiting = true;
+                continue;
+            }
             // What a voice draws at random it draws from the note it comes from, and where in that it is.
-            self.start(channels, e, at + (e.at / tps) as usize, e.len / tps, played, note.seed.wrapping_add(e.at as u32));
+            self.start(channels, e, frame.saturating_sub(self.clock) as usize, e.len / tps, played, note.seed.wrapping_add(e.at as u32));
         }
         self.events = events;
+        if waiting {
+            let mut chord = [Tone::of(0); MAX_CHORD];
+            let tones = self.chord.len().min(MAX_CHORD);
+            for (slot, tone) in chord.iter_mut().zip(&self.chord) {
+                *slot = *tone;
+            }
+            self.later.push(Later { channel, note: *note, chord, tones, start, tps, played, until: horizon });
+        }
+    }
+
+    /// Starts what the waiting notes ([`Later`]) become in the block being rendered, and lets go
+    /// of those with nothing more to start.
+    fn play_later(&mut self, channels: &[Channel]) {
+        let end = self.clock + self.horizon as u64;
+        let (mut later, mut events) = (std::mem::take(&mut self.later), std::mem::take(&mut self.events));
+        later.retain_mut(|l| {
+            events.clear();
+            channel::expand(channels, l.channel, &l.note, l.chord.get(..l.tones).unwrap_or_default(), &mut events);
+            events.sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
+            let mut more = false;
+            for e in events.iter().filter(|e| e.channel == l.channel) {
+                let frame = l.start + (e.at / l.tps) as u64;
+                if frame < l.until {
+                    continue;
+                }
+                if frame >= end {
+                    more = true;
+                    continue;
+                }
+                self.start(channels, e, frame.saturating_sub(self.clock) as usize, e.len / l.tps, l.played, l.note.seed.wrapping_add(e.at as u32));
+            }
+            l.until = end;
+            more
+        });
+        (self.later, self.events) = (later, events);
     }
 
     /// Starts the voice of `e` at block frame `at`, held for `gate` frames, and ends what it cuts
@@ -1240,6 +1325,9 @@ impl Renderer {
         let moving = self.playing && self.lead.is_none();
         let (at, metre) = (self.pos, self.metre(self.pos));
         let song = more::Song { pos: at - f64::from(metre.tick), tps: if moving { self.ticks_per_sample(tempo) } else { 0.0 }, bar: f64::from(metre.len) };
+        // What the notes before started for this block (their echoes and steps), then the notes it starts.
+        self.horizon = frames;
+        self.play_later(channels);
         if self.playing {
             self.advance(channels, frames, self.ticks_per_sample(tempo));
         }
@@ -1286,6 +1374,7 @@ impl Renderer {
         });
         self.handoffs.drain(..due);
         self.clock += frames as u64;
+        self.horizon = 0;
         for bend in &mut self.bends {
             bend[0] = bend[1];
         }
