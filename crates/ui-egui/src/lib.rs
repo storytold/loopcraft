@@ -791,7 +791,7 @@ impl LoopcraftApp {
         theme::set(self.session.view.theme);
         theme::install(ctx);
         // Interface scale, high contrast and reduce motion as known now, before the first pass.
-        settings::follow(&mut self, ctx);
+        settings::follow(&mut self, ctx, true);
         self.styled = true;
         self.fonts_ready = true;
         self
@@ -2734,13 +2734,18 @@ impl LoopcraftApp {
 
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Before anything is drawn: the theme's high contrast, reduce motion and scale as the
+        // preferences and the system's settings have them now. A scale that arrives during the
+        // first pass (the system's, read on its own thread) takes from the next one, which this
+        // pass was not measured for: the workspace is first drawn there, at that scale.
+        if settings::follow(self, &ctx, false) && ctx.cumulative_pass_nr() == 0 {
+            ctx.request_repaint();
+            return;
+        }
         self.record_pass();
         self.keyboards(&ctx);
         self.midi_output();
         self.record_audio();
-        // Before anything is drawn: the theme's high contrast, reduce motion and scale as the
-        // preferences and the system's settings have them now.
-        settings::follow(self, &ctx);
         let full = ui.max_rect();
         let (bar, mut ws) = full.split_top_bottom_at_y(full.top() + t::TOOLBAR_H);
         workspace::desk(ui.painter(), ws);

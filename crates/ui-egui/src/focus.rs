@@ -1036,10 +1036,10 @@ mod tests {
         rig.run("options.set", json!({"high_contrast": false, "reduce_motion": false}));
         assert!(!t::high_contrast() && t::eases());
         // Set, it no longer follows the system; told so, it does again.
-        assert_eq!(toggled(&rig, Role::Switch, "High contrast: follow system"), Some(Toggled::False));
-        click(&mut rig, Role::Switch, "High contrast: follow system");
-        assert!(toggled(&rig, Role::Switch, "High contrast: follow system") == Some(Toggled::True) && prefs::stored().high_contrast.is_none());
-        click(&mut rig, Role::Switch, "High contrast: follow system");
+        assert_eq!(toggled(&rig, Role::Switch, "Follow system for high contrast"), Some(Toggled::False));
+        click(&mut rig, Role::Switch, "Follow system for high contrast");
+        assert!(toggled(&rig, Role::Switch, "Follow system for high contrast") == Some(Toggled::True) && prefs::stored().high_contrast.is_none());
+        click(&mut rig, Role::Switch, "Follow system for high contrast");
         assert_eq!(prefs::stored().high_contrast, Some(false), "taken over as it stood");
         click(&mut rig, Role::Button, "Close");
         assert_eq!(rig.app().session.view.settings, None);

@@ -238,25 +238,28 @@ impl Sight {
 /// Applies interface scale, high contrast and reduce motion as the preferences and the system's
 /// settings have them now, when either changed. Called before anything of a frame is drawn, and
 /// from [`LoopcraftApp::with_context`] before the first pass, so that what is known then (the
-/// saved preferences, a browser's preferences) is how the first frame looks: a zoom takes from
-/// the pass after it is set.
-pub(crate) fn follow(app: &mut LoopcraftApp, ctx: &egui::Context) {
+/// saved preferences, a browser's preferences) is how the first frame looks.
+///
+/// `initial` is for that call alone, before the host has measured the window for any pass: the
+/// zoom is set outright, so the first input is measured at it. (Set the usual way, the first pass
+/// would rescale the bounds of a pass before it, and there is none.) Otherwise a new zoom takes
+/// from the next pass, and the answer is whether one was set: what is drawn in this pass is laid
+/// out at the old one.
+pub(crate) fn follow(app: &mut LoopcraftApp, ctx: &egui::Context, initial: bool) -> bool {
     if let Some(system) = app.settings.system_host.as_mut().and_then(|host| host.poll()) {
         app.settings.system = system;
     }
     let now = (prefs::revision(), app.settings.system);
     if app.settings.sight_seen == Some(now) {
-        return;
+        return false;
     }
     app.settings.sight_seen = Some(now);
     let sight = Sight::of(&app.session.prefs(), app.settings.system);
     let zoom = sight.scale as f32;
-    if ctx.cumulative_pass_nr() == 0 {
-        // Before the first pass the zoom is set outright: the host measures the window's first
-        // input at it. (Set the usual way, the first pass would rescale the bounds of a pass
-        // before it, and there is none: the window would be laid out far too wide.)
+    let rescaled = zoom != ctx.zoom_factor();
+    if initial {
         ctx.options_mut(|options| options.zoom_factor = zoom);
-    } else {
+    } else if rescaled {
         ctx.set_zoom_factor(zoom);
     }
     if (sight.high_contrast, sight.reduce_motion) != (t::high_contrast(), !t::eases()) {
@@ -264,6 +267,7 @@ pub(crate) fn follow(app: &mut LoopcraftApp, ctx: &egui::Context) {
         t::install(ctx);
         ctx.request_repaint();
     }
+    rescaled && !initial
 }
 
 /// Applies the preferences when they have changed (interface scale, high contrast and reduce
@@ -281,7 +285,7 @@ fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
         app.settings.opening = false;
         app.settings.opened = Some(opened);
     }
-    follow(app, ctx);
+    follow(app, ctx, false);
     let revision = prefs::revision();
     if app.settings.seen == Some(revision) {
         return;
@@ -411,7 +415,7 @@ fn system_toggle(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, (key, na
     let hint = format!("{name} follows the system: as the operating system's own accessibility setting says, and whenever it changes");
     let resp = widgets::led(app, ui, &format!("{id}.system"), lamp, follows, &hint);
     // Told whose it is: every such light is "Follow system" on screen.
-    widgets::access(app, ui, resp.id, |node| node.set_label(format!("{name}: follow system")));
+    widgets::access(app, ui, resp.id, |node| node.set_label(format!("Follow system for {}", name.to_lowercase())));
     if resp.clicked() {
         app.exec("options.set", json!({key: if follows { json!(on) } else { Value::Null }}));
     }
@@ -1618,6 +1622,31 @@ mod tests {
         let widest = output.shapes.iter().map(|shape| shape.clip_rect.max.x).fold(0.0, f32::max);
         assert!(widest > 0.0 && widest <= window.max.x + 0.5, "drawn to x = {widest}, the window ends at {}", window.max.x);
         assert!(t::high_contrast());
+
+        // Arriving during the first pass, after the window was measured for it (the system's
+        // settings are read on a thread of their own): that pass draws nothing, and the next,
+        // measured at the new scale, is the first to draw the workspace, laid out in it.
+        t::set_sight(false, false);
+        let ctx = egui::Context::default();
+        let says = Rc::new(RefCell::new(None));
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(Ready(says.clone()))).with_context(&ctx);
+        let pass = |app: &mut LoopcraftApp, arriving: Option<SystemSight>| {
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 900.0) / ctx.zoom_factor());
+            ctx.begin_pass(egui::RawInput { screen_rect: Some(window), ..Default::default() });
+            *says.borrow_mut() = arriving;
+            let (content, ppp) = (ctx.content_rect(), ctx.pixels_per_point());
+            let mut ui = egui::Ui::new(ctx.clone(), egui::Id::new("pass"), egui::UiBuilder::new().max_rect(content));
+            app.frame(&mut ui);
+            let mut output = ctx.end_pass();
+            output.textures_delta.clear();
+            let widest = output.shapes.iter().map(|shape| shape.clip_rect.max.x).fold(0.0, f32::max);
+            (content, ppp, widest, window)
+        };
+        let (_, ppp, widest, _) = pass(&mut app, Some(all));
+        assert!(ppp == 1.0 && widest == 0.0, "the first pass, laid out at 100%, drew to x = {widest}");
+        let (content, ppp, widest, window) = pass(&mut app, None);
+        assert!(ppp == 1.5 && (content.width() - 1400.0 / 1.5).abs() < 0.5 && (content.height() - 600.0).abs() < 0.5, "{content:?} at {ppp}");
+        assert!(widest > 0.0 && widest <= window.max.x + 0.5 && t::high_contrast(), "drawn to x = {widest}, the window ends at {}", window.max.x);
 
         // Arriving later: the frame that begins with it draws with it.
         t::set_sight(false, false);
