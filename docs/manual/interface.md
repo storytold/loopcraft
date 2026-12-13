@@ -184,7 +184,7 @@ The Options menu opens the settings window on one of five tabs.
 |---|---|
 | Audio | Output device, input device, buffer size, sample rate, **Test tone**, **Rescan devices** |
 | MIDI | Input ports to listen to, the output port, **Rescan devices** |
-| General | Interface scale, how often the recovery copy is written, tempo of new projects, typing keyboard, metronome, reopen the last project on start, show the welcome window on start, **High contrast**, **Reduce motion** |
+| General | Interface scale, how often the recovery copy is written, tempo of new projects, typing keyboard, metronome, reopen the last project on start, show the welcome window on start, **High contrast**, **Reduce motion** (interface scale, high contrast and reduce motion can each follow the system: see [Seeing](#seeing)) |
 | Keyboard | Every command with its shortcut |
 | Theme | Charcoal, Dark, Light |
 
@@ -341,6 +341,14 @@ is where the cursor stands: "C5, bar 2 beat 3", "track 2, bar 5 beat 1".
 - **Interface scale** enlarges everything, up to 200%. When the window gets too narrow for the
   toolbar, the groups at its right end are left out whole; **View ▸ Toolbars** chooses which
   groups to keep. A tool window or dialog too large for the workspace scrolls.
+- Out of the box all three follow the operating system's own settings, as LoopCraft starts and
+  whenever they change: high contrast follows the system's contrast theme (Windows), Increase
+  contrast (macOS) or the desktop's high-contrast switch (Linux); reduce motion follows Animation
+  effects (Windows), Reduce motion (macOS) or the desktop's animations (Linux); interface scale
+  follows the system's text size (Windows, Linux; macOS has none for every app, so it stays at
+  100% there). Setting one in the settings window makes it yours: it no longer follows the system.
+  Its **Follow system** light (or **Follow system** at the top of the interface scale list) hands
+  it back.
 
 ## Known limits
 

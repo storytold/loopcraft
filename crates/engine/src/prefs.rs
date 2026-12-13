@@ -29,8 +29,8 @@ pub const COMMANDS: &[Command] = &[
          input_channel (the first input channel recorded, counted from 0), input_stereo (it and the next one, as a stereo pair), \
          mono_files (one channel is kept as a mono file), record_offset_ms (-500–500: takes are moved this much earlier on top of the reported latency), \
          monitor_track (the mixer track Options > Monitor input plays through; 0 = master), \
-         buffer_size (frames, 0 = device default), sample_rate (Hz, 0 = device default), ui_scale (0.5–2.5), autosave_secs (5–3600), default_tempo (10–522), \
-         midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), shortcuts, script_shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling)",
+         buffer_size (frames, 0 = device default), sample_rate (Hz, 0 = device default), ui_scale (0.5–2.5; null = the system's text scale), autosave_secs (5–3600), default_tempo (10–522), \
+         midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), shortcuts, script_shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling; null = as the system's own setting says)",
         set,
     ),
     no_history(cmd(
@@ -83,8 +83,10 @@ pub const COMMANDS: &[Command] = &[
 
 /// What the preferences file says of its own shape. Before 2 there was another default theme:
 /// a file from then starts on Charcoal once; before 3 the desk was laid out as windows by
-/// default: a file from then starts tiled once. After that the user's choice holds again.
-pub const PREFS_VERSION: u32 = 3;
+/// default: a file from then starts tiled once; before 4 interface scale, high contrast and reduce
+/// motion could not follow the system: a file from then that left them as they came follows it.
+/// After that the user's choice holds again.
+pub const PREFS_VERSION: u32 = 4;
 
 /// A page of the settings window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,7 +155,8 @@ pub struct Prefs {
     pub record_offset_ms: f64,
     /// The mixer track the monitored input plays through; 0 is the master.
     pub monitor_track: u32,
-    pub ui_scale: f64,
+    /// The size of everything on screen; `None` follows the system's text scale.
+    pub ui_scale: Option<f64>,
     /// Seconds between recovery copies of unsaved work.
     pub autosave_secs: u32,
     /// Tempo of new projects.
@@ -183,10 +186,11 @@ pub struct Prefs {
     pub reopen_last: bool,
     /// The welcome window shows when LoopCraft starts on no project.
     pub show_welcome: bool,
-    /// Lettering and the outlines of controls stand out more from what they are on.
-    pub high_contrast: bool,
-    /// Nothing fades, eases or scrolls smoothly.
-    pub reduce_motion: bool,
+    /// Lettering and the outlines of controls stand out more from what they are on; `None`
+    /// follows the system's high-contrast setting.
+    pub high_contrast: Option<bool>,
+    /// Nothing fades, eases or scrolls smoothly; `None` follows the system's reduced-motion setting.
+    pub reduce_motion: Option<bool>,
 }
 
 impl Default for Prefs {
@@ -208,7 +212,7 @@ impl Default for Prefs {
             mono_files: true,
             record_offset_ms: 0.0,
             monitor_track: 0,
-            ui_scale: 1.0,
+            ui_scale: None,
             autosave_secs: 15,
             default_tempo: f64::from(Project::default().tempo),
             midi_inputs: BTreeSet::new(),
@@ -222,8 +226,8 @@ impl Default for Prefs {
             recent_projects: Vec::new(),
             reopen_last: false,
             show_welcome: true,
-            high_contrast: false,
-            reduce_motion: false,
+            high_contrast: None,
+            reduce_motion: None,
         }
     }
 }
@@ -519,15 +523,22 @@ impl Prefs {
         if self.version < 2 {
             self.theme = Theme::Charcoal;
         }
-        if self.version < PREFS_VERSION {
-            (self.version, self.layout) = (PREFS_VERSION, views::Layout::Tiled);
+        if self.version < 3 {
+            self.layout = views::Layout::Tiled;
         }
+        // What was left as it came out of the box was never chosen: it follows the system now.
+        if self.version < 4 {
+            self.ui_scale = self.ui_scale.filter(|scale| *scale != 1.0);
+            self.high_contrast = self.high_contrast.filter(|on| *on);
+            self.reduce_motion = self.reduce_motion.filter(|on| *on);
+        }
+        self.version = self.version.max(PREFS_VERSION);
         self.buffer_size = or_default(self.buffer_size, 16, 8192);
         self.sample_rate = or_default(self.sample_rate, 8000, 192_000);
         self.input_channel = self.input_channel.min(MAX_INPUT_CHANNEL);
         self.record_offset_ms = finite(self.record_offset_ms, 0.0, -MAX_OFFSET_MS, MAX_OFFSET_MS);
         self.monitor_track = self.monitor_track.min(loopcraft_project::MAX_INSERTS as u32);
-        self.ui_scale = finite(self.ui_scale, defaults.ui_scale, 0.5, 2.5);
+        self.ui_scale = self.ui_scale.filter(|scale| scale.is_finite()).map(|scale| scale.clamp(0.5, 2.5));
         self.autosave_secs = self.autosave_secs.clamp(5, 3600);
         self.default_tempo = finite(self.default_tempo, defaults.default_tempo, 10.0, 522.0);
         self.controllers.timecode_fps = loopcraft_midi::sync::Rate::of(self.controllers.timecode_fps).fps();
@@ -1254,6 +1265,25 @@ pub(crate) mod tests {
             store(None);
             assert_eq!((stored().theme, stored().layout, stored().version), (theme, layout, PREFS_VERSION));
         }
+        // Before version 4 interface scale, high contrast and reduce motion could not follow the
+        // system: left as they came, they follow it now; chosen, they hold. From 4 on, each holds.
+        let sight = |prefs: Prefs| (prefs.ui_scale, prefs.high_contrast, prefs.reduce_motion);
+        for (file, wanted) in [
+            (&br#"{"version": 3, "ui_scale": 1.0, "high_contrast": false, "reduce_motion": false}"#[..], (None, None, None)),
+            (br#"{"version": 3, "ui_scale": 1.5, "high_contrast": true, "reduce_motion": true}"#, (Some(1.5), Some(true), Some(true))),
+            (br#"{"version": 4, "ui_scale": 1.0, "high_contrast": false, "reduce_motion": false}"#, (Some(1.0), Some(false), Some(false))),
+            (br#"{"version": 4, "ui_scale": null, "high_contrast": null}"#, (None, None, None)),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            store(None);
+            assert_eq!(sight(stored()), wanted, "{}", String::from_utf8_lossy(file));
+        }
+        // null hands a setting back to the system.
+        let mut follows = Session::default();
+        follows.execute("options.set", &json!({"ui_scale": 2.0, "high_contrast": true, "reduce_motion": false})).unwrap();
+        assert_eq!(sight(stored()), (Some(2.0), Some(true), Some(false)));
+        let out = follows.execute("options.set", &json!({"ui_scale": null, "high_contrast": null, "reduce_motion": null})).unwrap();
+        assert_eq!((sight(stored()), &out["high_contrast"]), ((None, None, None), &Value::Null));
         // The layout switched is kept.
         let mut desk = Session::default();
         desk.execute("view.layout", &json!({"tiled": false})).unwrap();

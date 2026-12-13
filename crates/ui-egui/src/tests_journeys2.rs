@@ -1286,7 +1286,7 @@ fn journey_18_a_hostile_user_in_the_new_windows_with_the_keyboard_too() {
             menu(&mut rig, "options", "options.general");
             rig.click("settings.general.highContrast");
             rig.click("settings.general.scale");
-            rig.click("settings.general.scale.7");
+            rig.click("settings.general.scale.8");
             rig.key("Escape");
             assert!(crate::theme::high_contrast() && rig.h.ctx.zoom_factor() == 2.0, "{}", rig.app().status);
         }

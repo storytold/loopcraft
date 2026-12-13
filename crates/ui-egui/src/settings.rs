@@ -1,6 +1,7 @@
 //! The settings window (Options ▸ Audio / MIDI / General / Theme settings and Keyboard shortcuts)
-//! and the part of the app that follows the preferences: UI scale, autosave interval and, through
-//! the hosts, the audio devices and MIDI input ports.
+//! and the part of the app that follows the preferences: UI scale, high contrast and reduce motion
+//! (each as set, else as the system's own setting says), autosave interval and, through the hosts,
+//! the audio devices and MIDI input ports.
 //!
 //! The window owns no settings. Every control sends `options.set`, so a person, an agent and the
 //! saved file all go through the same validation; what the engine then holds is applied here once
@@ -16,7 +17,7 @@ use serde_json::{Value, json};
 use crate::midi::{MidiEvent, MidiInputHost, MidiOutputHost};
 use crate::theme as t;
 use crate::widgets::{self, Icon, LINE, list, text_button};
-use crate::{AudioSettingsHost, Bound, LoopcraftApp, control};
+use crate::{AudioSettingsHost, Bound, LoopcraftApp, SystemSettingsHost, SystemSight, control};
 
 const SIZE: egui::Vec2 = vec2(480.0, 450.0);
 const PAD: f32 = 12.0;
@@ -40,6 +41,9 @@ pub(crate) struct State {
     midi_out: Option<Box<dyn MidiOutputHost>>,
     /// The MIDI output port last handed to the host to open.
     midi_out_applied: Option<String>,
+    /// Where the system's accessibility settings come from, and what they last said.
+    system_host: Option<Box<dyn SystemSettingsHost>>,
+    system: SystemSight,
     /// Audio output, audio input, MIDI input and MIDI output names, listed when a device tab opens and on Rescan.
     devices: Option<[Vec<String>; 4]>,
     /// The command or script whose shortcut cell is waiting for a key combination.
@@ -71,6 +75,8 @@ impl State {
             midi_applied: None,
             midi_out: None,
             midi_out_applied: None,
+            system_host: None,
+            system: SystemSight::default(),
             devices: None,
             capture: None,
             search: String::new(),
@@ -96,6 +102,13 @@ impl State {
     /// The MIDI output port the saved preferences name opens from the first frame.
     pub fn attach_midi_output(&mut self, host: Box<dyn MidiOutputHost>) {
         self.midi_out = Some(host);
+        self.seen = None;
+    }
+
+    /// Interface scale, high contrast and reduce motion follow the system's settings from the
+    /// first frame, where the user did not set them.
+    pub fn attach_system(&mut self, host: Box<dyn SystemSettingsHost>) {
+        self.system_host = Some(host);
         self.seen = None;
     }
 
@@ -197,7 +210,29 @@ fn shortcut_params(target: &Bound, keys: Option<&str>) -> Value {
     p
 }
 
-/// Applies the preferences when they have changed, and ends a test tone that has run its time.
+/// Interface scale, high contrast and reduce motion as they are applied.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sight {
+    scale: f64,
+    high_contrast: bool,
+    reduce_motion: bool,
+}
+
+impl Sight {
+    /// Each as the user set it in Settings; one left to the system as the system says, else as it
+    /// comes (100%, off, off).
+    fn of(prefs: &prefs::Prefs, system: SystemSight) -> Sight {
+        let text_scale = system.text_scale.filter(|scale| scale.is_finite()).map(|scale| scale.clamp(0.5, 2.5));
+        Sight {
+            scale: prefs.ui_scale.or(text_scale).unwrap_or(1.0),
+            high_contrast: prefs.high_contrast.or(system.high_contrast).unwrap_or(false),
+            reduce_motion: prefs.reduce_motion.or(system.reduce_motion).unwrap_or(false),
+        }
+    }
+}
+
+/// Applies the preferences when they have changed (or the system's settings, where they follow
+/// them), and ends a test tone that has run its time.
 fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
     if let Some((_, channel)) = app.settings.tone.filter(|(until, _)| app.now >= *until) {
         app.settings.tone = None;
@@ -211,15 +246,22 @@ fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
         app.settings.opening = false;
         app.settings.opened = Some(opened);
     }
+    if let Some(system) = app.settings.system_host.as_mut().and_then(|host| host.poll())
+        && system != app.settings.system
+    {
+        app.settings.system = system;
+        app.settings.seen = None;
+    }
     let revision = prefs::revision();
     if app.settings.seen == Some(revision) {
         return;
     }
     app.settings.seen = Some(revision);
     let prefs = app.session.prefs();
-    ctx.set_zoom_factor(prefs.ui_scale as f32);
-    if (prefs.high_contrast, prefs.reduce_motion) != (t::high_contrast(), !t::eases()) {
-        t::set_sight(prefs.high_contrast, prefs.reduce_motion);
+    let sight = Sight::of(&prefs, app.settings.system);
+    ctx.set_zoom_factor(sight.scale as f32);
+    if (sight.high_contrast, sight.reduce_motion) != (t::high_contrast(), !t::eases()) {
+        t::set_sight(sight.high_contrast, sight.reduce_motion);
         t::install(ctx);
         ctx.request_repaint();
     }
@@ -331,6 +373,26 @@ pub(crate) fn toggle(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, key:
     if widgets::led(app, ui, id, lamp, on, hint).clicked() {
         app.exec("options.set", json!({key: !on}));
     }
+}
+
+/// An on/off light over the setting `key` that can also follow the system's own (null): it shows
+/// `on`, what applies; pressed, it sets the other. Beside it a second light, `<id>.system`, hands
+/// the setting back to the system, or takes it over as it stands.
+fn system_toggle(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, (key, name): (&str, &str), current: &Value, on: bool, hint: &str) {
+    let lamp = Rect::from_min_size(rect.min, vec2(rect.height(), rect.height()));
+    if widgets::led(app, ui, id, lamp, on, hint).clicked() {
+        app.exec("options.set", json!({key: !on}));
+    }
+    let follows = current[key].is_null();
+    let lamp = lamp.translate(vec2(56.0, 0.0));
+    let hint = format!("{name} follows the system: as the operating system's own accessibility setting says, and whenever it changes");
+    let resp = widgets::led(app, ui, &format!("{id}.system"), lamp, follows, &hint);
+    // Told whose it is: every such light is "Follow system" on screen.
+    widgets::access(app, ui, resp.id, |node| node.set_label(format!("{name}: follow system")));
+    if resp.clicked() {
+        app.exec("options.set", json!({key: if follows { json!(on) } else { Value::Null }}));
+    }
+    widgets::label(ui.painter(), Rect::from_min_max(pos2(lamp.right() + 6.0, rect.top()), rect.max), "Follow system", 12.0, t::TEXT_DIM());
 }
 
 fn numbers(values: &[u32], default: &str, unit: &str) -> Vec<(String, Value)> {
@@ -804,8 +866,13 @@ fn keyboard(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
 }
 
 fn general(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) {
-    let scales: Vec<(String, Value)> = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0].iter().map(|s| (format!("{:.0}%", s * 100.0), json!(s))).collect();
-    choice(app, ui, "settings.general.scale", rows.next(ui, "Interface scale"), "ui_scale", current, &scales, "The size of everything on screen");
+    // The first follows the system's text scale.
+    let system = Sight::of(&prefs::Prefs::default(), app.settings.system).scale;
+    let scales: Vec<(String, Value)> = std::iter::once((format!("Follow system ({:.0}%)", system * 100.0), Value::Null))
+        .chain([0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0].iter().map(|s| (format!("{:.0}%", s * 100.0), json!(s))))
+        .collect();
+    let hint = "The size of everything on screen; Follow system takes the operating system's text size";
+    choice(app, ui, "settings.general.scale", rows.next(ui, "Interface scale"), "ui_scale", current, &scales, hint);
     let every: Vec<(String, Value)> =
         [5u32, 15, 30, 60, 120, 300].iter().map(|s| (if *s < 60 { format!("Every {s} seconds") } else { format!("Every {} min", s / 60) }, json!(s))).collect();
     choice(
@@ -839,9 +906,12 @@ fn general(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) {
     let hint = "When LoopCraft starts without a project: show the welcome window (Help ▸ Welcome)";
     toggle(app, ui, "settings.general.welcome", rows.next(ui, "Welcome on start"), "show_welcome", current, hint);
     let hint = "High contrast: stronger lettering and outlines around every control, in the theme you use";
-    toggle(app, ui, "settings.general.highContrast", rows.next(ui, "High contrast"), "high_contrast", current, hint);
+    let (high_contrast, reduce_motion) = (t::high_contrast(), !t::eases());
+    let setting = ("high_contrast", "High contrast");
+    system_toggle(app, ui, "settings.general.highContrast", rows.next(ui, setting.1), setting, current, high_contrast, hint);
     let hint = "Reduce motion: nothing fades or eases in, lists do not scroll smoothly, and the meters do not fall back slowly";
-    toggle(app, ui, "settings.general.reduceMotion", rows.next(ui, "Reduce motion"), "reduce_motion", current, hint);
+    let setting = ("reduce_motion", "Reduce motion");
+    system_toggle(app, ui, "settings.general.reduceMotion", rows.next(ui, setting.1), setting, current, reduce_motion, hint);
 }
 
 fn themes(app: &mut LoopcraftApp, ui: &Ui, area: Rect) {
@@ -1395,6 +1465,69 @@ mod tests {
         app.now = 2.0;
         sync(&mut app, &ctx);
         assert!(app.settings.tone.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scale_contrast_and_motion_follow_the_system_unless_set_in_settings() {
+        /// Answers what the test last put in, once.
+        struct System(Rc<RefCell<Option<SystemSight>>>);
+        impl SystemSettingsHost for System {
+            fn poll(&mut self) -> Option<SystemSight> {
+                self.0.borrow_mut().take()
+            }
+        }
+        let dir = sandbox("system");
+        let ctx = egui::Context::default();
+        let says = Rc::new(RefCell::new(None));
+        let tell = |sight: SystemSight| *says.borrow_mut() = Some(sight);
+        // (The zoom takes from the next pass on.)
+        let applied = |ctx: &egui::Context| {
+            ctx.begin_pass(egui::RawInput::default());
+            ctx.end_pass().textures_delta.clear();
+            (ctx.zoom_factor(), t::high_contrast(), !t::eases())
+        };
+        let all = |scale| SystemSight { high_contrast: Some(true), text_scale: Some(scale), reduce_motion: Some(true) };
+
+        // Out of the box each follows the system, from the first frame.
+        tell(all(1.5));
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_system_settings(Box::new(System(says.clone())));
+        sync(&mut app, &ctx);
+        assert_eq!(applied(&ctx), (1.5, true, true));
+        // And when the system changes; what it does not report is as it comes.
+        tell(SystemSight { high_contrast: Some(false), text_scale: Some(1.25), reduce_motion: None });
+        sync(&mut app, &ctx);
+        assert_eq!(applied(&ctx), (1.25, false, false));
+        // A text scale out of range is brought into it; one that is no number is none.
+        tell(all(9.0));
+        sync(&mut app, &ctx);
+        assert_eq!(applied(&ctx), (2.5, true, true));
+        tell(SystemSight { text_scale: Some(f64::NAN), ..SystemSight::default() });
+        sync(&mut app, &ctx);
+        assert_eq!(applied(&ctx), (1.0, false, false));
+
+        // What is set in Settings wins, whatever the system says later.
+        app.exec("options.set", json!({"ui_scale": 1.1, "high_contrast": false, "reduce_motion": false}));
+        tell(all(2.0));
+        sync(&mut app, &ctx);
+        assert_eq!(applied(&ctx), (1.1, false, false));
+        app.exec("options.set", json!({"high_contrast": true}));
+        tell(SystemSight::default());
+        sync(&mut app, &ctx);
+        assert_eq!(applied(&ctx), (1.1, true, false));
+        // Handed back, each follows the system again.
+        tell(all(2.0));
+        app.exec("options.set", json!({"ui_scale": null, "high_contrast": null, "reduce_motion": null}));
+        sync(&mut app, &ctx);
+        assert_eq!(applied(&ctx), (2.0, true, true));
+
+        // Without a host, the saved settings and the system are left alone (tests and snapshots
+        // look the same on every machine).
+        t::set_sight(false, false);
+        let mut bare = LoopcraftApp::new(loopcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        sync(&mut bare, &ctx);
+        assert_eq!(applied(&ctx), (1.0, false, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

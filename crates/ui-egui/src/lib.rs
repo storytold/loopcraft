@@ -190,6 +190,26 @@ pub trait AudioSettingsHost {
     }
 }
 
+/// What the operating system's own accessibility settings say, as far as the platform reports
+/// them: `None` is a setting it does not report (or could not be read).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SystemSight {
+    /// A high-contrast mode or "increase contrast" is on.
+    pub high_contrast: Option<bool>,
+    /// How much larger the system draws its text (1.0 is as it comes).
+    pub text_scale: Option<f64>,
+    /// Animations are switched off, or "reduce motion" is on.
+    pub reduce_motion: Option<bool>,
+}
+
+/// The system's accessibility settings, supplied by hosts that can read them. Interface scale,
+/// high contrast and reduce motion follow them unless the user chose otherwise in Settings.
+pub trait SystemSettingsHost {
+    /// What the settings say now, when that differs from what was last answered (the first call
+    /// answers whatever is known). Called every frame: reading the system belongs elsewhere.
+    fn poll(&mut self) -> Option<SystemSight>;
+}
+
 /// Installed plugins' own editors, supplied by hosts that load plugins
 /// ([`loopcraft_engine::hosting`]). A copy is named by its handle ([`loopcraft_audio::hosted::Plugin::handle`]).
 pub trait PluginHost {
@@ -739,6 +759,14 @@ impl LoopcraftApp {
     pub fn with_audio_settings(mut self, host: Box<dyn AudioSettingsHost>) -> Self {
         self.session.apply_prefs(&loopcraft_engine::prefs::stored());
         self.settings.attach(host);
+        self
+    }
+
+    /// For hosts that can read the system's accessibility settings: interface scale, high contrast
+    /// and reduce motion follow them, from the first frame and whenever they change, unless the
+    /// user set them in Settings.
+    pub fn with_system_settings(mut self, host: Box<dyn SystemSettingsHost>) -> Self {
+        self.settings.attach_system(host);
         self
     }
 
