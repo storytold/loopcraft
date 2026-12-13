@@ -291,6 +291,84 @@ fn a_waiting_echo_and_a_new_note_in_one_block_go_in_the_order_they_sound() {
 }
 
 #[test]
+fn a_full_queue_keeps_a_ninth_layered_destinations_notes_in_order_at_any_block_size() {
+    // A parent's notes go to nine layered mono channels with portamento, the ninth heard: the long
+    // note and the short one as in the test before, its echo at 1 s starting a fresh note. Twelve
+    // silent mono channels play eight keys a tick from tick 145, each echoed sixteen times six
+    // ticks apart: far more waits than there is room for as the short note comes. With 8192
+    // frames a block the crowd, the short note and the echo fall in one block; with 64, apart.
+    let (base, bank) = project(PluginKind::TripleOsc, &[], &[], Vec::new());
+    let mut p = (*base).clone();
+    p.patterns[0].notes.clear();
+    let channel = |volume: f32, settings: &[(&str, f32)]| {
+        let mut ch = Channel { volume, plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() };
+        for (id, value) in settings {
+            assert!(ch.settings.set(id, *value), "{id}");
+        }
+        ch
+    };
+    let crowd = [("mono", 1.0), ("porta", 5.0), ("echoes", 16.0), ("echo_time", 0.0), ("echo_feedback", 1.0)];
+    let mut ids = Vec::new();
+    for _ in 0..24 {
+        let ch = p.add_channel(channel(0.0, &crowd));
+        ids.push(p.channels[ch].id);
+    }
+    let heard = [("mono", 1.0), ("porta", 5.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
+    let layer: Vec<u32> = (0..9)
+        .map(|i| {
+            let ch = if i < 8 { channel(0.0, &[("mono", 1.0), ("porta", 5.0)]) } else { channel(1.0, &heard) };
+            let ch = p.add_channel(ch);
+            p.channels[ch].id
+        })
+        .collect();
+    let mut parent = channel(0.0, &[]);
+    parent.settings.layer = layer;
+    let parent = p.add_channel(parent);
+    let parent = p.channels[parent].id;
+    let notes = vec![
+        Note { key: 48, start: 0, len: 200, ..Note::default() },
+        Note { key: 55, start: 170, len: 10, ..Note::default() },
+        Note { key: 48, start: 600, len: 1, muted: true, ..Note::default() },
+    ];
+    p.patterns[0].notes.insert(parent, notes);
+    if let Some(clip) = p.clips.last_mut() {
+        clip.len = 601;
+    }
+    let alone = Arc::new(p.clone());
+    for id in ids {
+        let notes = (132..170).flat_map(|start| (0..8).map(move |k| Note { key: 40 + k, start, len: 400, ..Note::default() }));
+        p.patterns[0].notes.insert(id, notes.collect());
+    }
+    let crowded = Arc::new(p);
+    // Until the short note's own echo (at 1.885 s, past the room left), the heard channel plays as
+    // it does without the crowd, at either size of block.
+    let nothing: &dyn Fn(&mut Renderer) = &|_| {};
+    for block in [8192, 64] {
+        let (heard, clear) = (live(crowded.clone(), bank.clone(), block, 1.6, (0.0, nothing)), live(alone.clone(), bank.clone(), block, 1.6, (0.0, nothing)));
+        let off = heard.iter().zip(&clear).position(|(a, b)| (a - b).abs() > 1e-4);
+        assert!(off.is_none(), "{block} frames a block: the crowd changes the heard notes from {:?} s", off.map(|at| at as f32 / SR as f32));
+        // (There the short note takes over the long one and ends at 0.94 s, and the echo starts afresh.)
+        let held = level(&clear, 0.2, 0.4);
+        assert!(level(&clear, 0.96, 0.99) < 0.5 * held && level(&clear, 1.0, 1.05) > 0.8 * held, "{block}: the short note ends before the echo");
+    }
+}
+
+#[test]
+fn a_waiting_echo_is_held_for_its_ticks_at_the_tempo_it_starts_at() {
+    // A beat-long note at 120 BPM echoed two beats on, at 1 s; half a second in the tempo halves,
+    // so the echo is held a second, not the half second a beat was as the note started.
+    let set = [("mono", 1.0), ("porta", 5.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
+    let notes = vec![Note { key: 48, start: 0, len: 96, ..Note::default() }, Note { key: 48, start: 600, len: 1, muted: true, ..Note::default() }];
+    let (p, bank) = project(PluginKind::TripleOsc, &[], &set, notes);
+    let slower = Arc::new(Project { tempo: 60.0, ..(*p).clone() });
+    let slow = move |r: &mut Renderer| r.set_project(slower.clone());
+    let out = live(p, bank, 256, 2.4, (0.6, &slow));
+    let first = level(&out, 0.1, 0.4);
+    assert!(level(&out, 1.6, 1.9) > 0.5 * first, "the echo is still held: {} of {first}", level(&out, 1.6, 1.9));
+    assert!(level(&out, 2.1, 2.4) < 0.05 * first, "and ends a beat on: {}", level(&out, 2.1, 2.4));
+}
+
+#[test]
 fn a_waiting_echo_follows_its_channel_when_the_rack_is_reordered() {
     // A note whose echo is two beats on; half a beat in, the channel swaps places with a silent
     // one, which holds a long note of its own all the while.
@@ -350,7 +428,7 @@ fn a_waiting_echo_keeps_the_time_it_was_given_when_the_echo_time_changes() {
 #[test]
 fn a_full_waiting_list_lets_only_the_latest_go() {
     let event = Event { channel: 0, at: 0.0, key: 60, vel: 1.0, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, len: 1.0 };
-    let w = |frame: u64| Waiting { frame, order: frame, channel: 1, event, gate: 1.0, played: None, seed: 0 };
+    let w = |frame: u64| Waiting { frame, order: frame, channel: 1, event, tps: 1.0, played: None, seed: 0 };
     let (mut heap, mut cut) = (std::collections::BinaryHeap::with_capacity(8), None);
     for frame in (1..=8).map(|i| i * 10) {
         wait_for(&mut heap, &mut cut, 8, w(frame));

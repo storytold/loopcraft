@@ -130,8 +130,11 @@ struct Waiting {
     order: u64,
     /// The [`Channel::id`] of the channel it plays on.
     channel: u32,
+    /// What it plays; its length (`event.len`) stays in ticks until it starts, so it is held as
+    /// long as the tempo then has it, as a sounding note is through a tempo change.
     event: Event,
-    gate: f64,
+    /// The ticks a frame when it was made, for one that starts with the song stopped.
+    tps: f64,
     played: Option<(usize, u8)>,
     seed: u32,
 }
@@ -165,6 +168,49 @@ impl Ord for Waiting {
 fn waits(ch: &Channel) -> bool {
     let s = &ch.settings;
     ch.plugin.kind != PluginKind::HostedInstrument && s.mono() && s.porta() > 0.0
+}
+
+/// Whether a note on channel `channel` may become something that waits ([`waits`]): on the
+/// channel itself or on one layered under it, `depth` layers down.
+fn defers(channels: &[Channel], channel: usize, depth: usize) -> bool {
+    let Some(ch) = channels.get(channel) else { return false };
+    waits(ch)
+        || (depth < 8
+            && ch.settings.layer.iter().any(|id| channels.iter().position(|c| c.id == *id && !c.muted).is_some_and(|child| defers(channels, child, depth + 1))))
+}
+
+/// The most notes of a stretch that may glide into what waits ([`Later`]): as many as can wait
+/// at once, each becoming at least one thing that waits. Past it (no song a person writes) the
+/// note that starts last makes way for an earlier one and is not played, as a note past the
+/// voice limit is not.
+const MAX_LATER: usize = MAX_WAITING;
+
+/// A note of a stretch on a channel that [`defers`], put off to be played in the order of the
+/// stretch: its block frame, the order it was found in, and where it is written.
+#[derive(Clone, Copy)]
+struct Later {
+    at: usize,
+    order: u32,
+    pattern: u32,
+    id: u32,
+    index: u32,
+    channel: u32,
+}
+
+impl Later {
+    fn due(&self) -> (usize, u32) {
+        (self.at, self.order)
+    }
+}
+
+/// Adds `next` to `later`, which holds at most `room`: when it is full, the one that starts last
+/// makes way for an earlier one. Nothing is allocated.
+fn put_off(later: &mut Vec<Later>, room: usize, next: Later) {
+    if later.len() < room {
+        later.push(next);
+    } else if let Some(last) = later.iter_mut().max_by_key(|l| l.due()).filter(|last| last.due() > next.due()) {
+        *last = next;
+    }
 }
 
 /// Adds `next` to `heap`, which holds at most `room` (and has room made for them). When it is
@@ -290,6 +336,8 @@ pub struct Renderer {
     /// Since it was last full, what comes due at or after this is let go ([`wait_for`]).
     cut: Option<(u64, u64)>,
     horizon: usize,
+    /// Scratch: the notes of the stretch being played that are put off to be played in order.
+    later: Vec<Later>,
     /// What finished voices held on the heap, for the notes to come.
     spare: Spare,
     /// Note scratch: what the note being started becomes on its channel, and the keys of its chord.
@@ -423,6 +471,7 @@ impl Renderer {
             waiting: std::collections::BinaryHeap::with_capacity(MAX_WAITING),
             made: 0,
             cut: None,
+            later: Vec::with_capacity(MAX_LATER),
             horizon: 0,
             spare: Spare::new(MAX_VOICES),
             events: Vec::with_capacity(MAX_EVENTS),
@@ -915,7 +964,7 @@ impl Renderer {
             let (gate, seed) = (e.len / tps, note.seed.wrapping_add(e.at as u32));
             match channels.get(e.channel).filter(|ch| waits(ch)) {
                 Some(ch) if frame >= now => {
-                    let next = Waiting { frame, order: self.made, channel: ch.id, event: *e, gate, played, seed };
+                    let next = Waiting { frame, order: self.made, channel: ch.id, event: *e, tps, played, seed };
                     self.made += 1;
                     wait_for(&mut self.waiting, &mut self.cut, MAX_WAITING, next);
                 }
@@ -925,14 +974,45 @@ impl Renderer {
         self.events = events;
     }
 
+    /// Plays the note at `index` of `notes`, those written for channel `id` (at `channel` in the
+    /// rack), from block frame `at`: the first note of a chord plays the chord's arpeggio, on a
+    /// channel with one, and the rest of it nothing.
+    fn play_written(&mut self, channels: &[Channel], channel: usize, (notes, index): (&[loopcraft_project::Note], usize), id: u32, at: usize, tps: f64) {
+        let Some(n) = notes.get(index) else { return };
+        self.chord.clear();
+        if channels.get(channel).is_some_and(|ch| ch.settings.arp() != 0) {
+            // A chord is one arpeggio: its first note plays it, over the keys that start with it.
+            let mut chord = notes.iter().filter(|m| !m.muted && !m.slide && m.start == n.start);
+            if chord.next().is_some_and(|first| !std::ptr::eq(first, n)) {
+                return;
+            }
+            self.chord.extend(std::iter::once(n).chain(chord).take(MAX_CHORD).map(|m| Tone { key: m.key, cutoff: m.cutoff, resonance: m.resonance }));
+            Tone::order(&mut self.chord);
+        }
+        // The seed of a random arpeggio is where the note is written.
+        let note = Played {
+            key: n.key,
+            vel: n.vel,
+            pan: n.pan,
+            fine: n.fine.clamp(-100.0, 100.0) / 100.0,
+            cutoff: n.cutoff,
+            resonance: n.resonance,
+            len: f64::from(n.len.max(1)),
+            seed: n.start.wrapping_mul(131).wrapping_add(id),
+        };
+        self.play_note(channels, channel, &note, at, tps, None);
+    }
+
     /// Starts what waits ([`Waiting`]) before frame `upto` of the renderer's clock, in the order
-    /// of their frames, each on its channel wherever the rack has moved it (none if it is gone).
+    /// of their frames, each on its channel wherever the rack has moved it (none if it is gone)
+    /// and held for its ticks at the tempo playing now.
     fn play_later(&mut self, channels: &[Channel], upto: u64) {
         while let Some(w) = self.waiting.peek().filter(|w| w.frame < upto).copied() {
             self.waiting.pop();
             if let Some(index) = channels.iter().position(|ch| ch.id == w.channel) {
                 let e = Event { channel: index, ..w.event };
-                self.start(channels, &e, w.frame.saturating_sub(self.clock) as usize, w.gate, w.played, w.seed);
+                let tps = if self.playing && self.tps > 0.0 { self.tps } else { w.tps };
+                self.start(channels, &e, w.frame.saturating_sub(self.clock) as usize, e.len / tps, w.played, w.seed);
             }
         }
     }
@@ -1113,55 +1193,50 @@ impl Renderer {
         // Swing delays every second sixteenth by up to a third of a step.
         let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(loopcraft_project::STEP) / 3.0;
         let ms = tps * f64::from(self.sample_rate) / 1000.0;
+        let mut found = 0u32;
         for &(pattern, a, b, shift) in &spans {
             let Some(pat) = project.patterns.get(pattern) else { continue };
             for (&id, notes) in &pat.notes {
                 let Some((ch, live)) = channel_index(id).and_then(|ch| Some((ch, channels.get(ch)?))) else { continue };
                 let swung = |n: &loopcraft_project::Note| channel::start(live, n.start, swing, ms);
-                let sounds = |n: &&loopcraft_project::Note| !n.muted && !n.slide;
                 // Every block looks at every note of the patterns under the playhead, and nearly all
                 // of them start nowhere near it: those are told by their written start alone.
                 let near = channel::near(live, a, b, swing, ms);
-                let mut due = notes.iter().filter(|n| near.contains(&n.start) && !n.muted && swung(n) >= a && swung(n) < b).peekable();
-                if due.peek().is_none() || !project.channel_audible(ch) {
+                let due = |n: &loopcraft_project::Note| near.contains(&n.start) && !n.muted && swung(n) >= a && swung(n) < b;
+                if !notes.iter().any(due) || !project.channel_audible(ch) {
                     continue;
                 }
-                for n in due {
-                    let (at, len, fine) = (delay(swung(n) + shift), f64::from(n.len.max(1)), n.fine.clamp(-100.0, 100.0) / 100.0);
+                let later = defers(channels, ch, 0);
+                for (index, n) in notes.iter().enumerate().filter(|(_, n)| due(n)) {
+                    let at = delay(swung(n) + shift);
                     if n.slide {
+                        let (len, fine) = (f64::from(n.len.max(1)), n.fine.clamp(-100.0, 100.0) / 100.0);
                         slides.push((ch, at, f32::from(n.key) + fine, len / tps));
                         continue;
                     }
-                    self.chord.clear();
-                    if live.settings.arp() != 0 {
-                        // A chord is one arpeggio: its first note plays it, over the keys that start with it.
-                        let mut chord = notes.iter().filter(sounds).filter(|m| m.start == n.start);
-                        if chord.next().is_some_and(|first| !std::ptr::eq(first, n)) {
-                            continue;
-                        }
-                        self.chord.extend(std::iter::once(n).chain(chord).take(MAX_CHORD).map(|m| Tone {
-                            key: m.key,
-                            cutoff: m.cutoff,
-                            resonance: m.resonance,
-                        }));
-                        Tone::order(&mut self.chord);
+                    if later {
+                        let (order, pattern, index, channel) = (found, pattern as u32, index as u32, ch as u32);
+                        found = found.wrapping_add(1);
+                        put_off(&mut self.later, MAX_LATER, Later { at, order, pattern, id, index, channel });
+                    } else {
+                        self.play_written(channels, ch, (notes, index), id, at, tps);
                     }
-                    // The seed of a random arpeggio is where the note is written.
-                    let note = Played {
-                        key: n.key,
-                        vel: n.vel,
-                        pan: n.pan,
-                        fine,
-                        cutoff: n.cutoff,
-                        resonance: n.resonance,
-                        len,
-                        seed: n.start.wrapping_mul(131).wrapping_add(id),
-                    };
-                    self.play_note(channels, ch, &note, at, tps, None);
                 }
             }
         }
-        // What waits ([`Waiting`]), the notes just started with it, in the order they fall in the stretch.
+        // The notes what waits ([`Waiting`]) may glide into, in the order they fall in the stretch:
+        // each finds what was waiting for the frames before it started and has room as it would
+        // have had in any size of block.
+        let mut later = std::mem::take(&mut self.later);
+        later.sort_unstable_by_key(Later::due);
+        for l in &later {
+            let Some(notes) = project.patterns.get(l.pattern as usize).and_then(|p| p.notes.get(&l.id)) else { continue };
+            self.play_later(channels, self.clock + l.at as u64);
+            self.play_written(channels, l.channel as usize, (notes, l.index as usize), l.id, l.at, tps);
+        }
+        later.clear();
+        self.later = later;
+        // What waits, the notes just started with it, in the order they fall in the stretch.
         self.play_later(channels, self.clock + delay(t1) as u64);
         // Once every note of this stretch has its voice, so a slide also bends the ones it starts with.
         for &(ch, at, key, frames) in &slides {

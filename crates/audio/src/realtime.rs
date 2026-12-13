@@ -360,7 +360,8 @@ impl Renderer {
             + self.chord.capacity()
             + self.clicks.capacity()
             + self.handoffs.capacity()
-            + self.waiting.capacity();
+            + self.waiting.capacity()
+            + self.later.capacity();
         scratch + notes + self.fx.capacity() + self.peaks.capacity() + self.scope.capacity()
     }
 
