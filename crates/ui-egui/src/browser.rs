@@ -397,8 +397,12 @@ impl DragPayload {
     /// and so do the notes a pattern holds for the channel. A pattern with none is nothing to it.
     pub(crate) fn on_piano(&self, project: &Project, channel: usize, pattern: usize, tick: u32) -> Option<(&'static str, Value)> {
         match self {
+            // The channel goes by its id too, so that the dialog keeps to it while the rack changes.
             DragPayload::File(path, kind) if kind == "midi" => {
-                Some(("view.midiImport", json!({"path": path, "mode": "intoPattern", "channel": channel, "pattern": pattern, "tick": tick, "choose": true})))
+                let id = project.channels.get(channel)?.id;
+                let params =
+                    json!({"path": path, "mode": "intoPattern", "channel": channel, "channel_id": id, "pattern": pattern, "tick": tick, "choose": true});
+                Some(("view.midiImport", params))
             }
             DragPayload::Pattern(from) => {
                 let id = project.channels.get(channel)?.id;

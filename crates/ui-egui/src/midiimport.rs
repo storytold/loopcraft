@@ -185,50 +185,68 @@ mod tests {
         let dir = sandbox("midipin");
         std::fs::create_dir_all(&dir).unwrap();
         let path = file(&dir);
+        // Two patterns of the same name, told apart by a mark: a note on the third channel, C5 in
+        // the first and C6 in the second.
         let mut session = Session::default();
-        session.execute("pattern.set", &json!({"pattern": 0, "name": "A"})).unwrap();
+        session.execute("pattern.set", &json!({"pattern": 0, "name": "Twin"})).unwrap();
+        session.execute("note.add", &json!({"pattern": 0, "channel": 2, "start": 0, "key": 60})).unwrap();
         session.execute("pattern.add", &json!({})).unwrap();
-        session.execute("pattern.set", &json!({"name": "B"})).unwrap();
+        session.execute("pattern.set", &json!({"name": "Twin"})).unwrap();
+        session.execute("note.add", &json!({"pattern": 1, "channel": 2, "start": 0, "key": 72})).unwrap();
         session.execute("pattern.select", &json!({"pattern": 0})).unwrap();
+        let (target, marker) = (session.project.channels[1].id, session.project.channels[2].id);
         let mut rig = Rig::with(session, 0.05);
-        // Dropped on the piano roll showing A: a file of two tracks asks which, A named as where they go.
+        // Dropped on the piano roll showing the first Twin for the second channel: a file of two
+        // tracks asks which, naming that pattern and that channel as where they go.
         let drop = |rig: &mut Rig| {
             let app = rig.app();
-            let (command, params) = crate::DragPayload::File(path.clone(), "midi".into()).on_piano(&app.session.project, 1, app.session.pattern, 96).unwrap();
+            let channel = app.session.project.channels.iter().position(|c| c.id == target).unwrap();
+            let (command, params) = crate::DragPayload::File(path.clone(), "midi".into()).on_piano(&app.session.project, channel, 0, 96).unwrap();
             rig.run(command, params);
             rig.frames(2);
             assert!(rig.has("midiImport.go"), "the dialog is open");
         };
-        let pinned = |rig: &Rig| rig.app().session.view.midi_import.as_ref().map(|dialog| dialog.options.pattern);
-        let notes = |rig: &Rig, name: &str| {
+        let open = |rig: &Rig| rig.app().session.view.midi_import.as_ref().map(|dialog| (dialog.options.pattern, dialog.options.channel_id));
+        // The notes of the target channel in the pattern marked `mark`, and in all the others.
+        let notes = |rig: &Rig, mark: u8| {
             let project = &rig.app().session.project;
-            let pattern = project.patterns.iter().find(|pattern| pattern.name == name).unwrap();
-            pattern.notes.get(&project.channels[1].id).into_iter().flatten().map(|n| n.start).collect::<Vec<_>>()
+            let marked = |pattern: &loopcraft_project::Pattern| pattern.notes.get(&marker).is_some_and(|n| n.iter().any(|n| n.key == mark));
+            let count = |pattern: &loopcraft_project::Pattern| pattern.notes.get(&target).map_or(0, Vec::len);
+            let (inside, outside): (Vec<_>, Vec<_>) = project.patterns.iter().partition(|pattern| marked(pattern));
+            (inside.into_iter().map(count).sum::<usize>(), outside.into_iter().map(count).sum::<usize>())
         };
         drop(&mut rig);
-        assert_eq!(pinned(&rig), Some(Some(0)));
+        assert_eq!(open(&rig), Some((Some(0), Some(target))));
 
-        // A moves down while the dialog is open: Import still puts the notes in A, from the drop.
+        // The pattern moves down and the channel to the end of the rack while the dialog is open:
+        // Import still puts the four notes in the first Twin, for that channel.
         rig.run("pattern.moveDown", json!({"pattern": 0}));
-        assert_eq!(pinned(&rig), Some(Some(1)));
+        rig.run("channel.move", json!({"channel": 1, "to": 3}));
+        assert_eq!(open(&rig), Some((Some(1), Some(target))));
         rig.click("midiImport.go");
-        let (into_a, into_b) = (notes(&rig, "A"), notes(&rig, "B"));
-        assert!(into_a.len() == 4 && into_a.iter().all(|start| *start >= 96) && into_b.is_empty(), "{into_a:?} {into_b:?}");
-
-        // A that goes, or comes back to another place by an undo, closes the dialog with nothing imported.
+        assert_eq!(notes(&rig, 60), (4, 0), "{}", rig.app().status);
         let before = rig.app().session.project.clone();
+
+        // An undo may put another pattern of the same name where the dialog's was: it closes, with nothing imported.
+        drop(&mut rig);
+        rig.run("pattern.moveDown", json!({"pattern": 0}));
+        assert_eq!(open(&rig).map(|(pattern, _)| pattern), Some(Some(1)));
+        rig.run("edit.undo", json!({}));
+        assert_eq!(open(&rig), None);
+        assert!(*rig.app().session.project == *before);
+        // It follows its pattern over one inserted before it, and closes when it is deleted.
         drop(&mut rig);
         rig.run("pattern.insert", json!({"pattern": 0}));
-        assert_eq!(pinned(&rig), Some(Some(2)), "it follows A over an inserted pattern");
-        rig.run("edit.undo", json!({}));
-        assert_eq!(pinned(&rig), None);
-        drop(&mut rig);
-        let target = pinned(&rig).flatten().unwrap();
-        rig.run("pattern.remove", json!({"pattern": target}));
+        assert_eq!(open(&rig).map(|(pattern, _)| pattern), Some(Some(1)));
+        rig.run("pattern.remove", json!({"pattern": 1}));
         rig.frames(2);
-        assert!(pinned(&rig).is_none() && !rig.has("midiImport.go"));
-        rig.run("edit.undo", json!({}));
-        assert!(*rig.app().session.project == *before);
+        assert!(open(&rig).is_none() && !rig.has("midiImport.go"));
+        // The channel deleted closes it too.
+        rig.run("pattern.remove", json!({"pattern": 0}));
+        drop(&mut rig);
+        let at = rig.app().session.project.channels.iter().position(|c| c.id == target).unwrap();
+        rig.run("channel.remove", json!({"channel": at}));
+        assert_eq!(open(&rig), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

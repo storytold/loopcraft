@@ -140,6 +140,9 @@ pub struct ImportOptions {
     pub channel: Option<usize>,
     pub pattern: Option<usize>,
     pub part: Option<usize>,
+    /// The channel by its id, over `channel`: it stays the channel a file was dropped on however
+    /// the rack is reordered while the dialog is open, and the import fails once it is gone.
+    pub channel_id: Option<u32>,
 }
 
 impl Default for ImportOptions {
@@ -157,6 +160,7 @@ impl Default for ImportOptions {
             channel: None,
             pattern: None,
             part: None,
+            channel_id: None,
         }
     }
 }
@@ -191,6 +195,11 @@ impl ImportOptions {
         self.tick = tick(p, "tick").unwrap_or(self.tick);
         (self.track, self.channel, self.pattern, self.part) =
             (place("track", self.track)?, place("channel", self.channel)?, place("pattern", self.pattern)?, place("part", self.part)?);
+        self.channel_id = match p.get("channel_id") {
+            None => self.channel_id,
+            Some(Value::Null) => None,
+            Some(id) => Some(id.as_u64().and_then(|id| u32::try_from(id).ok()).ok_or_else(|| Error::BadParam("'channel_id' must be a channel's id".into()))?),
+        };
         Ok(self)
     }
 }
@@ -1254,7 +1263,11 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
 
 /// Notes for one channel of a pattern that is there: every part of the file merged, or the one asked for.
 fn into_pattern(s: &mut Session, parts: Vec<Part>, feeds: &Feeds, o: &ImportOptions, mut r: Report) -> Result<Value> {
-    let (pattern, at) = (o.pattern.unwrap_or(s.pattern), o.channel.unwrap_or(s.channel));
+    let at = match o.channel_id {
+        Some(id) => s.project.channels.iter().position(|c| c.id == id).ok_or_else(|| Error::NotFound(format!("channel with id {id}")))?,
+        None => o.channel.unwrap_or(s.channel),
+    };
+    let pattern = o.pattern.unwrap_or(s.pattern);
     let channel = s.project.channels.get(at).ok_or_else(|| missing("channel", at))?;
     let (id, kind) = (channel.id, channel.plugin.kind);
     let kit = kind == PluginKind::DrumMachine;
@@ -1338,11 +1351,18 @@ pub(crate) fn follow_patterns(s: &mut Session, now: impl Fn(usize) -> Option<usi
     }
 }
 
-/// After the patterns were put back by a step of history (`same`: still the same list, in the
-/// same order) or by another project: an open import dialog that names its pattern by a place
-/// that may now hold another closes.
-pub(crate) fn forget_patterns(s: &mut Session, same: bool) {
-    if !same && s.view.midi_import.as_ref().is_some_and(|dialog| dialog.options.pattern.is_some()) {
+/// After a step of history or another project: the places an open import dialog names (a file
+/// dropped on the piano roll) may now hold other patterns and channels, so it closes.
+pub(crate) fn forget_places(s: &mut Session) {
+    if s.view.midi_import.as_ref().is_some_and(|dialog| dialog.options.pattern.is_some() || dialog.options.channel_id.is_some()) {
+        s.view.midi_import = None;
+    }
+}
+
+/// After any command: an open import dialog whose channel (named by its id) is gone closes.
+pub(crate) fn follow_channel(s: &mut Session) {
+    let gone = |id: u32| !s.project.channels.iter().any(|c| c.id == id);
+    if s.view.midi_import.as_ref().and_then(|dialog| dialog.options.channel_id).is_some_and(gone) {
         s.view.midi_import = None;
     }
 }

@@ -119,7 +119,7 @@ line at or before the pointer (hold <kbd>Alt</kbd> to place freely), and the not
 pattern shown, for the channel shown, starting there:
 
 - **A MIDI file:** its notes. A file that splits into more than one import part (by default one
-  part per track, or per MIDI channel for a file of a single track) opens the
+  part per MIDI channel for a format 0 file, one per track for the other formats) opens the
   [import dialog](files.md) set to **Into pattern**, to take one part or all of them; a file of
   one part goes straight in.
 - **A pattern:** the notes that pattern holds for the channel shown, its start on the line. A
