@@ -181,6 +181,58 @@ mod tests {
     }
 
     #[test]
+    fn a_file_dropped_on_a_pattern_stays_with_that_pattern_while_its_parts_are_chosen() {
+        let dir = sandbox("midipin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = file(&dir);
+        let mut session = Session::default();
+        session.execute("pattern.set", &json!({"pattern": 0, "name": "A"})).unwrap();
+        session.execute("pattern.add", &json!({})).unwrap();
+        session.execute("pattern.set", &json!({"name": "B"})).unwrap();
+        session.execute("pattern.select", &json!({"pattern": 0})).unwrap();
+        let mut rig = Rig::with(session, 0.05);
+        // Dropped on the piano roll showing A: a file of two tracks asks which, A named as where they go.
+        let drop = |rig: &mut Rig| {
+            let app = rig.app();
+            let (command, params) = crate::DragPayload::File(path.clone(), "midi".into()).on_piano(&app.session.project, 1, app.session.pattern, 96).unwrap();
+            rig.run(command, params);
+            rig.frames(2);
+            assert!(rig.has("midiImport.go"), "the dialog is open");
+        };
+        let pinned = |rig: &Rig| rig.app().session.view.midi_import.as_ref().map(|dialog| dialog.options.pattern);
+        let notes = |rig: &Rig, name: &str| {
+            let project = &rig.app().session.project;
+            let pattern = project.patterns.iter().find(|pattern| pattern.name == name).unwrap();
+            pattern.notes.get(&project.channels[1].id).into_iter().flatten().map(|n| n.start).collect::<Vec<_>>()
+        };
+        drop(&mut rig);
+        assert_eq!(pinned(&rig), Some(Some(0)));
+
+        // A moves down while the dialog is open: Import still puts the notes in A, from the drop.
+        rig.run("pattern.moveDown", json!({"pattern": 0}));
+        assert_eq!(pinned(&rig), Some(Some(1)));
+        rig.click("midiImport.go");
+        let (into_a, into_b) = (notes(&rig, "A"), notes(&rig, "B"));
+        assert!(into_a.len() == 4 && into_a.iter().all(|start| *start >= 96) && into_b.is_empty(), "{into_a:?} {into_b:?}");
+
+        // A that goes, or comes back to another place by an undo, closes the dialog with nothing imported.
+        let before = rig.app().session.project.clone();
+        drop(&mut rig);
+        rig.run("pattern.insert", json!({"pattern": 0}));
+        assert_eq!(pinned(&rig), Some(Some(2)), "it follows A over an inserted pattern");
+        rig.run("edit.undo", json!({}));
+        assert_eq!(pinned(&rig), None);
+        drop(&mut rig);
+        let target = pinned(&rig).flatten().unwrap();
+        rig.run("pattern.remove", json!({"pattern": target}));
+        rig.frames(2);
+        assert!(pinned(&rig).is_none() && !rig.has("midiImport.go"));
+        rig.run("edit.undo", json!({}));
+        assert!(*rig.app().session.project == *before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_menu_item_opens_the_dialog_and_import_does_what_it_is_set_to() {
         let dir = sandbox("midiimport");
         std::fs::create_dir_all(&dir).unwrap();

@@ -1021,7 +1021,9 @@ fn pattern_insert(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(missing("pattern", i));
     }
     project.patterns.insert(i, Pattern { name: format!("Pattern {}", project.patterns.len() + 1), ..Pattern::default() });
-    remap_clips(project, |old| if old >= i { old + 1 } else { old });
+    let shift = |old: usize| if old >= i { old + 1 } else { old };
+    remap_clips(project, shift);
+    crate::midiio::follow_patterns(s, |old| Some(shift(old)));
     s.pattern = i;
     Ok(json!({"pattern": i}))
 }
@@ -1032,7 +1034,7 @@ fn pattern_move(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     let j = if up { i.checked_sub(1) } else { Some(i + 1).filter(|j| *j < project.patterns.len()) };
     let Some(j) = j.filter(|_| i < project.patterns.len()) else { return Err(Error::BadParam("the pattern is already at that end of the list".into())) };
     project.patterns.swap(i, j);
-    remap_clips(project, |old| {
+    let swap = |old: usize| {
         if old == i {
             j
         } else if old == j {
@@ -1040,7 +1042,9 @@ fn pattern_move(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
         } else {
             old
         }
-    });
+    };
+    remap_clips(project, swap);
+    crate::midiio::follow_patterns(s, |old| Some(swap(old)));
     s.pattern = j;
     Ok(json!({"pattern": j}))
 }

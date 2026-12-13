@@ -128,14 +128,16 @@ click on a MIDI file in the browser shows the same line in the hint bar.)
 | Patterns | One, 4 bars, 8 bars, 16 bars, Markers | One pattern for the whole file; or one every so many bars, where stretches that hold the same notes share a pattern; or one from each marker of the file to the next. Either way clips are laid on a free playlist track so that the song plays as the file does |
 | Tempo | on, off | On takes the file's tempo. A file that changes tempo also gets a tempo automation clip that steps as the file does |
 | Quantize | Off, 1/64, 1/32, 1/16, 1/8 | Moves the start of every note to the nearest line of that grid |
-| Take | All parts, or one of them | Into pattern only, for a file of several tracks or channels: click to go round them |
+| Take | All parts, or one of them | Into pattern only, for a file of more than one import part (tracks or channels, as Channels splits it): click to go round them |
 
 From the browser a MIDI file can also be dragged: onto the **channel rack** or the **playlist** it
 is added to the project at once (on the playlist its clips start on the track and at the bar under
 the pointer), and the project keeps its tempo; onto the **piano roll** its notes go into the pattern
-shown, for the channel shown, the file's start on the snap line at or before the pointer. A file of
-several tracks dragged onto the piano roll opens the dialog set to Into pattern and to that place,
-to choose one or all.
+shown, for the channel shown, the file's start on the snap line at or before the pointer. A file
+that splits into more than one import part (by default one part per track, or per MIDI channel for
+a file of a single track) opens the dialog set to Into pattern and to that place, to choose one or
+all. While it is open, its pattern stays the one it was dropped on, wherever that pattern is moved
+in the list; deleting that pattern, or an undo that changes the list of patterns, closes the dialog.
 
 What becomes of what is in a MIDI file:
 

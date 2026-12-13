@@ -1326,6 +1326,27 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
     })))
 }
 
+/// Keeps an open import dialog that names its pattern (a file dropped on the piano roll) on that
+/// pattern as the patterns move: `now` gives a pattern's new place by its old one, or nothing when
+/// it is gone, and then the dialog closes rather than import into whatever took its place.
+pub(crate) fn follow_patterns(s: &mut Session, now: impl Fn(usize) -> Option<usize>) {
+    let Some(dialog) = &mut s.view.midi_import else { return };
+    let Some(was) = dialog.options.pattern else { return };
+    match now(was) {
+        Some(to) => dialog.options.pattern = Some(to),
+        None => s.view.midi_import = None,
+    }
+}
+
+/// After the patterns were put back by a step of history (`same`: still the same list, in the
+/// same order) or by another project: an open import dialog that names its pattern by a place
+/// that may now hold another closes.
+pub(crate) fn forget_patterns(s: &mut Session, same: bool) {
+    if !same && s.view.midi_import.as_ref().is_some_and(|dialog| dialog.options.pattern.is_some()) {
+        s.view.midi_import = None;
+    }
+}
+
 /// Opens the import dialog on a file and the options given (over the ones it was open on), or
 /// with `choose` imports at once a file that leaves nothing to choose: one part.
 fn dialog(s: &mut Session, p: &Value) -> Result<Value> {
