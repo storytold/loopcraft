@@ -107,60 +107,91 @@ const MAX_VOICES: usize = 256;
 const MAX_CHORD: usize = 16;
 /// The most legato notes' filters that wait at once for the voices they glide into: every note
 /// of a full renderer's worth ([`MAX_VOICES`]) with all it becomes ([`MAX_EVENTS`]). Only those
-/// due in the block wait there for a note whose echoes and steps start as their time comes
-/// ([`Later`]); past the limit, as past the voice limit, a new one is let go.
+/// due in the stretch wait there for what a note becomes on a mono channel with portamento
+/// ([`Waiting`]); past the limit the one due last makes way for an earlier one.
 const MAX_HANDOFFS: usize = MAX_VOICES * MAX_EVENTS;
-/// The most notes whose echoes and arpeggio steps wait to be started ([`Later`]). Past that a
-/// note's are all started as it starts, as on any other channel.
-const MAX_LATER: usize = 8192;
-/// The most channels (the note's own and those layered under it) whose events one waiting note keeps.
-const MAX_WAITING: usize = 8;
-/// The most waiting events started in one stretch of a block in their order ([`Due`]); past
-/// that the rest start as they are found.
-const MAX_DUE: usize = 8192;
+/// The most notes a note becomes that wait at once for their frames ([`Waiting`]): a full
+/// renderer's worth ([`MAX_VOICES`]) of notes with all each becomes ([`MAX_EVENTS`]). Past
+/// that, the one due last makes way for an earlier one and is not played, as a note past the
+/// voice limit is not.
+const MAX_WAITING: usize = MAX_VOICES * MAX_EVENTS;
 
-/// A note whose events on mono channels with portamento (its own channel's, and those of the
-/// channels layered under it) are started block by block as their frames come rather than all
-/// as it starts: which held note each glides into, and so whose filter it takes over, is settled
-/// as it sounds, in order with the notes that start around it, and distant echoes never crowd
-/// out the filters of the notes about to start. Channels go by their ids, so a rack edit in
-/// between moves them along, and a removed channel's are let go.
+/// What a note becomes on a mono channel with portamento (an echo, an arpeggio step, the note
+/// itself), waiting for its frame rather than started as the note starts: which held note it
+/// glides into, and so whose filter it takes over, is settled as it sounds, in the order of the
+/// frames of all that waits and all that starts, whatever the size of the blocks. Its frame and
+/// what it plays are fixed as its note starts; its channel goes by its id, so a rack edit in
+/// between moves it along, and a removed channel's are let go.
 #[derive(Clone, Copy)]
-struct Later {
-    /// The [`Channel::id`] of the channel it was played on, and of the first `count` channels
-    /// whose events wait here.
-    root: u32,
-    waiting: [u32; MAX_WAITING],
-    count: usize,
-    note: Played,
-    /// Its chord, for an arpeggio: the first `tones`.
-    chord: [Tone; MAX_CHORD],
-    tones: usize,
-    /// The frame of the renderer's clock it starts at, and its ticks a frame then.
-    start: u64,
-    tps: f64,
+struct Waiting {
+    /// The frame of the renderer's clock it starts at, and the order it was made in, for those
+    /// at the same frame.
+    frame: u64,
+    order: u64,
+    /// The [`Channel::id`] of the channel it plays on.
+    channel: u32,
+    event: Event,
+    gate: f64,
     played: Option<(usize, u8)>,
-    /// What it becomes before this frame has been started.
-    until: u64,
+    seed: u32,
 }
 
-/// Whether what `ch` plays after a note starts waits for its frame ([`Later`]): a mono channel
-/// with portamento, where a note can glide into the one before it.
+impl Waiting {
+    fn due(&self) -> (u64, u64) {
+        (self.frame, self.order)
+    }
+}
+
+// Ordered the wrong way round, so that the heap they wait in gives the earliest first.
+impl PartialEq for Waiting {
+    fn eq(&self, other: &Self) -> bool {
+        self.due() == other.due()
+    }
+}
+impl Eq for Waiting {}
+impl PartialOrd for Waiting {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Waiting {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.due().cmp(&self.due())
+    }
+}
+
+/// Whether what `ch` plays of a note waits for its frame ([`Waiting`]): a mono channel with
+/// portamento, where a note can glide into the one before it.
 fn waits(ch: &Channel) -> bool {
     let s = &ch.settings;
     ch.plugin.kind != PluginKind::HostedInstrument && s.mono() && s.porta() > 0.0
 }
 
-/// An event of a waiting note ([`Later`]) due in the stretch being played: started in the order
-/// of their frames (on the renderer's clock), then of their finding.
-#[derive(Clone, Copy)]
-struct Due {
-    frame: u64,
-    order: usize,
-    event: Event,
-    gate: f64,
-    played: Option<(usize, u8)>,
-    seed: u32,
+/// Adds `next` to `heap`, which holds at most `room` (and has room made for them). When it is
+/// full, the eighth of it due last makes way for earlier ones and is let go, and so is all that
+/// comes due at or after the first of those (`cut`) until the heap is half empty again: what is
+/// let go is always later than what is kept. Nothing is allocated.
+fn wait_for(heap: &mut std::collections::BinaryHeap<Waiting>, cut: &mut Option<(u64, u64)>, room: usize, next: Waiting) {
+    if heap.len() < room / 2 {
+        *cut = None;
+    }
+    if cut.is_some_and(|cut| next.due() >= cut) {
+        return;
+    }
+    if heap.len() >= room {
+        let mut all = std::mem::take(heap).into_vec();
+        let keep = room - room / 8;
+        if keep < all.len() {
+            all.select_nth_unstable_by_key(keep, Waiting::due);
+            *cut = all.get(keep..).and_then(|gone| gone.iter().map(Waiting::due).min());
+            all.truncate(keep);
+        }
+        *heap = std::collections::BinaryHeap::from(all);
+        if cut.is_some_and(|cut| next.due() >= cut) {
+            return;
+        }
+    }
+    heap.push(next);
 }
 
 /// Puts `handoff` into `queue` (earliest first, after those due by then), which holds at most
@@ -251,12 +282,14 @@ pub struct Renderer {
     /// [`MAX_HANDOFFS`] made before the first block; and the frames rendered so far, their clock.
     handoffs: Vec<Handoff>,
     clock: u64,
-    /// The notes whose echoes and steps are still to start, with room for [`MAX_LATER`]; and the
-    /// frames of the block being rendered (0 between blocks), what is started now.
-    later: Vec<Later>,
+    /// What notes became that waits for its frame, earliest first, with room for [`MAX_WAITING`]
+    /// made before the first block, and the order the next one is made in; and the frames of the
+    /// block being rendered (0 between blocks).
+    waiting: std::collections::BinaryHeap<Waiting>,
+    made: u64,
+    /// Since it was last full, what comes due at or after this is let go ([`wait_for`]).
+    cut: Option<(u64, u64)>,
     horizon: usize,
-    /// Scratch: the waiting notes' events due in the stretch being played, with room for [`MAX_DUE`].
-    due: Vec<Due>,
     /// What finished voices held on the heap, for the notes to come.
     spare: Spare,
     /// Note scratch: what the note being started becomes on its channel, and the keys of its chord.
@@ -387,9 +420,10 @@ impl Renderer {
             next_voice: 1,
             handoffs: Vec::with_capacity(MAX_HANDOFFS),
             clock: 0,
-            later: Vec::with_capacity(MAX_LATER),
+            waiting: std::collections::BinaryHeap::with_capacity(MAX_WAITING),
+            made: 0,
+            cut: None,
             horizon: 0,
-            due: Vec::with_capacity(MAX_DUE),
             spare: Spare::new(MAX_VOICES),
             events: Vec::with_capacity(MAX_EVENTS),
             chord: Vec::with_capacity(MAX_CHORD),
@@ -607,7 +641,7 @@ impl Renderer {
         // What an arpeggio or an echo had still to play is never heard.
         self.retain_voices(|v| v.delay == 0);
         self.handoffs.clear();
-        self.later.clear();
+        self.waiting.clear();
         for v in &mut self.voices {
             v.release(true);
         }
@@ -647,7 +681,7 @@ impl Renderer {
         let played = Some((channel, key));
         // What its arpeggio and echoes had still to play goes with it.
         self.retain_voices(|v| v.played != played || v.delay == 0);
-        self.later.retain(|l| l.played != played);
+        self.waiting.retain(|w| w.played != played);
         for v in self.voices.iter_mut().filter(|v| v.played == played && v.gate.is_infinite()) {
             v.release(false);
         }
@@ -870,82 +904,37 @@ impl Renderer {
         channel::expand(channels, channel, note, &self.chord, &mut events);
         // In the order they sound, so each finds the notes before it.
         events.sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
-        // On mono channels with portamento what it becomes waits for its frame ([`Later`]), to be
-        // started in order with the notes around it as the stretch is played. A key pressed
-        // between blocks starts what starts with it at once.
+        // On mono channels with portamento what it becomes waits for its frame ([`Waiting`]), to
+        // be started in order with all else as the stretch is played. A key pressed between
+        // blocks starts what starts with it at once.
         let start = self.clock + at as u64;
-        let until = if self.horizon > 0 { start } else { start + 1 };
-        let (mut waiting, mut count) = ([0; MAX_WAITING], 0);
-        if self.later.len() < MAX_LATER {
-            for ch in events.iter().filter_map(|e| channels.get(e.channel)).filter(|ch| waits(ch)) {
-                let known = waiting.get(..count).unwrap_or_default().contains(&ch.id);
-                if let Some(slot) = waiting.get_mut(count).filter(|_| !known) {
-                    *slot = ch.id;
-                    count += 1;
-                }
-            }
-        }
-        let waits_here = |e: &Event| channels.get(e.channel).is_some_and(|ch| waiting.get(..count).unwrap_or_default().contains(&ch.id));
-        let mut left = false;
+        let now = if self.horizon > 0 { start } else { start + 1 };
         for e in &events {
             let frame = start + (e.at / tps) as u64;
-            if waits_here(e) && frame >= until {
-                left = true;
-                continue;
-            }
             // What a voice draws at random it draws from the note it comes from, and where in that it is.
-            self.start(channels, e, frame.saturating_sub(self.clock) as usize, e.len / tps, played, note.seed.wrapping_add(e.at as u32));
+            let (gate, seed) = (e.len / tps, note.seed.wrapping_add(e.at as u32));
+            match channels.get(e.channel).filter(|ch| waits(ch)) {
+                Some(ch) if frame >= now => {
+                    let next = Waiting { frame, order: self.made, channel: ch.id, event: *e, gate, played, seed };
+                    self.made += 1;
+                    wait_for(&mut self.waiting, &mut self.cut, MAX_WAITING, next);
+                }
+                _ => self.start(channels, e, frame.saturating_sub(self.clock) as usize, gate, played, seed),
+            }
         }
         self.events = events;
-        if let Some(root) = channels.get(channel).map(|ch| ch.id).filter(|_| left) {
-            let mut chord = [Tone::of(0); MAX_CHORD];
-            let tones = self.chord.len().min(MAX_CHORD);
-            for (slot, tone) in chord.iter_mut().zip(&self.chord) {
-                *slot = *tone;
-            }
-            self.later.push(Later { root, waiting, count, note: *note, chord, tones, start, tps, played, until });
-        }
     }
 
-    /// Starts what the waiting notes ([`Later`]) become before frame `upto` of the renderer's
-    /// clock, in the order of their frames, and lets go of those with nothing more to start (or
-    /// whose channel is gone).
+    /// Starts what waits ([`Waiting`]) before frame `upto` of the renderer's clock, in the order
+    /// of their frames, each on its channel wherever the rack has moved it (none if it is gone).
     fn play_later(&mut self, channels: &[Channel], upto: u64) {
-        let (mut later, mut events, mut due) = (std::mem::take(&mut self.later), std::mem::take(&mut self.events), std::mem::take(&mut self.due));
-        due.clear();
-        let mut order = 0;
-        later.retain_mut(|l| {
-            // The channel it was played on, wherever the rack has moved it since.
-            let Some(root) = channels.iter().position(|ch| ch.id == l.root) else { return false };
-            events.clear();
-            channel::expand(channels, root, &l.note, l.chord.get(..l.tones).unwrap_or_default(), &mut events);
-            let ids = l.waiting.get(..l.count).unwrap_or_default();
-            let mut more = false;
-            for e in events.iter().filter(|e| channels.get(e.channel).is_some_and(|ch| ids.contains(&ch.id))) {
-                let frame = l.start + (e.at / l.tps) as u64;
-                if frame < l.until {
-                    continue;
-                }
-                if frame >= upto {
-                    more = true;
-                    continue;
-                }
-                let d = Due { frame, order, event: *e, gate: e.len / l.tps, played: l.played, seed: l.note.seed.wrapping_add(e.at as u32) };
-                order += 1;
-                if due.len() < MAX_DUE {
-                    due.push(d);
-                } else {
-                    self.start(channels, e, frame.saturating_sub(self.clock) as usize, d.gate, d.played, d.seed);
-                }
+        while let Some(w) = self.waiting.peek().filter(|w| w.frame < upto).copied() {
+            self.waiting.pop();
+            if let Some(index) = channels.iter().position(|ch| ch.id == w.channel) {
+                let e = Event { channel: index, ..w.event };
+                self.start(channels, &e, w.frame.saturating_sub(self.clock) as usize, w.gate, w.played, w.seed);
             }
-            l.until = l.until.max(upto);
-            more
-        });
-        due.sort_unstable_by(|a, b| a.frame.cmp(&b.frame).then(a.order.cmp(&b.order)));
-        for d in &due {
-            self.start(channels, &d.event, d.frame.saturating_sub(self.clock) as usize, d.gate, d.played, d.seed);
         }
-        (self.later, self.events, self.due) = (later, events, due);
     }
 
     /// Starts the voice of `e` at block frame `at`, held for `gate` frames, and ends what it cuts
@@ -1172,7 +1161,7 @@ impl Renderer {
                 }
             }
         }
-        // What waits ([`Later`]) and the notes just started, in the order they fall in the stretch.
+        // What waits ([`Waiting`]), the notes just started with it, in the order they fall in the stretch.
         self.play_later(channels, self.clock + delay(t1) as u64);
         // Once every note of this stretch has its voice, so a slide also bends the ones it starts with.
         for &(ch, at, key, frames) in &slides {
@@ -1388,7 +1377,7 @@ impl Renderer {
         let moving = self.playing && self.lead.is_none();
         let (at, metre) = (self.pos, self.metre(self.pos));
         let song = more::Song { pos: at - f64::from(metre.tick), tps: if moving { self.ticks_per_sample(tempo) } else { 0.0 }, bar: f64::from(metre.len) };
-        // The notes the block starts, each stretch with what waits for it ([`Later`]); then what
+        // The notes the block starts, each stretch with what waits for it ([`Waiting`]); then what
         // waits for the rest of the block, the whole of it when the song stands still.
         self.horizon = frames;
         if self.playing {

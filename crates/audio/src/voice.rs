@@ -535,7 +535,9 @@ impl ClipShape {
 pub(crate) struct Voice {
     /// Which voice of the renderer's this is, for what waits for it there (a legato note's filter).
     pub id: u64,
+    /// The index of its channel in the rack, and that channel's [`Channel::id`], which a rack edit leaves as it is.
     pub channel: usize,
+    pub channel_id: u32,
     pub key: u8,
     pub vel: f32,
     pub pan: f32,
@@ -784,6 +786,7 @@ impl Voice {
         let mut voice = Voice {
             id: 0,
             channel,
+            channel_id: ch.id,
             key,
             vel: vel.clamp(0.0, 1.5),
             pan,

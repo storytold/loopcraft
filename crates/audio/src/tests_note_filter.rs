@@ -184,14 +184,15 @@ fn every_filter_of_a_crowd_of_echoed_legato_notes_is_heard_and_nothing_is_alloca
 #[test]
 fn distant_echoes_of_many_channels_never_crowd_out_a_notes_filter() {
     // Fourteen mono channels of dull notes a tick apart, each echoed sixteen times two beats
-    // apart: over 40,000 legato notes to come, more than all the filters that can wait at once.
+    // apart: over 40,000 legato notes to come, more than all that can wait at once.
     // Thirteen are silent and go on to tick 190; on the one heard, whose notes stop at tick 150,
     // a last note starts at tick 170, between echoes.
     let glide = [("mono", 1.0), ("porta", 5.0), ("echoes", 16.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
     // (Each is held through all its echoes, so every echo glides into the channel's one voice.)
     let notes = |end: u32| (0..end).map(|i| Note { key: 48 + (i % 5) as u8, start: i, len: 17 * 192, cutoff: -0.6, ..Note::default() });
     let crowd = || notes(190);
-    // Layered or not: each channel may have a layer under it, muted, which plays nothing.
+    // Layered or not: each channel may have a layer under it, a silent mono channel that echoes
+    // all the notes of all of them as well (twice the notes waiting).
     let song = |last: f32, layered: bool| {
         let notes = notes(150).chain([
             Note { key: 60, start: 170, len: 17 * 192, cutoff: last, ..Note::default() },
@@ -210,7 +211,11 @@ fn distant_echoes_of_many_channels_never_crowd_out_a_notes_filter() {
             p.patterns[0].notes.insert(id, crowd().collect());
         }
         if layered {
-            let child = p.add_channel(Channel { muted: true, plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() });
+            let mut child = Channel { volume: 0.0, plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() };
+            for (id, value) in glide {
+                assert!(child.settings.set(id, value));
+            }
+            let child = p.add_channel(child);
             let child = p.channels[child].id;
             for ch in p.channels.iter_mut().filter(|ch| ch.settings.mono()) {
                 ch.settings.layer = vec![child];
@@ -287,18 +292,77 @@ fn a_waiting_echo_and_a_new_note_in_one_block_go_in_the_order_they_sound() {
 
 #[test]
 fn a_waiting_echo_follows_its_channel_when_the_rack_is_reordered() {
-    // A note whose echo is two beats on; half a beat in, the channel swaps places with a silent one.
+    // A note whose echo is two beats on; half a beat in, the channel swaps places with a silent
+    // one, which holds a long note of its own all the while.
     let set = [("mono", 1.0), ("porta", 5.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
     let (p, bank) = project(PluginKind::TripleOsc, &[], &set, vec![Note { key: 48, start: 0, len: 100, ..Note::default() }]);
     let mut p = (*p).clone();
-    p.add_channel(Channel { volume: 0.0, plugin: Plugin::new(PluginKind::Fm), ..Channel::default() });
+    let other = p.add_channel(Channel { volume: 0.0, plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() });
+    let other = p.channels[other].id;
+    p.patterns[0].notes.insert(other, vec![Note { key: 60, start: 0, len: 400, ..Note::default() }]);
     let mut moved = p.clone();
     let n = moved.channels.len();
     moved.channels.swap(n - 2, n - 1);
+    let mine = moved.channels[n - 1].id;
     let moved = Arc::new(moved);
-    let swap = move |r: &mut Renderer| r.set_project(moved.clone());
-    let out = live(Arc::new(p), bank, 256, 1.6, (0.25, &swap));
+    let swap = {
+        let moved = moved.clone();
+        move |r: &mut Renderer| r.set_project(moved.clone())
+    };
+    let out = live(Arc::new(p.clone()), bank.clone(), 256, 1.6, (0.25, &swap));
     assert!(level(&out, 1.05, 1.4) > 0.5 * level(&out, 0.1, 0.2), "the echo plays on its own channel: {}", level(&out, 1.05, 1.4));
+    // Each sounding note is on its own channel: the echo a note of its own, the other's note untouched.
+    let mut r = Renderer::new(Arc::new(p), bank, SR as f32);
+    r.mode = PlayMode::Song;
+    r.play();
+    let mut buf = vec![0.0f32; 256 * 2];
+    for block in 0..(1.1 * SR as f32) as usize / 256 {
+        if block == (0.25 * SR as f32) as usize / 256 {
+            r.set_project(moved.clone());
+        }
+        r.render(&mut buf);
+    }
+    let sounding: Vec<(u32, u8)> = r.voices.iter().filter(|v| v.held_at(0)).map(|v| (moved.channels[v.channel].id, v.key)).collect();
+    assert!(sounding.contains(&(mine, 48)) && sounding.contains(&(other, 60)), "{sounding:?}");
+    assert!(r.voices.iter().all(|v| moved.channels[v.channel].id == v.channel_id));
+}
+
+#[test]
+fn a_waiting_echo_keeps_the_time_it_was_given_when_the_echo_time_changes() {
+    // A short note echoed twice half a second apart; after the first echo the echo time doubles.
+    let set = [("mono", 1.0), ("porta", 5.0), ("echoes", 2.0), ("echo_time", 8.0), ("echo_feedback", 1.0)];
+    let notes = vec![Note { key: 48, start: 0, len: 24, ..Note::default() }, Note { key: 48, start: 600, len: 1, muted: true, ..Note::default() }];
+    let (p, bank) = project(PluginKind::TripleOsc, &[], &set, notes);
+    let mut longer = (*p).clone();
+    if let Some(ch) = longer.channels.last_mut() {
+        assert!(ch.settings.set("echo_time", 10.0));
+    }
+    let longer = Arc::new(longer);
+    let change = move |r: &mut Renderer| r.set_project(longer.clone());
+    let out = live(p, bank, 256, 2.3, (0.6, &change));
+    let first = level(&out, 0.02, 0.1);
+    for at in [0.5, 1.0] {
+        assert!(level(&out, at + 0.02, at + 0.1) > 0.5 * first, "the echo at {at}s sounds: {}", level(&out, at + 0.02, at + 0.1));
+    }
+    assert!(level(&out, 1.5, 2.25) < 0.05 * first, "and nothing after it: {}", level(&out, 1.5, 2.25));
+}
+
+#[test]
+fn a_full_waiting_list_lets_only_the_latest_go() {
+    let event = Event { channel: 0, at: 0.0, key: 60, vel: 1.0, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, len: 1.0 };
+    let w = |frame: u64| Waiting { frame, order: frame, channel: 1, event, gate: 1.0, played: None, seed: 0 };
+    let (mut heap, mut cut) = (std::collections::BinaryHeap::with_capacity(8), None);
+    for frame in (1..=8).map(|i| i * 10) {
+        wait_for(&mut heap, &mut cut, 8, w(frame));
+    }
+    // Full: the latest makes way for an earlier one, and what comes after it is let go too.
+    wait_for(&mut heap, &mut cut, 8, w(5));
+    wait_for(&mut heap, &mut cut, 8, w(90));
+    let frames = |heap: &std::collections::BinaryHeap<Waiting>| heap.clone().into_sorted_vec().iter().rev().map(|w| w.frame).collect::<Vec<_>>();
+    assert_eq!(frames(&heap), [5, 10, 20, 30, 40, 50, 60, 70]);
+    assert_eq!(heap.capacity(), 8, "nothing was allocated");
+    // They come out earliest first.
+    assert_eq!(heap.pop().map(|w| w.frame), Some(5));
 }
 
 #[test]

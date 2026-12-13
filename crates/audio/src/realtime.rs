@@ -299,13 +299,25 @@ impl Renderer {
             std::mem::swap(&mut self.impulses, impulses);
             self.retain_voices(|_| false);
             // What waited to start was timed at the old rate: it goes with them.
-            self.later.clear();
+            self.waiting.clear();
             self.handoffs.clear();
         }
         if let Some((project, live, bars)) = &mut staged.project {
             std::mem::swap(&mut self.project, project);
             std::mem::swap(&mut self.live, live);
             std::mem::swap(&mut self.bars, bars);
+            // A rack edit moves channels: each voice follows its own, and one whose channel is gone ends.
+            let (channels, spare) = (&self.project.channels, &mut self.spare);
+            self.voices.retain_mut(|v| match channels.iter().position(|ch| ch.id == v.channel_id) {
+                Some(index) => {
+                    v.channel = index;
+                    true
+                }
+                None => {
+                    v.reclaim(spare);
+                    false
+                }
+            });
         }
         if let Some(lanes) = &mut staged.lanes {
             // What a lane plays or waits for carries over, while that clip is still on its track.
@@ -343,8 +355,12 @@ impl Renderer {
             + mix.waiting.capacity()
             + mix.spans.capacity()
             + mix.slides.capacity();
-        let notes =
-            self.voices.capacity() + self.events.capacity() + self.chord.capacity() + self.clicks.capacity() + self.handoffs.capacity() + self.later.capacity();
+        let notes = self.voices.capacity()
+            + self.events.capacity()
+            + self.chord.capacity()
+            + self.clicks.capacity()
+            + self.handoffs.capacity()
+            + self.waiting.capacity();
         scratch + notes + self.fx.capacity() + self.peaks.capacity() + self.scope.capacity()
     }
 
