@@ -267,7 +267,13 @@ impl Basis {
             let (now, before) = (effects(project, i), effects(&self.project, i));
             // The renderer's chain keeps its memory while it is still the right one.
             let kept = rate == self.rate && i < self.inserts && kinds(now).eq(kinds(before));
-            if kept { FxChain::default() } else { FxChain::new(now, rate) }
+            if kept {
+                FxChain::default()
+            } else {
+                let mut chain = FxChain::new(now, rate);
+                chain.pair_envelopes(now, before);
+                chain
+            }
         };
         let bounds = bounds(project);
         let grown = inserts != self.inserts || bounds.0 > self.bounds.0 || bounds.1 > self.bounds.1;
@@ -350,7 +356,7 @@ impl Renderer {
         }
         for (new, own) in staged.fx.iter_mut().zip(&mut self.fx) {
             if new.built() {
-                // A chain made anew keeps where its Envelope Controllers stand.
+                // A chain made anew keeps where the Envelope Controllers it still has stand.
                 new.keep_envelopes(own);
             } else {
                 std::mem::swap(new, own);

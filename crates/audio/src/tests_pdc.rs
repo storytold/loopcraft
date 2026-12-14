@@ -690,6 +690,31 @@ fn an_envelope_keeps_its_place_when_another_effect_joins_its_insert() {
 }
 
 #[test]
+fn deleting_one_envelope_controller_leaves_the_others_where_they_stand() {
+    let bank = Arc::new(SampleBank::new());
+    // Two controllers on one track, one listening to channel 1 and one to channel 2; only
+    // channel 1 plays, so the first is up and the second is down. (A slow release, so that a level
+    // handed to the wrong one would still show.)
+    let mut p = keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 1.0), (ev::RELEASE, 500.0)]);
+    let mut second = p.mixer[3].effects[0].clone();
+    second.plugin.set(ev::CHANNEL, 2.0);
+    p.mixer[3].effects.push(second);
+    for (deleted, kept, up) in [(0, 1, false), (1, 0, true)] {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), RATE as f32);
+        r.note_on(0, 60, 1.0);
+        blocks(&mut r, 4);
+        let level = |r: &Renderer, slot: usize| r.fx.get(3).and_then(|chain| chain.level(slot)).unwrap_or(f32::NAN);
+        assert!(level(&r, 0) > 0.9 && level(&r, 1) < 0.01, "{} {}", level(&r, 0), level(&r, 1));
+        let mut edited = p.clone();
+        edited.mixer[3].effects.remove(deleted);
+        r.set_project(Arc::new(edited));
+        blocks(&mut r, 2);
+        assert_eq!(level(&r, 0) > 0.9, up, "slot {kept} left, after slot {deleted} went: {}", level(&r, 0));
+        assert!(level(&r, 0) > 0.9 || level(&r, 0) < 0.01, "{}", level(&r, 0));
+    }
+}
+
+#[test]
 fn an_attack_ends_at_the_top_wherever_a_block_ends() {
     // No attack: a note from half way up is at the top at once, and the decay starts from there,
     // whether the block ends between the two frames or not.

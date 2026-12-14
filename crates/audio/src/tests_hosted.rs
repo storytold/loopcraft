@@ -309,6 +309,45 @@ fn a_hosted_note_and_its_controller_let_go_where_a_launched_clip_is_cut() {
 }
 
 #[test]
+fn a_clip_cut_while_its_instrument_is_busy_leaves_no_note_held() {
+    use loopcraft_project::perform::{LaunchMode, Quantize};
+    let (mut p, level) = enveloped();
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: 3 * PPQ, vel: 1.0, ..Placed::default() }]);
+    p.clips = vec![loopcraft_project::Clip {
+        track: 0,
+        start: 0,
+        len: 4 * PPQ,
+        offset: 0,
+        source: loopcraft_project::ClipSource::Pattern { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    let Some(shared) = r.hosts().get(1).cloned() else { panic!("the stand-in is loaded") };
+    r.mode = PlayMode::Song;
+    r.perform(true, 0.0);
+    assert!(r.launch(0, Some(0), LaunchMode::Gate, Quantize::None).is_some());
+    // The clip's note is due while the instrument's editor holds it, and the clip is cut before
+    // it is free again: the note is never handed to it.
+    {
+        let _busy = shared.lock().unwrap();
+        r.play();
+        for _ in 0..4 {
+            sounds(&mut r);
+        }
+        r.release(0, 0);
+        sounds(&mut r);
+        sounds(&mut r);
+    }
+    let heard: Vec<bool> = (0..10).map(|_| sounds(&mut r)).collect();
+    assert!(heard.iter().all(|on| !on), "no note is left held: {heard:?}");
+    assert!(r.pending.is_empty());
+    assert!(level(&r) < 0.01, "and the controller let go: {}", level(&r));
+}
+
+#[test]
 fn a_plugin_that_reports_a_delay_is_made_up_for_on_the_paths_beside_it() {
     use loopcraft_project::Channel;
     let mut p = project();

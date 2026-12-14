@@ -1349,7 +1349,10 @@ impl Renderer {
         let span = frames as f64;
         for (index, ch) in channels.iter().enumerate().filter(|(_, ch)| ch.plugin.kind == PluginKind::HostedInstrument) {
             self.notes.clear();
-            for p in self.pending.iter().filter(|p| p.channel == index) {
+            // A note that ended before it ever reached the instrument (it was busy, then the note
+            // was cut) is never handed to it: its end would come before its start.
+            let lapsed = |p: &Pending| !p.started && p.on + p.gate <= 0.0;
+            for p in self.pending.iter().filter(|p| p.channel == index && !lapsed(p)) {
                 if !p.started && p.on < span {
                     self.notes.push(Note { at: p.on.max(0.0) as u32, key: p.key, vel: p.vel.clamp(0.0, 1.0), touch: Touch::Key });
                 }
