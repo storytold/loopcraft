@@ -433,18 +433,46 @@ fn a_device_open_that_was_given_up_leaves_the_delays_of_the_plugins_that_play() 
 
 #[test]
 fn copies_made_for_another_rate_and_never_taken_over_leave_the_delays_alone() {
-    let p = rated(77);
+    let p = rated(78);
     let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 48000.0);
     // A worker loaded the plugins for the rate before the device changed it, and gave them up.
     let stale = Hosts::build(&p, 44100.0, &r.hosts());
-    assert_eq!(stale.delay(77), 44);
+    assert_eq!(stale.delay(78), 44);
     r.set_project(Arc::new(Project { tempo: 130.0, ..p.clone() }));
     assert_eq!(r.latency(), 48);
     drop(stale);
     // Copies that are taken over bring their delays with them.
     let staged = r.basis().stage_hosted(Arc::new(p.clone()), Arc::new(Hosts::build(&p, 48000.0, &Hosts::default())));
     drop(r.install(staged));
-    assert_eq!((r.latency(), r.hosts().delay(77)), (48, 48));
+    assert_eq!((r.latency(), r.hosts().delay(78)), (48, 48));
+}
+
+#[test]
+fn an_edit_staged_before_a_plugin_finished_loading_is_staged_again_with_its_delay() {
+    // An effect was added and is still loading: until it is, it is not late at all.
+    let enabled = Arc::new(rated(79));
+    let mut r = Renderer::new(Arc::new(project()), Arc::new(SampleBank::new()), 48000.0);
+    r.set_project(enabled.clone());
+    assert_eq!(r.latency(), 0);
+    // It is turned off, staged with the copies loaded so far...
+    let mut off = (*enabled).clone();
+    off.mixer[0].effects[0].enabled = false;
+    let off = Arc::new(off);
+    let staged = r.basis().stage(off.clone());
+    // ...while it finishes loading, and the delay it reports is planned for the mix.
+    let loaded = Arc::new(Hosts::build(&enabled, 48000.0, &r.hosts()));
+    let worker = r.basis().stage_hosted(enabled, loaded);
+    drop(r.install(worker));
+    assert_eq!(r.latency(), 48);
+    // What was staged before it came is not what the renderer has now: it is staged again, and
+    // the effect that is off delays nothing. Its copy fits the project, so nothing else would.
+    assert!(!r.current(&staged));
+    drop(staged);
+    let staged = r.basis().stage(off.clone());
+    assert!(r.current(&staged));
+    drop(r.install(staged));
+    assert_eq!(r.latency(), 0);
+    assert!(r.hosts().fits(&off, 48000.0));
 }
 
 #[test]

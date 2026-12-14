@@ -106,12 +106,14 @@ fn make(renderer: &Mutex<Renderer>, project: &Arc<Project>, bank: &Arc<SampleBan
 
 /// Hands what was made to the renderer, unless it was made for what the renderer no longer
 /// plays: the output changed rate meanwhile (a device opened again, its plugins loaded again for
-/// it), or a command (an undo, say) put another project or bank in. Then nothing of it is played;
-/// what the renderer plays now is made instead, from it, when that asks for anything.
+/// it), or a command (an undo, say) put another project or bank in, or the staging was made from
+/// what the renderer has no longer ([`Renderer::current`]). Then nothing of it is played; what the
+/// renderer plays now is made instead, from it, when that asks for anything.
 fn commit(queue: &Mutex<Restretch>, renderer: &Mutex<Renderer>, made: Made) {
     let _replaced = {
         let mut r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
-        if r.sample_rate() != made.rate || !Arc::ptr_eq(&r.project(), &made.project) || !Arc::ptr_eq(&r.bank(), &made.bank) {
+        let superseded = r.sample_rate() != made.rate || !Arc::ptr_eq(&r.project(), &made.project) || !Arc::ptr_eq(&r.bank(), &made.bank);
+        if superseded || made.staged.as_ref().is_some_and(|staged| !r.current(staged)) {
             let (project, bank, stretched, impulses, hosts, rate) = (r.project(), r.bank(), r.stretched(), r.impulses(), r.hosts(), r.sample_rate());
             drop(r);
             if stretched.fits(&project, &bank) && impulses.fits(&project, &bank) && hosts.fits(&project, rate) {

@@ -271,6 +271,18 @@ pub struct Staged {
     /// Where each Envelope Controller is now and where it was ([`Basis::moved`]), and the room
     /// [`Renderer::install`] reads their envelopes into before the chains change under them.
     envelopes: (Vec<Moved>, Vec<Envelope>),
+    /// What it was made from ([`Renderer::current`]).
+    origin: Origin,
+}
+
+/// What of the renderer a [`Staged`] was made from: the project, the installed plugins' copies
+/// (whose delays its delays are planned with) and the rate, and for a change of rate the impulse
+/// responses and sample bank it made the new ones from.
+struct Origin {
+    project: Arc<Project>,
+    hosts: Arc<Hosts>,
+    rate: f32,
+    responses: Option<(Arc<Impulses>, Arc<SampleBank>)>,
 }
 
 /// An Envelope Controller's mixer track and slot in the project staged, and in the one before
@@ -322,7 +334,11 @@ impl Basis {
         // The tempo map is made again only when the tempo or what automates it changed.
         let tempos = if TempoMap::fits(&self.project, &project) { self.tempos.clone() } else { Arc::new(TempoMap::of(&project)) };
         let project = Some((project.clone(), Live::of(&project), project.bars(), tempos));
-        Staged { fx, pdc, scratch, rate: None, hosts, live: None, lanes, rack, envelopes, project }
+        Staged { fx, pdc, scratch, rate: None, hosts, live: None, lanes, rack, envelopes, project, origin: self.origin(None) }
+    }
+
+    fn origin(&self, responses: Option<(Arc<Impulses>, Arc<SampleBank>)>) -> Origin {
+        Origin { project: self.project.clone(), hosts: self.hosts.clone(), rate: self.rate, responses }
     }
 
     /// Makes the renderer ready for an output at `rate`: every effect chain, the impulse
@@ -336,7 +352,8 @@ impl Basis {
         let impulses =
             if self.impulses.rate() == rate { self.impulses.clone() } else { Arc::new(Impulses::build(&self.project, &self.bank, rate, &self.impulses)) };
         let envelopes = self.moved(&self.project);
-        Staged { fx, pdc, scratch, rate: Some((rate, impulses)), hosts, live: None, project: None, lanes: None, rack: None, envelopes }
+        let origin = self.origin(Some((self.impulses.clone(), self.bank.clone())));
+        Staged { fx, pdc, scratch, rate: Some((rate, impulses)), hosts, live: None, project: None, lanes: None, rack: None, envelopes, origin }
     }
 
     /// The effect chains, delays and scratch `project` plays with at `rate`, its installed
@@ -400,6 +417,16 @@ impl Renderer {
             block: self.mix.bufs.first().map_or(0, |sides| sides[0].capacity()).max(MIN_BLOCK),
             bounds: (self.mix.spans.capacity(), self.mix.slides.capacity(), self.mix.defers.capacity()),
         }
+    }
+
+    /// Whether `staged` was made from what the renderer has now. Something else that swapped in
+    /// meanwhile (another project, plugin copies that report other delays, another rate) makes
+    /// it the wrong change to install: a caller that let go of the renderer to stage stages again
+    /// ([`Renderer::basis`]) when this says no, as it holds the renderer to install.
+    pub fn current(&self, staged: &Staged) -> bool {
+        let Origin { project, hosts, rate, responses } = &staged.origin;
+        let made = responses.as_ref().is_none_or(|(impulses, bank)| Arc::ptr_eq(impulses, &self.impulses) && Arc::ptr_eq(bank, &self.bank));
+        Arc::ptr_eq(project, &self.project) && Arc::ptr_eq(hosts, &self.hosts) && rate.to_bits() == self.sample_rate.to_bits() && made
     }
 
     /// Swaps `staged` in and answers with what it replaced, for the caller to drop after it has
