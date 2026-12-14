@@ -47,6 +47,7 @@ pub mod scope;
 pub mod scripts;
 mod slicer;
 pub mod songs;
+pub mod stems;
 pub mod steps;
 mod stretch;
 pub mod templates;
@@ -83,6 +84,7 @@ pub static COMMANDS: std::sync::LazyLock<Vec<Command>> = std::sync::LazyLock::ne
         steps::COMMANDS,
         prefs::COMMANDS,
         stretch::COMMANDS,
+        stems::COMMANDS,
         hosting::COMMANDS,
         slicer::COMMANDS,
         pads::COMMANDS,
@@ -381,6 +383,18 @@ pub struct Session {
     pub(crate) editing: audiochain::Editing,
     /// Performance mode: on or off, the launch quantisation, the clips' launch modes, the take.
     pub perform: perform::State,
+    /// What splits an audio clip into stems (`tools.stems`); `None` until a host installs one.
+    pub separator: Option<Arc<dyn stems::Separator>>,
+    /// Counts the changes to the list of arrangements or to which of them is current: the current
+    /// arrangement is known to be the same one only while this stays the same ([`reshaped`]).
+    pub(crate) arrangement_era: u64,
+}
+
+/// Whether `after` has another arrangement current than `before`, or arrangements added, removed,
+/// moved or renamed. Two arrangements can hold the very same playlist, so a move or a switch
+/// cannot be told from no change by what they hold: any of them counts.
+fn reshaped(before: &Project, after: &Project) -> bool {
+    before.arrangement != after.arrangement || before.arrangements != after.arrangements
 }
 
 impl Default for Session {
@@ -432,6 +446,8 @@ impl Session {
             jobs: jobs::Jobs::default(),
             editing: audiochain::Editing::default(),
             perform: perform::State::default(),
+            separator: None,
+            arrangement_era: 0,
         };
         s.load_samples();
         s.sync();
@@ -627,6 +643,9 @@ impl Session {
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
         to.push((std::mem::replace(&mut self.project, p), label));
+        if to.last().is_some_and(|(was, _)| reshaped(was, &self.project)) {
+            self.arrangement_era += 1;
+        }
         self.dirty = true;
         midiio::forget_places(self);
         true
@@ -688,6 +707,9 @@ impl Session {
         if !Arc::ptr_eq(&before, &self.project) {
             prune(&mut self.project);
             midiio::follow_channel(self);
+            if reshaped(&before, &self.project) {
+                self.arrangement_era += 1;
+            }
         }
         // A command that took the project to edit and left it as it was has changed nothing: no
         // undo step, no unsaved work. (The whole project is compared, but only after the copy the

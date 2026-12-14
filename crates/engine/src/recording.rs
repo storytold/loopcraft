@@ -423,7 +423,7 @@ fn record_import(s: &mut Session, p: &Value) -> Result<Value> {
 impl Session {
     /// Where takes are written: `recordings` beside the project file, or in the user data folder
     /// while the project has never been saved.
-    fn recordings_dir(&self) -> Result<PathBuf> {
+    pub(crate) fn recordings_dir(&self) -> Result<PathBuf> {
         let base = match &self.path {
             Some(path) => Path::new(path).parent().map(Path::to_path_buf),
             None => crate::autosave::data_dir(),

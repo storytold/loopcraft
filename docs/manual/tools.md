@@ -32,6 +32,35 @@ channel's notes in the pattern with block chords.
 
 ![The Chord progression tool](images/chord-progression.png)
 
+## Stem separation
+
+**Tools ▸ Stem separation** (`tools.stems`) splits a mixed audio clip into stems. The four-stem
+layout gives drums, bass, instruments and vocals. The six-stem layout (`"stems": 6`) adds guitar and
+piano.
+
+The splitting is done by a separation model, and LoopCraft does not come with one yet. Until one is
+installed, the command says that none is installed and changes nothing.
+
+With a model installed:
+
+- Select one audio clip in the playlist, then choose **Tools ▸ Stem separation**. The menu entry is
+  unavailable until a model is installed and exactly one audio clip is selected.
+
+- The separation runs in the background. The render strip, `job.list` and `inspect` show its
+  progress: first "Separating", then "Writing" while the files are saved. Cancel it with
+  `job.cancel` (or the render strip). A cancelled or failed separation leaves no files and does not
+  change the project.
+- Each stem is saved as a WAV file in the `recordings` folder next to the project, named after the
+  clip's channel and the stem ("Loop Drums.wav").
+- Each stem gets a new playlist track under the clip's track, named after the stem. The track holds
+  a copy of the clip that plays the stem, at the same place and length, so the stems together sound
+  like the clip. The original clip stays as it was. Tracks, channels and clips arrive as one undo
+  step.
+- If, while it runs, you move or change the clip, switch arrangements (even if you switch back), or
+  add, remove, move or rename an arrangement, the playlist is left as it is and the stems are kept
+  as files.
+- A clip on a frozen track can't be separated. Unfreeze the track first.
+
 ## Pickers
 
 - **Plugin picker** (<kbd>F8</kbd>, also in the Add menu): every instrument and effect on one sheet.
