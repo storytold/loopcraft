@@ -256,7 +256,9 @@ fn replace_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let (kind, at) = (plugin_kind(p, false)?, slot_at(s, p)?);
     let slot = slot_mut(s, p)?;
     // (What a Peak Controller drove was its own: the effect that takes its slot drives nothing.)
-    let was = std::mem::replace(slot, EffectSlot { plugin: Plugin::new(kind), link: None, ..slot.clone() }).plugin.kind;
+    let mut new = EffectSlot { plugin: Plugin::new(kind), link: None, ..slot.clone() };
+    new.renew();
+    let was = std::mem::replace(slot, new).plugin.kind;
     rekind(s, at, was, kind);
     Ok(Value::Null)
 }
@@ -273,6 +275,8 @@ fn paste_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let mut fx = s.effect_clip.clone().ok_or_else(|| Error::BadParam("no effect has been copied (mixer.copyEffect)".into()))?;
     // What a copied Peak Controller drove may have left the project since.
     fx.link = fx.link.filter(|target| s.project.can_link(target));
+    // A paste is an effect of its own, not the one it was copied from.
+    fx.renew();
     if p.get("slot").is_some_and(|slot| !slot.is_null()) {
         let (at, kind) = (slot_at(s, p)?, fx.plugin.kind);
         let was = std::mem::replace(slot_mut(s, p)?, fx).plugin.kind;
@@ -449,7 +453,16 @@ fn adopt(dst: &mut Insert, src: Insert) {
     dst.color = src.color;
     dst.volume = within(src.volume, 0.0, 2.0, 1.0);
     dst.pan = within(src.pan, -1.0, 1.0, 0.0);
-    dst.effects = src.effects.into_iter().take(MAX_EFFECTS).map(|fx| EffectSlot { mix: within(fx.mix, 0.0, 1.0, 1.0), link: None, ..fx }).collect();
+    dst.effects = src
+        .effects
+        .into_iter()
+        .take(MAX_EFFECTS)
+        .map(|fx| {
+            let mut fx = EffectSlot { mix: within(fx.mix, 0.0, 1.0, 1.0), link: None, ..fx };
+            fx.renew();
+            fx
+        })
+        .collect();
 }
 
 fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
@@ -854,6 +867,19 @@ mod tests {
         assert_eq!(run(&mut s, "mixer.pasteEffect", json!({"insert": 3})), json!({"slot": 0}));
         assert_eq!((kinds(&s, 2), kinds(&s, 3)), (vec!["chorus", "reverb", "chorus"], vec!["chorus"]));
         assert_eq!(s.project.mixer[3].effects[0], s.project.mixer[2].effects[0]);
+        // Each paste is an effect of its own for the renderer, as is a replacement and a copied track.
+        let instance = |s: &Session, insert: usize, slot: usize| s.project.mixer[insert].effects[slot].instance;
+        let pasted = [instance(&s, 2, 0), instance(&s, 2, 2), instance(&s, 3, 0)];
+        assert!(pasted[0] != pasted[1] && pasted[1] != pasted[2] && pasted[0] != pasted[2], "{pasted:?}");
+        let replaced = instance(&s, 2, 1);
+        run(&mut s, "mixer.replaceEffect", json!({"insert": 2, "slot": 1, "kind": "delay"}));
+        assert_ne!(instance(&s, 2, 1), replaced);
+        run(&mut s, "mixer.duplicate", json!({"insert": 2, "to": 4}));
+        assert!((0..3).all(|slot| instance(&s, 4, slot) != instance(&s, 2, slot)));
+        // And an edit around an effect leaves it the one it was.
+        let kept = instance(&s, 2, 2);
+        run(&mut s, "mixer.moveEffect", json!({"insert": 2, "slot": 2, "to": 0}));
+        assert_eq!(instance(&s, 2, 0), kept);
         assert!(
             s.execute("mixer.pasteEffect", &json!({"insert": 3, "slot": 5})).is_err()
                 && s.execute("mixer.copyEffect", &json!({"insert": 3, "slot": 5})).is_err()

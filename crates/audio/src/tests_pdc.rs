@@ -697,6 +697,7 @@ fn deleting_one_envelope_controller_leaves_the_others_where_they_stand() {
     // handed to the wrong one would still show.)
     let mut p = keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 1.0), (ev::RELEASE, 500.0)]);
     let mut second = p.mixer[3].effects[0].clone();
+    second.renew();
     second.plugin.set(ev::CHANNEL, 2.0);
     p.mixer[3].effects.push(second);
     for (deleted, kept, up) in [(0, 1, false), (1, 0, true)] {
@@ -712,6 +713,76 @@ fn deleting_one_envelope_controller_leaves_the_others_where_they_stand() {
         assert_eq!(level(&r, 0) > 0.9, up, "slot {kept} left, after slot {deleted} went: {}", level(&r, 0));
         assert!(level(&r, 0) > 0.9 || level(&r, 0) < 0.01, "{}", level(&r, 0));
     }
+}
+
+#[test]
+fn a_pasted_copy_left_when_its_original_goes_keeps_its_own_envelope() {
+    let bank = Arc::new(SampleBank::new());
+    let level = |r: &Renderer, slot: usize| r.fx.get(3).and_then(|chain| chain.level(slot)).unwrap_or(f32::NAN);
+    // The original is up and lets go slowly; a copy set the same is pasted beside it after the
+    // key comes up, so it stays down. Then the original is deleted.
+    let p = keyed(&[(ev::RELEASE, 500.0)]);
+    let mut r = Renderer::new(Arc::new(p.clone()), bank, RATE as f32);
+    r.note_on(0, 60, 1.0);
+    blocks(&mut r, 4);
+    r.note_off(0, 60);
+    let mut pasted = p.clone();
+    let mut copy = pasted.mixer[3].effects[0].clone();
+    copy.renew();
+    pasted.mixer[3].effects.push(copy);
+    r.set_project(Arc::new(pasted.clone()));
+    blocks(&mut r, 2);
+    assert!(level(&r, 0) > 0.9 && level(&r, 1) < 0.01, "{} {}", level(&r, 0), level(&r, 1));
+    pasted.mixer[3].effects.remove(0);
+    r.set_project(Arc::new(pasted));
+    blocks(&mut r, 2);
+    assert!(level(&r, 0) < 0.01, "the copy is still down: {}", level(&r, 0));
+}
+
+#[test]
+fn an_envelope_keeps_its_place_when_what_it_drives_moves_up_its_insert() {
+    let bank = Arc::new(SampleBank::new());
+    // A reverb, a filter and a controller with a slow attack that drives the filter's cutoff.
+    let mut p = keyed(&[(ev::ATTACK, 200.0), (ev::SUSTAIN, 0.0)]);
+    let mut envelope = p.mixer[3].effects.remove(0);
+    envelope.link = Some(Target::EffectParam { insert: 3, slot: 1, param: 0 });
+    p.mixer[3].effects = vec![slot(Plugin::new(PluginKind::Reverb)), slot(Plugin::new(PluginKind::Filter)), envelope];
+    let mut r = Renderer::new(Arc::new(p.clone()), bank, RATE as f32);
+    r.note_on(0, 60, 1.0);
+    blocks(&mut r, 4);
+    let before = r.fx.get(3).and_then(|chain| chain.level(2)).unwrap_or(f32::NAN);
+    assert!(before > 0.1 && before < 0.5, "part way up: {before}");
+    // The reverb is deleted: the filter and the controller move up, and the link with them.
+    let mut edited = p.clone();
+    edited.mixer[3].effects.remove(0);
+    if let Some(slot) = edited.mixer[3].effects.get_mut(1) {
+        slot.link = Some(Target::EffectParam { insert: 3, slot: 0, param: 0 });
+    }
+    r.set_project(Arc::new(edited));
+    blocks(&mut r, 2);
+    let after = r.fx.get(3).and_then(|chain| chain.level(1)).unwrap_or(f32::NAN);
+    assert!(after > before, "still rising: {after} after {before}");
+}
+
+#[test]
+fn envelope_controllers_moved_past_each_other_keep_their_own_envelopes() {
+    let bank = Arc::new(SampleBank::new());
+    let level = |r: &Renderer, slot: usize| r.fx.get(3).and_then(|chain| chain.level(slot)).unwrap_or(f32::NAN);
+    // One controller listens to channel 1, which plays, and the one below it to channel 2.
+    let mut p = keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 1.0), (ev::RELEASE, 500.0)]);
+    let mut second = EffectSlot { plugin: p.mixer[3].effects[0].plugin.clone(), ..EffectSlot::default() };
+    second.plugin.set(ev::CHANNEL, 2.0);
+    p.mixer[3].effects.push(second);
+    let mut r = Renderer::new(Arc::new(p.clone()), bank, RATE as f32);
+    r.note_on(0, 60, 1.0);
+    blocks(&mut r, 4);
+    assert!(level(&r, 0) > 0.9 && level(&r, 1) < 0.01, "{} {}", level(&r, 0), level(&r, 1));
+    // The second is moved above the first: each envelope goes with its controller.
+    let mut moved = p.clone();
+    moved.mixer[3].effects.swap(0, 1);
+    r.set_project(Arc::new(moved));
+    blocks(&mut r, 2);
+    assert!(level(&r, 0) < 0.01 && level(&r, 1) > 0.9, "{} {}", level(&r, 0), level(&r, 1));
 }
 
 #[test]

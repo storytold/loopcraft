@@ -70,14 +70,19 @@ impl Hosted for Touched {
     }
 }
 
+/// The loads of the plugin with uid [`COUNTED`], which only the test that counts them uses: the
+/// other tests load theirs at the same time.
 static LOADS: AtomicUsize = AtomicUsize::new(0);
+const COUNTED: u64 = 77;
 
 struct Stand;
 
 impl Loader for Stand {
     fn load(&self, entry: &Entry, _state: &[u8], _rate: f32, max_block: usize) -> Result<Box<dyn Hosted>, String> {
         assert_eq!(max_block, hosted::MAX_BLOCK);
-        LOADS.fetch_add(1, Ordering::SeqCst);
+        if entry.uid == COUNTED {
+            LOADS.fetch_add(1, Ordering::SeqCst);
+        }
         match entry.id.as_str() {
             "held" => Ok(Box::new(Held(Vec::new()))),
             "half" => Ok(Box::new(Half)),
@@ -156,7 +161,9 @@ fn a_hosted_effect_works_on_its_track_and_one_that_does_not_load_passes_the_soun
 
 #[test]
 fn a_held_note_ends_with_its_note_off_and_the_copies_survive_a_new_build() {
-    let p = Arc::new(project());
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("held", COUNTED), true);
+    let p = Arc::new(p);
     let mut r = Renderer::new(p.clone(), Arc::new(SampleBank::new()), 8000.0);
     let mut out = vec![0.0; 2 * 256];
     r.note_on(0, 60, 1.0);
@@ -169,7 +176,7 @@ fn a_held_note_ends_with_its_note_off_and_the_copies_survive_a_new_build() {
     let before = LOADS.load(Ordering::SeqCst);
     let rebuilt = Hosts::build(&p, 8000.0, &r.hosts());
     assert_eq!(LOADS.load(Ordering::SeqCst), before, "a build keeps the copies it can");
-    assert!(Arc::ptr_eq(rebuilt.get(1).unwrap(), r.hosts().get(1).unwrap()));
+    assert!(Arc::ptr_eq(rebuilt.get(COUNTED).unwrap(), r.hosts().get(COUNTED).unwrap()));
     let _ = Hosts::build(&p, 16000.0, &r.hosts());
     assert_eq!(LOADS.load(Ordering::SeqCst), before + 1, "a new rate loads it again");
 

@@ -263,10 +263,15 @@ impl Basis {
         fn effects(project: &Project, insert: usize) -> &[EffectSlot] {
             project.mixer.get(insert).map_or(&[], |insert| &insert.effects)
         }
+        /// Which effect each Envelope Controller of `effects` is ([`EffectSlot::instance`]), and where.
+        fn envelopes(effects: &[EffectSlot]) -> impl Iterator<Item = (usize, u64)> + '_ {
+            effects.iter().enumerate().filter(|(_, slot)| slot.plugin.kind == PluginKind::EnvelopeController).map(|(at, slot)| (at, slot.instance))
+        }
         let chain = |i: usize| {
             let (now, before) = (effects(project, i), effects(&self.project, i));
-            // The renderer's chain keeps its memory while it is still the right one.
-            let kept = rate == self.rate && i < self.inserts && kinds(now).eq(kinds(before));
+            // The renderer's chain keeps its memory while it is still the right one: its Envelope
+            // Controllers the same ones in the same places too, or what each heard would be another's.
+            let kept = rate == self.rate && i < self.inserts && kinds(now).eq(kinds(before)) && envelopes(now).eq(envelopes(before));
             if kept {
                 FxChain::default()
             } else {

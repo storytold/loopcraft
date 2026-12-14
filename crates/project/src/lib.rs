@@ -640,7 +640,7 @@ fn track_height<'de, D: serde::Deserializer<'de>>(de: D) -> Result<f32, D::Error
     Height::deserialize(de)?.points().ok_or_else(|| serde::de::Error::custom("a track height is points or small, normal or large"))
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EffectSlot {
     pub plugin: Plugin,
@@ -653,11 +653,38 @@ pub struct EffectSlot {
     /// A controller only ([`PluginKind::controller`]): what its level drives ([`Project::can_link`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<Target>,
+    /// Which effect this is while the app runs: the same through edits of the project (a copy of
+    /// the project keeps it), another for every effect made, loaded or pasted
+    /// ([`EffectSlot::renew`]). The renderer knows an effect by it as the effects around it change.
+    /// Never saved, and no part of what the effect is ([`PartialEq`]).
+    #[serde(skip, default = "next_instance")]
+    pub instance: u64,
+}
+
+/// A number no effect made before has had ([`EffectSlot::instance`]).
+fn next_instance() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl EffectSlot {
+    /// Makes this another effect for the renderer ([`EffectSlot::instance`]): for a copy that is
+    /// put in beside, or in place of, the effect it is a copy of.
+    pub fn renew(&mut self) {
+        self.instance = next_instance();
+    }
 }
 
 impl Default for EffectSlot {
     fn default() -> Self {
-        EffectSlot { plugin: Plugin::new(PluginKind::Reverb), enabled: true, mix: 1.0, smart_disable: false, link: None }
+        EffectSlot { plugin: Plugin::new(PluginKind::Reverb), enabled: true, mix: 1.0, smart_disable: false, link: None, instance: next_instance() }
+    }
+}
+
+impl PartialEq for EffectSlot {
+    fn eq(&self, other: &Self) -> bool {
+        let EffectSlot { plugin, enabled, mix, smart_disable, link, instance: _ } = self;
+        (plugin, enabled, mix, smart_disable, link) == (&other.plugin, &other.enabled, &other.mix, &other.smart_disable, &other.link)
     }
 }
 
