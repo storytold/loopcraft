@@ -536,10 +536,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         );
         app.focus.cell(ui, resp.id, item(i));
         let selected = app.session.pattern == i && app.playlist.source.is_none();
-        // To a screen reader the row is the pattern by name, selected or not.
+        // To a screen reader the row is the pattern by name, a button that is pressed while the
+        // pattern is the one selected for placing (pressing it selects it).
         widgets::access(app, ui, resp.id, |node| {
             node.set_label(pat.name.as_str());
-            node.set_selected(selected);
+            node.set_toggled(selected.into());
         });
         picked(&p, picker, row, selected, resp.contains_pointer(), t::rgb_of(pat.color));
         // The key at its right end opens it, as a double-click does: a control of its own, so that
