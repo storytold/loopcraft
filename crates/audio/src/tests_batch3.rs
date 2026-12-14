@@ -657,6 +657,23 @@ fn string_ensemble_spreads_each_partial_and_mixes_its_ranks() {
     assert!(note(0.1, 2.0).len() > note(0.1, 0.1).len() + 44100);
 }
 
+#[test]
+fn string_ensemble_vibrato_depth_moves_a_held_note() {
+    let on_pitch = |x: &[f32]| density(x, 877.0, 883.0) * 6.0 / (density(x, 840.0, 920.0) * 80.0);
+    let mut ch = Channel {
+        plugin: plugin_with(PluginKind::Strings, &[(sg::ATTACK, 0.005), (sg::VIBRATO, 0.0), (sg::BODY, 0.0), (sg::ENSEMBLE, 0.0)]),
+        ..Channel::default()
+    };
+    let mut v = voice::Voice::new(0, &ch, &SampleBank::new(), None, SR, 81, 1.0, 0.0, 0, f64::INFINITY, 0.0).unwrap();
+    let play = |v: &mut voice::Voice| std::iter::from_fn(|| v.next()).take(2 * 44100).map(|f| f.0).collect::<Vec<f32>>();
+    let still = play(&mut v);
+    // The depth is turned up while the note is held (as automation does): the note takes it.
+    ch.plugin.set(sg::VIBRATO, 50.0);
+    v.follow(&ch);
+    let moving = play(&mut v);
+    assert!(on_pitch(&still[8820..]) > 0.99 && on_pitch(&moving[8820..]) < 0.7, "{} {}", on_pitch(&still[8820..]), on_pitch(&moving[8820..]));
+}
+
 // ---- noise & tone ----
 
 #[test]

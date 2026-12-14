@@ -949,6 +949,24 @@ fn automated_bar(mut p: Project, target: Target, from: f32, to: f32) -> Arc<Proj
 }
 
 #[test]
+fn dense_automation_of_other_targets_leaves_song_time_alone_and_costs_it_nothing() {
+    let ramp = automated_bar(kick_pattern(), Target::Tempo, tempo_value(60.0), tempo_value(120.0));
+    let mut p = (*ramp).clone();
+    // Forty volume curves of a point a tick each, the most a clip holds, past the tempo clip.
+    let points = 16_384u32;
+    for i in 0..40 {
+        let curve = (0..points).map(|t| AutoPoint::at(t, (t % 7) as f32 / 7.0)).collect();
+        p.automation.push(AutomationClip { target: Target::ChannelVolume { channel: 0 }, points: curve, ..AutomationClip::default() });
+        let source = ClipSource::Automation { index: p.automation.len() - 1 };
+        p.clips.push(Clip { track: 2 + i, start: 0, len: points, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    }
+    let started = std::time::Instant::now();
+    let (dense, plain) = (song_secs(&p, f64::from(points)), song_secs(&ramp, f64::from(points)));
+    assert!((dense - plain).abs() < 1e-9, "{dense} {plain}");
+    assert!(started.elapsed().as_secs_f64() < 1.0, "{:?}", started.elapsed());
+}
+
+#[test]
 fn a_tempo_ramp_makes_its_bar_last_as_long_as_the_curve_says() {
     let p = automated_bar(kick_pattern(), Target::Tempo, tempo_value(60.0), tempo_value(120.0));
     // Beats along a ramp from 60 BPM take 4 · ln(tempo reached / 60) seconds: 2.77 for the bar,

@@ -236,8 +236,8 @@ window is covered step by step in the [user manual](docs/manual/README.md).
 - **Look and layout.** Three themes (Charcoal, Dark and Light), interface scale, trimmable toolbars, and
   a tiled desk whose windows float from their title bars, or a layout where windows float over the workspace.
 - **Keyboard and screen readers.** Tab, the arrows and Ctrl+F6 reach every control; every control tells
-  a screen reader its role, name and value. High contrast and reduce motion are in the settings
-  ([`docs/accessibility.md`](docs/accessibility.md)).
+  a screen reader its role, name and value. High contrast, reduce motion and interface scale follow the
+  system's own settings, or are set in the settings ([`docs/accessibility.md`](docs/accessibility.md)).
 
 **What's missing:** many more instruments and effects, plugin parameters as automation targets, signed
 installers and a hosted web app. If something on that list matters to you, [tell us](https://discord.gg/artcraft):

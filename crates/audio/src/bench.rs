@@ -147,7 +147,7 @@ pub(super) fn one_effect(plugin: Plugin, sr: u32) -> (fx::FxChain, Impulses, Vec
     let slots = vec![EffectSlot { plugin, ..EffectSlot::default() }];
     let mut p = Project::default();
     p.mixer[1].effects = slots.clone();
-    (fx::FxChain::new(&slots, sr as f32), Impulses::build(&p, sr as f32, &Impulses::default()), slots)
+    (fx::FxChain::new(&slots, sr as f32), Impulses::build(&p, &SampleBank::new(), sr as f32, &Impulses::default()), slots)
 }
 
 /// Runs `chain` over the next `block` frames of `input` (from `at`, round and round), keyed by

@@ -27,6 +27,7 @@ mod midi_in;
 mod midi_out;
 mod plugins;
 mod profile_root;
+mod system_settings;
 
 /// Whether LoopCraft draws its own title bar and window buttons: always on Windows, never on macOS
 /// (the system's traffic lights and title bar stay). On Linux and the BSDs the suite's shared rule
@@ -237,10 +238,12 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let wake_in = cc.egui_ctx.clone();
             let wake_out = cc.egui_ctx.clone();
+            let display = raw_window_handle::HasDisplayHandle::display_handle(cc).ok().map(|handle| handle.as_raw());
             let mut app = LoopcraftApp::new(session)
                 .with_file_picker(Box::new(pick_file))
                 .with_audio_recorder(Box::new(audio_in::CpalIn::new(input).with_waker(move || wake_in.request_repaint())))
                 .with_audio_settings(Box::new(audio.with_waker(move || wake_out.request_repaint())))
+                .with_system_settings(Box::new(system_settings::SystemSettings::new(cc.egui_ctx.clone(), display)))
                 .with_context(&cc.egui_ctx)
                 .with_plugin_host(Box::new(plugins::Plugins))
                 .with_recovery();

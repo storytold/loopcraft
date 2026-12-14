@@ -632,7 +632,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     }
 
-    // Track headers and row separators.
+    // Track headers and row separators. The track whose header a drag out of the browser is over.
+    let mut dropped_on_head = None;
     let h = p.with_clip_rect(heads);
     for (i, track) in project.tracks.iter().enumerate() {
         let (y, tall) = (y_of(i), h_of(i));
@@ -662,10 +663,24 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let slot = |col: usize| focus::Cell::at(headed, col, i).stop(headed);
         let after_lock = usize::from(track.locked);
         let id = format!("playlist.track{i}");
+        // The track's whole row of the header column (the gaps around the block and the strip up
+        // to the grid too) takes a drag out of the browser. It only senses the pointer, so the name
+        // and the keys over it, laid out after it, keep their clicks.
+        let whole_head = Rect::from_min_size(pos2(heads.left(), y), vec2(heads.width(), tall)).intersect(heads);
+        if whole_head.is_positive() {
+            let hint = "Track header: drop a sound, a pattern or an automation clip from the browser here to place it on this track at the playhead";
+            let resp = widgets::hit(app, ui, &format!("{id}.head"), whole_head, Sense::hover(), hint);
+            if app.drag.is_some() && resp.contains_pointer() {
+                dropped_on_head = Some(i);
+            }
+        }
         let mut chosen: Option<(&str, Value)> = None;
         if name_rect.is_positive() {
             let resp =
                 widgets::hit(app, ui, &format!("{id}.name"), name_rect, Sense::click(), "Track: double-click (or Enter) to rename, right-click for its menu");
+            if app.drag.is_some() && resp.contains_pointer() {
+                dropped_on_head = Some(i);
+            }
             app.focus.cell(ui, resp.id, slot(0));
             // (A press from the keyboard is no click of the mouse: Enter renames, as a double-click does.)
             if resp.double_clicked() || resp.clicked() && !resp.clicked_by(PointerButton::Primary) {
@@ -914,25 +929,6 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }));
     }
 
-    // Something dragged out of the browser: the track and the grid line it would land on. Over a
-    // track's header it lands on that track at the playhead.
-    let lands = grid.union(heads);
-    if app.drag.is_some()
-        && let Some(pos) = ui.ctx().pointer_latest_pos().filter(|pos| lands.contains(*pos) && ui.rect_contains_pointer(lands))
-    {
-        // (The playhead is the song's: in pattern mode it stands at the start.)
-        let at = match grid.contains(pos) {
-            true => tick_of(pos.x),
-            false if app.session.song_mode => app.transport.tick as f32,
-            false => 0.0,
-        };
-        let (track, start) = (track_of(pos.y), on_grid(at));
-        if app.offer_drop(|payload| payload.on_playlist(track, start)) {
-            let landing = Rect::from_min_size(pos2(x_of(start as f32), y_of(track)), vec2((bar as f32 * ppt).max(24.0), h_of(track)));
-            p.with_clip_rect(grid).rect_stroke(landing.shrink(1.0), 2.0, Stroke::new(1.5, t::ACCENT()), egui::StrokeKind::Inside);
-        }
-    }
-
     // Playhead (the playlist follows song mode only).
     if app.session.song_mode {
         let x = x_of(app.transport.tick as f32);
@@ -1046,6 +1042,25 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     widgets::access(app, ui, resp.id, |node| {
         node.set_label(format!("Playlist, {} clips on {} tracks, {} selected", project.clips.len(), project.tracks.len(), app.playlist.selected.len()));
     });
+    // Something dragged out of the browser, over the grid (`playlist.grid`) or a track's header
+    // (`playlist.track<n>.head`, or its name over it): the track and the grid line it would land
+    // on. On a header it lands on that track at the playhead (the song's: in pattern mode it stands at the start).
+    if app.drag.is_some()
+        && let Some(pos) = ui.ctx().pointer_latest_pos()
+    {
+        let over_grid = resp.contains_pointer() && grid.contains(pos);
+        let place = match (over_grid, dropped_on_head) {
+            (true, _) => Some((track_of(pos.y), on_grid(tick_of(pos.x)))),
+            (false, Some(track)) => Some((track, on_grid(if app.session.song_mode { app.transport.tick as f32 } else { 0.0 }))),
+            (false, None) => None,
+        };
+        if let Some((track, start)) = place
+            && app.offer_drop(|payload| payload.on_playlist(track, start))
+        {
+            let landing = Rect::from_min_size(pos2(x_of(start as f32), y_of(track)), vec2((bar as f32 * ppt).max(24.0), h_of(track)));
+            p.with_clip_rect(grid).rect_stroke(landing.shrink(1.0), 2.0, Stroke::new(1.5, t::ACCENT()), egui::StrokeKind::Inside);
+        }
+    }
     // The keyboard's cursor, while the grid has the keyboard: kept in sight, ringed in the focus
     // colour, and told to a screen reader as where it stands ("track 2, bar 2 beat 3").
     let keys = app.focus.canvas(ui, &resp);

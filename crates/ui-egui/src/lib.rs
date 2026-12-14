@@ -17,6 +17,7 @@ mod autocurve;
 mod autoedit;
 mod browser;
 mod composer;
+mod contributors;
 mod control;
 mod controllers;
 mod export;
@@ -187,6 +188,36 @@ pub trait AudioSettingsHost {
     /// How late what is played is heard, as far as the open output says.
     fn latency(&self) -> Option<Latency> {
         None
+    }
+}
+
+/// What the operating system's own accessibility settings say, as far as the platform reports
+/// them: `None` is a setting it does not report (or could not be read).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SystemSight {
+    /// A high-contrast mode or "increase contrast" is on.
+    pub high_contrast: Option<bool>,
+    /// How much larger the system draws its text (1.0 is as it comes).
+    pub text_scale: Option<f64>,
+    /// The window system already puts the text size in the window's own scale (X11 desktops that
+    /// turn it into the Xft DPI). The interface is then zoomed only by what the window's scale
+    /// does not carry, so the text size counts once.
+    pub text_scale_in_window: bool,
+    /// Animations are switched off, or "reduce motion" is on.
+    pub reduce_motion: Option<bool>,
+}
+
+/// The system's accessibility settings, supplied by hosts that can read them. Interface scale,
+/// high contrast and reduce motion follow them unless the user chose otherwise in Settings.
+pub trait SystemSettingsHost {
+    /// What the settings say now, when that differs from what was last answered (the first call
+    /// answers whatever is known). Called every frame: reading the system belongs elsewhere.
+    fn poll(&mut self) -> Option<SystemSight>;
+    /// The first reading is still on its way (not: it came, and found nothing). The workspace is
+    /// first drawn once it is in, so it is not first seen at a scale and contrast nobody chose;
+    /// a reader that stalls holds it back for a moment at most.
+    fn waiting(&self) -> bool {
+        false
     }
 }
 
@@ -477,6 +508,8 @@ pub(crate) enum DragPayload {
     File(String, String),
     Plugin(PluginKind),
     Pattern(usize),
+    /// An automation clip of the project, by its index.
+    Automation(usize),
 }
 
 /// A drag out of the browser: what it carries, the lettering that follows the pointer, and the
@@ -485,6 +518,18 @@ pub(crate) struct Drag {
     pub payload: DragPayload,
     label: String,
     drop: Option<(&'static str, Value)>,
+    /// Whether a panel under the pointer answered this frame, taking the drop or turning it down:
+    /// either way what it covers (a mixer strip behind it) is not offered the drop.
+    claimed: bool,
+    /// The layer the mixer was drawn on this frame: its strips take a drop only where it is in front.
+    mixer: Option<egui::LayerId>,
+}
+
+/// What a keyboard shortcut runs: a command, by id, or one of the user's scripts, by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Bound {
+    Command(&'static str),
+    Script(String),
 }
 
 pub struct LoopcraftApp {
@@ -565,14 +610,16 @@ pub struct LoopcraftApp {
     /// Notes held on the typing keyboard and on MIDI inputs: the note, its channel, the tick it
     /// went down and how hard (see [`LoopcraftApp::play`]).
     held: Vec<(u8, usize, f64, Option<f32>)>,
-    /// A MIDI keyboard's sustain pedal is down, and the keys let go while it is, still sounding.
-    pedal: bool,
+    /// The MIDI channels whose sustain pedal is down, and the keys let go while one is, still
+    /// sounding.
+    pedal: Vec<u8>,
     sustained: Vec<u8>,
-    /// The channel a MIDI keyboard's pitch wheel bent, while it is off its middle.
-    bent: Option<usize>,
+    /// The channel a MIDI keyboard's pitch wheel bent, while it is off its middle, and the MIDI
+    /// channel of that wheel.
+    bent: Option<(usize, u8)>,
     /// The shortcuts as the preferences have them, most modifiers first, and the preferences
     /// revision they were read at.
-    bound: (Option<u64>, Vec<(egui::KeyboardShortcut, &'static str)>),
+    bound: (Option<u64>, Vec<(egui::KeyboardShortcut, Bound)>),
     recorder: Option<Box<dyn AudioRecorder>>,
     pub(crate) plugin_host: Option<Box<dyn PluginHost>>,
     /// Last frame's answer to "should the audio input be captured now?".
@@ -666,7 +713,7 @@ impl LoopcraftApp {
             lead: LeadIn::None,
             pass: (false, 0.0),
             held: Vec::new(),
-            pedal: false,
+            pedal: Vec::new(),
             sustained: Vec::new(),
             bent: None,
             bound: (None, Vec::new()),
@@ -731,6 +778,14 @@ impl LoopcraftApp {
         self
     }
 
+    /// For hosts that can read the system's accessibility settings: interface scale, high contrast
+    /// and reduce motion follow them, from the first frame and whenever they change, unless the
+    /// user set them in Settings.
+    pub fn with_system_settings(mut self, host: Box<dyn SystemSettingsHost>) -> Self {
+        self.settings.attach_system(host);
+        self
+    }
+
     /// For hosts with MIDI input ports: the ones switched on in the settings play the selected
     /// channel, as the typing keyboard does.
     pub fn with_midi_input(mut self, host: Box<dyn midi::MidiInputHost>) -> Self {
@@ -751,6 +806,11 @@ impl LoopcraftApp {
         theme::install_fonts(ctx);
         theme::set(self.session.view.theme);
         theme::install(ctx);
+        // The interface scale is LoopCraft's (Settings, or the system's): egui's own zoom keys
+        // would change it behind the setting's back.
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
+        // Interface scale, high contrast and reduce motion as known now, before the first pass.
+        settings::follow(&mut self, ctx, true);
         self.styled = true;
         self.fonts_ready = true;
         self
@@ -926,7 +986,10 @@ impl LoopcraftApp {
         self.notice.clear();
         match self.session.execute(id, &params) {
             Ok(v) => {
-                self.status.clear();
+                // What the command did but warns about (a file it could not read or play) is shown
+                // as an error would be: the command still did what it could.
+                let warned: Vec<&str> = v["warnings"].as_array().map_or(Vec::new(), |w| w.iter().filter_map(Value::as_str).collect());
+                self.status = warned.join("; ");
                 // A plugin added by hand opens its editor. (A command from outside does not come
                 // this way, and a channel made for a file is not asked to show its knobs.)
                 let added = match id {
@@ -944,6 +1007,14 @@ impl LoopcraftApp {
                 };
                 if let Some(target) = added {
                     self.open_plugin(target);
+                }
+                // What a MIDI import left out of the file is said, however it was started (the
+                // dialog, a drop, a one-part file the dialog imports at once, or after the question
+                // about unsaved work).
+                if matches!(id, "file.importMidi" | "view.midiImport")
+                    && let Some(report) = midiimport::report(&v)
+                {
+                    self.notice = report;
                 }
                 Some(v)
             }
@@ -1280,7 +1351,8 @@ impl LoopcraftApp {
                         self.notice = "Diagnostics copied".into();
                     }
                 });
-                ui.add_space(8.0);
+                let section = ui.collapsing("Contributors", |ui| crate::contributors::show(self, ui));
+                self.register("about.contributors", section.header_response.rect);
             },
         );
         self.session.view.about = open && !self.escaped(ctx, id);
@@ -1302,27 +1374,39 @@ impl LoopcraftApp {
 
     /// Starts a drag out of the browser.
     pub(crate) fn start_drag(&mut self, payload: DragPayload, label: &str) {
-        self.drag = Some(Drag { payload, label: label.to_string(), drop: None });
+        self.drag = Some(Drag { payload, label: label.to_string(), drop: None, claimed: false, mixer: None });
     }
 
     /// A panel under a drag out of the browser says what letting go there would do. Returns whether
-    /// that is anything, for the panel to mark the place.
+    /// that is anything, for the panel to mark the place. Nothing means no drop there at all.
     pub(crate) fn offer_drop(&mut self, offer: impl FnOnce(&DragPayload) -> Option<(&'static str, Value)>) -> bool {
         let Some(drag) = &mut self.drag else { return false };
+        drag.claimed = true;
         drag.drop = offer(&drag.payload);
         drag.drop.is_some()
     }
 
+    /// The mixer, drawn on `layer` while something is dragged out of the browser: its strips take
+    /// what is let go over them where no other window is in front of it.
+    pub(crate) fn mixer_under_drag(&mut self, layer: egui::LayerId) {
+        if let Some(drag) = &mut self.drag {
+            drag.mixer = Some(layer);
+        }
+    }
+
     /// The drag out of the browser, once the panels have made their offers: its lettering follows
     /// the pointer, letting go runs the offer and Esc lets it fall. The mixer makes no offer of
-    /// its own: an effect goes to the track whose controls are under the pointer.
+    /// its own: an effect goes to the track whose controls are under the pointer, unless a panel in
+    /// front of them answered for the place.
     fn finish_drag(&mut self, ctx: &egui::Context) {
         let Some(mut drag) = self.drag.take() else { return };
         let (pos, down, cancel) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.key_pressed(egui::Key::Escape)));
         let Some(pos) = pos.filter(|_| !cancel) else { return };
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag")));
         let mut drop = drag.drop.take();
-        if drop.is_none() {
+        // (Docked, the mixer shares the workspace's layer, which no window is over.)
+        let mixer_in_front = drag.mixer.take().is_some_and(|mixer| ctx.layer_id_at(pos).is_none_or(|top| top == mixer));
+        if !std::mem::take(&mut drag.claimed) && mixer_in_front {
             let strips = self.widgets.iter().filter_map(|(id, rect)| Some((id.strip_prefix("mixer.")?.split('.').next()?.parse::<usize>().ok()?, *rect)));
             let strip = strips.fold(std::collections::BTreeMap::new(), |mut all, (i, rect)| {
                 all.entry(i).and_modify(|strip: &mut Rect| *strip = strip.union(rect)).or_insert(rect);
@@ -1362,16 +1446,23 @@ impl LoopcraftApp {
         let (typing, focused) = (ctx.text_edit_focused(), ctx.egui_wants_keyboard_input());
         let revision = prefs::revision();
         if self.bound.0 != Some(revision) {
-            let mut bound: Vec<_> = COMMANDS.iter().filter_map(|c| Some((control::parse_shortcut(&prefs::shortcut_of(c.id))?, c.id))).collect();
+            // The piano roll grid's commands run from its own keys only (`piano`), while it has the keyboard.
+            let everywhere = COMMANDS.iter().filter(|c| !loopcraft_engine::gridkeys::on_grid(c.id));
+            let commands = everywhere.filter_map(|c| Some((control::parse_shortcut(&prefs::shortcut_of(c.id))?, Bound::Command(c.id))));
+            let scripts = prefs::script_shortcuts().into_iter().filter_map(|(name, keys)| Some((control::parse_shortcut(&keys)?, Bound::Script(name))));
+            let mut bound: Vec<_> = commands.chain(scripts).collect();
             // Most modifiers first: Ctrl+Shift+Z must win over Ctrl+Z.
             bound.sort_by_key(|(s, _)| std::cmp::Reverse(u8::from(s.modifiers.shift) + u8::from(s.modifiers.alt) + u8::from(s.modifiers.command)));
             self.bound = (Some(revision), bound);
         }
         // Lent out while the commands run: they borrow the whole app.
         let bound = std::mem::take(&mut self.bound.1);
-        for &(shortcut, id) in &bound {
+        for (shortcut, target) in &bound {
+            let shortcut = *shortcut;
             // Over the playlist, cut, copy, paste and duplicate are the playlist's; over the audio editor, its own.
-            if self.playlist.claims(ctx, id) || audioedit::claims(ctx, id) {
+            if let Bound::Command(id) = target
+                && (self.playlist.claims(ctx, id) || audioedit::claims(ctx, id))
+            {
                 continue;
             }
             // (A canvas has nothing for Space to press: there it plays, as it does with nothing focused.)
@@ -1380,7 +1471,10 @@ impl LoopcraftApp {
             if kept || !ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
                 continue;
             }
-            self.invoke(id);
+            match target {
+                Bound::Command(id) => self.invoke(id),
+                Bound::Script(name) => scripts::run(self, name),
+            }
         }
         self.bound.1 = bound;
     }
@@ -1414,17 +1508,20 @@ impl LoopcraftApp {
         let sustained = self.sustained.iter().position(|key| *key == note).map(|at| self.sustained.swap_remove(at));
         if on && sustained.is_some() {
             self.sound(note, false, None);
-        } else if !on && self.pedal && self.held.iter().any(|held| held.0 == note) {
+        } else if !on && !self.pedal.is_empty() && self.held.iter().any(|held| held.0 == note) {
             self.sustained.push(note);
             return;
         }
         self.sound(note, on, vel);
     }
 
-    /// The sustain pedal went down, or came up and ended the keys it held.
-    fn pedal(&mut self, down: bool) {
-        self.pedal = down;
-        if !down {
+    /// The sustain pedal of MIDI channel `channel` went down, or came up: with no pedal down any
+    /// more, the keys they held end.
+    fn pedal(&mut self, channel: u8, down: bool) {
+        self.pedal.retain(|c| *c != channel);
+        if down {
+            self.pedal.push(channel);
+        } else if self.pedal.is_empty() {
             for key in std::mem::take(&mut self.sustained) {
                 self.sound(key, false, None);
             }
@@ -1467,17 +1564,18 @@ impl LoopcraftApp {
     /// Notes from the MIDI inputs play and record as the typing keyboard's do, at their own
     /// velocity through their port's curve (Settings ▸ MIDI), whether or not the typing keyboard
     /// is on. The sustain pedal holds keys let go, the pitch wheel bends the selected channel and
-    /// key pressure goes to its hosted instrument. Controllers move what they are linked to; an
-    /// external clock moves the transport.
+    /// key pressure goes to its hosted instrument. Controllers move what they are linked to (a
+    /// linked wheel or pedal then neither bends nor holds); an external clock moves the transport.
     fn midi_input(&mut self) {
         // The wheel bends the selected channel: one bent before goes back to its middle.
-        if let Some(old) = self.bent.filter(|old| *old != self.session.channel) {
+        if let Some((old, _)) = self.bent.filter(|(old, _)| *old != self.session.channel) {
             self.bent = None;
             self.exec("channel.bend", json!({"channel": old, "amount": 0}));
         }
         // shortcut: notes are taken once a frame, so they sound up to a frame late; hand them to
         // the renderer from the MIDI thread when that is too loose.
-        let (mut moved, mut pressed, mut bend) = (Vec::<midi::MidiControl>::new(), Vec::<(Option<u8>, f32)>::new(), None);
+        let (mut moved, mut pressed, mut bend) = (Vec::<(midi::MidiControl, usize)>::new(), Vec::<(Option<u8>, f32)>::new(), None);
+        let mut routing = None;
         for (port, event) in self.settings.midi_events() {
             match event {
                 midi::MidiEvent::Note(note) if perform::midi(self, note) => {}
@@ -1485,15 +1583,30 @@ impl LoopcraftApp {
                     let vel = prefs::velocity_of(&port).apply(note.vel);
                     self.play(note.key, vel > 0, Some(f32::from(vel) / 127.0));
                 }
-                midi::MidiEvent::Control(control) => match control.pedal() {
-                    Some(down) => self.pedal(down),
-                    // A sweep is many messages: only where each controller stands by now is acted on.
-                    None => {
-                        bend = control.bend().or(bend);
-                        moved.retain(|m| (m.channel, m.cc) != (control.channel, control.cc));
-                        moved.push(control);
+                midi::MidiEvent::Control(control) => {
+                    let routing = routing.get_or_insert_with(|| controllers::Routing::new(self));
+                    let route = routing.route(&self.session.project, &control);
+                    if route.sent {
+                        // A sweep is many messages: only where each controller stands by now is
+                        // acted on, in the order they first moved, as long as nothing is learned
+                        // in between (that can change what the rest of the sweep moves).
+                        let at = (control.channel, control.cc, routing.learned);
+                        match moved.iter_mut().find(|(m, learned)| (m.channel, m.cc, *learned) == at) {
+                            Some(m) => m.0 = control,
+                            None => moved.push((control, routing.learned)),
+                        }
                     }
-                },
+                    match (route.linked, control.pedal()) {
+                        (false, Some(down)) => self.pedal(control.channel, down),
+                        (false, None) => bend = control.bend().map(|amount| (amount, control.channel)).or(bend),
+                        // Taken by a link, the pedal lets go of what it held and the wheel of its bend.
+                        (true, Some(_)) if self.pedal.contains(&control.channel) => self.pedal(control.channel, false),
+                        (true, None) if control.bend().is_some() && self.bent.is_some_and(|(_, wheel)| wheel == control.channel) => {
+                            bend = bend.or(Some((0.0, control.channel)));
+                        }
+                        (true, _) => {}
+                    }
+                }
                 midi::MidiEvent::Pressure { key, value, .. } => {
                     pressed.retain(|p| p.0 != key);
                     pressed.push((key, value));
@@ -1501,20 +1614,21 @@ impl LoopcraftApp {
                 midi::MidiEvent::Sync { message, micros } => controllers::clocked(self, message, micros),
             }
         }
-        if let Some(amount) = bend {
+        if let Some((amount, wheel)) = bend {
             let channel = self.session.channel;
-            self.bent = (amount != 0.0).then_some(channel);
+            self.bent = (amount != 0.0).then_some((channel, wheel));
             self.exec("channel.bend", json!({"channel": channel, "amount": amount, "drag": "wheel"}));
         }
         for (key, amount) in pressed {
             self.exec("channel.pressure", json!({"channel": self.session.channel, "key": key, "amount": amount, "drag": "pressure"}));
         }
-        controllers::moved(self, &moved);
+        controllers::moved(self, &moved.into_iter().map(|(control, _)| control).collect::<Vec<_>>());
     }
 
     /// What the keyboards do this frame. A shortcut cell that is waiting for its combination
     /// takes the computer keyboard whole.
     fn keyboards(&mut self, ctx: &egui::Context) {
+        self.forget_said();
         if !settings::capture(self, ctx) {
             self.shortcuts(ctx);
             focus::keys(self, ctx);
@@ -2663,6 +2777,15 @@ impl LoopcraftApp {
 
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Before anything is drawn: the theme's high contrast, reduce motion and scale as the
+        // preferences and the system's settings have them now. The workspace is first drawn once
+        // the system's first answer is in (or has been waited for a moment), and at the scale it
+        // brings: one that arrives in a pass takes from the next, which this pass was not
+        // measured for.
+        let rescaled = settings::follow(self, &ctx, false);
+        if settings::hold_workspace(self, &ctx, rescaled) {
+            return;
+        }
         self.record_pass();
         self.keyboards(&ctx);
         self.midi_output();

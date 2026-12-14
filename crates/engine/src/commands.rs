@@ -170,6 +170,14 @@ pub const CORE: &[Command] = &[
     cmd("edit.copy", "Copy", "Edit/Copy", "Ctrl+C", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, false)),
     cmd("edit.cut", "Cut", "Edit/Cut", "Ctrl+X", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, true)),
     cmd("edit.paste", "Paste", "Edit/Paste", "Ctrl+V", "channel?, pattern?, start? (ticks; the copied position when omitted)", paste_notes),
+    cmd(
+        "note.pastePattern",
+        "Paste pattern notes",
+        "",
+        "",
+        "from (the pattern whose notes for the channel are pasted), channel?, pattern?, start? (ticks; where that pattern's start lands, default 0)",
+        paste_pattern,
+    ),
     cmd("note.clear", "Delete all notes", "", "", "channel?, pattern?", note_clear),
     cmd("playlist.addClip", "Add clip", "", "", "track? (0), start (ticks), pattern? | audio (channel index), len? (ticks)", playlist_add_clip),
     cmd("playlist.setClip", "Change clip", "", "", "clip, track?, start?, len?, offset?, muted?", playlist_set_clip),
@@ -210,11 +218,19 @@ pub const CORE: &[Command] = &[
     ),
     cmd("automation.removePoint", "Delete automation point", "", "", "automation, index", automation_remove_point),
     cmd("automation.remove", "Delete automation clip", "", "", "automation", automation_remove),
+    cmd("automation.favorite", "Star automation clip", "", "", "automation, on? (toggles when omitted)", automation_favorite),
     cmd("mixer.set", "Mixer track settings", "", "", "insert?, name?, volume? (0–2, 1 = 0 dB), pan?, muted?, solo?, color?", mixer_set),
     cmd("mixer.select", "Select mixer track", "", "", "insert", mixer_select),
     cmd("mixer.addEffect", "Add effect", "", "", "insert?, kind (plugin id)", mixer_add_effect),
     cmd("mixer.removeEffect", "Remove effect", "", "", "insert?, slot", mixer_remove_effect),
-    cmd("mixer.effect", "Effect settings", "", "", "insert?, slot, enabled?, mix? (0–1), smart_disable?, param? (id or index) + value?", mixer_effect),
+    cmd(
+        "mixer.effect",
+        "Effect settings",
+        "",
+        "",
+        "insert?, slot, enabled?, mix? (0–1), smart_disable?, param? (id or index) + value?, sample? (the convolution reverb's impulse response file; empty for the synthesised space)",
+        mixer_effect,
+    ),
     cmd("view.browser", "Browser", "View/Browser", "Alt+F8", "open?", |s, p| toggle(s, p, |v| &mut v.browser)),
     cmd("view.channelRack", "Channel rack", "View/Channel rack", "F6", "open?", |s, p| toggle(s, p, |v| &mut v.channel_rack)),
     cmd("view.pianoRoll", "Piano roll", "View/Piano roll", "F7", "open?", |s, p| toggle(s, p, |v| &mut v.piano_roll)),
@@ -938,6 +954,15 @@ fn mixer_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let effects = &mut insert_mut(s, p)?.effects;
     let i = slot_index(p, effects.len())?;
     let Some(slot) = effects.get_mut(i) else { return Err(missing("effect slot", i)) };
+    let sample = match p.get("sample") {
+        None => None,
+        Some(_) if !slot.plugin.kind.takes_file() => return Err(Error::BadParam(format!("the {} plays no file", slot.plugin.kind.label()))),
+        Some(path) => Some(
+            path.as_str()
+                .filter(|path| path.len() <= loopcraft_project::MAX_PATH)
+                .ok_or_else(|| Error::BadParam("'sample' must be a file path (empty for none)".into()))?,
+        ),
+    };
     if let Some(e) = flag(p, "enabled") {
         slot.enabled = e;
     }
@@ -948,7 +973,10 @@ fn mixer_effect(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("param").is_some() {
         set_plugin_param(&mut slot.plugin, p)?;
     }
-    Ok(Value::Null)
+    let Some(path) = sample else { return Ok(Value::Null) };
+    slot.plugin.sample = path.to_string();
+    let given = [slot.plugin.clone()];
+    Ok(json!({"warnings": s.load_impulses(&given)}))
 }
 
 // ---- view ----
@@ -1023,7 +1051,9 @@ fn pattern_insert(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(missing("pattern", i));
     }
     project.patterns.insert(i, Pattern { name: format!("Pattern {}", project.patterns.len() + 1), ..Pattern::default() });
-    remap_clips(project, |old| if old >= i { old + 1 } else { old });
+    let shift = |old: usize| if old >= i { old + 1 } else { old };
+    remap_clips(project, shift);
+    crate::midiio::follow_patterns(s, |old| Some(shift(old)));
     s.pattern = i;
     Ok(json!({"pattern": i}))
 }
@@ -1034,7 +1064,7 @@ fn pattern_move(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     let j = if up { i.checked_sub(1) } else { Some(i + 1).filter(|j| *j < project.patterns.len()) };
     let Some(j) = j.filter(|_| i < project.patterns.len()) else { return Err(Error::BadParam("the pattern is already at that end of the list".into())) };
     project.patterns.swap(i, j);
-    remap_clips(project, |old| {
+    let swap = |old: usize| {
         if old == i {
             j
         } else if old == j {
@@ -1042,7 +1072,9 @@ fn pattern_move(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
         } else {
             old
         }
-    });
+    };
+    remap_clips(project, swap);
+    crate::midiio::follow_patterns(s, |old| Some(swap(old)));
     s.pattern = j;
     Ok(json!({"pattern": j}))
 }
@@ -1101,7 +1133,7 @@ fn playlist_reset_empty(s: &mut Session, _: &Value) -> Result<Value> {
 // ---- editing several notes ----
 
 /// `indexes` as sorted, distinct note indexes below `len`; every note when omitted.
-fn note_indexes(p: &Value, len: usize) -> Result<Vec<usize>> {
+pub(crate) fn note_indexes(p: &Value, len: usize) -> Result<Vec<usize>> {
     let Some(list) = p.get("indexes").filter(|v| !v.is_null()) else { return Ok((0..len).collect()) };
     let mut out = list
         .as_array()
@@ -1173,6 +1205,24 @@ fn paste_notes(s: &mut Session, p: &Value) -> Result<Value> {
     let from = notes.len();
     notes.extend(clip.into_iter().map(|n| Note { start: (n.start - first).saturating_add(at).min(MAX_TICK), ..n }));
     Ok(json!({"indexes": (from..notes.len()).collect::<Vec<_>>()}))
+}
+
+/// Pastes the notes pattern `from` holds for the channel into the pattern given (the selected
+/// one), its start at `start`: what a pattern dropped on the piano roll does.
+fn paste_pattern(s: &mut Session, p: &Value) -> Result<Value> {
+    let from = p.get("from").and_then(whole).ok_or_else(|| Error::BadParam("'from' (a pattern index) is required".into()))?;
+    let ch = index(p, "channel", s.channel)?;
+    let id = s.project.channels.get(ch).ok_or_else(|| missing("channel", ch))?.id;
+    let source = s.project.patterns.get(from).ok_or_else(|| missing("pattern", from))?;
+    let picked = source.notes.get(&id).cloned().unwrap_or_default();
+    if picked.is_empty() {
+        return Err(Error::NotFound(format!("notes for channel {ch} in pattern {from}")));
+    }
+    let at = tick(p, "start").unwrap_or(0);
+    let notes = notes_mut(s, p)?;
+    let first = notes.len();
+    notes.extend(picked.into_iter().map(|n| Note { start: n.start.saturating_add(at).min(MAX_TICK), ..n }));
+    Ok(json!({"indexes": (first..notes.len()).collect::<Vec<_>>()}))
 }
 
 // ---- automation ----
@@ -1342,4 +1392,19 @@ fn automation_remove(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     Ok(Value::Null)
+}
+
+/// Stars an automation clip for the browser's Favourites, or takes its star off. The star is the
+/// clip's own, so it moves with it when an earlier clip is deleted.
+fn automation_favorite(s: &mut Session, p: &Value) -> Result<Value> {
+    let i = p.get("automation").and_then(whole).ok_or_else(|| Error::BadParam("'automation' (a non-negative integer) is required".into()))?;
+    let starred = s.project.automation.get(i).ok_or_else(|| missing("automation clip", i))?.favorite;
+    let on = match p.get("on") {
+        None => !starred,
+        Some(on) => on.as_bool().ok_or_else(|| Error::BadParam("'on' must be true or false".into()))?,
+    };
+    if let Some(clip) = s.edit().automation.get_mut(i) {
+        clip.favorite = on;
+    }
+    Ok(json!({"automation": i, "on": on}))
 }

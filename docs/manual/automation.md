@@ -102,6 +102,9 @@ controller. From then on that controller moves the parameter. The hint bar says 
   heard.
 - **Multilink** (also **Options ▸ Multilink to controllers**): every control you tweak waits for a
   controller; move one for each, in the same order.
+- The sustain pedal and the pitch wheel link like any knob. Linked, with Remote control on, they
+  move their parameter instead of holding or bending the notes; unlinked, they keep playing the
+  selected channel.
 
 Links are saved with the project. Controller moves are not undo steps.
 
