@@ -176,7 +176,10 @@ fn go_live(renderer: &Mutex<Renderer>, rate: f32, signals: &Signals, cancelled: 
     }
     play()?;
     loop {
-        let staged = renderer.lock().unwrap_or_else(PoisonError::into_inner).basis().retune(rate);
+        // Staged with the renderer let go of: loading plugins again at a new rate waits for the
+        // interface's thread, which may itself be waiting for the renderer (to call this open off).
+        let basis = renderer.lock().unwrap_or_else(PoisonError::into_inner).basis();
+        let staged = basis.retune(rate);
         match install_unless_cancelled(renderer, staged, signals, cancelled) {
             Swap::Installed => return Ok(()),
             Swap::Cancelled => return Err(SUPERSEDED.into()),
@@ -526,8 +529,53 @@ mod tests {
 
     impl loopcraft_audio::hosted::Loader for Stand {
         fn load(&self, entry: &Hosted, _: &[u8], rate: f32, _: usize) -> Result<Box<dyn loopcraft_audio::hosted::Plugin>, String> {
-            if entry.id == "rated" { Ok(Box::new(Rated(rate))) } else { Err(format!("no plugin {}", entry.id)) }
+            match entry.id.as_str() {
+                "rated" => Ok(Box::new(Rated(rate))),
+                "probe" => {
+                    // As a plugin host waits for the interface's thread: here another thread that
+                    // takes the renderer, and is waited for a while.
+                    let renderer = PROBED.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                    if let Some(renderer) = renderer {
+                        let (took, taken) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            let held = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+                            let _ = took.send(());
+                            drop(held);
+                        });
+                        let free = taken.recv_timeout(Duration::from_secs(2)).is_ok();
+                        PROBES.lock().unwrap_or_else(PoisonError::into_inner).push((rate, free));
+                    }
+                    Ok(Box::new(Rated(rate)))
+                }
+                _ => Err(format!("no plugin {}", entry.id)),
+            }
         }
+    }
+
+    /// The renderer the stand-in "probe" takes as it loads, and at each load its rate and whether
+    /// the renderer could be taken meanwhile.
+    static PROBED: Mutex<Option<Arc<Mutex<Renderer>>>> = Mutex::new(None);
+    static PROBES: Mutex<Vec<(f32, bool)>> = Mutex::new(Vec::new());
+
+    #[test]
+    fn the_renderer_is_free_while_plugins_are_loaded_again_for_a_device() {
+        loopcraft_audio::hosted::set_loader(Box::new(Stand));
+        let mut p = Project::default();
+        let plugin = Plugin::of_hosted(Hosted { id: "probe".into(), uid: 6, ..Hosted::default() }, false);
+        p.mixer[0].effects.push(EffectSlot { plugin, ..EffectSlot::default() });
+        let renderer = Arc::new(Mutex::new(Renderer::new(Arc::new(p), Arc::new(loopcraft_audio::SampleBank::new()), 44100.0)));
+        *PROBED.lock().unwrap_or_else(PoisonError::into_inner) = Some(renderer.clone());
+        let signals = Signals::default();
+        assert_eq!(go_live(&renderer, 48000.0, &signals, &AtomicBool::new(false), || Ok(())), Ok(()));
+        *PROBED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let probes = PROBES.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(
+            probes.iter().filter(|(rate, _)| *rate == 48000.0).collect::<Vec<_>>(),
+            [&(48000.0, true)],
+            "the plugin was loaded again with the renderer held"
+        );
+        assert_eq!(rate_of(&renderer), 48000.0);
+        assert!(signals.live.load(Ordering::Relaxed));
     }
 
     use loopcraft_project::{EffectSlot, Hosted, Plugin, Project};
