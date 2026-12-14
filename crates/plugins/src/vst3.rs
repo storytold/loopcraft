@@ -710,8 +710,8 @@ impl Instance {
                     .collect::<Vec<i32>>()
             }
         };
-        let (audio, events) = (MediaTypes_::kAudio as int32, MediaTypes_::kEvent as int32);
-        let (input, output) = (BusDirections_::kInput as int32, BusDirections_::kOutput as int32);
+        let (audio, events) = (MediaTypes_::kAudio as i32, MediaTypes_::kEvent as i32);
+        let (input, output) = (BusDirections_::kInput as i32, BusDirections_::kOutput as i32);
         let (mut ins, mut outs) = self.call(|| (buses(audio, input), buses(audio, output)))?;
         // Stereo on the buses played, as each bus has it elsewhere.
         let arrangement = |direction: i32, count: usize| -> Vec<SpeakerArrangement> {
@@ -745,8 +745,8 @@ impl Instance {
                 component.activateBus(events, input, 0, 1);
             }
             let mut setup = ProcessSetup {
-                processMode: ProcessModes_::kRealtime as int32,
-                symbolicSampleSize: SymbolicSampleSizes_::kSample32 as int32,
+                processMode: ProcessModes_::kRealtime as i32,
+                symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
                 maxSamplesPerBlock: max_block.min(i32::MAX as usize) as i32,
                 sampleRate: f64::from(rate),
             };
@@ -1046,8 +1046,8 @@ impl Played for Vst3 {
         }
         let (events, changes) = (self.events.as_com_ref::<IEventList>(), self.changes.as_com_ref::<IParameterChanges>());
         let mut data = ProcessData {
-            processMode: ProcessModes_::kRealtime as int32,
-            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as int32,
+            processMode: ProcessModes_::kRealtime as i32,
+            symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
             numSamples: frames as i32,
             numInputs: (instance.ins.len().min(16)) as i32,
             numOutputs: (instance.outs.len().min(16)) as i32,
