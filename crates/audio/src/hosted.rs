@@ -6,8 +6,9 @@
 //!
 //! The loaded copies of a project's plugins are its [`Hosts`]: made off the audio thread
 //! ([`Hosts::build`], which keeps the copies an earlier build already loaded) and handed to the
-//! renderer ([`crate::Renderer::set_hosts`]), which only ever tries their locks: a copy that the
-//! interface holds (its editor saving its state, say) sits out that block.
+//! renderer with what they need staged ([`crate::Basis::stage_hosted`], [`crate::Renderer::install`]),
+//! which only ever tries their locks: a copy that the interface holds (its editor saving its
+//! state, say) sits out that block.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -110,36 +111,17 @@ pub trait Loader: Send + Sync {
 
 static LOADER: OnceLock<Box<dyn Loader>> = OnceLock::new();
 
-/// The copies the real-time render plays, as the session last handed them over ([`set_live`]): a
-/// fresh copy (an offline render's) starts in the state its live copy has now, not in the one the
-/// project kept when it was last saved.
+/// The copies the real-time render plays, as it last took them over ([`set_live`]): a fresh copy
+/// (an offline render's) starts in the state its live copy has now, not in the one the project
+/// kept when it was last saved.
 static LIVE: Mutex<Option<Arc<Hosts>>> = Mutex::new(None);
 
-/// The delay each hosted plugin reported when it was last loaded, by uid: what delay compensation
-/// makes up for on the paths beside it ([`crate::pdc`], which plans off the audio thread and never
-/// holds a copy's lock for it).
-static DELAYS: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
-
-/// The frames the hosted plugin `uid` delays what passes through it, as it last said.
-pub fn delay(uid: u64) -> usize {
-    DELAYS.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(u, _)| *u == uid).map_or(0, |(_, frames)| *frames)
-}
-
-fn note_delay(uid: u64, frames: usize) {
-    let mut delays = DELAYS.lock().unwrap_or_else(PoisonError::into_inner);
-    match delays.iter_mut().find(|(u, _)| *u == uid) {
-        Some(known) => known.1 = frames,
-        None => delays.push((uid, frames)),
-    }
-}
-
-/// Names the copies the real-time render plays ([`LIVE`]), and the delays they reported
-/// ([`DELAYS`]): those of copies loaded since for another rate, and not played, are forgotten.
-pub fn set_live(hosts: &Arc<Hosts>) {
-    for (uid, frames) in &hosts.delays {
-        note_delay(*uid, *frames);
-    }
-    *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(hosts.clone());
+/// Names the copies the real-time render plays ([`LIVE`]), as it takes them over
+/// ([`crate::Renderer::install`]): copies loaded and never played (for a device open that was
+/// called off, say) are never named. Answers with those named before, for the caller to drop
+/// after it has let go of the renderer.
+pub fn set_live(hosts: &Arc<Hosts>) -> Option<Arc<Hosts>> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner).replace(hosts.clone())
 }
 
 /// Sets what loads installed plugins, once for the process; `false` when one was set before.
@@ -189,8 +171,7 @@ impl Hosts {
             let kept = old.live.get(&entry.uid).filter(|(was, _)| *was == identity);
             if let Some((_, shared)) = kept.filter(|_| old.rate == rate) {
                 hosts.live.insert(entry.uid, (identity, shared.clone()));
-                let said = old.delays.iter().find(|(uid, _)| *uid == entry.uid).map_or_else(|| delay(entry.uid), |(_, frames)| *frames);
-                hosts.delays.push((entry.uid, said));
+                hosts.delays.push((entry.uid, old.delay(entry.uid)));
                 continue;
             }
             // One that would not load is not tried again until it names another plugin.
@@ -208,9 +189,7 @@ impl Hosts {
             let loaded = LOADER.get().ok_or_else(|| "this build of LoopCraft does not load installed plugins".to_string());
             match loaded.and_then(|loader| loader.load(entry, &state, rate, MAX_BLOCK)) {
                 Ok(plugin) => {
-                    let said = plugin.latency().min(MAX_DELAY);
-                    note_delay(entry.uid, said);
-                    hosts.delays.push((entry.uid, said));
+                    hosts.delays.push((entry.uid, plugin.latency().min(MAX_DELAY)));
                     hosts.live.insert(entry.uid, (identity, Arc::new(Mutex::new(plugin)))).map(drop)
                 }
                 Err(reason) => hosts.failed.insert(entry.uid, (identity, reason)).map(drop),
@@ -232,6 +211,13 @@ impl Hosts {
     /// The sample rate the copies were loaded at.
     pub fn rate(&self) -> f32 {
         self.rate
+    }
+
+    /// The frames the copy of the hosted plugin `uid` delays what passes through it, as it said
+    /// when it was loaded (0 for none): what delay compensation makes up for on the paths beside
+    /// it ([`crate::pdc`], which plans with the copies it plans for, and never holds a copy's lock).
+    pub fn delay(&self, uid: u64) -> usize {
+        self.delays.iter().find(|(u, _)| *u == uid).map_or(0, |(_, frames)| *frames)
     }
 
     /// The loaded copy of the hosted plugin `uid`.

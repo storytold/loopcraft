@@ -146,6 +146,7 @@ impl Loader for Stand {
             "touched" => Ok(Box::new(Touched)),
             "clock" => Ok(Box::new(Clock(entry.uid, rate))),
             "saving" => Ok(Box::new(Saving)),
+            "cued" => Ok(Box::new(Cued)),
             "rated" => Ok(Box::new(Rated(rate))),
             "late" => Ok(Box::new(Late(std::iter::repeat_n((0.0, 0.0), LATE).collect()))),
             _ => Err(format!("no plugin {}", entry.id)),
@@ -411,18 +412,39 @@ fn a_plugins_state_is_read_for_a_change_of_rate_without_holding_it() {
     assert!(worker.join().unwrap().get(74).is_some());
 }
 
-#[test]
-fn the_delays_named_are_those_of_the_plugins_that_play() {
+/// A project whose master holds an effect as late as its rate in kHz, at `uid`.
+fn rated(uid: u64) -> Project {
     let mut p = project();
-    p.channels[0].plugin = Plugin::of_hosted(entry("rated", 75), true);
-    let playing = Arc::new(Hosts::build(&p, 48000.0, &Hosts::default()));
-    hosted::set_live(&playing);
-    // Copies loaded for another rate say other delays; until they play, the ones that do count.
-    let unplayed = Hosts::build(&p, 44100.0, &playing);
-    assert_eq!(hosted::delay(75), 44);
-    hosted::set_live(&playing);
-    assert_eq!(hosted::delay(75), 48);
-    drop(unplayed);
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("rated", uid), false), ..EffectSlot::default() });
+    p
+}
+
+#[test]
+fn a_device_open_that_was_given_up_leaves_the_delays_of_the_plugins_that_play() {
+    let p = rated(75);
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 44100.0);
+    assert_eq!(r.latency(), 44);
+    // The output device was to open at 48 kHz, its plugins loaded for it, and then did not...
+    drop(r.basis().retune(48000.0));
+    // ...so an edit planned after it plans with the delays of the copies that still play.
+    r.set_project(Arc::new(Project { tempo: 130.0, ..p }));
+    assert_eq!((r.latency(), r.hosts().delay(75)), (44, 44));
+}
+
+#[test]
+fn copies_made_for_another_rate_and_never_taken_over_leave_the_delays_alone() {
+    let p = rated(77);
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 48000.0);
+    // A worker loaded the plugins for the rate before the device changed it, and gave them up.
+    let stale = Hosts::build(&p, 44100.0, &r.hosts());
+    assert_eq!(stale.delay(77), 44);
+    r.set_project(Arc::new(Project { tempo: 130.0, ..p.clone() }));
+    assert_eq!(r.latency(), 48);
+    drop(stale);
+    // Copies that are taken over bring their delays with them.
+    let staged = r.basis().stage_hosted(Arc::new(p.clone()), Arc::new(Hosts::build(&p, 48000.0, &Hosts::default())));
+    drop(r.install(staged));
+    assert_eq!((r.latency(), r.hosts().delay(77)), (48, 48));
 }
 
 #[test]
@@ -714,8 +736,8 @@ fn hosted_plugins_are_told_where_each_part_of_a_block_actually_starts() {
         assert_eq!((told[6].1.quarters, told[6].1.seconds, told[6].1.playing), (0.0, 0.0, true), "the wrap, not the loop's end");
     }
 
-    // A count-in of a bar (3072 frames at 625 BPM) ends inside the first part of a long block:
-    // its second part is told the song plays, from where it has got to.
+    // A count-in of a bar (3072 frames at 625 BPM) ends inside a long block: the block ends with
+    // it, and the next is told the song plays, from its start.
     r.stop();
     r.set_loop(None);
     r.set_project(Arc::new(Project { tempo: 625.0, ..(*r.project).clone() }));
@@ -725,11 +747,41 @@ fn hosted_plugins_are_told_where_each_part_of_a_block_actually_starts() {
     r.render(&mut long);
     for uid in [63, 64] {
         let parts = clocked(uid);
-        let [(_, first), (_, second)] = parts[..] else { panic!("two parts: {parts:?}") };
-        assert!(!first.playing && first.quarters == 0.0, "{first:?}");
-        let quarters = (hosted::MAX_BLOCK - 3072) as f64 * 0.125 / f64::from(PPQ);
-        assert!(second.playing && (second.quarters - quarters).abs() < 1e-9, "{second:?}");
+        let [(counted, first), (played, second)] = parts[..] else { panic!("two parts: {parts:?}") };
+        assert!(counted == 3072 && !first.playing && first.quarters == 0.0, "{first:?}");
+        assert!(played == hosted::MAX_BLOCK + 100 - 3072 && second.playing && second.quarters == 0.0, "{second:?}");
     }
+}
+
+/// The stand-in that keeps, in [`CUED`], each block's length, how many notes start in it, and
+/// whether it was told the song plays.
+struct Cued;
+
+static CUED: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
+
+impl Hosted for Cued {
+    fn process(&mut self, notes: &[Note], transport: &Transport, l: &mut [f32], _r: &mut [f32]) {
+        let starts = notes.iter().filter(|n| n.touch == Touch::Key && n.vel > 0.0).count();
+        CUED.lock().unwrap().push((l.len(), starts, transport.playing));
+    }
+}
+
+#[test]
+fn the_first_note_after_a_count_in_comes_in_a_block_that_says_the_song_plays() {
+    // A note on the first step, and a count-in of a bar (3072 frames at 625 BPM and 8 kHz) that
+    // ends inside the second block of 2048 frames.
+    let mut p = Project { tempo: 625.0, ..project() };
+    p.channels[0].plugin = Plugin::of_hosted(entry("cued", 76), true);
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: STEP, vel: 1.0, ..Placed::default() }]);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.lead_in = LeadIn::Count;
+    r.play();
+    let mut out = vec![0.0; 2 * 2048];
+    r.render(&mut out);
+    r.render(&mut out);
+    let cued = std::mem::take(&mut *CUED.lock().unwrap());
+    assert_eq!(cued, [(2048, 0, false), (1024, 0, false), (1024, 1, true)], "the note in the block that plays");
 }
 
 #[test]
@@ -961,5 +1013,4 @@ fn a_plugin_that_reports_a_delay_is_made_up_for_on_the_paths_beside_it() {
     // Both arrive together, where the note is: the export cuts what the mix is late by.
     assert_eq!(left[1999], 0.0);
     assert!((left[2000] - 1.0).abs() < 1e-4, "both notes from the same frame: {}", left[2000]);
-    assert_eq!(super::hosted::delay(3), LATE);
 }

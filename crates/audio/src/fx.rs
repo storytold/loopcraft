@@ -826,10 +826,10 @@ fn sleep_after(slot: &EffectSlot, sr: f32) -> usize {
 /// The frames by which `slot` delays what passes through it, as it is set: what the mixer makes
 /// up for on the paths beside it ([`crate::pdc`]). Only an effect that looks ahead has any, and
 /// an installed effect the delay it reports.
-pub(crate) fn latency(slot: &EffectSlot, sr: f32) -> usize {
+pub(crate) fn latency(slot: &EffectSlot, sr: f32, hosts: &crate::Hosts) -> usize {
     match slot.plugin.kind {
         PluginKind::Maximizer if slot.enabled => crate::meter::lookahead(&slot.plugin, sr),
-        PluginKind::HostedEffect if slot.enabled => slot.plugin.hosted.as_deref().map_or(0, |h| crate::hosted::delay(h.uid)),
+        PluginKind::HostedEffect if slot.enabled => slot.plugin.hosted.as_deref().map_or(0, |h| hosts.delay(h.uid)),
         _ => 0,
     }
 }

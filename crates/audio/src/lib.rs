@@ -691,13 +691,24 @@ impl Renderer {
         self.impulses.clone()
     }
 
+    /// The project it plays, as it was last installed.
+    pub fn project(&self) -> Arc<Project> {
+        self.project.clone()
+    }
+
+    /// The files it plays from.
+    pub fn bank(&self) -> Arc<SampleBank> {
+        self.bank.clone()
+    }
+
     /// The loaded copies of the project's installed plugins it plays.
     pub fn hosts(&self) -> Arc<Hosts> {
         self.hosts.clone()
     }
 
     /// Swaps in the loaded plugins and returns those it played before, for the caller to drop
-    /// after it has let go of the renderer.
+    /// after it has let go of the renderer. The mixer's delays stay as planned: copies that may be
+    /// late by other amounts are taken over with a staging instead ([`Basis::stage_hosted`]).
     pub fn set_hosts(&mut self, hosts: Arc<Hosts>) -> Arc<Hosts> {
         let old = std::mem::replace(&mut self.hosts, hosts);
         self.rehost(&old);
@@ -1728,19 +1739,28 @@ impl Renderer {
     }
 
     /// The frames from the playhead to where it next wraps or jumps (or a marker that acts, a jump
-    /// that waits for its line), at the tempo it plays at; `frames` when that is not inside them,
-    /// or the song stands or counts in.
+    /// that waits for its line), or to the end of the count-in, at the tempo it plays at; `frames`
+    /// when that is not inside them, or the song stands.
     fn turn(&self, frames: usize) -> usize {
-        if !self.playing || self.lead.is_some() {
+        if !self.playing {
             return frames;
         }
-        let (_, end) = self.wrap();
-        let stop = self.next_stop(end).map(|(at, _)| at);
-        // (The end of a song that does not loop is no turn: it ends there, at the tempo it ended at.)
-        let wraps = end.filter(|_| self.looping);
-        let Some(at) = wraps.into_iter().chain(stop).reduce(f64::min) else { return frames };
+        let tps = self.ticks_per_sample(self.block_tempo());
+        let ahead = match self.lead {
+            // The count-in ends a block where it does ([`Renderer::lead_frames`] counts it so): the
+            // song starts in a block of its own, which tells a plugin it plays.
+            Some(left) => left,
+            None => {
+                let (_, end) = self.wrap();
+                let stop = self.next_stop(end).map(|(at, _)| at);
+                // (The end of a song that does not loop is no turn: it ends there, at the tempo it ended at.)
+                let wraps = end.filter(|_| self.looping);
+                let Some(at) = wraps.into_iter().chain(stop).reduce(f64::min) else { return frames };
+                at - self.pos
+            }
+        };
         // As [`Renderer::advance`] counts the frames to it.
-        let n = ((at - self.pos) / self.ticks_per_sample(self.block_tempo())).ceil();
+        let n = (ahead / tps).ceil();
         if n.is_finite() && n >= 1.0 && n < frames as f64 { n as usize } else { frames }
     }
 

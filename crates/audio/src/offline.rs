@@ -47,12 +47,13 @@ impl FxRender {
         if let Some(insert) = project.mixer.first_mut() {
             insert.effects = slots.clone();
         }
-        let late: usize = slots.iter().map(|slot| latency(slot, sr)).sum();
+        let hosts = Hosts::build(&project, sr, &Hosts::default());
+        let late: usize = slots.iter().map(|slot| latency(slot, sr, &hosts)).sum();
         let tail = (tail_secs.clamp(0.0, 60.0) * sr) as usize;
         FxRender {
             chain: FxChain::new(&slots, sr),
             impulses: Impulses::build(&project, bank, sr, &Impulses::default()),
-            hosts: Hosts::build(&project, sr, &Hosts::default()),
+            hosts,
             total: input.frames().saturating_add(late).saturating_add(tail).min(MAX_RENDER_FRAMES),
             slots,
             input,
