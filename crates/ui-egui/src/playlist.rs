@@ -301,22 +301,29 @@ fn picked(p: &egui::Painter, picker: Rect, row: Rect, selected: bool, hovered: b
 const RENAME: &str = "";
 
 /// Opens a pattern for editing and brings its editor forward: what a double-click on a pattern clip
-/// or a picker row does. One with melodic notes opens in the piano roll, on the first channel that
-/// has some; one that is only steps (as the channel rack tells them) opens in the channel rack,
-/// unless the user always wants the piano roll (then on the first channel with notes). Without
-/// notes on any channel the selected one stays.
+/// or a picker row (or Enter on one) does. One with notes the channel rack cannot edit as steps
+/// (melodic notes, or steps past the last button a row has) opens in the piano roll, on the first
+/// channel that has such notes; one the rack can edit opens there, unless the user always wants the
+/// piano roll (then on the first channel with notes). Without notes on any channel the selected one
+/// stays. A rack whose group filter hides every channel with notes in the pattern shows them all.
 fn open_pattern(app: &mut LoopcraftApp, project: &Project, index: usize) {
     app.playlist.source = None;
     app.exec("pattern.select", json!({"pattern": index}));
     let notes = project.patterns.get(index).map(|pat| &pat.notes);
     let of = |ch: &Channel| notes.and_then(|n| n.get(&ch.id)).filter(|n| !n.is_empty());
-    let melodic = project.channels.iter().position(|ch| of(ch).is_some_and(|n| rack::step_mask(n).is_none()));
-    let played = melodic.or_else(|| project.channels.iter().position(|ch| of(ch).is_some()));
-    if let Some(channel) = played {
+    let melodic = project.channels.iter().position(|ch| of(ch).is_some_and(|n| !rack::fits(project, index, n)));
+    let played: Vec<usize> = project.channels.iter().enumerate().filter(|(_, ch)| of(ch).is_some()).map(|(i, _)| i).collect();
+    if let Some(channel) = melodic.or_else(|| played.first().copied()) {
         app.exec("channel.select", json!({"channel": channel}));
     }
-    let roll = melodic.is_some() || prefs::always_piano_roll();
-    app.show_window(if roll { crate::Panel::PianoRoll } else { crate::Panel::Rack });
+    if melodic.is_some() || prefs::always_piano_roll() {
+        app.show_window(crate::Panel::PianoRoll);
+        return;
+    }
+    if !played.is_empty() && !rack::shown(&app.session).iter().any(|i| played.contains(i)) {
+        app.exec("channel.filter", json!({}));
+    }
+    app.show_window(crate::Panel::Rack);
 }
 
 /// The menu of track `i` (`playlist.track<i>.menu.<item>`), from a right-click on its name or a
@@ -515,19 +522,24 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         if row.bottom() > picker.bottom() {
             break;
         }
+        // From the keyboard Space selects the focused row, as a click does, and Enter opens it, as a
+        // double-click does. (Which key pressed it is read before the press spends the key.)
+        let enter = ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Enter));
         let resp = widgets::hit(
             app,
             ui,
             &format!("playlist.pattern{i}"),
             row,
             Sense::click(),
-            "Pattern: click to select it, then click the grid to place it; double-click to open it in the piano roll, or the channel rack when it is only steps",
+            "Pattern: click (or Space) to select it, then click the grid to place it; double-click (or Enter) to open it in the piano roll, \
+             or the channel rack when it is only steps",
         );
         app.focus.cell(ui, resp.id, item(i));
         let selected = app.session.pattern == i && app.playlist.source.is_none();
         picked(&p, picker, row, selected, resp.hovered(), t::rgb_of(pat.color));
         widgets::label(&p, row.shrink2(vec2(15.0, 0.0)), &pat.name, 13.5, if selected { t::TEXT() } else { t::TEXT_DIM() });
-        if resp.double_clicked() {
+        let keyed = resp.clicked() && !resp.clicked_by(PointerButton::Primary);
+        if resp.double_clicked() || keyed && enter {
             open_pattern(app, &project, i);
         } else if resp.clicked() {
             app.playlist.source = None;

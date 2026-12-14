@@ -60,12 +60,24 @@ impl Beats {
 /// The row's lit steps as a bit mask, when its notes are steps: none longer than a step and no
 /// two in one cell, at any key and however late within the cell. `None` means melodic notes,
 /// which the row shows as a miniature of the piano roll.
-pub(crate) fn step_mask(notes: &[Note]) -> Option<u64> {
+fn step_mask(notes: &[Note]) -> Option<u64> {
     notes.iter().try_fold(0u64, |mask, n| {
         // Steps past the last one a row can show have no bit, and nothing to collide with.
         let bit = 1u64.checked_shl(n.start / STEP).unwrap_or(0);
         (n.len <= STEP && mask & bit == 0).then_some(mask | bit)
     })
+}
+
+/// How many step buttons a row of `pattern` has: one per sixteenth of its length, up to [`MAX_STEPS`].
+fn steps_of(project: &Project, pattern: usize) -> u32 {
+    (project.pattern_len(pattern) / STEP).clamp(1, MAX_STEPS)
+}
+
+/// Whether the rack can edit a row's `notes` in `pattern` as steps: they are steps (see
+/// [`step_mask`]) and each falls on a step button the row has.
+pub(crate) fn fits(project: &Project, pattern: usize, notes: &[Note]) -> bool {
+    let steps = steps_of(project, pattern);
+    step_mask(notes).is_some() && notes.iter().all(|n| n.start / STEP < steps)
 }
 
 /// What the graph editor's bars edit.
@@ -169,7 +181,7 @@ impl Press {
 
 /// The channels the rack shows, by index: all of them, or the ones in the group its filter names
 /// (a group that is gone shows them all).
-fn shown(session: &Session) -> Vec<usize> {
+pub(crate) fn shown(session: &Session) -> Vec<usize> {
     let channels = &session.project.channels;
     let filter = session.view.rack.filter.as_deref().filter(|group| group.is_empty() || channels.iter().any(|c| c.group == *group));
     channels.iter().enumerate().filter(|(_, c)| filter.is_none_or(|group| c.group == group)).map(|(i, _)| i).collect()
@@ -356,7 +368,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // One button per sixteenth of the pattern's length, which is whole bars of the time signature;
     // the panel scrolls when that is wide.
     let beats = Beats::of(&project);
-    let steps = (project.pattern_len(pattern) / STEP).clamp(1, MAX_STEPS);
+    let steps = steps_of(&project, pattern);
     let width = WIDTH.max(beats.x(steps) + 10.0);
     // The graph editor is view state of this panel alone, kept in egui's memory under the toggle's
     // id: whether it is open (a `bool`) and what it edits (a `Graph`). The toggle is painted in the

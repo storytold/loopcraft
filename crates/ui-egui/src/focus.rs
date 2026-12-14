@@ -1797,6 +1797,27 @@ mod tests {
     }
 
     #[test]
+    fn enter_on_a_pattern_in_the_playlists_list_opens_it_and_space_selects_it() {
+        let mut rig = rig();
+        let none = Modifiers::NONE;
+        // (The list is focused while it has one row: the next has the same name.)
+        focus(&mut rig, Role::Button, "Pattern");
+        rig.run("pattern.add", json!({}));
+        rig.run("note.add", json!({"channel": 0, "pattern": 1, "start": 0, "key": 60, "len": 4 * TICKS}));
+        rig.run("pattern.select", json!({"pattern": 0}));
+        assert!(!rig.app().session.view.piano_roll);
+        press(&mut rig, none, Key::ArrowDown);
+        assert_eq!(at(&rig), "playlist.pattern1");
+        // Space selects it, as a click does; Enter opens it, as a double-click does.
+        press(&mut rig, none, Key::Space);
+        assert!(rig.app().session.pattern == 1 && !rig.app().session.view.piano_roll);
+        rig.run("pattern.select", json!({"pattern": 0}));
+        press(&mut rig, none, Key::Enter);
+        let app = rig.app();
+        assert!(app.session.pattern == 1 && app.session.view.piano_roll && app.dock.order.last() == Some(&crate::Panel::PianoRoll), "{}", app.status);
+    }
+
+    #[test]
     fn ui_widgets_gives_agents_the_values_a_screen_reader_is_told() {
         // Nothing is noted until an agent asks. (The harness always listens as a screen reader
         // does; without one, `access` tells a node of its own, which is noted the same way.)
