@@ -1,21 +1,24 @@
 //! The VST3 host against stand-in plugins compiled into the tests: an instrument that holds each
 //! note's velocity as a level and keeps a gain as its state, and an effect that halves its input
 //! and reports a delay. Each is a component and processor in one, with no controller of its own.
+//! A third, an effect that passes its input through, has its processor apart from its component,
+//! to show the order the two go in.
 
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use loopcraft_audio::hosted::{Note, Plugin as Played, Touch};
 use vst3::Steinberg::Vst::{
-    AudioBusBuffers, BusDirection, BusDirections_, BusInfo, Event, Event_, IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentTrait, IEventListTrait,
-    IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, IoMode, MediaType, MediaTypes_, ParamID, ProcessData, ProcessSetup,
-    RoutingInfo, SpeakerArr, SpeakerArrangement,
+    AudioBusBuffers, BusDirection, BusDirections_, BusInfo, Event, Event_, IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentTrait, IComponentVtbl,
+    IEventListTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, IoMode, MediaType, MediaTypes_, ParamID, ProcessData,
+    ProcessSetup, RoutingInfo, SpeakerArr, SpeakerArrangement,
 };
 use vst3::Steinberg::{
-    FIDString, FUnknown, IBStream, IBStreamTrait, IPluginBase, IPluginBaseTrait, IPluginFactory, IPluginFactoryTrait, PClassInfo, PFactoryInfo, TBool, TUID,
-    int32, kInvalidArgument, kResultFalse, kResultOk, tresult, uint32,
+    FIDString, FUnknown, FUnknownVtbl, IBStream, IBStreamTrait, IPluginBase, IPluginBaseTrait, IPluginBaseVtbl, IPluginFactory, IPluginFactoryTrait,
+    PClassInfo, PFactoryInfo, TBool, TUID, int32, kInvalidArgument, kNoInterface, kResultFalse, kResultOk, tresult, uint32,
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
@@ -23,6 +26,7 @@ use crate::vst3::{Module, hex, load, remember};
 
 const SYNTH: TUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 const HALF: TUID = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+const SPLIT: TUID = [9; 16];
 const LATE: u32 = 64;
 
 struct Stand {
@@ -200,6 +204,143 @@ unsafe fn report(changes: *mut IParameterChanges, level: f64, at: int32) -> bool
     }
 }
 
+/// What the split stand-in let go, in the order it went.
+static RELEASED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// The split stand-in's processor: an object apart from its component, as some plugins make it,
+/// that passes its input through.
+struct Processor;
+
+impl Class for Processor {
+    type Interfaces = (IAudioProcessor,);
+}
+
+impl Drop for Processor {
+    fn drop(&mut self) {
+        RELEASED.lock().unwrap().push("processor");
+    }
+}
+
+impl IAudioProcessorTrait for Processor {
+    unsafe fn setBusArrangements(&self, _inputs: *mut SpeakerArrangement, _ins: int32, _outputs: *mut SpeakerArrangement, _outs: int32) -> tresult {
+        kResultOk
+    }
+    unsafe fn getBusArrangement(&self, _dir: BusDirection, _index: int32, arr: *mut SpeakerArrangement) -> tresult {
+        if let Some(arr) = unsafe { arr.as_mut() } {
+            *arr = SpeakerArr::kStereo;
+        }
+        kResultOk
+    }
+    unsafe fn canProcessSampleSize(&self, _size: int32) -> tresult {
+        kResultOk
+    }
+    unsafe fn getLatencySamples(&self) -> uint32 {
+        0
+    }
+    unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+        kResultOk
+    }
+    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn process(&self, _data: *mut ProcessData) -> tresult {
+        kResultOk
+    }
+    unsafe fn getTailSamples(&self) -> uint32 {
+        0
+    }
+}
+
+/// The split stand-in's component, written out by hand so that it can hand out a [`Processor`]
+/// of its own when asked for one, and note when it goes: an effect with a stereo bus each way.
+#[repr(C)]
+struct Component {
+    vtbl: *const IComponentVtbl,
+    refs: AtomicU32,
+}
+
+impl Component {
+    fn make() -> *mut c_void {
+        Box::into_raw(Box::new(Component { vtbl: &COMPONENT, refs: AtomicU32::new(1) })).cast()
+    }
+}
+
+static COMPONENT: IComponentVtbl = IComponentVtbl {
+    base: IPluginBaseVtbl { base: FUnknownVtbl { queryInterface: query, addRef: add_ref, release }, initialize, terminate },
+    getControllerClassId: no_controller,
+    setIoMode: io_mode,
+    getBusCount: bus_count,
+    getBusInfo: bus_info,
+    getRoutingInfo: routing_info,
+    activateBus: activate_bus,
+    setActive: set_active,
+    setState: state,
+    getState: state,
+};
+
+unsafe extern "system" fn query(this: *mut FUnknown, iid: *const TUID, obj: *mut *mut c_void) -> tresult {
+    let (Some(iid), Some(obj)) = (unsafe { iid.as_ref() }, unsafe { obj.as_mut() }) else { return kInvalidArgument };
+    let iid = iid.map(|b| b as u8);
+    if [FUnknown::IID, IPluginBase::IID, IComponent::IID].contains(&iid) {
+        unsafe { add_ref(this) };
+        *obj = this.cast();
+        kResultOk
+    } else if iid == IAudioProcessor::IID {
+        *obj = ComWrapper::new(Processor).to_com_ptr::<IAudioProcessor>().map_or(std::ptr::null_mut(), |p| p.into_raw().cast());
+        kResultOk
+    } else {
+        *obj = std::ptr::null_mut();
+        kNoInterface
+    }
+}
+
+unsafe extern "system" fn add_ref(this: *mut FUnknown) -> uint32 {
+    unsafe { &*this.cast::<Component>() }.refs.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+unsafe extern "system" fn release(this: *mut FUnknown) -> uint32 {
+    let left = unsafe { &*this.cast::<Component>() }.refs.fetch_sub(1, Ordering::SeqCst) - 1;
+    if left == 0 {
+        RELEASED.lock().unwrap().push("component");
+        drop(unsafe { Box::from_raw(this.cast::<Component>()) });
+    }
+    left
+}
+
+unsafe extern "system" fn initialize(_this: *mut IPluginBase, _context: *mut FUnknown) -> tresult {
+    kResultOk
+}
+unsafe extern "system" fn terminate(_this: *mut IPluginBase) -> tresult {
+    kResultOk
+}
+unsafe extern "system" fn no_controller(_this: *mut IComponent, _class_id: *mut TUID) -> tresult {
+    kResultFalse
+}
+unsafe extern "system" fn io_mode(_this: *mut IComponent, _mode: IoMode) -> tresult {
+    kResultOk
+}
+unsafe extern "system" fn bus_count(_this: *mut IComponent, kind: MediaType, _dir: BusDirection) -> int32 {
+    #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
+    i32::from(kind as u32 == MediaTypes_::kAudio as u32)
+}
+unsafe extern "system" fn bus_info(_this: *mut IComponent, kind: MediaType, dir: BusDirection, _index: int32, bus: *mut BusInfo) -> tresult {
+    let Some(bus) = (unsafe { bus.as_mut() }) else { return kInvalidArgument };
+    (bus.mediaType, bus.direction, bus.channelCount) = (kind, dir, 2);
+    kResultOk
+}
+unsafe extern "system" fn routing_info(_this: *mut IComponent, _in: *mut RoutingInfo, _out: *mut RoutingInfo) -> tresult {
+    kResultFalse
+}
+unsafe extern "system" fn activate_bus(_this: *mut IComponent, _kind: MediaType, _dir: BusDirection, _index: int32, _state: TBool) -> tresult {
+    kResultOk
+}
+unsafe extern "system" fn set_active(_this: *mut IComponent, _state: TBool) -> tresult {
+    kResultOk
+}
+unsafe extern "system" fn state(_this: *mut IComponent, _state: *mut IBStream) -> tresult {
+    kResultOk
+}
+
 struct Factory;
 
 impl Class for Factory {
@@ -217,13 +358,14 @@ impl IPluginFactoryTrait for Factory {
         kResultFalse
     }
     unsafe fn countClasses(&self) -> int32 {
-        2
+        3
     }
     unsafe fn getClassInfo(&self, index: int32, info: *mut PClassInfo) -> tresult {
         let Some(info) = (unsafe { info.as_mut() }) else { return kInvalidArgument };
         let (cid, title) = match index {
             0 => (SYNTH, "Synth"),
             1 => (HALF, "Half"),
+            2 => (SPLIT, "Split"),
             _ => return kInvalidArgument,
         };
         info.cid = cid.map(|b| b as std::ffi::c_char);
@@ -233,12 +375,19 @@ impl IPluginFactoryTrait for Factory {
     }
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         let wanted = unsafe { std::slice::from_raw_parts(cid.cast::<u8>(), 16) };
+        let iid = unsafe { std::slice::from_raw_parts(iid.cast::<u8>(), 16) };
+        if wanted == SPLIT.map(|b| b as u8) {
+            if iid != IComponent::IID {
+                return kResultFalse;
+            }
+            unsafe { *obj = Component::make() };
+            return kResultOk;
+        }
         let instrument = match wanted {
             w if w == SYNTH.map(|b| b as u8) => true,
             w if w == HALF.map(|b| b as u8) => false,
             _ => return kInvalidArgument,
         };
-        let iid = unsafe { std::slice::from_raw_parts(iid.cast::<u8>(), 16) };
         let stand = ComWrapper::new(Stand { instrument, held: Default::default(), gain: Cell::new(0.5) });
         let made: Option<*mut c_void> = if iid == IComponent::IID {
             stand.to_com_ptr::<IComponent>().map(|p| p.into_raw().cast())
@@ -273,7 +422,19 @@ fn copy(cid: &TUID, state: &[u8]) -> Box<dyn Played> {
 fn the_audio_classes_are_listed_by_their_ids() {
     let module = module();
     let ids: Vec<&str> = module.plugins.iter().map(|d| d.id.as_str()).collect();
-    assert_eq!(ids, ["0102030405060708090A0B0C0D0E0F10", "100F0E0D0C0B0A090807060504030201"]);
+    assert_eq!(ids, ["0102030405060708090A0B0C0D0E0F10", "100F0E0D0C0B0A090807060504030201", "09090909090909090909090909090909"]);
+}
+
+#[test]
+fn a_copy_that_goes_lets_its_processor_go_before_its_component() {
+    let _module = module();
+    RELEASED.lock().unwrap().clear();
+    let mut split = copy(&SPLIT, &[]);
+    let (mut l, mut r) = (vec![0.5f32; 32], vec![0.5f32; 32]);
+    split.process(&[], &mut l, &mut r);
+    assert!(RELEASED.lock().unwrap().is_empty());
+    drop(split);
+    assert_eq!(*RELEASED.lock().unwrap(), ["processor", "component"]);
 }
 
 #[test]

@@ -596,9 +596,10 @@ pub(crate) struct Editor {
 
 /// One copy of a plugin, set up to play at one rate.
 ///
-/// Its fields are let go in the order they are declared, which is the order VST3 wants: the
-/// processor before the component it is part of, and the bundle after everything made from it.
+/// Its fields are let go in the order they are declared: the processor before the component it
+/// is part of, as VST3 wants.
 pub struct Instance {
+    module: Arc<Module>,
     processor: ComPtr<IAudioProcessor>,
     /// Its edit controller: a class of its own, or the component itself.
     controller: Option<ComPtr<IEditController>>,
@@ -618,7 +619,6 @@ pub struct Instance {
     crashed: AtomicU32,
     latency: AtomicU32,
     editor: Mutex<Option<Editor>>,
-    module: Arc<Module>,
 }
 
 // SAFETY: VST3 has a copy called from the main thread and the audio thread; which call is made on
