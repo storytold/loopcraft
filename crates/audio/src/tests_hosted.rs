@@ -227,6 +227,87 @@ fn a_key_let_go_while_its_instrument_was_busy_leaves_no_note_held() {
     assert!(level(&r) < 0.01, "{}", level(&r));
 }
 
+/// [`project`] with an Envelope Controller on mixer track 3 that follows every note within
+/// milliseconds, and its level after the last block.
+fn enveloped() -> (Project, fn(&Renderer) -> f32) {
+    use loopcraft_project::envelope_controller as ev;
+    let mut p = project();
+    let mut envelope = Plugin::new(PluginKind::EnvelopeController);
+    for (param, value) in [(ev::ATTACK, 1.0), (ev::DECAY, 1.0), (ev::SUSTAIN, 1.0), (ev::RELEASE, 5.0)] {
+        envelope.set(param, value);
+    }
+    p.mixer[3].effects = vec![EffectSlot { plugin: envelope, ..EffectSlot::default() }];
+    (p, |r: &Renderer| r.fx.get(3).and_then(|chain| chain.level(0)).unwrap_or(f32::NAN))
+}
+
+/// Renders a block of 256 frames of `r`: whether the instrument still sounds at its end.
+fn sounds(r: &mut Renderer) -> bool {
+    let mut out = vec![0.0; 2 * 256];
+    r.render(&mut out);
+    out.last().is_some_and(|s| *s != 0.0)
+}
+
+#[test]
+fn a_hosted_note_and_its_controller_let_go_together_whatever_the_tempo_does() {
+    // A beat-long note at 120 BPM (half a second); a quarter of a second in, the tempo halves, so
+    // the quarter it has left takes half a second: it ends at 0.75 s, the instrument's and the
+    // controller's alike.
+    let (mut p, level) = enveloped();
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: 4 * STEP, vel: 1.0, ..Placed::default() }]);
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000.0);
+    r.play();
+    let secs = |n: usize| (n * 256) as f64 / 8000.0;
+    let mut n = 0;
+    while secs(n) < 0.25 {
+        sounds(&mut r);
+        n += 1;
+    }
+    r.set_project(Arc::new(Project { tempo: 60.0, ..p }));
+    let mut heard = Vec::new();
+    while secs(n) < 1.0 {
+        let on = sounds(&mut r);
+        n += 1;
+        heard.push((secs(n), on, level(&r)));
+    }
+    for (t, on, level) in heard {
+        assert_eq!(on, level > 0.5, "at {t} s the instrument {} and the controller is at {level}", if on { "sounds" } else { "is silent" });
+        assert_eq!(on, t < 0.75, "at {t} s");
+    }
+}
+
+#[test]
+fn a_hosted_note_and_its_controller_let_go_where_a_launched_clip_is_cut() {
+    use loopcraft_project::perform::{LaunchMode, Quantize};
+    let (mut p, level) = enveloped();
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: 3 * PPQ, vel: 1.0, ..Placed::default() }]);
+    p.clips = vec![loopcraft_project::Clip {
+        track: 0,
+        start: 0,
+        len: 4 * PPQ,
+        offset: 0,
+        source: loopcraft_project::ClipSource::Pattern { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    r.perform(true, 0.0);
+    assert!(r.launch(0, Some(0), LaunchMode::Gate, Quantize::None).is_some());
+    r.play();
+    for _ in 0..8 {
+        sounds(&mut r);
+    }
+    assert!(sounds(&mut r) && level(&r) > 0.9, "held: {}", level(&r));
+    r.release(0, 0);
+    sounds(&mut r);
+    assert!(!sounds(&mut r), "the instrument lets go with the clip");
+    assert!(level(&r) < 0.05, "and so does the controller: {}", level(&r));
+    assert!(r.pending.is_empty());
+}
+
 #[test]
 fn a_plugin_that_reports_a_delay_is_made_up_for_on_the_paths_beside_it() {
     use loopcraft_project::Channel;

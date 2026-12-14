@@ -234,6 +234,8 @@ you change it.
   controller that moves its Base or Amount takes effect a block late too. Switched off, by hand, by
   an automation clip or by another controller, a controller leaves its target as the target is
   stored or automated from the next block on, and switched on it drives it again from the next block.
+  An Envelope Controller that is switched off still follows its notes, so switched back on it
+  drives its target from where its envelope has got to in the meantime.
 - An Envelope Controller is not triggered by audio clips.
 - A saved mixer track state (`.loopmix`) and a copy of a track to another do not keep a Peak or
   Envelope Controller's link.

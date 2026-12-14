@@ -279,7 +279,8 @@ impl FxChain {
     fn sync(&mut self, effects: &[EffectSlot], sr: f32) -> bool {
         let fits = self.sample_rate == sr && self.slots.iter().map(|s| s.0).eq(kinds(effects));
         if !fits {
-            *self = FxChain::new(effects, sr);
+            let mut old = std::mem::replace(self, FxChain::new(effects, sr));
+            self.keep_envelopes(&mut old);
         }
         !fits
     }
@@ -370,6 +371,21 @@ impl FxChain {
         match self.slots.get_mut(slot) {
             Some((_, State::More(More::Envelope(envelope)))) => Some(envelope),
             _ => None,
+        }
+    }
+
+    /// Hands where the Envelope Controllers of `old` stand on to those of this chain, the first to
+    /// the first and so on: a chain made again for a change of the other effects of its insert
+    /// leaves the envelopes where the notes have taken them. Nothing is allocated.
+    pub(crate) fn keep_envelopes(&mut self, old: &mut FxChain) {
+        fn envelopes(chain: &mut FxChain) -> impl Iterator<Item = &mut Envelope> {
+            chain.slots.iter_mut().filter_map(|(_, state)| match state {
+                State::More(More::Envelope(envelope)) => Some(envelope),
+                _ => None,
+            })
+        }
+        for (new, old) in envelopes(self).zip(envelopes(old)) {
+            std::mem::swap(new, old);
         }
     }
 

@@ -641,6 +641,55 @@ fn an_envelope_controller_lets_go_where_a_launched_clip_is_cut() {
 }
 
 #[test]
+fn a_controller_switched_off_during_a_note_lets_go_of_it_unheard() {
+    let bank = Arc::new(SampleBank::new());
+    let p = keyed(&[]);
+    let switched = |on: bool| {
+        let mut p = p.clone();
+        p.mixer[3].effects[0].enabled = on;
+        Arc::new(p)
+    };
+    let mut r = Renderer::new(Arc::new(p.clone()), bank, RATE as f32);
+    r.note_on(0, 60, 1.0);
+    blocks(&mut r, 4);
+    assert!(envelope_level(&r) > 0.9, "held: {}", envelope_level(&r));
+    // Switched off at the sustain, the key comes up and time passes; switched on again, it
+    // stands where the release has taken it (at its base), and plays no release again.
+    r.set_project(switched(false));
+    blocks(&mut r, 2);
+    r.note_off(0, 60);
+    blocks(&mut r, 40);
+    r.set_project(switched(true));
+    let mut levels = Vec::new();
+    for _ in 0..4 {
+        blocks(&mut r, 1);
+        levels.push(envelope_level(&r));
+    }
+    assert!(levels.iter().all(|level| *level < 0.01), "back at its base: {levels:?}");
+}
+
+#[test]
+fn an_envelope_keeps_its_place_when_another_effect_joins_its_insert() {
+    let bank = Arc::new(SampleBank::new());
+    // A slow attack that falls to nothing after it: a note held through the edit rises on.
+    let p = keyed(&[(ev::ATTACK, 200.0), (ev::SUSTAIN, 0.0)]);
+    let reverb = slot(Plugin::new(PluginKind::Reverb));
+    for (place, at) in [("after", 0), ("before", 1)] {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), RATE as f32);
+        let level = |r: &Renderer| r.fx.get(3).and_then(|chain| chain.level(at)).unwrap_or(f32::NAN);
+        r.note_on(0, 60, 1.0);
+        blocks(&mut r, 4);
+        let before = envelope_level(&r);
+        assert!(before > 0.1 && before < 0.5, "{place}: part way up, {before}");
+        let mut edited = p.clone();
+        edited.mixer[3].effects.insert(1 - at, reverb.clone());
+        r.set_project(Arc::new(edited));
+        blocks(&mut r, 2);
+        assert!(level(&r) > before, "{place}: still rising, {} after {before}", level(&r));
+    }
+}
+
+#[test]
 fn an_attack_ends_at_the_top_wherever_a_block_ends() {
     // No attack: a note from half way up is at the top at once, and the decay starts from there,
     // whether the block ends between the two frames or not.

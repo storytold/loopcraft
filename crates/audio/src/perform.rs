@@ -153,8 +153,15 @@ impl Renderer {
             v.gate = v.gate.min(frame.saturating_sub(v.delay) as f64);
             v.lane = 0;
         }
-        // And so for the Envelope Controllers that hear its notes.
+        // And so for the hosted instruments that play its notes, and the Envelope Controllers that hear them.
         let cut = frame as f64;
+        self.pending.retain_mut(|p| {
+            if p.lane != lane {
+                return true;
+            }
+            (p.gate, p.lane) = (p.gate.min((cut - p.on).max(0.0)), 0);
+            p.started || p.on < cut
+        });
         self.gates.retain_mut(|g| {
             if g.lane != lane {
                 return true;

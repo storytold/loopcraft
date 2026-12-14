@@ -348,8 +348,13 @@ impl Renderer {
             }
             std::mem::swap(&mut self.perform.lanes, lanes);
         }
-        for (new, own) in staged.fx.iter_mut().zip(&mut self.fx).filter(|(new, _)| !new.built()) {
-            std::mem::swap(new, own);
+        for (new, own) in staged.fx.iter_mut().zip(&mut self.fx) {
+            if new.built() {
+                // A chain made anew keeps where its Envelope Controllers stand.
+                new.keep_envelopes(own);
+            } else {
+                std::mem::swap(new, own);
+            }
         }
         std::mem::swap(&mut self.fx, &mut staged.fx);
         if let Some(pdc) = &mut staged.pdc {

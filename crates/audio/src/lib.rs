@@ -273,12 +273,15 @@ const MAX_BUILT_IN_GATES: usize = 2 * MAX_VOICES;
 
 /// A note of a hosted instrument: where it starts and how long it is held, in frames from the
 /// start of the next block (it started before that while `started`; a held note's gate is infinite),
-/// and the key a player holds for it, which lets it go ([`Renderer::note_off`]).
+/// the key a player holds for it, which lets it go ([`Renderer::note_off`]), and the performance
+/// lane it comes from (as its [`Gate`] has it), which ends it where the lane is cut. It ends where
+/// its gate does.
 #[derive(Clone, Copy)]
 struct Pending {
     channel: usize,
     key: u8,
     played: Option<(usize, u8)>,
+    lane: usize,
     vel: f32,
     on: f64,
     gate: f64,
@@ -924,6 +927,7 @@ impl Renderer {
                     channel: e.channel,
                     key: e.key,
                     played,
+                    lane: self.note_lane,
                     vel: e.vel,
                     on: at as f64,
                     gate: gate.max(0.0),
@@ -1207,9 +1211,16 @@ impl Renderer {
             // And the notes an Envelope Controller hears with them: what is left of each, from
             // where it starts or the block does, is as many ticks as before.
             // (Where a waiting note cuts one keeps its frame, as the waiting note does: [`Gate::cut`].)
+            let stretch = |on: f64, off: f64| {
+                let from = on.max(0.0);
+                from + (off - from).max(0.0) * by
+            };
             for g in self.gates.iter_mut().filter(|g| g.off.is_finite()) {
-                let from = g.on.max(0.0);
-                g.off = from + (g.off - from).max(0.0) * by;
+                g.off = stretch(g.on, g.off);
+            }
+            // A hosted instrument's queued notes the same, so that each ends where its gate does.
+            for p in self.pending.iter_mut().filter(|p| p.gate.is_finite()) {
+                p.gate = stretch(p.on, p.on + p.gate) - p.on;
             }
         }
         self.tps = tps;
@@ -1292,7 +1303,9 @@ impl Renderer {
         self.gates.sort_unstable_by(|a, b| a.on.total_cmp(&b.on));
         let (gates, fx, sr) = (&self.gates, &mut self.fx, self.sample_rate);
         for (insert, effects) in mixer.iter().map(|insert| &insert.effects).enumerate() {
-            let controllers = effects.iter().enumerate().filter(|(_, slot)| slot.enabled && slot.plugin.kind == PluginKind::EnvelopeController);
+            // One switched off still follows its notes, unheard ([`realtime::Live::automate`]): switched
+            // on again, it drives from where they have taken it, not from where it was switched off.
+            let controllers = effects.iter().enumerate().filter(|(_, slot)| slot.plugin.kind == PluginKind::EnvelopeController);
             for (n, slot) in controllers {
                 let Some(envelope) = fx.get_mut(insert).and_then(|chain| chain.envelope(n)) else { continue };
                 let p = &slot.plugin;
