@@ -22,7 +22,7 @@ use vst3::Steinberg::{
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
-use crate::vst3::{Module, hex, load, remember};
+use crate::vst3::{Module, byte, hex, load, remember};
 
 const SYNTH: TUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 const HALF: TUID = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
@@ -56,13 +56,13 @@ impl IComponentTrait for Stand {
         kResultOk
     }
     unsafe fn getBusCount(&self, kind: MediaType, dir: BusDirection) -> int32 {
-        #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
-        let (audio, event, input, output) =
-            (MediaTypes_::kAudio as u32, MediaTypes_::kEvent as u32, BusDirections_::kInput as u32, BusDirections_::kOutput as u32);
-        match (kind as u32, dir as u32) {
-            (k, d) if (k, d) == (audio, output) => 1,
-            (k, d) if (k, d) == (audio, input) => i32::from(!self.instrument),
-            (k, d) if (k, d) == (event, input) => i32::from(self.instrument),
+        // The constants are `i32` on Windows and `u32` elsewhere: compared as `i64` on both.
+        let (audio, events) = (MediaTypes_::kAudio as i64, MediaTypes_::kEvent as i64);
+        let (input, output) = (BusDirections_::kInput as i64, BusDirections_::kOutput as i64);
+        match (i64::from(kind), i64::from(dir)) {
+            (k, d) if k == audio && d == output => 1,
+            (k, d) if k == audio && d == input => i32::from(!self.instrument),
+            (k, d) if k == events && d == input => i32::from(self.instrument),
             _ => 0,
         }
     }
@@ -70,7 +70,7 @@ impl IComponentTrait for Stand {
         let Some(bus) = (unsafe { bus.as_mut() }) else { return kInvalidArgument };
         bus.mediaType = kind;
         bus.direction = dir;
-        bus.channelCount = if kind == MediaTypes_::kAudio as i32 { 2 } else { 16 };
+        bus.channelCount = if i64::from(kind) == MediaTypes_::kAudio as i64 { 2 } else { 16 };
         kResultOk
     }
     unsafe fn getRoutingInfo(&self, _in: *mut RoutingInfo, _out: *mut RoutingInfo) -> tresult {
@@ -280,7 +280,7 @@ static COMPONENT: IComponentVtbl = IComponentVtbl {
 
 unsafe extern "system" fn query(this: *mut FUnknown, iid: *const TUID, obj: *mut *mut c_void) -> tresult {
     let (Some(iid), Some(obj)) = (unsafe { iid.as_ref() }, unsafe { obj.as_mut() }) else { return kInvalidArgument };
-    let iid = iid.map(|b| b as u8);
+    let iid = iid.map(byte);
     if [FUnknown::IID, IPluginBase::IID, IComponent::IID].contains(&iid) {
         unsafe { add_ref(this) };
         *obj = this.cast();
@@ -320,8 +320,7 @@ unsafe extern "system" fn io_mode(_this: *mut IComponent, _mode: IoMode) -> tres
     kResultOk
 }
 unsafe extern "system" fn bus_count(_this: *mut IComponent, kind: MediaType, _dir: BusDirection) -> int32 {
-    #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
-    i32::from(kind as u32 == MediaTypes_::kAudio as u32)
+    i32::from(i64::from(kind) == MediaTypes_::kAudio as i64)
 }
 unsafe extern "system" fn bus_info(_this: *mut IComponent, kind: MediaType, dir: BusDirection, _index: int32, bus: *mut BusInfo) -> tresult {
     let Some(bus) = (unsafe { bus.as_mut() }) else { return kInvalidArgument };
@@ -376,7 +375,7 @@ impl IPluginFactoryTrait for Factory {
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         let wanted = unsafe { std::slice::from_raw_parts(cid.cast::<u8>(), 16) };
         let iid = unsafe { std::slice::from_raw_parts(iid.cast::<u8>(), 16) };
-        if wanted == SPLIT.map(|b| b as u8) {
+        if wanted == SPLIT.map(byte) {
             if iid != IComponent::IID {
                 return kResultFalse;
             }
@@ -384,8 +383,8 @@ impl IPluginFactoryTrait for Factory {
             return kResultOk;
         }
         let instrument = match wanted {
-            w if w == SYNTH.map(|b| b as u8) => true,
-            w if w == HALF.map(|b| b as u8) => false,
+            w if w == SYNTH.map(byte) => true,
+            w if w == HALF.map(byte) => false,
             _ => return kInvalidArgument,
         };
         let stand = ComWrapper::new(Stand { instrument, held: Default::default(), gain: Cell::new(0.5) });
