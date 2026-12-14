@@ -374,37 +374,54 @@ fn cancel_in_the_render_strip_wins_over_stems_ready_to_be_placed() {
     let _ = std::fs::remove_dir_all(&dir);
     let mut session = Session::default();
     session.path = Some(dir.join("song.loopproj").to_string_lossy().into_owned());
-    session.add_sample("tone.wav", AudioBuffer { sample_rate: 8000, channels: vec![(0..4000).map(|i| (i as f32 * 0.3).sin() * 0.5).collect()] });
-    let clip = session.execute("record.import", &json!({"path": "tone.wav", "tick": 0, "track": 1})).unwrap()["clip"].as_u64().unwrap() as usize;
+    let tone = |hz: f32| AudioBuffer { sample_rate: 8000, channels: vec![(0..4000).map(|i| (i as f32 * hz).sin() * 0.5).collect()] };
+    session.add_sample("tone.wav", tone(0.3));
+    session.add_sample("hum.wav", tone(0.05));
+    let import = |session: &mut Session, path: &str, track: usize| {
+        session.execute("record.import", &json!({"path": path, "tick": 0, "track": track})).unwrap()["clip"].as_u64().unwrap() as usize
+    };
+    let (first, second) = (import(&mut session, "tone.wav", 1), import(&mut session, "hum.wav", 3));
     session.separator = Some(Arc::new(Whole));
     session.jobs.sliced = true;
     let mut rig = Rig::with(session, STEP);
-    let job = rig.h.state_mut().session.execute("tools.stems", &json!({"clip": clip})).unwrap()["job"].as_u64().unwrap();
-    let before = rig.app().session.project.clone();
-    // The strip shows the job and its Cancel button (the controls of a frame are known the next).
+    let start = |rig: &mut Rig, clip: usize| rig.h.state_mut().session.execute("tools.stems", &json!({"clip": clip})).unwrap()["job"].as_u64().unwrap();
+    let (earlier, job) = (start(&mut rig, first), start(&mut rig, second));
+    // The strip shows both jobs, the second under the first, each with its Cancel button (the
+    // controls of a frame are known the next).
     rig.frames(2);
     let cancel = rig.rect(&format!("jobs.{job}.cancel")).center();
-    // Carried on to where all its files are written: the next slice places the stems.
-    let temps = || {
+    assert!(cancel.y > rig.rect(&format!("jobs.{earlier}.cancel")).center().y);
+    // The second carried on, alone, to where all its files are written: the next slice places its stems.
+    let files = |ext: &str| {
         std::fs::read_dir(dir.join("recordings"))
-            .map(|entries| entries.filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "tmp"))).count())
+            .map(|entries| {
+                entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("hum") && e.path().extension().is_some_and(|x| x == ext)).count()
+            })
             .unwrap_or(0)
     };
-    while temps() < 4 {
+    rig.h.state_mut().session.jobs.held = Some(earlier);
+    while files("tmp") < 4 {
         rig.h.state_mut().session.poll_jobs();
     }
-    // A Cancel clicked on what the strip showed stops it: nothing is placed, and the files go.
-    // The button is pressed in one frame and let go a few frames later: the job waits meanwhile.
+    rig.h.state_mut().session.jobs.held = None;
+    // Its Cancel is pressed, and held: meanwhile the first job ends and is placed, the second's row
+    // moves up into the first's place, and a control request carries the jobs on too. The second
+    // waits all the while.
     let button = |pressed| egui::Event::PointerButton { pos: cancel, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     rig.h.input_mut().events.extend([egui::Event::PointerMoved(cancel), button(true)]);
-    rig.frames(3);
-    assert!(Arc::ptr_eq(&rig.app().session.project, &before) && rig.app().session.jobs.busy(), "placed while the button was held");
+    rig.frames(30);
+    rig.send("engine.inspect", json!({}));
+    let (session, tracks) = (&rig.app().session, rig.app().session.project.tracks.len());
+    assert!(session.jobs.finished.iter().any(|f| f.id == earlier && f.result.is_ok()), "{:?}", session.jobs.finished);
+    assert!(session.jobs().iter().any(|j| j.id == job), "the held job went on");
+    assert!(rig.rect(&format!("jobs.{job}.cancel")).center().y < cancel.y, "its row moved up");
+    // Let go where it was pressed, it stops the job it was pressed on: nothing of it is placed,
+    // and its files go.
     rig.h.input_mut().events.push(button(false));
     rig.frames(3);
     let session = &rig.app().session;
     assert!(!session.jobs.busy() && session.jobs.finished.iter().all(|f| f.id != job), "{:?}", session.jobs.finished);
-    assert!(Arc::ptr_eq(&session.project, &before), "the stems were placed");
-    let left: Vec<_> = std::fs::read_dir(dir.join("recordings")).map(|entries| entries.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(session.project.tracks.len(), tracks, "the stems were placed");
+    assert_eq!((files("tmp"), files("wav")), (0, 0));
     let _ = std::fs::remove_dir_all(dir);
 }

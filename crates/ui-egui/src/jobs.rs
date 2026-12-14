@@ -29,6 +29,9 @@ pub(crate) struct State {
     started: Vec<(u64, f64)>,
     /// What was asked for while jobs ran and waits for them (opening another project, leaving).
     pub after: Option<(String, Value)>,
+    /// The job whose Cancel button the pointer went down on, and where the button was then: it
+    /// stays that job's until the pointer is let go, wherever its row has moved meanwhile.
+    pressed: Option<(u64, Rect)>,
 }
 
 /// The file a finished job is shown by: the one it wrote, or the first of several.
@@ -37,15 +40,38 @@ fn file_of(result: &Value) -> Option<&str> {
 }
 
 /// Shows the strip, then carries the jobs on: a Cancel clicked on a job the strip showed stops it
-/// before a job that has ended meanwhile is placed, and a job whose Cancel button is held down is
-/// left as it is until the button is let go.
+/// before a job that has ended meanwhile is placed. A job whose Cancel button is held down is
+/// held ([`loopcraft_engine::jobs::Jobs::held`]) until the button is let go: the session's every
+/// poll, this one's and the control protocol's alike, leaves it as it is.
 pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
-    let held = strip(app, ctx, workspace);
-    app.session.poll_jobs_but(held);
+    let cancels = strip(app, ctx, workspace);
+    press(app, ctx, &cancels);
+    app.session.jobs.held = app.jobs.pressed.map(|(id, _)| id);
+    app.session.poll_jobs();
 }
 
-/// Draws the strip. Returns the job whose Cancel button the pointer is pressing.
-fn strip(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) -> Option<u64> {
+/// Follows a press on a Cancel button (`cancels`: each running job's, where it is now) to its
+/// release: let go on the button, where it was pressed or where its row is now, it stops the job.
+fn press(app: &mut LoopcraftApp, ctx: &egui::Context, cancels: &[(u64, Rect)]) {
+    let (pressed, origin, down, released, at) =
+        ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.press_origin(), i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.latest_pos()));
+    if pressed && let Some(&(id, rect)) = cancels.iter().find(|(_, rect)| origin.is_some_and(|origin| rect.contains(origin))) {
+        app.jobs.pressed = Some((id, rect));
+    }
+    let Some((id, then)) = app.jobs.pressed else { return };
+    if released {
+        let now = cancels.iter().find(|(job, _)| *job == id).map(|(_, rect)| *rect);
+        if at.is_some_and(|at| then.contains(at) || now.is_some_and(|now| now.contains(at))) {
+            let _ = app.session.cancel_jobs(Some(id));
+        }
+    }
+    if released || !down {
+        app.jobs.pressed = None;
+    }
+}
+
+/// Draws the strip. Returns each running job's Cancel button, where it is.
+fn strip(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) -> Vec<(u64, Rect)> {
     let now = app.now;
     let running = if app.session.jobs.busy() { app.session.jobs() } else { Vec::new() };
     let jobs = &app.session.jobs;
@@ -61,7 +87,7 @@ fn strip(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) -> Option
     }
     let rows = running.len() + app.jobs.notices.len();
     if rows == 0 {
-        return None;
+        return Vec::new();
     }
     // A worker's progress shows as it goes, and where there are no threads a frame is what moves a job.
     if running.is_empty() {
@@ -72,7 +98,7 @@ fn strip(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) -> Option
     let size = vec2(WIDTH, rows as f32 * ROW + PAD);
     let panel = Rect::from_min_size(workspace.max - size - vec2(12.0, 12.0), size);
     let shown = egui::Area::new(egui::Id::new("jobs")).order(egui::Order::Foreground).fixed_pos(panel.min).show(ctx, |ui| {
-        let mut held = None;
+        let mut cancels = Vec::new();
         ui.allocate_exact_size(size, Sense::hover());
         // The panel takes the clicks that land on it.
         ui.interact(panel, egui::Id::new("jobs.panel"), Sense::CLICK);
@@ -113,9 +139,8 @@ fn strip(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) -> Option
                 p.rect_filled(done, 2.0, t::ACCENT());
             }
             let cancel = key(bottom, 0.0, 64.0);
-            if ui.input(|i| i.pointer.primary_down() && i.pointer.press_origin().is_some_and(|at| cancel.contains(at))) {
-                held = Some(job.id);
-            }
+            cancels.push((job.id, cancel));
+            // (A click by pointer is followed by `press`; this takes the keyboard's too.)
             if widgets::text_button(
                 app,
                 ui,
@@ -167,7 +192,7 @@ fn strip(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) -> Option
             }
         }
         app.jobs.notices.retain(|(ended, _)| Some(ended.id) != dismissed);
-        held
+        cancels
     });
     shown.inner
 }

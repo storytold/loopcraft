@@ -54,18 +54,19 @@ With a model installed:
 - Each stem is saved as a WAV file in the `recordings` folder next to the project, named after the
   clip's channel and the stem ("Loop Drums.wav").
 - Each stem gets a new playlist track under the clip's track, named after the stem. The track holds
-  a copy of the clip that plays the stem, at the same place and length, so the stems together sound
-  like the clip. The original clip stays as it was. Tracks, channels and clips arrive as one undo
-  step.
-- A time-stretched clip (one with a stretch of its own, or whose sampler has stretch on) is
-  separated as it sounds. The job first renders the clip as it plays ("Rendering"), with its
-  stretch, pitch, fades and sampler settings, then separates that. Each stem's clip plays its file
-  as it is, with no stretch of its own, through a plain sampler that has the channel's level, pan
-  and mixer track. Such stems keep the clip's current timing: they don't follow later tempo changes.
+  a copy of the clip that plays the stem, at the same place and length, through a copy of the
+  clip's channel, so the stems together sound like the clip. Automation of the channel's level, pan
+  and parameters drives the stems' channels too. A stem track is muted if the clip's track is. The
+  original clip stays as it was. Tracks, channels, clips and automation arrive as one undo step.
+- A time-stretched clip (one with a stretch of its own, or whose sampler has stretch on, following
+  the tempo or a tempo curve) is separated as it sounds: what is split is the stretched audio the
+  clip plays. Its stems play their files as they are, with the stretch turned off. The clip's gain,
+  fades and the channel's envelope, level, pan and automation still apply when they play, as they
+  do to the clip. Such stems keep the clip's current timing: they don't follow later tempo changes.
 - If, while it runs, you move or change the clip, switch arrangements (even if you switch back), or
   add, remove, move or rename an arrangement, the playlist is left as it is and the stems are kept
   as files. So it is if the clip's sampler starts or stops stretching, or, for a time-stretched
-  clip, its channel or the song's tempo changes.
+  clip, its sampler's settings, the song's tempo or a tempo curve under it change.
 - A clip on a frozen track can't be separated. Unfreeze the track first.
 
 ## Pickers

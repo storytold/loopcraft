@@ -397,6 +397,10 @@ pub struct Jobs {
     /// Jobs are advanced by [`Session::poll_jobs`] alone, a slice a call, also where there are
     /// threads: what a test or a scripted run wants, where a frame is the only clock.
     pub sliced: bool,
+    /// The job whose Cancel button the user is pressing: until it is let go, every poll (a
+    /// frame's, the control protocol's) leaves it as it is, not advanced and, should it have
+    /// ended, not placed.
+    pub held: Option<u64>,
     /// Workers told to stop that may still be at it.
     stopping: Vec<JoinHandle<()>>,
 }
@@ -483,19 +487,11 @@ impl Session {
         self.advance_jobs(SLICE);
     }
 
-    /// As [`Session::poll_jobs`], with job `held` left as it is (not advanced, and not placed
-    /// should it have ended): one whose Cancel button the user is pressing.
-    pub fn poll_jobs_but(&mut self, held: Option<u64>) {
-        self.carry_jobs(SLICE, held);
-    }
-
-    /// As [`Session::poll_jobs`], with the jobs no thread has advanced by some `frames`.
+    /// As [`Session::poll_jobs`], with the jobs no thread has advanced by some `frames`. The job
+    /// [`Jobs::held`] names is left as it is.
     pub fn advance_jobs(&mut self, frames: usize) {
-        self.carry_jobs(frames, None);
-    }
-
-    fn carry_jobs(&mut self, frames: usize, held: Option<u64>) {
         let mut ended = Vec::new();
+        let held = self.jobs.held;
         for job in self.jobs.running.iter_mut().filter(|job| Some(job.id) != held) {
             let slices = frames.div_ceil(SLICE).max(1);
             if (0..slices).any(|_| !job.local.as_mut().is_some_and(|local| advance(local.as_mut(), &job.shared))) {

@@ -178,6 +178,22 @@ impl Entry {
 pub struct Stretched(Vec<Entry>);
 
 impl Stretched {
+    /// The stretched copy audio `clip` plays of its channel's sample, made here as [`Stretched::build`]
+    /// makes it, and whether it is the clip's own along a tempo curve (which begins where the clip
+    /// does in the sampler's region, and holds only what the clip plays). `None` when the clip
+    /// plays the sample as it is. As slow as [`Stretched::build`] for one copy.
+    pub fn of_clip(project: &Project, bank: &SampleBank, clip: &Clip) -> Option<(AudioBuffer, bool)> {
+        let ClipSource::Audio { channel } = clip.source else { return None };
+        let plugin = &project.channels.iter().find(|ch| ch.id == channel)?.plugin;
+        let source = bank.get(&plugin.sample)?;
+        if let Some(recipe) = bent(project, clip, channel, plugin, source) {
+            return Some((recipe.make(source), true));
+        }
+        let tempo = sane_tempo(project.tempo);
+        let recipe = own(plugin, &clip.audio, tempo).or_else(|| factors(plugin, tempo))?;
+        Some((recipe.make(source), false))
+    }
+
     /// Whether these are exactly the copies `project` plays: nothing to make and nothing to drop.
     pub fn fits(&self, project: &Project, bank: &SampleBank) -> bool {
         let wanted: Vec<_> = wanted(project, bank).collect();

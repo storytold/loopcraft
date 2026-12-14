@@ -16,23 +16,26 @@
 //! until the job ends; then the tracks, channels and clips come in one undo step.
 //! `"background": false` runs it all before answering.
 //!
-//! A time-stretched clip is separated as it sounds: the job renders it first, and its stems are
-//! played as they are (see [`plays_stretched`]).
+//! A time-stretched clip (see [`plays_stretched`]) is separated as it sounds: what the job splits
+//! is the stretched copy of the sample the clip plays, and its stems are played as they are, with
+//! the clip's and the channel's level, fades, envelope and automation on them as on the clip.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use loopcraft_audio::PlayMode;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use loopcraft_audio::{SampleBank, Stretched};
 use loopcraft_audiofile::{WavFormat, encode_wav};
 use loopcraft_dsp::AudioBuffer;
-use loopcraft_project::{AudioProps, Channel, Clip, ClipSource, MAX_TRACKS, Plugin, PluginKind, Project, sampler};
+use loopcraft_project::{Channel, Clip, ClipSource, MAX_TRACKS, PluginKind, Project, Target, sampler};
 use serde_json::{Map, Value, json};
 
 use crate::arrange::clip_at;
 use crate::bounce::{safe_name, sub};
 use crate::commands::{Command, cmd, flag, rack_full, room_in_rack};
-use crate::jobs::{self, Job, Output, Progress, RenderJob, Source, Stage, Staged};
+use crate::jobs::{self, Job, Output, Progress, Stage, Staged};
 use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[cmd(
@@ -89,8 +92,10 @@ const MAX_NAMES: u32 = 9999;
 /// under a temporary name, a file a step, and last gives the files their names. Dropped before
 /// that, it removes what it wrote; after that the files go with its result ([`Staged`]).
 struct StemJob {
-    /// For a time-stretched clip, the render of its sound, which then is the mix ([`rendering`]).
-    render: Option<RenderJob>,
+    /// For a time-stretched clip, the project and samples its stretched copy is made from, in the
+    /// first step: that copy is then the mix. Whether it is the clip's own along a tempo curve.
+    copy: Option<(Arc<Project>, Arc<SampleBank>, Clip)>,
+    along: bool,
     /// The backend, the mix and the layout, until the first step starts the separation: a model
     /// that takes long to load does so in the job, where it can be followed and cancelled.
     pending: Option<(Arc<dyn Separator>, Arc<AudioBuffer>, &'static Layout)>,
@@ -192,15 +197,14 @@ impl StemJob {
 
 impl Job for StemJob {
     fn step(&mut self, frames: usize) -> Result<Option<Output>> {
-        if let Some(render) = &mut self.render {
-            if let Some(out) = render.step(frames)? {
-                let mix = out.audio.ok_or_else(|| Error::Io("the clip rendered no audio to separate".into()))?;
+        if let Some((project, bank, clip)) = self.copy.take() {
+            // (A sampler whose stretch makes it no longer nor higher plays the sample as it is.)
+            if let Some((mix, along)) = Stretched::of_clip(&project, &bank, &clip) {
                 self.shape = Shape { rate: mix.sample_rate, channels: mix.channels.len(), frames: mix.frames() };
-                self.separated = (0, mix.frames());
+                (self.separated, self.along) = ((0, mix.frames()), along);
                 if let Some(pending) = &mut self.pending {
                     pending.1 = Arc::new(mix);
                 }
-                self.render = None;
             }
             return Ok(None);
         }
@@ -223,14 +227,11 @@ impl Job for StemJob {
             return Ok(None);
         }
         let staged = self.publish()?;
-        Ok(Some(Output { value: json!({"files": staged.files()}), stems: std::mem::take(&mut self.stems), staged, ..Output::default() }))
+        Ok(Some(Output { value: json!({"files": staged.files(), "along": self.along}), stems: std::mem::take(&mut self.stems), staged, ..Output::default() }))
     }
 
     /// Writing a stem counts as much as separating its share of the mix.
     fn progress(&self) -> Progress {
-        if let Some(render) = &self.render {
-            return render.progress();
-        }
         let (done, total) = self.separated;
         let count = self.names.len().max(1);
         let unit = (total / count).max(1);
@@ -282,8 +283,8 @@ fn room(s: &Session, layout: &Layout) -> Result<()> {
 
 /// What a separation works on, and checks again when it places the stems: the clip, the sample
 /// it plays, and the arrangement it is in, by its place in the list and the
-/// [`Session::arrangement_era`] that place holds for. For a time-stretched clip, what its sound is
-/// rendered with too ([`baked`]).
+/// [`Session::arrangement_era`] that place holds for. For a time-stretched clip, what its
+/// stretched copy is made by too ([`baked`]).
 struct Origin {
     clip: Clip,
     sample: String,
@@ -314,53 +315,37 @@ fn source(s: &Session, p: &Value, layout: &Layout) -> Result<Origin> {
 /// Whether `clip` plays a time-stretched copy of its sample: it has a stretch of its own, or its
 /// sampler's stretch is on (to follow the tempo, a tempo curve or its pitch). A stretch follows
 /// the waveform it stretches, so stems stretched one by one would not add up to the stretched mix:
-/// such a clip is separated as it sounds, rendered first.
+/// such a clip is separated as it sounds: what is split is the stretched copy the clip plays.
 pub fn plays_stretched(project: &Project, clip: &Clip) -> bool {
     let ClipSource::Audio { channel } = clip.source else { return false };
     let stretches = |c: &Channel| c.id == channel && c.plugin.kind == PluginKind::Sampler && c.plugin.get(sampler::STRETCH) >= 0.5;
     clip.audio.stretched() || project.channels.iter().any(stretches)
 }
 
-/// What the sound of a time-stretched `clip` is rendered with, and its stems are placed only while
-/// it holds: its channel and the tempo. `null` for a clip that plays its sample as it is, whose
-/// stems are its sample's.
+/// What the stretched copy a time-stretched `clip` plays is made by, and its stems are placed only
+/// while it holds: its sampler, the tempo, and the song's time along the clip (a tempo curve under
+/// it). `null` for a clip that plays its sample as it is, whose stems are its sample's.
 fn baked(project: &Project, clip: &Clip) -> Value {
     let ClipSource::Audio { channel } = clip.source else { return Value::Null };
     match project.channels.iter().find(|c| c.id == channel).filter(|_| plays_stretched(project, clip)) {
-        Some(channel) => json!({"channel": channel, "tempo": project.tempo}),
+        Some(channel) => json!({"plugin": channel.plugin, "tempo": project.tempo, "timing": timing(project, clip)}),
         None => Value::Null,
     }
 }
 
-/// A job that renders a time-stretched `clip` as it sounds into its channel, before its level,
-/// pan and mixer track: the clip alone (automation plays on as in the song), from its start to its
-/// end, straight to a master with no effects at full level, at `rate`.
-fn rendering(s: &Session, clip: &Clip, rate: u32) -> Result<RenderJob> {
-    let ClipSource::Audio { channel } = clip.source else { return Err(Error::BadParam("not an audio clip".into())) };
-    let seconds = loopcraft_audio::song_secs(&s.project, f64::from(clip.end())) - loopcraft_audio::song_secs(&s.project, f64::from(clip.start));
-    crate::package::check_length(s, seconds, rate)?;
-    let mut project = (*s.project).clone();
-    project.clips.retain(|c| matches!(c.source, ClipSource::Automation { .. }) || c == clip);
-    for c in project.clips.iter_mut().filter(|c| *c == clip) {
-        // Opened at once, as a frozen track's audio is: the voice a stem is played by puts on the
-        // ramp of a note's first half millisecond, which the render would otherwise have twice.
-        (c.muted, c.audio.frozen) = (false, channel);
-    }
-    for ch in &mut project.channels {
-        ch.solo = false;
-        if ch.id == channel {
-            (ch.volume, ch.pan, ch.insert, ch.muted) = (1.0, 0.0, 0, false);
+/// The song's time along `clip`, read every few ticks, as a number that any change to a tempo
+/// curve under it changes.
+fn timing(project: &Project, clip: &Clip) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    let (step, end) = ((clip.len / 4096).max(12), clip.end());
+    let mut tick = clip.start;
+    loop {
+        loopcraft_audio::song_secs(project, f64::from(tick)).to_bits().hash(&mut hasher);
+        if tick >= end {
+            return hasher.finish();
         }
+        tick = tick.saturating_add(step).min(end);
     }
-    for insert in &mut project.mixer {
-        insert.solo = false;
-    }
-    if let Some(master) = project.mixer.first_mut() {
-        master.effects.clear();
-        (master.volume, master.pan, master.muted) = (1.0, 0.0, false);
-    }
-    let span = Some(Some((clip.start, clip.end())));
-    Ok(RenderJob::audio(Source { project, bank: s.bank(), sample_rate: rate, mode: PlayMode::Song, span, tail: 0.0, seconds }))
 }
 
 /// What a separation in the background was started on, as it hands its stems back.
@@ -398,15 +383,9 @@ fn separate(s: &mut Session, p: &Value) -> Result<Value> {
     let made = jobs::run(s, &Value::Object(asked), label, Some("tools.stems"), |s| {
         let separator = installed(s, layout)?;
         let sample = &origin.sample;
-        let mut mix = s.sample(sample).cloned().ok_or_else(|| Error::Io(format!("{sample}: the sample is not loaded")))?;
-        // A time-stretched clip is separated as it sounds: what the render makes is the mix.
-        let render = match origin.baked.is_null() {
-            true => None,
-            false => Some(rendering(s, &origin.clip, mix.sample_rate.clamp(8000, 384_000))?),
-        };
-        if render.is_some() {
-            mix = Arc::new(AudioBuffer { sample_rate: mix.sample_rate, channels: Vec::new() });
-        }
+        let mix = s.sample(sample).cloned().ok_or_else(|| Error::Io(format!("{sample}: the sample is not loaded")))?;
+        // A time-stretched clip is separated as it sounds: the stretched copy it plays is the mix.
+        let copy = (!origin.baked.is_null()).then(|| (s.project.clone(), s.bank(), origin.clip.clone()));
         let shape = Shape { rate: mix.sample_rate, channels: mix.channels.len(), frames: mix.frames() };
         // Named after the channel that plays the clip, else after its file.
         let named = match origin.clip.source {
@@ -419,7 +398,8 @@ fn separate(s: &mut Session, p: &Value) -> Result<Value> {
         let pending = Some((separator, mix, layout));
         let separated = (0, shape.frames);
         Ok(StemJob {
-            render,
+            copy,
+            along: false,
             pending,
             separation: None,
             shape,
@@ -436,16 +416,20 @@ fn separate(s: &mut Session, p: &Value) -> Result<Value> {
     if made.stems.is_empty() {
         return Ok(made.value);
     }
-    place(s, layout, &origin, made.staged, made.stems)
+    let along = made.value["along"].as_bool().unwrap_or(false);
+    place(s, layout, &origin, made.staged, made.stems, along)
 }
 
 /// Places the stems (written as the `staged` files) of what `origin` names: each played by a
 /// copy of the clip's channel (its settings, routing and the part of the sample it plays the
-/// same) and put as a copy of the clip on a new track of its own, the stems' tracks in the
-/// layout's order right under the clip's. Were the clip or its channel changed while the stems
-/// were made, or another arrangement put in use or the arrangements reshaped, the files are kept
-/// and the playlist is left as it is. Turned away, the files go.
-fn place(s: &mut Session, layout: &Layout, origin: &Origin, staged: Staged, stems: Vec<AudioBuffer>) -> Result<Value> {
+/// same, and the automation of its level, pan and parameters) and put as a copy of the clip on a
+/// new track of its own, muted as the clip's is, the stems' tracks in the layout's order right
+/// under the clip's. The stems of a time-stretched clip are of the stretched copy it played
+/// (`along` a tempo curve: of what the clip plays of it only), so they play as they are. Were the
+/// clip or its channel changed while the stems were made, or another arrangement put in use or
+/// the arrangements reshaped, the files are kept and the playlist is left as it is. Turned away,
+/// the files go.
+fn place(s: &mut Session, layout: &Layout, origin: &Origin, staged: Staged, stems: Vec<AudioBuffer>, along: bool) -> Result<Value> {
     let Origin { clip, sample, arrangement, era, baked: was } = origin;
     let channel = match clip.source {
         ClipSource::Audio { channel } => s.project.channels.iter().find(|c| c.id == channel && c.plugin.sample == *sample).cloned(),
@@ -454,8 +438,8 @@ fn place(s: &mut Session, layout: &Layout, origin: &Origin, staged: Staged, stem
     if clip.audio.frozen != 0 {
         return Err(Error::BadParam("a clip on a frozen track is not separated: unfreeze it (playlist.unfreezeTrack) first".into()));
     }
-    // (A clip whose sampler took to stretching or stopped, or whose rendered sound changed with its
-    // channel or the tempo, has changed too.)
+    // (A clip whose sampler took to stretching or stopped, or whose stretched copy changed with its
+    // sampler, the tempo or a tempo curve, has changed too.)
     let same = s.arrangement_era == *era && s.project.arrangement == *arrangement && s.project.clips.contains(clip) && baked(&s.project, clip) == *was;
     let Some(channel) = channel.filter(|_| same) else {
         let warning =
@@ -464,24 +448,36 @@ fn place(s: &mut Session, layout: &Layout, origin: &Origin, staged: Staged, stem
     };
     room(s, layout)?;
     let files = staged.files().to_vec();
-    let (mut tracks, mut channels, mut clips) = (Vec::new(), Vec::new(), Vec::new());
+    let muted = s.project.tracks.get(clip.track).is_some_and(|t| t.muted);
+    let stretching = channel.plugin.get(sampler::STRETCH) >= 0.5;
+    let (mut tracks, mut channels, mut clips, mut ids) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (k, ((stem, path), audio)) in layout.stems.iter().zip(&files).zip(stems).enumerate() {
         s.add_sample(path, audio);
         let track = clip.track.saturating_add(1 + k);
         sub(s, "playlist.insertTrack", &json!({"track": track}))?;
         let project = s.edit();
         if let Some(made) = project.tracks.get_mut(track) {
-            made.name = (*stem).to_string();
+            (made.name, made.muted) = ((*stem).to_string(), muted);
         }
         let mut copy = Channel { name: format!("{} {stem}", channel.name).chars().take(64).collect(), ..channel.clone() };
         let mut placed = Clip { track, group: 0, ..clip.clone() };
         if !was.is_null() {
-            // A rendered stem has the clip's stretch, pitch, fades and sampler in it: it is played
-            // as it is, from its start, by a plain sampler, at the channel's level and pan and
-            // through its mixer track.
-            (copy.plugin, copy.pitch) = (Plugin::new(PluginKind::Sampler), 0.0);
-            copy.plugin.set(sampler::ONE_SHOT, 0.0);
-            (placed.offset, placed.audio) = (0, AudioProps::default());
+            // The stem is of the stretched copy the clip played: it plays as it is, the sampler's
+            // stretch and its pitch (which went into the copy) off, and the clip's own stretch and
+            // pitch (which went into it too) none.
+            if stretching {
+                copy.plugin.set(sampler::STRETCH, 0.0);
+                copy.plugin.set(sampler::PITCH, 0.0);
+            }
+            if placed.audio.stretched() {
+                (placed.audio.stretch, placed.audio.transpose, placed.audio.fine) = (1.0, 0.0, 0.0);
+            }
+            // A copy along a tempo curve holds what the clip plays of the sample, from its start.
+            if along {
+                copy.plugin.set(sampler::START, 0.0);
+                copy.plugin.set(sampler::END, 1.0);
+                placed.offset = 0;
+            }
         }
         copy.plugin.sample.clone_from(path);
         let at = project.add_channel(copy).ok_or_else(rack_full)?;
@@ -490,8 +486,40 @@ fn place(s: &mut Session, layout: &Layout, origin: &Origin, staged: Staged, stem
         clips.push(project.clips.len() - 1);
         channels.push(at);
         tracks.push(track);
+        ids.push(id);
     }
+    // The parameters that made a stretched copy are off on its stems' channels: no automation of theirs.
+    let mut made_copy = Vec::new();
+    if !was.is_null() && stretching {
+        made_copy.extend([sampler::STRETCH, sampler::TEMPO, sampler::PITCH, sampler::QUALITY]);
+    }
+    if !was.is_null() && along {
+        made_copy.extend([sampler::START, sampler::END]);
+    }
+    automate(s.edit(), channel.id, &ids, &made_copy);
     Ok(json!({"stems": layout.stems, "files": staged.keep(), "tracks": tracks, "channels": channels, "clips": clips}))
+}
+
+/// Has the automation of channel `from`'s level, pan and parameters drive each of the channels
+/// `to` as well, where it plays: a copy of each such automation clip per channel, in the same
+/// places in the playlist. The parameters in `skip` are left out.
+fn automate(project: &mut Project, from: u32, to: &[u32], skip: &[usize]) {
+    let retarget = |target: &Target, id: u32| match *target {
+        Target::ChannelVolume { channel } if channel == from => Some(Target::ChannelVolume { channel: id }),
+        Target::ChannelPan { channel } if channel == from => Some(Target::ChannelPan { channel: id }),
+        Target::ChannelParam { channel, param } if channel == from && !skip.contains(&param) => Some(Target::ChannelParam { channel: id, param }),
+        _ => None,
+    };
+    for index in 0..project.automation.len() {
+        let placed: Vec<Clip> = project.clips.iter().filter(|c| c.source == ClipSource::Automation { index }).cloned().collect();
+        for id in to {
+            let Some(target) = project.automation.get(index).and_then(|a| retarget(&a.target, *id)) else { continue };
+            let Some(automation) = project.automation.get(index).cloned() else { continue };
+            project.automation.push(loopcraft_project::AutomationClip { target, ..automation });
+            let copy = project.automation.len() - 1;
+            project.clips.extend(placed.iter().map(|c| Clip { source: ClipSource::Automation { index: copy }, ..c.clone() }));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -632,10 +660,12 @@ mod tests {
         s.jobs.finished.iter().find(|f| f.id == job).unwrap().result.clone()
     }
 
-    /// The song as it sounds with only the clips `keep` says sound.
+    /// The song as it sounds with only the clips `keep` says sound (and automation), on tracks
+    /// none of which is muted.
     fn render(s: &Session, keep: impl Fn(&Clip) -> bool) -> AudioBuffer {
         let mut project = (*s.project).clone();
-        project.clips.retain(|c| keep(c));
+        project.clips.retain(|c| matches!(c.source, ClipSource::Automation { .. }) || keep(c));
+        project.tracks.iter_mut().for_each(|t| t.muted = false);
         render_offline(Arc::new(project), s.bank(), RATE, PlayMode::Song, 0.0)
     }
 
@@ -814,7 +844,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let stem = AudioBuffer { sample_rate: RATE, channels: vec![vec![0.1; 10]] };
         let mut job = StemJob {
-            render: None,
+            copy: None,
+            along: false,
             pending: None,
             separation: None,
             shape: Shape { rate: RATE, channels: 1, frames: 10 },
@@ -873,16 +904,37 @@ mod tests {
         let (mut s, dir, i) = session("stretched");
         let ClipSource::Audio { channel } = s.project.clips[i].source else { panic!("not audio") };
         let at = s.project.channels.iter().position(|c| c.id == channel).unwrap();
-        s.edit().channels[at].volume = 0.6;
-        // Played, the stems sound as the stretched clip does.
-        let nulls = |s: &mut Session, what: &str| {
+        // A long attack, the clip boosted past full scale and its channel turned down to match,
+        // its channel's level and the master's automated, and its track muted.
+        s.edit().channels[at].plugin.set(sampler::ATTACK, 0.1);
+        s.edit().channels[at].volume = 0.3;
+        s.execute("playlist.clipProps", &json!({"clip": i, "gain": 9.0})).unwrap();
+        s.execute("automation.add", &json!({"target": {"type": "insert-volume", "insert": 0}, "place": true, "points": [[0, 0.3], [400, 0.9]]})).unwrap();
+        s.execute("automation.add", &json!({"target": {"type": "channel-volume", "channel": channel}, "place": true, "points": [[0, 0.2], [400, 0.5]]}))
+            .unwrap();
+        s.edit().tracks[1].muted = true;
+        // The clip starts a little way into its sample.
+        let clip = &mut s.edit().clips[i];
+        (clip.offset, clip.len) = (24, clip.len - 24);
+        // Played, the stems sound as the stretched clip does. Their clips start as far into their
+        // files as the clip into its sample, or `along` a tempo curve at their start.
+        let nulls = |s: &mut Session, what: &str, along: bool| {
+            let offset = if along { 0 } else { s.project.clips[i].offset };
             let (before, source) = (s.project.clone(), s.project.clips[i].clone());
-            let out = separated(s, json!({"clip": i})).unwrap();
+            let job = s.execute("tools.stems", &json!({"clip": i})).unwrap()["job"].as_u64().unwrap();
+            let mut seen = Vec::new();
+            while s.jobs.busy() {
+                seen.extend(s.jobs().first().map(|j| j.progress));
+                s.poll_jobs();
+            }
+            assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{what}: progress only grows: {seen:?}");
+            let out = s.jobs.finished.iter().find(|f| f.id == job).unwrap().result.clone().unwrap();
             assert_eq!(out["tracks"], json!([2, 3, 4, 5]), "{what}: {out}");
             for track in 2..6 {
-                let on: Vec<&Clip> = s.project.clips.iter().filter(|c| c.track == track).collect();
-                assert_eq!((on.len(), on[0].start, on[0].len, on[0].offset), (1, source.start, source.len, 0), "{what}");
+                let on: Vec<&Clip> = s.project.clips.iter().filter(|c| c.track == track && matches!(c.source, ClipSource::Audio { .. })).collect();
+                assert_eq!((on.len(), on[0].start, on[0].len, on[0].offset), (1, source.start, source.len, offset), "{what}");
                 assert!(!plays_stretched(&s.project, on[0]), "{what}: a stem plays as it is");
+                assert!(s.project.tracks[track].muted, "{what}: muted as the clip's track is");
             }
             let stems_only = render(s, |c| matches!(c.source, ClipSource::Audio { .. }) && c.track != 1);
             let clip_only = render(s, |c| *c == source);
@@ -895,36 +947,42 @@ mod tests {
         // A stretch of its own.
         s.execute("playlist.clipProps", &json!({"clip": i, "stretch": 1.5})).unwrap();
         assert!(plays_stretched(&s.project, &s.project.clips[i]) && !plays_stretched(&s.project, &s.project.clips[0]));
-        nulls(&mut s, "the clip's stretch");
+        nulls(&mut s, "the clip's stretch", false);
         s.execute("edit.undo", &json!({})).unwrap();
         // Its sampler following the song's tempo from a slower one of its own.
         s.edit().channels[at].plugin.set(sampler::STRETCH, 1.0);
         let slower = s.project.tempo * 0.8;
         s.edit().channels[at].plugin.set(sampler::TEMPO, slower);
-        nulls(&mut s, "the sampler's stretch");
-        assert_eq!(recordings(&dir).len(), 8);
+        nulls(&mut s, "the sampler's stretch", false);
+        // And along a tempo curve under the clip.
+        let curve = s.execute("automation.add", &json!({"target": {"type": "tempo"}, "place": true, "points": [[0, 0.3], [400, 0.6]]})).unwrap();
+        let curve = curve["automation"].as_u64().unwrap() as usize;
+        nulls(&mut s, "a tempo curve", true);
+        assert_eq!(recordings(&dir).len(), 12);
 
-        // Its sampler or the tempo changed while it is separated: the stems are kept as files.
-        let changes: [fn(&mut Session, usize); 3] = [
-            |s, at| {
+        // Its sampler, the tempo or the tempo curve changed while it is separated: the stems are
+        // kept as files.
+        let changes: [fn(&mut Session, usize, usize); 4] = [
+            |s, at, _| {
                 s.edit().channels[at].plugin.set(sampler::STRETCH, 0.0);
             },
-            |s, _| s.edit().tempo += 10.0,
-            |s, at| {
+            |s, _, _| s.edit().tempo += 10.0,
+            |s, at, _| {
                 s.edit().channels[at].plugin.set(sampler::QUALITY, 1.0);
             },
+            |s, _, curve| s.edit().automation[curve].points[1].value = 0.9,
         ];
         for (n, change) in changes.iter().enumerate() {
             s.edit().channels[at].plugin.set(sampler::STRETCH, 1.0);
             s.execute("tools.stems", &json!({"clip": i})).unwrap();
-            change(&mut s, at);
+            change(&mut s, at, curve);
             let changed = s.project.clone();
             while s.jobs.busy() {
                 s.poll_jobs();
             }
             let result = s.jobs.finished.last().unwrap().result.clone().unwrap();
             assert!(result["warning"].is_string() && Arc::ptr_eq(&s.project, &changed), "{n}: {result}");
-            assert_eq!(recordings(&dir).len(), 12 + 4 * n);
+            assert_eq!(recordings(&dir).len(), 16 + 4 * n);
         }
         // And a clip that took to stretching while it was separated as it was.
         s.edit().channels[at].plugin.set(sampler::STRETCH, 0.0);
