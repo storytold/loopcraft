@@ -214,7 +214,20 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     let plugin = Plugin::of_hosted(hosted, found.instrument);
     if found.instrument {
         let name = found.name.chars().take(64).collect();
-        let i = s.edit().add_channel(Channel { name, plugin, ..Channel::default() });
+        if p.get("replace").is_some() {
+            let i = index(p, "replace", s.channel)?;
+            let ch = s.edit().channels.get_mut(i).ok_or_else(|| missing("channel", i))?;
+            let id = ch.id;
+            ch.plugin = plugin;
+            ch.name = name;
+            s.channel = i;
+            return Ok(json!({"channel": i, "id": id, "uid": uid}));
+        }
+        let end = s.edit().add_channel(Channel { name, plugin, ..Channel::default() });
+        let i = index(p, "at", end)?.min(end);
+        if let Some(below) = s.edit().channels.get_mut(i..) {
+            below.rotate_right(1);
+        }
         s.channel = i;
         return Ok(json!({"channel": i, "id": s.project.channels.get(i).map(|c| c.id), "uid": uid}));
     }
