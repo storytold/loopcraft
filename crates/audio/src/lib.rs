@@ -1332,7 +1332,7 @@ impl Renderer {
                     }
                     on
                 };
-                envelope.follow(p, sr, frames, starts, held);
+                envelope.follow(p, sr, frames, channel, starts, held);
             }
         }
         let block = frames as f64;

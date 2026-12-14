@@ -129,7 +129,8 @@ is let go falls back towards the bottom. Those two falls are curves that slow as
 shows, about a third of the way (37 percent) is still to go; after three times as long, a twentieth;
 after five times as long, the fall is all but done. For a pluck or a duck that is back within a beat,
 set Decay or Release to a fifth of the beat or less. A note that starts while the envelope is still
-moving starts it again from where it is.
+moving starts it again from where it is. A note that is already held when the controller begins to
+listen (it is added, or set to another channel) does not open it: the next note that starts does.
 **Base** is where the linked control stands with no note playing, and **Amount** how far the top of
 the envelope moves it from there, down when negative. The presets **Filter Pluck**, **Chord Swell**,
 **Note Duck** and **Gate** are starting points.

@@ -169,7 +169,15 @@ pub(crate) struct Envelope {
     level: f32,
     /// Rising toward the top, until it gets there or the notes are let go.
     rising: bool,
+    /// What a note started it under ([`Trigger`]), for as long as notes of that hold it: a note
+    /// that was already held when it began to listen (its channel changed, it is new) holds it
+    /// only once a note has started it.
+    opened: Option<Trigger>,
 }
+
+/// What an Envelope Controller listens to: every note (`None`), or the notes of one channel, by
+/// its id (`Some(None)`: a channel that is not there).
+pub(crate) type Trigger = Option<Option<u32>>;
 
 impl Envelope {
     /// The level as the last block left it, 0..1.
@@ -177,17 +185,30 @@ impl Envelope {
         self.level
     }
 
-    /// Runs the envelope over a block of `frames`: `starts(i)` whether a triggering note starts at
-    /// frame `i`, `held(i)` whether one is held there.
-    pub fn follow(&mut self, p: &Plugin, sr: f32, frames: usize, mut starts: impl FnMut(usize) -> bool, mut held: impl FnMut(usize) -> bool) {
+    /// Runs the envelope over a block of `frames` as it listens to `trigger`: `starts(i)` whether
+    /// a triggering note starts at frame `i`, `held(i)` whether one is held there. Held notes keep
+    /// it open only once a note has started it under that trigger ([`Envelope::opened`]).
+    pub fn follow(&mut self, p: &Plugin, sr: f32, frames: usize, trigger: Trigger, mut starts: impl FnMut(usize) -> bool, mut held: impl FnMut(usize) -> bool) {
         let frames_of = |ms: f32| (ms / 1000.0 * sr).max(1.0);
         let toward = |ms: f32| 1.0 - (-1.0 / frames_of(ms)).exp();
         let rise = 1.0 / frames_of(p.get(ev::ATTACK));
         let (decay, release, sustain) = (toward(p.get(ev::DECAY)), toward(p.get(ev::RELEASE)), p.get(ev::SUSTAIN).clamp(0.0, 1.0));
+        // Set to listen to something else, what it heard before no longer holds it.
+        if self.opened.is_some_and(|opened| opened != trigger) {
+            (self.opened, self.rising) = (None, false);
+        }
         for i in 0..frames {
-            // A note may be held from a little after it starts (a sampler's delay): it rises then.
-            self.rising |= starts(i);
-            if !held(i) {
+            // A note may be held from a little after it starts (a sampler's delay, a start inside
+            // the frame): it rises then.
+            let started = starts(i);
+            if started {
+                (self.rising, self.opened) = (true, Some(trigger));
+            }
+            let held = self.opened.is_some() && held(i);
+            if !held && !started {
+                self.opened = None;
+            }
+            if !held {
                 self.level -= self.level * release;
             } else if self.rising {
                 // The top is where the attack ends, on the frame it gets there.
