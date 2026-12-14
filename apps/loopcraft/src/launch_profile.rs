@@ -21,6 +21,12 @@ pub fn prepare_launch(flavor: BuildFlavor, args: impl IntoIterator<Item = OsStri
     craft_nightly::prepare_launch(flavor, &spec, args, &StartupOptions::default())
 }
 
+/// Whether a person started this process, so a refused launch may stop to show them why. The app
+/// starts itself with `--scan-plugin <file>` to look inside one plugin, and that run waits for nobody.
+pub fn is_interactive(args: &[OsString]) -> bool {
+    !args.iter().any(|arg| arg == "--scan-plugin")
+}
+
 /// What the person who launched the app is told when [`prepare_launch`] refuses to start: the
 /// release build has no console, so this goes in a message box rather than only to stderr.
 pub fn failure_message(error: &ProfileError) -> String {
@@ -45,7 +51,7 @@ pub fn parse_startup(flavor: BuildFlavor, args: impl IntoIterator<Item = OsStrin
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildFlavor, Profile, ProfileError, current, failure_message, parse_startup};
+    use super::{BuildFlavor, Profile, ProfileError, current, failure_message, is_interactive, parse_startup};
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
@@ -99,6 +105,16 @@ mod tests {
         let message = failure_message(&other);
         assert!(message.contains("has not started"), "{message}");
         assert!(message.ends_with(&other.to_string()), "{message}");
+    }
+
+    #[test]
+    fn only_a_plugin_scan_is_refused_without_a_message_box() {
+        assert!(is_interactive(&args(&[])));
+        assert!(is_interactive(&args(&["beat.loopproj"])));
+        assert!(is_interactive(&args(&["--demo", "--control", "9878"])));
+        assert!(!is_interactive(&args(&["--scan-plugin", r"C:\Plugins\Synth.clap"])));
+        let launched = craft_nightly::launch_arguments(Path::new(absolute()), &args(&["--scan-plugin", "synth.vst3"]));
+        assert!(!is_interactive(&launched));
     }
 
     #[test]
