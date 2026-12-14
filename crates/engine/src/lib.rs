@@ -722,8 +722,12 @@ impl Session {
     /// `engine.inspect`), shared by the running app and the headless MCP server. `None` when
     /// `method` isn't an engine method.
     pub fn control(&mut self, method: &str, p: &Value) -> Option<std::result::Result<Value, String>> {
-        // A host with no frames of its own (the headless MCP server) carries its jobs on here.
-        self.poll_jobs();
+        // A host with no frames of its own (the headless MCP server) carries its jobs on here. Not
+        // before a cancel: a job that ended since the caller last looked would be placed by it.
+        let command = p.get("command").and_then(Value::as_str);
+        if !(method == "engine.execute" && command == Some("job.cancel")) {
+            self.poll_jobs();
+        }
         Some(match method {
             "engine.execute" => match p.get("command").and_then(Value::as_str) {
                 Some(command) => self.execute(command, p.get("params").unwrap_or(&json!({}))).map_err(|e| e.to_string()),

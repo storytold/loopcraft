@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use loopcraft_audiofile::{WavFormat, encode_wav};
 use loopcraft_dsp::AudioBuffer;
-use loopcraft_project::{Channel, Clip, ClipSource, MAX_TRACKS};
+use loopcraft_project::{Channel, Clip, ClipSource, MAX_TRACKS, PluginKind, Project, sampler};
 use serde_json::{Map, Value, json};
 
 use crate::arrange::clip_at;
@@ -283,8 +283,22 @@ fn source(s: &Session, p: &Value, layout: &Layout) -> Result<Origin> {
     if clip.audio.frozen != 0 {
         return Err(Error::BadParam(format!("clip {i} is on a frozen track: unfreeze it (playlist.unfreezeTrack) to separate the clip")));
     }
+    if plays_stretched(&s.project, &clip) {
+        return Err(Error::BadParam(format!(
+            "clip {i} plays time-stretched: set its stretch back to 1 and turn its sampler's stretch off to separate the clip (stems stretched one by one would not add up to it)"
+        )));
+    }
     room(s, layout)?;
     Ok(Origin { clip, sample, arrangement: s.project.arrangement, era: s.arrangement_era })
+}
+
+/// Whether `clip` plays a time-stretched copy of its sample: it has a stretch of its own, or its
+/// sampler's stretch is on (to follow the tempo, a tempo curve or its pitch). A stretch follows
+/// the waveform it stretches, so stems stretched one by one would not add up to the stretched mix.
+pub fn plays_stretched(project: &Project, clip: &Clip) -> bool {
+    let ClipSource::Audio { channel } = clip.source else { return false };
+    let stretches = |c: &Channel| c.id == channel && c.plugin.kind == PluginKind::Sampler && c.plugin.get(sampler::STRETCH) >= 0.5;
+    clip.audio.stretched() || project.channels.iter().any(stretches)
 }
 
 /// What a separation in the background was started on, as it hands its stems back.
@@ -367,7 +381,8 @@ fn place(s: &mut Session, layout: &Layout, origin: &Origin, staged: Staged, stem
     if clip.audio.frozen != 0 {
         return Err(Error::BadParam("a clip on a frozen track is not separated: unfreeze it (playlist.unfreezeTrack) first".into()));
     }
-    let same = s.arrangement_era == *era && s.project.arrangement == *arrangement && s.project.clips.contains(clip);
+    // (A clip whose sampler took to stretching meanwhile has changed too.)
+    let same = s.arrangement_era == *era && s.project.arrangement == *arrangement && s.project.clips.contains(clip) && !plays_stretched(&s.project, clip);
     let Some(channel) = channel.filter(|_| same) else {
         let warning =
             "The clip changed while it was separated, or another arrangement is in use: the playlist is left as it is, and the stems are kept as files";
@@ -770,6 +785,38 @@ mod tests {
     }
 
     #[test]
+    fn a_time_stretched_clip_is_refused() {
+        let (mut s, dir, i) = session("stretched");
+        let ClipSource::Audio { channel } = s.project.clips[i].source else { panic!("not audio") };
+        let at = s.project.channels.iter().position(|c| c.id == channel).unwrap();
+        // A stretch of its own, or its sampler's stretch on: stems stretched one by one would not
+        // add up to what it plays.
+        s.edit().clips[i].audio.stretch = 2.0;
+        let before = s.project.clone();
+        let e = s.execute("tools.stems", &json!({"clip": i})).unwrap_err().to_string();
+        assert!(e.contains("time-stretched") && Arc::ptr_eq(&s.project, &before) && !s.jobs.busy(), "{e}");
+        s.edit().clips[i].audio.stretch = 1.0;
+        s.edit().channels[at].plugin.set(sampler::STRETCH, 1.0);
+        let before = s.project.clone();
+        let e = s.execute("tools.stems", &json!({"clip": i})).unwrap_err().to_string();
+        assert!(e.contains("time-stretched") && Arc::ptr_eq(&s.project, &before) && !s.jobs.busy(), "{e}");
+        assert!(plays_stretched(&s.project, &s.project.clips[i]) && !plays_stretched(&s.project, &s.project.clips[0]));
+
+        // A sampler that takes to stretching while the clip is separated keeps the stems as files.
+        s.edit().channels[at].plugin.set(sampler::STRETCH, 0.0);
+        s.execute("tools.stems", &json!({"clip": i})).unwrap();
+        s.edit().channels[at].plugin.set(sampler::STRETCH, 1.0);
+        let stretching = s.project.clone();
+        while s.jobs.busy() {
+            s.poll_jobs();
+        }
+        let result = s.jobs.finished.last().unwrap().result.clone().unwrap();
+        assert!(result["warning"].is_string() && Arc::ptr_eq(&s.project, &stretching), "{result}");
+        assert_eq!(recordings(&dir).len(), 4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn stems_that_cannot_be_encoded_fail_the_job_and_leave_nothing() {
         let (mut s, dir, _) = session("encode");
         // Audio at no sample rate splits, but makes no WAV file.
@@ -805,8 +852,13 @@ mod tests {
         // The worker names the files and hands its result over; the session has not taken it yet.
         wait(|| wavs(&dir) == 4);
         assert_eq!(wavs(&dir), 4);
+        wait(|| !recordings(&dir).iter().any(|f| f.extension().is_some_and(|e| e == "tmp")));
         std::thread::sleep(Duration::from_millis(200));
-        s.execute("job.cancel", &json!({"id": job})).unwrap();
+        // Asked over the control protocol, which carries jobs on before what it is asked: the
+        // cancel comes first, and the stems waiting to be placed are not.
+        let cancelled = s.control("engine.execute", &json!({"command": "job.cancel", "params": {"id": job}})).unwrap();
+        assert_eq!(cancelled, Ok(json!({"cancelled": [job]})));
+        assert!(Arc::ptr_eq(&s.project, &before));
         wait(|| recordings(&dir).is_empty());
         assert!(recordings(&dir).is_empty(), "{:?}", recordings(&dir));
         s.poll_jobs();

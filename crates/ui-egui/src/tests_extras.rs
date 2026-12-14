@@ -302,6 +302,9 @@ fn stem_separation_takes_the_audio_clip_selected_in_the_playlist() {
     session.add_sample("tone.wav", AudioBuffer { sample_rate: 8000, channels: vec![(0..4000).map(|i| (i as f32 * 0.3).sin() * 0.5).collect()] });
     let clip = session.execute("record.import", &json!({"path": "tone.wav", "tick": 0, "track": 1})).unwrap()["clip"].as_u64().unwrap() as usize;
     session.execute("playlist.addClip", &json!({"track": 2, "start": 0})).unwrap();
+    // A time-stretched audio clip, which is not separated.
+    let stretched = session.execute("record.import", &json!({"path": "tone.wav", "tick": 0, "track": 3})).unwrap()["clip"].as_u64().unwrap() as usize;
+    session.execute("playlist.clipProps", &json!({"clip": stretched, "stretch": 2.0})).unwrap();
     session.jobs.sliced = true;
     let mut rig = Rig::with(session, STEP);
     let started = |rig: &Rig| rig.app().session.jobs.finished.iter().filter(|job| job.label.contains("stems")).count();
@@ -315,7 +318,7 @@ fn stem_separation_takes_the_audio_clip_selected_in_the_playlist() {
     rig.h.state_mut().playlist.selected = vec![clip];
     pick(&mut rig);
     rig.h.state_mut().session.separator = Some(Arc::new(Failing));
-    for selected in [vec![], vec![clip, clip + 1], vec![clip + 1]] {
+    for selected in [vec![], vec![clip, clip + 1], vec![clip + 1], vec![stretched]] {
         rig.h.state_mut().playlist.selected = selected.clone();
         pick(&mut rig);
         assert_eq!(started(&rig), 0, "{selected:?}");
@@ -329,5 +332,74 @@ fn stem_separation_takes_the_audio_clip_selected_in_the_playlist() {
     pick(&mut rig);
     let job = rig.app().session.jobs.finished.iter().find(|job| job.label.contains("stems")).map(|job| job.result.clone());
     assert!(matches!(&job, Some(Err(e)) if e.contains("the test model")), "{job:?} {}", rig.app().status);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cancel_in_the_render_strip_wins_over_stems_ready_to_be_placed() {
+    use std::sync::Arc;
+
+    use loopcraft_dsp::AudioBuffer;
+    use loopcraft_engine::stems::{Layout, Separation, Separator};
+
+    /// A model that hands the whole mix back as its first stem, and silence as the others.
+    struct Whole;
+    struct Done(Option<Vec<AudioBuffer>>);
+    impl Separator for Whole {
+        fn supports(&self, _: &Layout) -> bool {
+            true
+        }
+        fn start(&self, mix: Arc<AudioBuffer>, layout: &'static Layout) -> loopcraft_engine::Result<Box<dyn Separation>> {
+            let silent = AudioBuffer { sample_rate: mix.sample_rate, channels: vec![vec![0.0; mix.frames()]; mix.channels.len()] };
+            let mut stems = vec![silent; layout.stems.len()];
+            stems[0] = (*mix).clone();
+            Ok(Box::new(Done(Some(stems))))
+        }
+    }
+    impl Separation for Done {
+        fn step(&mut self, _: usize) -> loopcraft_engine::Result<Option<Vec<AudioBuffer>>> {
+            Ok(self.0.take())
+        }
+        fn progress(&self) -> (usize, usize) {
+            (0, 1)
+        }
+    }
+
+    scratch_data();
+    let dir = std::env::temp_dir().join(format!("loopcraft-ui-stems-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut session = Session::default();
+    session.path = Some(dir.join("song.loopproj").to_string_lossy().into_owned());
+    session.add_sample("tone.wav", AudioBuffer { sample_rate: 8000, channels: vec![(0..4000).map(|i| (i as f32 * 0.3).sin() * 0.5).collect()] });
+    let clip = session.execute("record.import", &json!({"path": "tone.wav", "tick": 0, "track": 1})).unwrap()["clip"].as_u64().unwrap() as usize;
+    session.separator = Some(Arc::new(Whole));
+    session.jobs.sliced = true;
+    let mut rig = Rig::with(session, STEP);
+    let job = rig.h.state_mut().session.execute("tools.stems", &json!({"clip": clip})).unwrap()["job"].as_u64().unwrap();
+    let before = rig.app().session.project.clone();
+    // The strip shows the job and its Cancel button (the controls of a frame are known the next).
+    rig.frames(2);
+    let cancel = rig.rect(&format!("jobs.{job}.cancel")).center();
+    // Carried on to where all its files are written: the next slice places the stems.
+    let temps = || {
+        std::fs::read_dir(dir.join("recordings"))
+            .map(|entries| entries.filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "tmp"))).count())
+            .unwrap_or(0)
+    };
+    while temps() < 4 {
+        rig.h.state_mut().session.poll_jobs();
+    }
+    // A Cancel clicked on what the strip showed stops it: nothing is placed, and the files go.
+    rig.h.input_mut().events.extend([
+        egui::Event::PointerMoved(cancel),
+        egui::Event::PointerButton { pos: cancel, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton { pos: cancel, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    rig.frames(3);
+    let session = &rig.app().session;
+    assert!(!session.jobs.busy() && session.jobs.finished.iter().all(|f| f.id != job), "{:?}", session.jobs.finished);
+    assert!(Arc::ptr_eq(&session.project, &before), "the stems were placed");
+    let left: Vec<_> = std::fs::read_dir(dir.join("recordings")).map(|entries| entries.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
     let _ = std::fs::remove_dir_all(dir);
 }

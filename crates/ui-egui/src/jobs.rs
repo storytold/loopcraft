@@ -36,8 +36,14 @@ fn file_of(result: &Value) -> Option<&str> {
     result["path"].as_str().or_else(|| result["files"][0].as_str())
 }
 
+/// Shows the strip, then carries the jobs on: a Cancel clicked on a job the strip showed stops it
+/// before a job that has ended meanwhile is placed.
 pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
+    strip(app, ctx, workspace);
     app.session.poll_jobs();
+}
+
+fn strip(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
     let now = app.now;
     let running = if app.session.jobs.busy() { app.session.jobs() } else { Vec::new() };
     let jobs = &app.session.jobs;

@@ -44,7 +44,8 @@ installed, the command says that none is installed and changes nothing.
 With a model installed:
 
 - Select one audio clip in the playlist, then choose **Tools ▸ Stem separation**. The menu entry is
-  unavailable until a model is installed and exactly one audio clip is selected.
+  unavailable until a model is installed and exactly one audio clip is selected (one that is neither
+  frozen nor time-stretched).
 
 - The separation runs in the background. The render strip, `job.list` and `inspect` show its
   progress: first "Separating", then "Writing" while the files are saved. Cancel it with
@@ -57,9 +58,13 @@ With a model installed:
   like the clip. The original clip stays as it was. Tracks, channels and clips arrive as one undo
   step.
 - If, while it runs, you move or change the clip, switch arrangements (even if you switch back), or
-  add, remove, move or rename an arrangement, the playlist is left as it is and the stems are kept
-  as files.
+  add, remove, move or rename an arrangement, or turn on its sampler's stretch, the playlist is left
+  as it is and the stems are kept as files.
 - A clip on a frozen track can't be separated. Unfreeze the track first.
+- A time-stretched clip can't be separated: one with a stretch of its own, or whose sampler has
+  stretch on. A stretch follows the waveform it stretches, so stems stretched one by one would not
+  add up to what the clip plays. Set the clip's stretch back to 1 and turn the sampler's stretch off
+  first.
 
 ## Pickers
 
