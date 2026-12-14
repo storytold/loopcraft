@@ -362,21 +362,21 @@ fn an_envelope_controller_moves_its_link_along_the_envelope_of_every_triggering_
 fn an_envelope_follows_its_stages_and_starts_again_from_where_it_is() {
     let p = plugin_with(PluginKind::EnvelopeController, &[(ev::ATTACK, 10.0), (ev::DECAY, 10.0), (ev::SUSTAIN, 0.5), (ev::RELEASE, 10.0)]);
     let mut env = crate::more::Envelope::default();
-    env.follow(&p, 1000.0, 5, None, |i| i == 0, |_| true);
+    env.follow(&p, 1000.0, 5, |i| i == 0, |_| true);
     assert!((env.level() - 0.5).abs() < 0.01, "half way up a 10 ms attack after 5 ms: {}", env.level());
-    env.follow(&p, 1000.0, 200, None, |_| false, |_| true);
+    env.follow(&p, 1000.0, 200, |_| false, |_| true);
     assert!((env.level() - 0.5).abs() < 0.01, "down at the sustain: {}", env.level());
-    env.follow(&p, 1000.0, 200, None, |_| false, |_| false);
+    env.follow(&p, 1000.0, 200, |_| false, |_| false);
     assert!(env.level() < 0.01, "released: {}", env.level());
     // A new note rises from where the envelope stands.
-    env.follow(&p, 1000.0, 3, None, |i| i == 0, |_| true);
+    env.follow(&p, 1000.0, 3, |i| i == 0, |_| true);
     assert!(env.level() > 0.25 && env.level() < 0.35, "{}", env.level());
     // Whatever it is given, the level stays a number in 0..1.
     let mut wild = p.clone();
     for value in wild.params.iter_mut() {
         *value = f32::NAN;
     }
-    env.follow(&wild, 1000.0, 100, None, |i| i % 7 == 0, |i| i % 3 == 0);
+    env.follow(&wild, 1000.0, 100, |i| i % 7 == 0, |i| i % 3 == 0);
     assert!((0.0..=1.0).contains(&env.level()));
 }
 
@@ -629,7 +629,7 @@ fn a_note_already_held_when_a_controller_starts_listening_opens_nothing() {
     // every note: both stay at their base until a note starts.
     let mut listening = p.clone();
     listening.mixer[3].effects[0].plugin.set(ev::CHANNEL, 2.0);
-    listening.mixer[3].effects.push(slot(plugin_with(PluginKind::EnvelopeController, &[(ev::ATTACK, 1.0), (ev::SUSTAIN, 1.0)])));
+    listening.mixer[3].effects.push(slot(plugin_with(PluginKind::EnvelopeController, &[(ev::ATTACK, 1.0), (ev::SUSTAIN, 1.0), (ev::RELEASE, 5.0)])));
     r.set_project(Arc::new(listening));
     let level = |r: &Renderer, slot: usize| r.fx.get(3).and_then(|chain| chain.level(slot)).unwrap_or(f32::NAN);
     for _ in 0..10 {
@@ -638,6 +638,15 @@ fn a_note_already_held_when_a_controller_starts_listening_opens_nothing() {
     }
     // The next note of channel 2 starts them both.
     r.note_on(1, 62, 1.0);
+    blocks(&mut r, 4);
+    assert!(level(&r, 0) > 0.9 && level(&r, 1) > 0.9, "{} {}", level(&r, 0), level(&r, 1));
+    // And that note let go, they fall back to their base: the note held from before is still
+    // held, but it was never theirs.
+    r.note_off(1, 62);
+    blocks(&mut r, 10);
+    assert!(level(&r, 0) < 0.01 && level(&r, 1) < 0.01, "held by the older note: {} {}", level(&r, 0), level(&r, 1));
+    // Until a new note starts them again.
+    r.note_on(1, 64, 1.0);
     blocks(&mut r, 4);
     assert!(level(&r, 0) > 0.9 && level(&r, 1) > 0.9, "{} {}", level(&r, 0), level(&r, 1));
 }
@@ -901,15 +910,15 @@ fn an_attack_ends_at_the_top_wherever_a_block_ends() {
     let p = plugin_with(PluginKind::EnvelopeController, &[(ev::ATTACK, 0.0), (ev::DECAY, 10.0), (ev::SUSTAIN, 0.5), (ev::RELEASE, 10.0)]);
     let half = || {
         let mut env = crate::more::Envelope::default();
-        env.follow(&p, 1000.0, 200, None, |i| i == 0, |_| true);
+        env.follow(&p, 1000.0, 200, |i| i == 0, |_| true);
         env
     };
     let (mut whole, mut split) = (half(), half());
     assert!((whole.level() - 0.5).abs() < 0.01);
-    whole.follow(&p, 1000.0, 2, None, |i| i == 0, |_| true);
-    split.follow(&p, 1000.0, 1, None, |i| i == 0, |_| true);
+    whole.follow(&p, 1000.0, 2, |i| i == 0, |_| true);
+    split.follow(&p, 1000.0, 1, |i| i == 0, |_| true);
     assert_eq!(split.level(), 1.0);
-    split.follow(&p, 1000.0, 1, None, |_| false, |_| true);
+    split.follow(&p, 1000.0, 1, |_| false, |_| true);
     assert!((whole.level() - split.level()).abs() < 1e-6 && whole.level() < 1.0, "{} {}", whole.level(), split.level());
 }
 

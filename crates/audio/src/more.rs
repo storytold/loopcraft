@@ -169,10 +169,10 @@ pub(crate) struct Envelope {
     level: f32,
     /// Rising toward the top, until it gets there or the notes are let go.
     rising: bool,
-    /// What a note started it under ([`Trigger`]), for as long as notes of that hold it: a note
-    /// that was already held when it began to listen (its channel changed, it is new) holds it
-    /// only once a note has started it.
-    opened: Option<Trigger>,
+    /// What it listens to ([`Trigger`]), and the last note (by the order notes start in) that had
+    /// started when it began to: that one and those before it, which it never heard start, are
+    /// not its own ([`Envelope::listen`]).
+    listening: Option<(Trigger, u64)>,
 }
 
 /// What an Envelope Controller listens to: every note (`None`), or the notes of one channel, by
@@ -185,30 +185,32 @@ impl Envelope {
         self.level
     }
 
-    /// Runs the envelope over a block of `frames` as it listens to `trigger`: `starts(i)` whether
-    /// a triggering note starts at frame `i`, `held(i)` whether one is held there. Held notes keep
-    /// it open only once a note has started it under that trigger ([`Envelope::opened`]).
-    pub fn follow(&mut self, p: &Plugin, sr: f32, frames: usize, trigger: Trigger, mut starts: impl FnMut(usize) -> bool, mut held: impl FnMut(usize) -> bool) {
+    /// Listens to `trigger` from here on, and answers with the last note that is not its own: the
+    /// one it has had since it began to listen to `trigger`, or, as it begins (it is new, or set to
+    /// another channel), `last()`, the last note that has started by now. Notes already held then
+    /// never start it or hold it: only the notes it hears start do.
+    pub fn listen(&mut self, trigger: Trigger, last: impl FnOnce() -> u64) -> u64 {
+        match self.listening {
+            Some((heard, since)) if heard == trigger => since,
+            _ => {
+                let since = last();
+                (self.listening, self.rising) = (Some((trigger, since)), false);
+                since
+            }
+        }
+    }
+
+    /// Runs the envelope over a block of `frames`: `starts(i)` whether a triggering note starts at
+    /// frame `i`, `held(i)` whether one is held there.
+    pub fn follow(&mut self, p: &Plugin, sr: f32, frames: usize, mut starts: impl FnMut(usize) -> bool, mut held: impl FnMut(usize) -> bool) {
         let frames_of = |ms: f32| (ms / 1000.0 * sr).max(1.0);
         let toward = |ms: f32| 1.0 - (-1.0 / frames_of(ms)).exp();
         let rise = 1.0 / frames_of(p.get(ev::ATTACK));
         let (decay, release, sustain) = (toward(p.get(ev::DECAY)), toward(p.get(ev::RELEASE)), p.get(ev::SUSTAIN).clamp(0.0, 1.0));
-        // Set to listen to something else, what it heard before no longer holds it.
-        if self.opened.is_some_and(|opened| opened != trigger) {
-            (self.opened, self.rising) = (None, false);
-        }
         for i in 0..frames {
-            // A note may be held from a little after it starts (a sampler's delay, a start inside
-            // the frame): it rises then.
-            let started = starts(i);
-            if started {
-                (self.rising, self.opened) = (true, Some(trigger));
-            }
-            let held = self.opened.is_some() && held(i);
-            if !held && !started {
-                self.opened = None;
-            }
-            if !held {
+            // A note may be held from a little after it starts (a sampler's delay): it rises then.
+            self.rising |= starts(i);
+            if !held(i) {
                 self.level -= self.level * release;
             } else if self.rising {
                 // The top is where the attack ends, on the frame it gets there.

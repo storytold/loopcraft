@@ -1313,13 +1313,16 @@ impl Renderer {
                 // id; 0 (its channel was deleted), or a number past the rack, is none.
                 let row = |number: f32| (number.round() as usize).checked_sub(1).and_then(|row| channels.get(row)).map(|ch| ch.id);
                 let channel = (p.get(ev::TRIGGER) >= 0.5).then(|| row(p.get(ev::CHANNEL)));
-                let ours = |id: u32| channel.is_none_or(|ch| ch == Some(id));
+                // Its notes are those it has heard start since it began to listen to them: one
+                // already held then is not, nor is one it hears start in this block's past.
+                let since = envelope.listen(channel, || gates.iter().filter(|g| g.on < 0.0).map(|g| g.seq).max().unwrap_or(0));
+                let ours = |g: &Gate| channel.is_none_or(|ch| ch == Some(g.id)) && g.seq > since;
                 // The notes that started before the block started it then.
                 let mut next = gates.partition_point(|g| g.on < 0.0);
                 let starts = |i: usize| {
                     let mut hit = false;
                     while let Some(g) = gates.get(next).filter(|g| g.on < (i + 1) as f64) {
-                        hit |= ours(g.id);
+                        hit |= ours(g);
                         next += 1;
                     }
                     hit
@@ -1332,7 +1335,7 @@ impl Renderer {
                     }
                     on
                 };
-                envelope.follow(p, sr, frames, channel, starts, held);
+                envelope.follow(p, sr, frames, starts, held);
             }
         }
         let block = frames as f64;
@@ -1648,10 +1651,10 @@ fn voice_gate(gates: &mut [Gate], v: &Voice) {
 
 /// Whether one of `gates` of a channel `ours` takes is held at block frame `at`, and the next
 /// frame where that may change.
-fn held_at(gates: &[Gate], ours: impl Fn(u32) -> bool, at: usize) -> (bool, usize) {
+fn held_at(gates: &[Gate], ours: impl Fn(&Gate) -> bool, at: usize) -> (bool, usize) {
     let now = at as f64;
     let (mut held, mut next) = (false, f64::INFINITY);
-    for g in gates.iter().filter(|g| ours(g.id)) {
+    for g in gates.iter().filter(|g| ours(g)) {
         held |= g.on <= now && now < g.end();
         next = [g.on, g.end()].into_iter().filter(|edge| *edge > now).fold(next, f64::min);
     }
