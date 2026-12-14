@@ -18,7 +18,7 @@ use vst3::Steinberg::{
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
-use crate::vst3::{Module, hex, load, remember};
+use crate::vst3::{Module, byte, hex, load, remember};
 
 const SYNTH: TUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 const HALF: TUID = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
@@ -51,10 +51,12 @@ impl IComponentTrait for Stand {
         kResultOk
     }
     unsafe fn getBusCount(&self, kind: MediaType, dir: BusDirection) -> int32 {
-        match (kind as u32, dir as u32) {
-            (MediaTypes_::kAudio, BusDirections_::kOutput) => 1,
-            (MediaTypes_::kAudio, BusDirections_::kInput) => i32::from(!self.instrument),
-            (MediaTypes_::kEvent, BusDirections_::kInput) => i32::from(self.instrument),
+        let (audio, event) = (MediaTypes_::kAudio as MediaType, MediaTypes_::kEvent as MediaType);
+        let (input, output) = (BusDirections_::kInput as BusDirection, BusDirections_::kOutput as BusDirection);
+        match (kind, dir) {
+            (k, d) if k == audio && d == output => 1,
+            (k, d) if k == audio && d == input => i32::from(!self.instrument),
+            (k, d) if k == event && d == input => i32::from(self.instrument),
             _ => 0,
         }
     }
@@ -62,7 +64,7 @@ impl IComponentTrait for Stand {
         let Some(bus) = (unsafe { bus.as_mut() }) else { return kInvalidArgument };
         bus.mediaType = kind;
         bus.direction = dir;
-        bus.channelCount = if kind == MediaTypes_::kAudio as i32 { 2 } else { 16 };
+        bus.channelCount = if kind == MediaTypes_::kAudio as MediaType { 2 } else { 16 };
         kResultOk
     }
     unsafe fn getRoutingInfo(&self, _in: *mut RoutingInfo, _out: *mut RoutingInfo) -> tresult {
@@ -193,8 +195,8 @@ impl IPluginFactoryTrait for Factory {
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         let wanted = unsafe { std::slice::from_raw_parts(cid.cast::<u8>(), 16) };
         let instrument = match wanted {
-            w if w == SYNTH.map(|b| b as u8) => true,
-            w if w == HALF.map(|b| b as u8) => false,
+            w if w == SYNTH.map(byte) => true,
+            w if w == HALF.map(byte) => false,
             _ => return kInvalidArgument,
         };
         let iid = unsafe { std::slice::from_raw_parts(iid.cast::<u8>(), 16) };
@@ -233,6 +235,13 @@ fn the_audio_classes_are_listed_by_their_ids() {
     let module = module();
     let ids: Vec<&str> = module.plugins.iter().map(|d| d.id.as_str()).collect();
     assert_eq!(ids, ["0102030405060708090A0B0C0D0E0F10", "100F0E0D0C0B0A090807060504030201"]);
+}
+
+#[test]
+fn class_id_bytes_with_the_high_bit_set_read_as_themselves() {
+    let cid: TUID = [0xFF, 0x80, 0x7F, 0, 1, 0xFE, 0xAB, 0xCD, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x81_u8].map(|b| b as std::ffi::c_char);
+    assert_eq!(hex(&cid), "FF807F0001FEABCD1020304050607081");
+    assert_eq!(cid.map(byte)[..2], [0xFF, 0x80]);
 }
 
 #[test]
