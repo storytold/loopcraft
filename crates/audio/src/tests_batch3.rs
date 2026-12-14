@@ -27,14 +27,14 @@ const BAR: usize = 88200;
 
 /// `left` and `right` through one effect at 44.1 kHz and 120 BPM in blocks of `block` frames: the
 /// effect is the one `plugin_at` gives for the block that starts at a frame, `key` is on its
-/// sidechain bus, and the song runs from its start at `tps` ticks a frame (0: it stands still).
+/// sidechain bus, and the song runs from its start at `tps` ticks a frame (0: it stands still, stopped).
 fn chain_run(plugin_at: impl Fn(usize) -> Plugin, [left, right]: [&[f32]; 2], key: Option<&[f32]>, tps: f64, block: usize) -> ([Vec<f32>; 2], fx::FxChain) {
     let (mut l, mut r) = (left.to_vec(), right.to_vec());
     let (mut chain, mut at) = (fx::FxChain::default(), 0);
     for (l, r) in l.chunks_mut(block).zip(r.chunks_mut(block)) {
         let effects = [EffectSlot { plugin: plugin_at(at), ..EffectSlot::default() }];
         let bus = key.map_or_else(|| vec![0.0; l.len()], |key| key[at..at + l.len()].to_vec());
-        let song = Song { pos: at as f64 * tps, tps, bar: 384.0 };
+        let song = Song { pos: at as f64 * tps, tps, bar: 384.0, stopped: tps == 0.0 };
         chain.process_at(&effects, l, r, &[bus.clone(), bus], &Impulses::default(), &crate::Hosts::default(), SR, 120.0, song);
         at += l.len();
     }
@@ -461,7 +461,7 @@ fn loudness_meter_reads_the_reference_levels_and_gates_what_is_too_quiet() {
     let mut chain = fx::FxChain::default();
     let mut pass = |audio: &[f32], tps: f64| {
         for (n, block) in audio.chunks(441).enumerate() {
-            let song = Song { pos: n as f64 * 441.0 * tps, tps, bar: 384.0 };
+            let song = Song { pos: n as f64 * 441.0 * tps, tps, bar: 384.0, stopped: tps == 0.0 };
             chain.process_at(
                 &slot,
                 &mut block.to_vec(),
@@ -842,6 +842,24 @@ fn a_song_of_the_new_kinds_is_the_same_in_every_render_and_allocates_nothing_onc
     assert!(r.effects_asleep() == 3 && peak(&block) > 0.01, "{}", r.effects_asleep());
 }
 
+#[test]
+fn a_sleeping_lofi_wakes_and_hisses_as_the_song_starts() {
+    // A Lo-Fi alone on a track nothing plays into: a layer of noise, with smart disable on.
+    let mut p = Project::default();
+    let hiss = plugin_with(PluginKind::LoFi, &[(lf::HISS, 1.0), (lf::CRACKLE, 0.0)]);
+    p.mixer[1].effects = vec![EffectSlot { plugin: hiss, smart_disable: true, ..EffectSlot::default() }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 24000.0);
+    let mut block = vec![0.0f32; 2 * 12000];
+    (0..4).for_each(|_| r.render(&mut block));
+    assert!(r.effects_asleep() == 1 && peak(&block) == 0.0, "stopped, it sleeps: {}", r.effects_asleep());
+    r.play();
+    r.render(&mut block);
+    assert!(r.effects_asleep() == 0 && peak(&block) > 0.005, "playing, it hisses: {} {}", r.effects_asleep(), peak(&block));
+    r.stop();
+    (0..4).for_each(|_| r.render(&mut block));
+    assert!(r.effects_asleep() == 1 && peak(&block) == 0.0, "stopped again, it sleeps again");
+}
+
 /// Prints what the heavier of the new kinds cost: `cargo test --release -p loopcraft-audio batch3_cost -- --ignored --nocapture`.
 #[test]
 #[ignore = "a measurement, not a check"]
@@ -865,7 +883,7 @@ fn batch3_cost() {
         let (started, mut worst) = (std::time::Instant::now(), std::time::Duration::ZERO);
         for (n, (l, r)) in l.chunks_mut(256).zip(r.chunks_mut(256)).enumerate() {
             let block = std::time::Instant::now();
-            let song = Song { pos: n as f64 * 256.0 * TPS, tps: TPS, bar: 384.0 };
+            let song = Song { pos: n as f64 * 256.0 * TPS, tps: TPS, bar: 384.0, stopped: false };
             chain.process_at(&effects, l, r, &Default::default(), &Impulses::default(), &crate::Hosts::default(), SR, 120.0, song);
             worst = worst.max(block.elapsed());
         }

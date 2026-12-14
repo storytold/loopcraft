@@ -3,14 +3,15 @@
 //! band, and hisses; the record crackles, each tick a rare impulse ringing in a small resonator.
 //! The noise is drawn from generators that start the same in every chain, so two renders of a
 //! song are the same. The hiss and the crackle are the sound of the tape or record running, and
-//! it runs while the song plays: with the transport stopped only what comes in is heard.
+//! it runs while the song plays and while a selection is rendered through it: with the mixer's
+//! transport stopped only what comes in is heard ([`crate::more::Song::stopped`]).
 
 use std::f32::consts::{SQRT_2, TAU};
 
 use loopcraft_dsp::{DelayLine, Noise, Svf, fract, svf_g};
 use loopcraft_project::{Plugin, lofi as lf};
 
-use crate::more::Ctx;
+use crate::more::{Ctx, Song};
 
 /// How fast the pitch wanders and quivers, in Hz, and how far the delay swings for each, in seconds.
 const WOW: (f32, f32) = (0.55, 0.003);
@@ -53,6 +54,12 @@ impl LoFi {
         }
     }
 
+    /// Whether a Lo-Fi set as `p` makes a sound of its own with `song` where it is: hiss or
+    /// crackle, with the medium running. Smart disable does not let it sleep then.
+    pub fn sounds(p: &Plugin, song: &Song) -> bool {
+        !song.stopped && p.get(lf::MIX) > 0.0 && (p.get(lf::HISS) > 0.0 || p.get(lf::CRACKLE) > 0.0 || p.get(lf::AGE) > 0.0)
+    }
+
     /// Lets what has died away in the band's filters and the crackle's resonator be nothing
     /// ([`loopcraft_dsp::settle`]).
     pub fn settle(&mut self, floor: f32) -> bool {
@@ -72,8 +79,8 @@ impl LoFi {
         let top = (top < 19999.0).then(|| Svf::coefs(svf_g(top, sr), SQRT_2));
         let bottom = (age > 0.0).then(|| Svf::coefs(svf_g(20.0 + age * 180.0, sr), SQRT_2));
         let (chance, ring, wet) = (crackle * TICKS / sr, Svf::coefs(svf_g(TICK_HZ, sr), 0.5), p.get(lf::MIX));
-        // The medium runs while the song moves, and comes up to speed or stops in a moment.
-        let (spin, step) = (if ctx.song.tps > 0.0 { 1.0 } else { 0.0 }, 1.0 / (SPIN * sr).max(1.0));
+        // The medium runs unless the mixer's transport is stopped, and comes up to speed or stops in a moment.
+        let (spin, step) = (if ctx.song.stopped { 0.0 } else { 1.0 }, 1.0 / (SPIN * sr).max(1.0));
         ctx.run(l, r, |_, a, b| {
             self.wow = fract(self.wow + WOW.0 / sr);
             self.flutter = fract(self.flutter + FLUTTER.0 / sr);
