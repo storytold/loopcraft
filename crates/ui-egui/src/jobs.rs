@@ -37,13 +37,15 @@ fn file_of(result: &Value) -> Option<&str> {
 }
 
 /// Shows the strip, then carries the jobs on: a Cancel clicked on a job the strip showed stops it
-/// before a job that has ended meanwhile is placed.
+/// before a job that has ended meanwhile is placed, and a job whose Cancel button is held down is
+/// left as it is until the button is let go.
 pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
-    strip(app, ctx, workspace);
-    app.session.poll_jobs();
+    let held = strip(app, ctx, workspace);
+    app.session.poll_jobs_but(held);
 }
 
-fn strip(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
+/// Draws the strip. Returns the job whose Cancel button the pointer is pressing.
+fn strip(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) -> Option<u64> {
     let now = app.now;
     let running = if app.session.jobs.busy() { app.session.jobs() } else { Vec::new() };
     let jobs = &app.session.jobs;
@@ -59,7 +61,7 @@ fn strip(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
     }
     let rows = running.len() + app.jobs.notices.len();
     if rows == 0 {
-        return;
+        return None;
     }
     // A worker's progress shows as it goes, and where there are no threads a frame is what moves a job.
     if running.is_empty() {
@@ -69,7 +71,8 @@ fn strip(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
     }
     let size = vec2(WIDTH, rows as f32 * ROW + PAD);
     let panel = Rect::from_min_size(workspace.max - size - vec2(12.0, 12.0), size);
-    egui::Area::new(egui::Id::new("jobs")).order(egui::Order::Foreground).fixed_pos(panel.min).show(ctx, |ui| {
+    let shown = egui::Area::new(egui::Id::new("jobs")).order(egui::Order::Foreground).fixed_pos(panel.min).show(ctx, |ui| {
+        let mut held = None;
         ui.allocate_exact_size(size, Sense::hover());
         // The panel takes the clicks that land on it.
         ui.interact(panel, egui::Id::new("jobs.panel"), Sense::CLICK);
@@ -109,11 +112,15 @@ fn strip(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
             if done.width() > 0.0 {
                 p.rect_filled(done, 2.0, t::ACCENT());
             }
+            let cancel = key(bottom, 0.0, 64.0);
+            if ui.input(|i| i.pointer.primary_down() && i.pointer.press_origin().is_some_and(|at| cancel.contains(at))) {
+                held = Some(job.id);
+            }
             if widgets::text_button(
                 app,
                 ui,
                 &format!("jobs.{}.cancel", job.id),
-                key(bottom, 0.0, 64.0),
+                cancel,
                 "Cancel",
                 false,
                 "Stop this render: nothing is written and the project is left as it is",
@@ -160,5 +167,7 @@ fn strip(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
             }
         }
         app.jobs.notices.retain(|(ended, _)| Some(ended.id) != dismissed);
+        held
     });
+    shown.inner
 }

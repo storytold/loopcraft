@@ -483,10 +483,20 @@ impl Session {
         self.advance_jobs(SLICE);
     }
 
+    /// As [`Session::poll_jobs`], with job `held` left as it is (not advanced, and not placed
+    /// should it have ended): one whose Cancel button the user is pressing.
+    pub fn poll_jobs_but(&mut self, held: Option<u64>) {
+        self.carry_jobs(SLICE, held);
+    }
+
     /// As [`Session::poll_jobs`], with the jobs no thread has advanced by some `frames`.
     pub fn advance_jobs(&mut self, frames: usize) {
+        self.carry_jobs(frames, None);
+    }
+
+    fn carry_jobs(&mut self, frames: usize, held: Option<u64>) {
         let mut ended = Vec::new();
-        for job in &mut self.jobs.running {
+        for job in self.jobs.running.iter_mut().filter(|job| Some(job.id) != held) {
             let slices = frames.div_ceil(SLICE).max(1);
             if (0..slices).any(|_| !job.local.as_mut().is_some_and(|local| advance(local.as_mut(), &job.shared))) {
                 job.local = None;

@@ -1817,8 +1817,7 @@ impl LoopcraftApp {
     fn stem_source(&self) -> Option<usize> {
         let [clip] = self.playlist.selected[..] else { return None };
         let found = self.session.project.clips.get(clip)?;
-        let audio = matches!(found.source, loopcraft_project::ClipSource::Audio { .. });
-        (audio && found.audio.frozen == 0 && !loopcraft_engine::stems::plays_stretched(&self.session.project, found)).then_some(clip)
+        (matches!(found.source, loopcraft_project::ClipSource::Audio { .. }) && found.audio.frozen == 0).then_some(clip)
     }
 
     /// File ▸ Recent (`menu.file.sub.recent`): the projects last opened or saved, newest first
