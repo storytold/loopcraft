@@ -10,6 +10,7 @@
 //! bends the fade), one on its gain line, Shift+drag on its end to stretch it and Ctrl+Alt+drag
 //! inside it to slide what it plays under it. Two that are crossed over show an X where they overlap.
 
+use egui::accesskit::{Action, ActionData, CustomAction};
 use egui::{Align2, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use loopcraft_engine::{Held, prefs};
 use loopcraft_project::{CLIP_GAIN_DB, Channel, ClipSource, FadeCurve, Project, Section, TRACK_H, TRACK_HEIGHTS, Track};
@@ -326,6 +327,21 @@ fn open_pattern(app: &mut LoopcraftApp, project: &Project, index: usize) {
     app.show_window(crate::Panel::Rack);
 }
 
+/// The id of a pattern row's Open for editing action, as assistive technology asks for it.
+pub(crate) const OPEN_ACTION: i32 = 1;
+
+/// Whether assistive technology asked this frame for the control `id` to open what it stands for
+/// (its [`OPEN_ACTION`]).
+fn asked_to_open(ui: &Ui, id: egui::Id) -> bool {
+    let node = id.accesskit_id();
+    ui.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(e, egui::Event::AccessKitActionRequest(request)
+                if request.action == Action::CustomAction && request.target_node == node && request.data == Some(ActionData::CustomAction(OPEN_ACTION)))
+        })
+    })
+}
+
 /// The menu of track `i` (`playlist.track<i>.menu.<item>`), from a right-click on its name or a
 /// click on its menu key: the command chosen and its parameters ([`RENAME`] to rename it).
 fn track_menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, i: usize, track: &Track) -> Option<(&'static str, Value)> {
@@ -535,11 +551,16 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
              or the channel rack when it is only steps",
         );
         app.focus.cell(ui, resp.id, item(i));
+        // To assistive technology the row's own press selects it; opening it is an action of its own.
+        widgets::access(app, ui, resp.id, |node| {
+            node.add_action(Action::CustomAction);
+            node.push_custom_action(CustomAction { id: OPEN_ACTION, description: "Open for editing".into() });
+        });
         let selected = app.session.pattern == i && app.playlist.source.is_none();
         picked(&p, picker, row, selected, resp.hovered(), t::rgb_of(pat.color));
         widgets::label(&p, row.shrink2(vec2(15.0, 0.0)), &pat.name, 13.5, if selected { t::TEXT() } else { t::TEXT_DIM() });
         let keyed = resp.clicked() && !resp.clicked_by(PointerButton::Primary);
-        if resp.double_clicked() || keyed && enter {
+        if resp.double_clicked() || keyed && enter || asked_to_open(ui, resp.id) {
             open_pattern(app, &project, i);
         } else if resp.clicked() {
             app.playlist.source = None;

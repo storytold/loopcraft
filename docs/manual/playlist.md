@@ -18,7 +18,8 @@ Open it with <kbd>F5</kbd>. The transport must read **SONG** (<kbd>L</kbd>) for 
 - **The list at the left**: the project's patterns, and under them its automation clips. Click one
   to select it (<kbd>Space</kbd> from the keyboard); the draw and paint tools then place it.
   Double-click a pattern, here or as a clip in the playlist, to open it for editing
-  (<kbd>Enter</kbd> on a pattern in the list does the same). A pattern the channel rack can show as
+  (<kbd>Enter</kbd> on a pattern in the list does the same, and so does a screen reader's **Open
+  for editing** action on it). A pattern the channel rack can show as
   steps opens there, and its channels are brought into view if the rack's group filter hides
   them all. A pattern with melodic notes, or with steps past the 64th that the rack's rows can't
   reach, opens in the piano roll on the first channel that has such notes. With

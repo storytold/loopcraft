@@ -1815,6 +1815,23 @@ mod tests {
         press(&mut rig, none, Key::Enter);
         let app = rig.app();
         assert!(app.session.pattern == 1 && app.session.view.piano_roll && app.dock.order.last() == Some(&crate::Panel::PianoRoll), "{}", app.status);
+
+        // To a screen reader the row's press selects it, and Open for editing is an action of its own.
+        rig.run("view.pianoRoll", json!({"open": false}));
+        rig.run("pattern.select", json!({"pattern": 0}));
+        let row = rig.h.query_all_by_role_and_label(Role::Button, "Pattern").nth(1).unwrap();
+        let actions: Vec<_> = row.accesskit_node().data().custom_actions().iter().map(|a| (a.id, a.description.to_string())).collect();
+        assert_eq!(actions, [(crate::playlist::OPEN_ACTION, "Open for editing".to_string())]);
+        let (target_node, target_tree) = row.accesskit_node().locate();
+        rig.h.event(Event::AccessKitActionRequest(ActionRequest { action: Action::Click, target_node, target_tree, data: None }));
+        rig.frames(3);
+        assert!(rig.app().session.pattern == 1 && !rig.app().session.view.piano_roll);
+        rig.run("pattern.select", json!({"pattern": 0}));
+        let open = Some(ActionData::CustomAction(crate::playlist::OPEN_ACTION));
+        rig.h.event(Event::AccessKitActionRequest(ActionRequest { action: Action::CustomAction, target_node, target_tree, data: open }));
+        rig.frames(3);
+        let app = rig.app();
+        assert!(app.session.pattern == 1 && app.session.view.piano_roll && app.dock.order.last() == Some(&crate::Panel::PianoRoll), "{}", app.status);
     }
 
     #[test]
