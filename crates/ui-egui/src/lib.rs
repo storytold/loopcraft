@@ -1699,36 +1699,10 @@ impl LoopcraftApp {
     }
 
     /// The computer keyboard as a two-octave piano for the selected channel: Z S X D C… from C5,
-    /// Q 2 W 3 E… from C6 (see [`Self::play`]).
+    /// Q 2 W 3 E… from C6 (see [`Self::play`]). The keys are where those are on a US keyboard,
+    /// whatever the system's layout prints on them, so QWERTZ and AZERTY play the same shape.
     fn typing_keyboard(&mut self, ctx: &egui::Context) {
         use egui::Key as K;
-        const KEYS: [(K, u8); 25] = [
-            (K::Z, 0),
-            (K::S, 1),
-            (K::X, 2),
-            (K::D, 3),
-            (K::C, 4),
-            (K::V, 5),
-            (K::G, 6),
-            (K::B, 7),
-            (K::H, 8),
-            (K::N, 9),
-            (K::J, 10),
-            (K::M, 11),
-            (K::Q, 12),
-            (K::Num2, 13),
-            (K::W, 14),
-            (K::Num3, 15),
-            (K::E, 16),
-            (K::R, 17),
-            (K::Num5, 18),
-            (K::T, 19),
-            (K::Num6, 20),
-            (K::Y, 21),
-            (K::Num7, 22),
-            (K::U, 23),
-            (K::I, 24),
-        ];
         if !self.session.typing_keyboard || ctx.text_edit_focused() {
             return;
         }
@@ -1736,13 +1710,16 @@ impl LoopcraftApp {
             i.events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::Key { key, pressed, repeat: false, modifiers, .. } if !modifiers.any() => Some((*key, *pressed)),
+                    // The key's place on the keyboard; a key sent by name (control channel, tests) has none.
+                    egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers } if !modifiers.any() => {
+                        Some((physical_key.unwrap_or(*key), *pressed))
+                    }
                     _ => None,
                 })
                 .collect()
         });
         for (key, pressed) in events {
-            if let Some((_, offset)) = KEYS.iter().find(|(k, _)| *k == key) {
+            if let Some(offset) = typing_note(key) {
                 self.play(loopcraft_project::ROOT_KEY + offset, pressed, None);
             }
         }
@@ -2989,6 +2966,40 @@ pub(crate) fn follow(scroll: &mut f32, tick: f32, page: f32, bar: u32) {
     }
 }
 
+/// The semitone above C5 that a key of the typing keyboard plays, by its place on a US keyboard;
+/// `None` for a key that plays nothing.
+fn typing_note(key: egui::Key) -> Option<u8> {
+    use egui::Key as K;
+    const KEYS: [(K, u8); 25] = [
+        (K::Z, 0),
+        (K::S, 1),
+        (K::X, 2),
+        (K::D, 3),
+        (K::C, 4),
+        (K::V, 5),
+        (K::G, 6),
+        (K::B, 7),
+        (K::H, 8),
+        (K::N, 9),
+        (K::J, 10),
+        (K::M, 11),
+        (K::Q, 12),
+        (K::Num2, 13),
+        (K::W, 14),
+        (K::Num3, 15),
+        (K::E, 16),
+        (K::R, 17),
+        (K::Num5, 18),
+        (K::T, 19),
+        (K::Num6, 20),
+        (K::Y, 21),
+        (K::Num7, 22),
+        (K::U, 23),
+        (K::I, 24),
+    ];
+    KEYS.iter().find(|(k, _)| *k == key).map(|&(_, offset)| offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3046,6 +3057,47 @@ mod tests {
         let mut notes: Vec<_> = project.patterns[0].notes.get(&project.channels[0].id).into_iter().flatten().map(|n| (n.start, n.key, n.len)).collect();
         notes.sort_unstable();
         notes
+    }
+
+    #[test]
+    fn the_typing_keyboard_maps_the_us_rows_and_ignores_every_other_key() {
+        use egui::Key as K;
+        let notes: Vec<_> = [K::Z, K::S, K::X, K::M, K::Q, K::Num2, K::W, K::Y, K::Num7, K::U, K::I].into_iter().map(typing_note).collect();
+        assert_eq!(notes, [0, 1, 2, 11, 12, 13, 14, 21, 22, 23, 24].map(Some));
+        for key in [K::A, K::F, K::K, K::L, K::O, K::P, K::Num1, K::Num4, K::Num8, K::Num0, K::Escape, K::Space, K::Enter, K::F1, K::Comma] {
+            assert_eq!(typing_note(key), None, "{key:?} plays nothing");
+        }
+    }
+
+    #[test]
+    fn the_typing_keyboard_plays_where_the_key_is_whatever_the_layout_prints_on_it() {
+        use egui::Key as K;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_| LoopcraftApp::new(Session::default()));
+        h.run_steps(3);
+        let strike = |h: &mut egui_kittest::Harness<'_, LoopcraftApp>, key: K, physical_key: Option<K>| {
+            let stroke = |pressed| egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+            h.event(stroke(true));
+            h.run_steps(2);
+            let held: Vec<u8> = h.state().held.iter().map(|&(note, ..)| note).collect();
+            h.event(stroke(false));
+            h.run_steps(2);
+            assert!(h.state().held.is_empty(), "{key:?} let go ends its note");
+            held
+        };
+        let root = loopcraft_project::ROOT_KEY;
+        // QWERTY: the letter is the place.
+        assert_eq!(strike(&mut h, K::Z, Some(K::Z)), [root]);
+        assert_eq!(strike(&mut h, K::Y, Some(K::Y)), [root + 21]);
+        // QWERTZ prints Y bottom left and Z in the top row: the bottom-left key is still C5, the top-row one A6.
+        assert_eq!(strike(&mut h, K::Y, Some(K::Z)), [root]);
+        assert_eq!(strike(&mut h, K::Z, Some(K::Y)), [root + 21]);
+        // AZERTY prints A where Q is and W where Z is.
+        assert_eq!(strike(&mut h, K::A, Some(K::Q)), [root + 12]);
+        assert_eq!(strike(&mut h, K::W, Some(K::Z)), [root]);
+        // A key sent by name has no place: its name is taken. A key off the piano plays nothing.
+        assert_eq!(strike(&mut h, K::X, None), [root + 2]);
+        assert!(strike(&mut h, K::Q, Some(K::A)).is_empty());
+        assert!(strike(&mut h, K::A, None).is_empty());
     }
 
     #[test]
