@@ -560,7 +560,8 @@ impl IParameterChangesTrait for Changes {
         if let Some(index) = unsafe { index.as_mut() } {
             *index = at as int32;
         }
-        self.queues.get(at).and_then(|q| q.as_com_ref::<IParamValueQueue>()).map_or(ptr::null_mut(), |q| q.as_ptr())
+        // SAFETY: our own lookup, of a queue now among those counted.
+        unsafe { self.getParameterData(at as int32) }
     }
 }
 
