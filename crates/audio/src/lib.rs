@@ -174,14 +174,41 @@ fn waits(ch: &Channel) -> bool {
     ch.plugin.kind != PluginKind::HostedInstrument && s.mono() && s.porta() > 0.0
 }
 
-/// Whether a note on channel `channel` may become something that waits ([`waits`]): on the
-/// channel itself or on one layered under it, `depth` layers down.
-fn defers(channels: &[Channel], channel: usize, depth: usize) -> bool {
-    let Some(ch) = channels.get(channel) else { return false };
-    waits(ch)
-        || (depth < 8
-            && ch.settings.layer.iter().any(|id| channels.iter().position(|c| c.id == *id && !c.muted).is_some_and(|child| defers(channels, child, depth + 1))))
+/// Fills `out` with, for each channel of `channels`, how many layers down the nearest channel
+/// lies on which what a note of it becomes waits ([`waits`]): 0 for the channel itself, and
+/// [`NEVER`] for one whose notes never wait. Layers are followed as [`channel::expand`] follows
+/// them (into channels that are not muted, as deep as [`channel::MAX_DEPTH`]), each channel once
+/// a pass, so a rack whose layers share channels costs no more than one where they do not.
+/// Nothing is allocated while `out` has room for every channel.
+fn deferring(channels: &[Channel], out: &mut Vec<u8>) {
+    out.clear();
+    out.extend(channels.iter().map(|ch| if waits(ch) { 0 } else { NEVER }));
+    if out.iter().all(|d| *d == NEVER) {
+        return;
+    }
+    // Each pass finds the channels one layer further up from one that waits.
+    for depth in 1..channel::MAX_DEPTH as u8 {
+        let mut found = false;
+        for (index, ch) in channels.iter().enumerate() {
+            if out.get(index).is_none_or(|d| *d < depth) {
+                continue;
+            }
+            let child = |id: &u32| channels.iter().position(|c| c.id == *id && !c.muted);
+            if ch.settings.layer.iter().filter_map(child).any(|c| out.get(c).is_some_and(|d| *d < depth)) {
+                if let Some(d) = out.get_mut(index) {
+                    *d = depth;
+                }
+                found = true;
+            }
+        }
+        if !found {
+            break;
+        }
+    }
 }
+
+/// What [`deferring`] has for a channel whose notes never wait.
+const NEVER: u8 = u8::MAX;
 
 /// The most notes of a stretch that may glide into what waits ([`Later`]): as many as can wait
 /// at once, each becoming at least one thing that waits. Past it (no song a person writes) the
@@ -189,7 +216,7 @@ fn defers(channels: &[Channel], channel: usize, depth: usize) -> bool {
 /// voice limit is not.
 const MAX_LATER: usize = MAX_WAITING;
 
-/// A note of a stretch on a channel that [`defers`], put off to be played in the order of the
+/// A note of a stretch on a channel whose notes may wait ([`deferring`]), put off to be played in the order of the
 /// stretch: its block frame, the order it was found in, and where it is written.
 #[derive(Clone, Copy)]
 struct Later {
@@ -1397,7 +1424,7 @@ impl Renderer {
                 if !notes.iter().any(due) || !project.channel_audible(ch) {
                     continue;
                 }
-                let later = defers(channels, ch, 0);
+                let later = self.mix.defers.get(ch).is_some_and(|d| *d != NEVER);
                 for (index, n) in notes.iter().enumerate().filter(|(_, n)| due(n)) {
                     let at = delay(swung(n) + shift);
                     if n.slide {
@@ -1750,6 +1777,8 @@ impl Renderer {
         // waits for the rest of the block, the whole of it when the song stands still.
         self.horizon = frames;
         if self.playing {
+            // Which channels' notes may wait, worked out once for every stretch of the block.
+            deferring(channels, &mut self.mix.defers);
             self.advance(channels, frames, self.ticks_per_sample(tempo));
         }
         self.play_later(channels, self.elapsed + frames as u64);

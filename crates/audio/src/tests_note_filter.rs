@@ -2,7 +2,7 @@
 //! as the note starts, and leave an instrument without a filter sounding as it did.
 
 use super::*;
-use loopcraft_project::{Channel, Clip, Note, Plugin, PluginKind, sampler as sm};
+use loopcraft_project::{Channel, Clip, EffectSlot, Note, Plugin, PluginKind, sampler as sm};
 
 const SR: u32 = 24000;
 
@@ -422,6 +422,48 @@ fn an_export_rings_on_through_a_silent_gap_to_a_waiting_echo() {
 }
 
 #[test]
+fn a_released_gate_clip_lets_go_of_the_echoes_still_waiting_for_its_lane() {
+    use loopcraft_project::envelope_controller as ev;
+    use loopcraft_project::perform::{LaunchMode, Quantize};
+    // A short note on a mono channel with portamento, echoed two beats on (at 1 s), launched as a
+    // gate clip with an Envelope Controller that follows every note: the clip is let go at a
+    // quarter of a second, and neither the echo nor the controller comes back at 1 s.
+    let set = [("mono", 1.0), ("porta", 5.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
+    let (p, bank) = project(PluginKind::TripleOsc, &[], &set, vec![Note { key: 48, start: 0, len: 24, ..Note::default() }]);
+    let mut p = (*p).clone();
+    let mut envelope = Plugin::new(PluginKind::EnvelopeController);
+    for (param, value) in [(ev::ATTACK, 1.0), (ev::DECAY, 1.0), (ev::SUSTAIN, 1.0), (ev::RELEASE, 5.0)] {
+        envelope.set(param, value);
+    }
+    p.mixer[3].effects = vec![EffectSlot { plugin: envelope, ..EffectSlot::default() }];
+    let clip = p.clips.len() - 1;
+    p.clips[clip].len = 4 * PPQ;
+    let mut r = Renderer::new(Arc::new(p), bank, SR as f32);
+    let level = |r: &Renderer| r.fx.get(3).and_then(|chain| chain.level(0)).unwrap_or(f32::NAN);
+    r.mode = PlayMode::Song;
+    r.perform(true, 0.0);
+    assert!(r.launch(0, Some(clip), LaunchMode::Gate, Quantize::None).is_some());
+    r.play();
+    let mut out = vec![0.0f32; 2 * 256];
+    let mut heard = 0.0f32;
+    for block in 0..(1.4 * SR as f32) as usize / 256 {
+        if block == (0.25 * SR as f32) as usize / 256 {
+            r.release(0, clip);
+        }
+        r.render(&mut out);
+        let at = (block * 256) as f32 / SR as f32;
+        if at < 0.1 {
+            heard = heard.max(level(&r));
+        }
+        if at > 0.5 {
+            assert!(level(&r) < 0.05, "at {at} s the controller is at {}", level(&r));
+            assert!(out.iter().all(|s| s.abs() < 1e-3), "at {at} s the echo sounds");
+        }
+    }
+    assert!(heard > 0.5, "the note opened the controller: {heard}");
+}
+
+#[test]
 fn a_waiting_echo_follows_its_channel_when_the_rack_is_reordered() {
     // A note whose echo is two beats on; half a beat in, the channel swaps places with a silent
     // one, which holds a long note of its own all the while.
@@ -494,6 +536,31 @@ fn a_full_waiting_list_lets_only_the_latest_go() {
     assert_eq!(heap.capacity(), 8, "nothing was allocated");
     // They come out earliest first.
     assert_eq!(heap.pop().map(|w| w.frame), Some(5));
+}
+
+#[test]
+fn which_channels_notes_may_wait_goes_down_the_layers_as_far_as_notes_do() {
+    // A chain of nine channels, each layered under the one before (and the last back under the
+    // first); only the last is mono with portamento. A tenth layers two channels that share it.
+    let mut channels: Vec<Channel> = (1..=10).map(|id| Channel { id, ..Channel::default() }).collect();
+    for i in 0..9 {
+        channels[i].settings.layer = vec![if i == 8 { 1 } else { i as u32 + 2 }];
+    }
+    assert!(channels[8].settings.set("mono", 1.0) && channels[8].settings.set("porta", 5.0));
+    channels[9].settings.layer = vec![8, 8, 9];
+    let mut out = Vec::with_capacity(16);
+    deferring(&channels, &mut out);
+    // Seven layers down at most, as far as a note's layers are played; the first is eight away.
+    assert_eq!(out, [NEVER, 7, 6, 5, 4, 3, 2, 1, 0, 1]);
+    assert_eq!(out.capacity(), 16, "nothing was allocated");
+    // A muted channel is not played as a layer, so what lies under it is not reached through it.
+    channels[7].muted = true;
+    deferring(&channels, &mut out);
+    assert_eq!(out, [NEVER, NEVER, NEVER, NEVER, NEVER, NEVER, NEVER, 1, 0, 1]);
+    // With no channel that waits, none may.
+    channels[8].settings.set("porta", 0.0);
+    deferring(&channels, &mut out);
+    assert!(out.iter().all(|d| *d == NEVER));
 }
 
 #[test]

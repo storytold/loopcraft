@@ -9,7 +9,7 @@ use loopcraft_project::{Channel, STEP, Tick, division};
 /// The most notes one note becomes: steps of an arpeggio times echoes, over all layered channels.
 pub const MAX_EVENTS: usize = 128;
 /// How deep layers nest.
-const MAX_DEPTH: usize = 8;
+pub(crate) const MAX_DEPTH: usize = 8;
 
 /// A note as its channel is given it.
 #[derive(Clone, Copy, Debug, PartialEq)]

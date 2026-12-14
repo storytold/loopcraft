@@ -58,12 +58,15 @@ pub(crate) struct Scratch {
     pub waiting: Vec<usize>,
     pub spans: Vec<Span>,
     pub slides: Vec<Slide>,
+    /// For each channel of the rack, how many layers down the nearest that what it plays waits
+    /// on lies ([`crate::deferring`]).
+    pub defers: Vec<u8>,
     /// Where the meters go ([`Renderer::peaks`]).
     peaks: Vec<[f32; 2]>,
 }
 
 impl Scratch {
-    fn new(inserts: usize, block: usize, (spans, slides): (usize, usize)) -> Self {
+    fn new(inserts: usize, block: usize, (spans, slides, channels): (usize, usize, usize)) -> Self {
         let block = if inserts <= MAX_READY_INSERTS { block } else { 0 };
         let sides = || (0..inserts).map(|_| [Vec::with_capacity(block), Vec::with_capacity(block)]).collect();
         Scratch {
@@ -73,18 +76,20 @@ impl Scratch {
             waiting: Vec::with_capacity(inserts),
             spans: Vec::with_capacity(spans),
             slides: Vec::with_capacity(slides),
+            defers: Vec::with_capacity(channels),
             peaks: Vec::with_capacity(inserts),
         }
     }
 }
 
 /// The most spans and slides one stretch of playback finds in `project`: a span per clip, and in
-/// each the slide notes of its pattern. Rounded up, so that not every new clip asks for new scratch.
-fn bounds(project: &Project) -> (usize, usize) {
+/// each the slide notes of its pattern; and the channels of its rack. Rounded up, so that not
+/// every new clip or channel asks for new scratch.
+fn bounds(project: &Project) -> (usize, usize, usize) {
     let round = |n: usize| n.min(MAX_READY).next_power_of_two();
     let spans = project.clips.len().max(1);
     let slides = project.patterns.iter().map(|p| p.notes.values().flatten().filter(|n| n.slide).count()).max().unwrap_or(0);
-    (round(spans), round(spans.saturating_mul(slides)))
+    (round(spans), round(spans.saturating_mul(slides)), round(project.channels.len().max(1)))
 }
 
 /// The controllers (Peak and Envelope) of `project` that are linked to something, on or off (an
@@ -232,10 +237,10 @@ pub struct Basis {
     bank: Arc<SampleBank>,
     rate: f32,
     /// How many inserts the renderer has scratch and effect chains for, the frames per block its
-    /// scratch holds, and the spans and slides it has room for.
+    /// scratch holds, and the spans, slides and channels it has room for.
     inserts: usize,
     block: usize,
-    bounds: (usize, usize),
+    bounds: (usize, usize, usize),
 }
 
 /// A change made ready for [`Renderer::install`], and afterwards what it replaced.
@@ -321,7 +326,7 @@ impl Basis {
             if kept { FxChain::default() } else { FxChain::new(now, rate) }
         };
         let bounds = bounds(project);
-        let grown = inserts != self.inserts || bounds.0 > self.bounds.0 || bounds.1 > self.bounds.1;
+        let grown = inserts != self.inserts || bounds.0 > self.bounds.0 || bounds.1 > self.bounds.1 || bounds.2 > self.bounds.2;
         // The delays keep what they hold while they are the same ones: a change of any effect's
         // delay, of the routing between delayed tracks or of the rate makes them anew, empty.
         let plan = Plan::of(project, rate);
@@ -363,7 +368,7 @@ impl Renderer {
             rate: self.sample_rate,
             inserts: self.mix.bufs.len(),
             block: self.mix.bufs.first().map_or(0, |sides| sides[0].capacity()).max(MIN_BLOCK),
-            bounds: (self.mix.spans.capacity(), self.mix.slides.capacity()),
+            bounds: (self.mix.spans.capacity(), self.mix.slides.capacity(), self.mix.defers.capacity()),
         }
     }
 
@@ -462,7 +467,8 @@ impl Renderer {
             + mix.order.capacity()
             + mix.waiting.capacity()
             + mix.spans.capacity()
-            + mix.slides.capacity();
+            + mix.slides.capacity()
+            + mix.defers.capacity();
         let notes = self.voices.capacity()
             + self.events.capacity()
             + self.chord.capacity()
