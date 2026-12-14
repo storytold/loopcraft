@@ -11,8 +11,12 @@ pub fn install() {
     match loopcraft_plugins::open_files::raise() {
         Ok(Some((before, after))) => log::info!("open-files limit raised from {before} to {after}"),
         Ok(None) => {}
-        // No log backend is up yet: say it where a launch from a terminal shows it.
-        Err(e) => eprintln!("loopcraft: open-files limit left as it was: {e}"),
+        // No log backend is up yet: say it where a launch from a terminal shows it. A stderr that
+        // cannot be written to must not stop the start.
+        Err(e) => {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "loopcraft: open-files limit not raised as asked: {e}");
+        }
     }
     loopcraft_plugins::claim_main_thread();
     loopcraft_plugins::install();

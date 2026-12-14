@@ -65,8 +65,8 @@ On Linux, FreeBSD and macOS a process may have only so many files open at once, 
 LoopCraft's allowance (a bridged plugin's helper processes inherit it). LoopCraft raises its own
 allowance to the most the system grants it as it starts. If a big sample library still runs out:
 
-- Start LoopCraft from a terminal. A line `loopcraft: open-files limit left as it was` means the
-  raise failed.
+- Start LoopCraft from a terminal. A line `loopcraft: open-files limit not raised as asked` means the
+  raise failed, or could not be confirmed.
 - `ulimit -Hn` in that terminal shows the hard limit LoopCraft started with; it cannot go past it.
   Raise it in the system's settings (`/etc/security/limits.conf` or the systemd `DefaultLimitNOFILE`
   on Linux, `kern.maxfilesperproc` on FreeBSD and macOS) and start LoopCraft again.

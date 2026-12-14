@@ -23,14 +23,14 @@ pub fn raise() -> io::Result<Option<(u64, u64)>> {
 /// [`raise`] with how the limits are read and written handed in, and the most the system lets one
 /// process open (`cap`, macOS, which refuses a soft limit above it). The limit after is read back:
 /// a system may grant less than was asked (FreeBSD clamps to `kern.maxfilesperproc` and says
-/// nothing).
+/// nothing). When that read fails the limit may or may not have changed, and the error says so.
 #[cfg(any(unix, test))]
 fn raise_with(get: impl Fn() -> io::Result<(u64, u64)>, cap: Option<u64>, set: impl FnOnce(u64, u64) -> io::Result<()>) -> io::Result<Option<(u64, u64)>> {
     let (soft, hard) = get()?;
     match target(soft, hard, cap) {
         Some(raised) => {
             set(raised, hard)?;
-            let applied = get().map_or(raised, |(now, _)| now);
+            let (applied, _) = get().map_err(|e| io::Error::new(e.kind(), format!("asked for {raised}, but the limit could not be read back: {e}")))?;
             Ok((applied > soft).then_some((soft, applied)))
         }
         None => Ok(None),
@@ -182,6 +182,19 @@ mod tests {
         assert!(refused.is_err());
         let unread = raise_with(|| Err(io::Error::from(io::ErrorKind::Other)), None, |_, _| Ok(()));
         assert!(unread.is_err());
+        // The write went through but the read after it failed: no raise is claimed.
+        let reads = Cell::new(0);
+        let unconfirmed = raise_with(
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 { Ok((1024, 1_000_000)) } else { Err(io::Error::from(io::ErrorKind::PermissionDenied)) }
+            },
+            None,
+            |_, _| Ok(()),
+        );
+        let Err(e) = unconfirmed else { panic!("an unconfirmed raise was reported: {unconfirmed:?}") };
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("1000000"), "{e}");
     }
 
     /// Lowers the real soft limit and raises it again, in a child process of its own so that the
