@@ -5,6 +5,7 @@
 
 use loopcraft_project::{PPQ, Plugin, PluginKind, envelope_controller as ev};
 
+use crate::hosted::Transport;
 use crate::lofi::LoFi;
 use crate::meter::{Loudness, Maximizer, Peak, Tuner};
 use crate::timefx::{Shaper, Stutter};
@@ -28,11 +29,13 @@ pub(crate) struct Song {
     /// playing or a selection being rendered offline: what makes a sound of its own only while
     /// the song runs (the Lo-Fi's hiss and crackle) is silent then.
     pub stopped: bool,
+    /// Where the song is as a hosted plugin is told it; its tempo is the chain's.
+    pub host: Transport,
 }
 
 impl Default for Song {
     fn default() -> Self {
-        Song { pos: 0.0, tps: 0.0, bar: f64::from(PPQ * 4), stopped: false }
+        Song { pos: 0.0, tps: 0.0, bar: f64::from(PPQ * 4), stopped: false, host: Transport::default() }
     }
 }
 

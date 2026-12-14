@@ -6,14 +6,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use hosted::{Loader, Plugin as Hosted, Touch};
+use hosted::{Loader, Plugin as Hosted, Touch, Transport};
 use loopcraft_project::{EffectSlot, Hosted as Entry, Note as Placed, Plugin};
 
 /// The stand-in instrument: the keys it holds, each with its level.
 struct Held(Vec<(u8, f32)>);
 
 impl Hosted for Held {
-    fn process(&mut self, notes: &[Note], l: &mut [f32], r: &mut [f32]) {
+    fn process(&mut self, notes: &[Note], _transport: &Transport, l: &mut [f32], r: &mut [f32]) {
         let mut next = notes.iter().peekable();
         for (i, (l, r)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
             while let Some(n) = next.next_if(|n| n.at as usize <= i) {
@@ -35,7 +35,7 @@ impl Hosted for Held {
 struct Half;
 
 impl Hosted for Half {
-    fn process(&mut self, notes: &[Note], l: &mut [f32], r: &mut [f32]) {
+    fn process(&mut self, notes: &[Note], _transport: &Transport, l: &mut [f32], r: &mut [f32]) {
         assert!(notes.is_empty(), "an effect is handed no notes");
         l.iter_mut().chain(r.iter_mut()).for_each(|x| *x *= 0.5);
     }
@@ -47,7 +47,7 @@ struct Late(std::collections::VecDeque<(f32, f32)>);
 const LATE: usize = 100;
 
 impl Hosted for Late {
-    fn process(&mut self, _notes: &[Note], l: &mut [f32], r: &mut [f32]) {
+    fn process(&mut self, _notes: &[Note], _transport: &Transport, l: &mut [f32], r: &mut [f32]) {
         for (l, r) in l.iter_mut().zip(r.iter_mut()) {
             self.0.push_back((*l, *r));
             (*l, *r) = self.0.pop_front().unwrap_or_default();
@@ -65,9 +65,28 @@ struct Touched;
 static TOUCHED: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 
 impl Hosted for Touched {
-    fn process(&mut self, notes: &[Note], _l: &mut [f32], _r: &mut [f32]) {
+    fn process(&mut self, notes: &[Note], _transport: &Transport, _l: &mut [f32], _r: &mut [f32]) {
         TOUCHED.lock().unwrap().extend_from_slice(notes);
     }
+}
+
+/// The stand-in that keeps where the song was at each block it is handed, by its uid, in [`CLOCKED`].
+struct Clock(u64);
+
+static CLOCKED: Mutex<Vec<(u64, usize, Transport)>> = Mutex::new(Vec::new());
+
+impl Hosted for Clock {
+    fn process(&mut self, _notes: &[Note], transport: &Transport, l: &mut [f32], _r: &mut [f32]) {
+        CLOCKED.lock().unwrap().push((self.0, l.len(), *transport));
+    }
+}
+
+/// What the stand-in [`Clock`] with `uid` was handed, each block's length and transport, and forgets it.
+fn clocked(uid: u64) -> Vec<(usize, Transport)> {
+    let mut all = CLOCKED.lock().unwrap();
+    let (ours, rest): (Vec<_>, Vec<_>) = all.drain(..).partition(|(u, _, _)| *u == uid);
+    *all = rest;
+    ours.into_iter().map(|(_, frames, t)| (frames, t)).collect()
 }
 
 /// The loads of the plugin with uid [`COUNTED`], which only the test that counts them uses: the
@@ -87,6 +106,7 @@ impl Loader for Stand {
             "held" => Ok(Box::new(Held(Vec::new()))),
             "half" => Ok(Box::new(Half)),
             "touched" => Ok(Box::new(Touched)),
+            "clock" => Ok(Box::new(Clock(entry.uid))),
             "late" => Ok(Box::new(Late(std::iter::repeat_n((0.0, 0.0), LATE).collect()))),
             _ => Err(format!("no plugin {}", entry.id)),
         }
@@ -141,6 +161,83 @@ fn touches_played_live_reach_a_hosted_instrument_once_and_before_the_notes_they_
     assert_eq!(got.last().map(|n| (n.touch, n.key, n.vel)), Some((Touch::Key, 60, 1.0)), "the note starts after its touches");
     r.render(&mut out);
     assert!(TOUCHED.lock().unwrap().is_empty(), "a touch is handed over once");
+}
+
+#[test]
+fn hosted_plugins_are_told_the_tempo_the_signature_and_where_the_song_is() {
+    use loopcraft_project::{Clip, Marker};
+    // A song of four bars at 90 BPM, two of 4/4 then two of 3/4; a clock for an instrument and
+    // one for an effect on the master.
+    let mut p = Project { tempo: 90.0, ..project() };
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 60), true);
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("clock", 61), false), ..EffectSlot::default() });
+    let pattern = ClipSource::Pattern { index: 0 };
+    p.clips.push(Clip { track: 0, start: 0, len: 2 * 4 * PPQ + 2 * 3 * PPQ, offset: 0, source: pattern, muted: false, group: 0, audio: Default::default() });
+    p.markers = vec![Marker::signature(8 * PPQ, 3, 4)];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    let mut out = vec![0.0; 2 * 256];
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+
+    // Stopped: at the start, standing still, at the song's tempo.
+    r.render(&mut out);
+    let stopped = clocked(60);
+    assert_eq!(stopped, [(256, Transport { tempo: 90.0, ..Transport::default() })]);
+    assert_eq!(clocked(61), stopped, "an effect is told the same");
+
+    // Playing: each block where it starts, a quarter note every 2/3 s.
+    r.play();
+    r.render(&mut out);
+    r.render(&mut out);
+    let played = clocked(60);
+    let [(_, first), (_, second)] = played[..] else { panic!("two blocks: {played:?}") };
+    assert_eq!(first, Transport { playing: true, tempo: 90.0, ..Transport::default() });
+    assert!(second.playing && near(second.quarters, 256.0 / 8000.0 * 1.5) && near(second.seconds, 256.0 / 8000.0), "{second:?}");
+    assert_eq!((second.bar, second.bar_start, second.beats, second.unit), (0, 0.0, 4, 4));
+    assert_eq!(clocked(61), played);
+
+    // A beat into the second bar of 3/4: its start, its number and its signature.
+    r.seek(f64::from(8 * 4 * PPQ / 4 + 3 * PPQ + PPQ));
+    r.render(&mut out);
+    let [(_, there)] = clocked(60)[..] else { panic!("one block") };
+    assert!(near(there.quarters, 12.0) && near(there.seconds, 8.0), "{there:?}");
+    assert_eq!((there.bar, there.bar_start, there.beats, there.unit), (3, 11.0, 3, 4));
+    assert!(near(clocked(61)[0].1.quarters, 12.0));
+
+    // A block longer than a plugin is told to expect is handed over in parts, each where it starts.
+    r.seek(0.0);
+    let mut long = vec![0.0; 2 * (hosted::MAX_BLOCK + 100)];
+    r.render(&mut long);
+    for uid in [60, 61] {
+        let parts = clocked(uid);
+        assert_eq!(parts.iter().map(|(frames, _)| *frames).collect::<Vec<_>>(), [hosted::MAX_BLOCK, 100]);
+        assert!(near(parts[0].1.quarters, 0.0) && near(parts[1].1.quarters, hosted::MAX_BLOCK as f64 / 8000.0 * 1.5), "{parts:?}");
+    }
+
+    // Counting in, the song is not playing yet.
+    r.stop();
+    r.lead_in = LeadIn::Count;
+    r.play();
+    r.render(&mut out);
+    assert!(clocked(60).iter().all(|(_, t)| !t.playing && t.quarters == 0.0));
+    let _ = clocked(61);
+}
+
+#[test]
+fn a_transport_moves_on_only_while_playing_and_counts_the_bars_it_crosses() {
+    // 120 BPM in 3/4 at 1000 frames a second: two quarter notes a second, a bar every 1.5 s.
+    let still = Transport { tempo: 120.0, beats: 3, unit: 4, quarters: 2.0, ..Transport::default() };
+    assert_eq!(still.later(4000, 1000.0), still);
+    let playing = Transport { playing: true, ..still };
+    let later = playing.later(4000, 1000.0);
+    assert_eq!((later.quarters, later.seconds, later.bar, later.bar_start), (10.0, 4.0, 3, 9.0));
+    assert_eq!(playing.later(500, 1000.0).bar, 1, "the bar line itself is the next bar");
+    // A rate that makes no sense moves nothing.
+    assert_eq!(playing.later(4000, 0.0), playing);
+    assert_eq!(playing.later(4000, f32::NAN), playing);
+    // In 6/8 a bar is three quarter notes.
+    let compound = Transport { beats: 6, unit: 8, quarters: 0.0, ..playing };
+    assert_eq!(compound.later(1500, 1000.0).bar_start, 3.0);
 }
 
 #[test]

@@ -38,11 +38,56 @@ pub enum Touch {
     Bend,
 }
 
+/// Where the song is as a block starts, for a hosted plugin that keeps time with it (a synced
+/// delay or LFO, a ducker, an arpeggiator, a bar display): what VST3 calls the process context and
+/// CLAP the transport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transport {
+    /// Whether the song moves: playing, and past any count-in.
+    pub playing: bool,
+    /// Quarter notes a minute.
+    pub tempo: f64,
+    /// The time signature in force: `beats` beats of the note value `unit` (4, a quarter note).
+    pub beats: u32,
+    pub unit: u32,
+    /// The playhead in quarter notes from the start of the song (of the pattern, one played on its own).
+    pub quarters: f64,
+    /// Where the bar the playhead is in starts, in quarter notes, and its number counted from 0.
+    pub bar_start: f64,
+    pub bar: u32,
+    /// The playhead in seconds from the start.
+    pub seconds: f64,
+}
+
+impl Default for Transport {
+    /// Standing still at the start, at 120 BPM in 4/4.
+    fn default() -> Self {
+        Transport { playing: false, tempo: 120.0, beats: 4, unit: 4, quarters: 0.0, bar_start: 0.0, bar: 0, seconds: 0.0 }
+    }
+}
+
+impl Transport {
+    /// Where it is `frames` on at `rate`: as it is, standing still; moved on at its tempo, playing
+    /// (for the part of a block past the first [`MAX_BLOCK`] frames).
+    pub fn later(&self, frames: usize, rate: f32) -> Transport {
+        let rate = f64::from(rate);
+        if !self.playing || !rate.is_finite() || rate <= 0.0 {
+            return *self;
+        }
+        let secs = frames as f64 / rate;
+        let quarters = self.quarters + secs * self.tempo / 60.0;
+        let bar_len = f64::from(self.beats) * 4.0 / f64::from(self.unit.max(1));
+        let bars = if bar_len > 0.0 { ((quarters - self.bar_start) / bar_len).floor().max(0.0) } else { 0.0 };
+        Transport { quarters, bar_start: self.bar_start + bars * bar_len, bar: self.bar.saturating_add(bars as u32), seconds: self.seconds + secs, ..*self }
+    }
+}
+
 /// One loaded copy of an installed plugin, as the render plays it.
 pub trait Plugin: Send {
     /// One block. An instrument plays `notes` into `l` and `r`, which come in as silence; an
-    /// effect works on `l` and `r` in place and is handed no notes.
-    fn process(&mut self, notes: &[Note], l: &mut [f32], r: &mut [f32]);
+    /// effect works on `l` and `r` in place and is handed no notes. `transport` is where the song
+    /// is at the block's first frame.
+    fn process(&mut self, notes: &[Note], transport: &Transport, l: &mut [f32], r: &mut [f32]);
     /// Every note it holds ends at once (the transport stopped).
     fn silence(&mut self) {}
     /// How many frames late what comes out is.

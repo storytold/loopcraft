@@ -1355,7 +1355,8 @@ impl Renderer {
     /// Plays the block of each hosted instrument into its mixer track: the notes that start and end
     /// in it, at their frames, then what it rings on with. One whose copy is busy (its editor holds
     /// it) or not loaded sits the block out; the notes it missed reach it at the start of the next.
-    fn play_hosted(&mut self, channels: &[Channel], frames: usize, inserts: usize) {
+    /// `transport` is where the song was as the block started.
+    fn play_hosted(&mut self, channels: &[Channel], frames: usize, inserts: usize, transport: &hosted::Transport) {
         let span = frames as f64;
         for (index, ch) in channels.iter().enumerate().filter(|(_, ch)| ch.plugin.kind == PluginKind::HostedInstrument) {
             self.notes.clear();
@@ -1383,7 +1384,9 @@ impl Renderer {
                         side.clear();
                         side.resize(frames, 0.0);
                     }
-                    // In blocks no longer than a plugin is told to expect, each with its own notes.
+                    // In blocks no longer than a plugin is told to expect, each with its own notes
+                    // and where the song is at its start.
+                    let mut transport = *transport;
                     for start in (0..frames).step_by(hosted::MAX_BLOCK) {
                         let end = (start + hosted::MAX_BLOCK).min(frames);
                         let (from, to) = (start as u32, end as u32);
@@ -1395,7 +1398,8 @@ impl Renderer {
                         let (Some(bl), Some(br), Some(notes)) = (l.get_mut(start..end), r.get_mut(start..end), self.notes.get(first..first + count)) else {
                             break;
                         };
-                        plugin.process(notes, bl, br);
+                        plugin.process(notes, &transport, bl, br);
+                        transport = transport.later(end - start, self.sample_rate);
                     }
                     true
                 }
@@ -1458,6 +1462,7 @@ impl Renderer {
             tps: if moving { self.ticks_per_sample(tempo) } else { 0.0 },
             bar: f64::from(metre.len),
             stopped: !moving,
+            host: host_transport(at, &metre, tempo, moving),
         };
         if self.playing {
             self.advance(channels, frames, self.ticks_per_sample(tempo));
@@ -1499,7 +1504,7 @@ impl Renderer {
         for bend in &mut self.bends {
             bend[0] = bend[1];
         }
-        self.play_hosted(channels, frames, inserts);
+        self.play_hosted(channels, frames, inserts, &song.host);
         // What is played straight into a track waits for what reaches it late over the sends.
         for (hold, buf) in self.pdc.direct.iter_mut().zip(self.mix.bufs.iter_mut()) {
             hold.delay(buf);
@@ -1697,6 +1702,30 @@ pub fn render_span(
 /// [`Renderer::metre`], of its parts.
 fn metre(bars: &Bars, mode: PlayMode, pos: f64) -> Section {
     if mode == PlayMode::Song { *bars.at(pos as Tick) } else { bars.base }
+}
+
+/// Where the song is at tick `pos`, in the section `metre` of the time signature, at `tempo`, as a
+/// hosted plugin is told it ([`hosted::Transport`]).
+/// shortcut: its seconds are its quarter notes at `tempo`, as if the tempo had been that from the
+/// start; under a tempo automation clip they are off (plugins that keep time go by the quarter
+/// notes). Keep a running clock of the song's seconds, set where the playhead jumps, if that is heard.
+fn host_transport(pos: f64, metre: &Section, tempo: f32, playing: bool) -> hosted::Transport {
+    let pos = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
+    let (from, len) = (f64::from(metre.tick), f64::from(metre.len.max(1)));
+    let bars = ((pos - from) / len).floor().max(0.0);
+    let ppq = f64::from(PPQ);
+    let quarters = pos / ppq;
+    let tempo = f64::from(sane_tempo(tempo));
+    hosted::Transport {
+        playing,
+        tempo,
+        beats: metre.beats,
+        unit: metre.unit,
+        quarters,
+        bar_start: (from + bars * len) / ppq,
+        bar: metre.bar.saturating_add(bars as u32),
+        seconds: quarters * 60.0 / tempo,
+    }
 }
 
 /// Length of `ticks` in seconds at the project tempo (the stored one: see [`song_secs`] for where

@@ -445,8 +445,10 @@ impl FxChain {
                             keep.extend_from_slice(side);
                         }
                     }
+                    let mut transport = crate::hosted::Transport { tempo: f64::from(tempo), ..song.host };
                     for (bl, br) in l.chunks_mut(crate::hosted::MAX_BLOCK).zip(r.chunks_mut(crate::hosted::MAX_BLOCK)) {
-                        plugin.process(&[], bl, br);
+                        plugin.process(&[], &transport, bl, br);
+                        transport = transport.later(bl.len(), sr);
                     }
                     if mix < 1.0 {
                         for (side, keep) in [&mut *l, &mut *r].into_iter().zip(dry.iter()) {
