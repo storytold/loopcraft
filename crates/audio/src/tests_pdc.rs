@@ -617,6 +617,41 @@ fn an_envelope_controller_lets_go_of_a_slow_arpeggio_step_with_its_key() {
 }
 
 #[test]
+fn a_step_that_was_waiting_when_a_controller_starts_listening_is_its_own() {
+    let bank = Arc::new(SampleBank::new());
+    // Listening to channel 2. Channel 1 holds a slow arpeggio, whose next step waits; then
+    // channel 2 holds a note of its own, queued after that step.
+    let mut p = keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 2.0)]);
+    p.channels[0].settings.set("arp", 1.0);
+    p.channels[0].settings.set("arp_rate", 10.0);
+    let mut r = Renderer::new(Arc::new(p.clone()), bank, RATE as f32);
+    r.note_on(0, 60, 1.0);
+    assert!(r.gates.iter().any(|g| g.on >= BLOCK as f64), "a step waits");
+    blocks(&mut r, 2);
+    r.note_on(1, 64, 1.0);
+    // (So the order notes were queued in puts the waiting step before channel 2's note.)
+    let (first, second) = (p.channels[0].id, p.channels[1].id);
+    let queued = |id: u32, waiting: bool| r.gates.iter().filter(|g| g.id == id && (g.on > 0.0) == waiting).map(|g| g.seq).min();
+    assert!(queued(first, true).zip(queued(second, false)).is_some_and(|(step, note)| step < note));
+    blocks(&mut r, 2);
+    assert!(envelope_level(&r) > 0.9, "channel 2's note: {}", envelope_level(&r));
+    // Set to channel 1: the step that sounds started before, and holds nothing...
+    let mut arpeggio = p.clone();
+    arpeggio.mixer[3].effects[0].plugin.set(ev::CHANNEL, 1.0);
+    r.set_project(Arc::new(arpeggio));
+    blocks(&mut r, 4);
+    assert!(envelope_level(&r) < 0.01, "held by a step it never heard start: {}", envelope_level(&r));
+    // ...and the step that waited opens it where it sounds.
+    let levels: Vec<f32> = (0..400)
+        .map(|_| {
+            blocks(&mut r, 1);
+            envelope_level(&r)
+        })
+        .collect();
+    assert!(levels.iter().any(|level| *level > 0.9), "the waiting step moved nothing");
+}
+
+#[test]
 fn a_note_already_held_when_a_controller_starts_listening_opens_nothing() {
     let bank = Arc::new(SampleBank::new());
     // Listening to channel 1, which plays nothing, while channel 2 holds a long note.

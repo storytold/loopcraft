@@ -169,10 +169,9 @@ pub(crate) struct Envelope {
     level: f32,
     /// Rising toward the top, until it gets there or the notes are let go.
     rising: bool,
-    /// What it listens to ([`Trigger`]), and the last note (by the order notes start in) that had
-    /// started when it began to: that one and those before it, which it never heard start, are
-    /// not its own ([`Envelope::listen`]).
-    listening: Option<(Trigger, u64)>,
+    /// What it listens to ([`Trigger`]), and the frame of the renderer's clock it began to: a note
+    /// that started before it, which it never heard start, is not its own ([`Envelope::listen`]).
+    listening: Option<(Trigger, f64)>,
 }
 
 /// What an Envelope Controller listens to: every note (`None`), or the notes of one channel, by
@@ -185,17 +184,16 @@ impl Envelope {
         self.level
     }
 
-    /// Listens to `trigger` from here on, and answers with the last note that is not its own: the
-    /// one it has had since it began to listen to `trigger`, or, as it begins (it is new, or set to
-    /// another channel), `last()`, the last note that has started by now. Notes already held then
-    /// never start it or hold it: only the notes it hears start do.
-    pub fn listen(&mut self, trigger: Trigger, last: impl FnOnce() -> u64) -> u64 {
+    /// Listens to `trigger` from here on, and answers with the frame of the renderer's clock its
+    /// notes start from: the one it began to listen to `trigger` at, or `now` as it begins (it is
+    /// new, or set to another channel). Notes that started before then never start it or hold it;
+    /// those that start from then on (a step or an echo that was waiting included) do.
+    pub fn listen(&mut self, trigger: Trigger, now: f64) -> f64 {
         match self.listening {
             Some((heard, since)) if heard == trigger => since,
             _ => {
-                let since = last();
-                (self.listening, self.rising) = (Some((trigger, since)), false);
-                since
+                (self.listening, self.rising) = (Some((trigger, now)), false);
+                now
             }
         }
     }
