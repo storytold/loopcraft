@@ -10,7 +10,6 @@
 //! bends the fade), one on its gain line, Shift+drag on its end to stretch it and Ctrl+Alt+drag
 //! inside it to slide what it plays under it. Two that are crossed over show an X where they overlap.
 
-use egui::accesskit::{Action, ActionData, CustomAction};
 use egui::{Align2, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use loopcraft_engine::{Held, prefs};
 use loopcraft_project::{CLIP_GAIN_DB, Channel, ClipSource, FadeCurve, Project, Section, TRACK_H, TRACK_HEIGHTS, Track};
@@ -327,21 +326,6 @@ fn open_pattern(app: &mut LoopcraftApp, project: &Project, index: usize) {
     app.show_window(crate::Panel::Rack);
 }
 
-/// The id of a pattern row's Open for editing action, as assistive technology asks for it.
-pub(crate) const OPEN_ACTION: i32 = 1;
-
-/// Whether assistive technology asked this frame for the control `id` to open what it stands for
-/// (its [`OPEN_ACTION`]).
-fn asked_to_open(ui: &Ui, id: egui::Id) -> bool {
-    let node = id.accesskit_id();
-    ui.input(|i| {
-        i.events.iter().any(|e| {
-            matches!(e, egui::Event::AccessKitActionRequest(request)
-                if request.action == Action::CustomAction && request.target_node == node && request.data == Some(ActionData::CustomAction(OPEN_ACTION)))
-        })
-    })
-}
-
 /// The menu of track `i` (`playlist.track<i>.menu.<item>`), from a right-click on its name or a
 /// click on its menu key: the command chosen and its parameters ([`RENAME`] to rename it).
 fn track_menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, i: usize, track: &Track) -> Option<(&'static str, Value)> {
@@ -551,16 +535,26 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
              or the channel rack when it is only steps",
         );
         app.focus.cell(ui, resp.id, item(i));
-        // To assistive technology the row's own press selects it; opening it is an action of its own.
-        widgets::access(app, ui, resp.id, |node| {
-            node.add_action(Action::CustomAction);
-            node.push_custom_action(CustomAction { id: OPEN_ACTION, description: "Open for editing".into() });
-        });
         let selected = app.session.pattern == i && app.playlist.source.is_none();
-        picked(&p, picker, row, selected, resp.hovered(), t::rgb_of(pat.color));
-        widgets::label(&p, row.shrink2(vec2(15.0, 0.0)), &pat.name, 13.5, if selected { t::TEXT() } else { t::TEXT_DIM() });
+        // To a screen reader the row is the pattern by name, selected or not.
+        widgets::access(app, ui, resp.id, |node| {
+            node.set_label(pat.name.as_str());
+            node.set_selected(selected);
+        });
+        picked(&p, picker, row, selected, resp.contains_pointer(), t::rgb_of(pat.color));
+        // The key at its right end opens it, as a double-click does: a control of its own, so that
+        // assistive technology, which presses a row, can open one as well as select it.
+        let key = Rect::from_center_size(pos2(row.right() - PICK_ROW / 2.0, row.center().y), vec2(20.0, 20.0));
+        let name = Rect::from_min_max(row.min + vec2(15.0, 0.0), pos2(key.left() - 2.0, row.bottom()));
+        widgets::label(&p, name, &pat.name, 13.5, if selected { t::TEXT() } else { t::TEXT_DIM() });
+        let lit = selected || resp.contains_pointer();
+        let hint = "Open for editing: in the piano roll, or the channel rack when it is only steps";
+        let open =
+            widgets::bare_button(app, ui, &format!("playlist.pattern{i}.open"), key, Icon::Draw, false, if lit { t::TEXT() } else { t::TEXT_DIM() }, hint);
+        app.focus.cell(ui, open.id, focus::Cell::at(listed, 1, i).stop(listed));
+        widgets::access(app, ui, open.id, |node| node.set_label(format!("Open {} for editing", pat.name)));
         let keyed = resp.clicked() && !resp.clicked_by(PointerButton::Primary);
-        if resp.double_clicked() || keyed && enter || asked_to_open(ui, resp.id) {
+        if resp.double_clicked() || keyed && enter || open.clicked() {
             open_pattern(app, &project, i);
         } else if resp.clicked() {
             app.playlist.source = None;

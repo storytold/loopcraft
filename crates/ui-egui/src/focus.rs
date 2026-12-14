@@ -1762,7 +1762,7 @@ mod tests {
         let mut rig = rig();
         let none = Modifiers::NONE;
         // The pattern list is one stop, and Tab from it is the first track's header.
-        focus(&mut rig, Role::Button, "Pattern");
+        focus(&mut rig, Role::Button, "Pattern 1");
         assert_eq!(at(&rig), "playlist.pattern0");
         press(&mut rig, none, Key::Tab);
         assert_eq!(at(&rig), "playlist.track0.name");
@@ -1800,38 +1800,40 @@ mod tests {
     fn enter_on_a_pattern_in_the_playlists_list_opens_it_and_space_selects_it() {
         let mut rig = rig();
         let none = Modifiers::NONE;
-        // (The list is focused while it has one row: the next has the same name.)
-        focus(&mut rig, Role::Button, "Pattern");
-        rig.run("pattern.add", json!({}));
+        rig.run("pattern.add", json!({"name": "Bassline"}));
         rig.run("note.add", json!({"channel": 0, "pattern": 1, "start": 0, "key": 60, "len": 4 * TICKS}));
         rig.run("pattern.select", json!({"pattern": 0}));
         assert!(!rig.app().session.view.piano_roll);
+        // A row is told by its pattern's name, and whether it is the one selected.
+        let selected = |rig: &Rig, name: &str| find(rig, Role::Button, name).accesskit_node().is_selected();
+        assert_eq!((selected(&rig, "Pattern 1"), selected(&rig, "Bassline")), (Some(true), Some(false)));
+        focus(&mut rig, Role::Button, "Pattern 1");
         press(&mut rig, none, Key::ArrowDown);
         assert_eq!(at(&rig), "playlist.pattern1");
         // Space selects it, as a click does; Enter opens it, as a double-click does.
         press(&mut rig, none, Key::Space);
         assert!(rig.app().session.pattern == 1 && !rig.app().session.view.piano_roll);
+        assert_eq!((selected(&rig, "Pattern 1"), selected(&rig, "Bassline")), (Some(false), Some(true)));
         rig.run("pattern.select", json!({"pattern": 0}));
         press(&mut rig, none, Key::Enter);
         let app = rig.app();
         assert!(app.session.pattern == 1 && app.session.view.piano_roll && app.dock.order.last() == Some(&crate::Panel::PianoRoll), "{}", app.status);
 
-        // To a screen reader the row's press selects it, and Open for editing is an action of its own.
+        // To a screen reader pressing the row selects it, and the key beside it, a button of its
+        // own, opens it.
         rig.run("view.pianoRoll", json!({"open": false}));
         rig.run("pattern.select", json!({"pattern": 0}));
-        let row = rig.h.query_all_by_role_and_label(Role::Button, "Pattern").nth(1).unwrap();
-        let actions: Vec<_> = row.accesskit_node().data().custom_actions().iter().map(|a| (a.id, a.description.to_string())).collect();
-        assert_eq!(actions, [(crate::playlist::OPEN_ACTION, "Open for editing".to_string())]);
-        let (target_node, target_tree) = row.accesskit_node().locate();
-        rig.h.event(Event::AccessKitActionRequest(ActionRequest { action: Action::Click, target_node, target_tree, data: None }));
-        rig.frames(3);
+        click(&mut rig, Role::Button, "Bassline");
         assert!(rig.app().session.pattern == 1 && !rig.app().session.view.piano_roll);
         rig.run("pattern.select", json!({"pattern": 0}));
-        let open = Some(ActionData::CustomAction(crate::playlist::OPEN_ACTION));
-        rig.h.event(Event::AccessKitActionRequest(ActionRequest { action: Action::CustomAction, target_node, target_tree, data: open }));
-        rig.frames(3);
+        click(&mut rig, Role::Button, "Open Bassline for editing");
         let app = rig.app();
         assert!(app.session.pattern == 1 && app.session.view.piano_roll && app.dock.order.last() == Some(&crate::Panel::PianoRoll), "{}", app.status);
+        // From the keyboard it is the next cell along the row.
+        rig.run("view.pianoRoll", json!({"open": false}));
+        focus(&mut rig, Role::Button, "Pattern 1");
+        press(&mut rig, none, Key::ArrowRight);
+        assert_eq!(at(&rig), "playlist.pattern0.open");
     }
 
     #[test]
