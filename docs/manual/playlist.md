@@ -16,7 +16,10 @@ Open it with <kbd>F5</kbd>. The transport must read **SONG** (<kbd>L</kbd>) for 
   [tempo and signature lane](#tempo-and-time-signature) under the ruler, and **ARR**, the
   [arrangements](#arrangements). The title says which arrangement the playlist shows.
 - **The list at the left**: the project's patterns, and under them its automation clips. Click one
-  to select it; the draw and paint tools then place it.
+  to select it; the draw and paint tools then place it. Double-click a pattern, here or as a clip
+  in the playlist, to open it for editing: a pattern with melodic notes opens in the piano roll on
+  the first channel that has them, and one that is only steps opens in the channel rack. With
+  **Options ▸ General settings ▸ Always open piano roll** on, every pattern opens in the piano roll.
 - **Track headers**: the name, and on a track 40 points tall or more a second line with the menu
   key (**…**), the padlock, the record-arm light and the mute light.
 - **The overview** across the top: the whole song in miniature, each clip a short block in its

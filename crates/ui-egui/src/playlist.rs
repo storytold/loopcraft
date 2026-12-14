@@ -11,8 +11,8 @@
 //! inside it to slide what it plays under it. Two that are crossed over show an X where they overlap.
 
 use egui::{Align2, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
-use loopcraft_engine::Held;
-use loopcraft_project::{CLIP_GAIN_DB, ClipSource, FadeCurve, Project, Section, TRACK_H, TRACK_HEIGHTS, Track};
+use loopcraft_engine::{Held, prefs};
+use loopcraft_project::{CLIP_GAIN_DB, Channel, ClipSource, FadeCurve, Project, Section, TRACK_H, TRACK_HEIGHTS, Track};
 use serde_json::{Value, json};
 
 use crate::theme::{self as t, font, line};
@@ -300,21 +300,27 @@ fn picked(p: &egui::Painter, picker: Rect, row: Rect, selected: bool, hovered: b
 /// What [`track_menu`] answers for Rename…: a command no command has.
 const RENAME: &str = "";
 
-/// The menu of track `i` (`playlist.track<i>.menu.<item>`), from a right-click on its name or a
-/// click on its menu key: the command chosen and its parameters ([`RENAME`] to rename it).
-/// Opens a pattern in the piano roll, on the first channel with notes in it (else the selected one),
-/// and brings the roll forward: what a double-click on a pattern clip or a picker row does.
+/// Opens a pattern for editing and brings its editor forward: what a double-click on a pattern clip
+/// or a picker row does. One with melodic notes opens in the piano roll, on the first channel that
+/// has some; one that is only steps (as the channel rack tells them) opens in the channel rack,
+/// unless the user always wants the piano roll (then on the first channel with notes). Without
+/// notes on any channel the selected one stays.
 fn open_pattern(app: &mut LoopcraftApp, project: &Project, index: usize) {
     app.playlist.source = None;
     app.exec("pattern.select", json!({"pattern": index}));
     let notes = project.patterns.get(index).map(|pat| &pat.notes);
-    let played = project.channels.iter().position(|ch| notes.and_then(|n| n.get(&ch.id)).is_some_and(|n| !n.is_empty()));
+    let of = |ch: &Channel| notes.and_then(|n| n.get(&ch.id)).filter(|n| !n.is_empty());
+    let melodic = project.channels.iter().position(|ch| of(ch).is_some_and(|n| rack::step_mask(n).is_none()));
+    let played = melodic.or_else(|| project.channels.iter().position(|ch| of(ch).is_some()));
     if let Some(channel) = played {
         app.exec("channel.select", json!({"channel": channel}));
     }
-    app.show_window(crate::Panel::PianoRoll);
+    let roll = melodic.is_some() || prefs::always_piano_roll();
+    app.show_window(if roll { crate::Panel::PianoRoll } else { crate::Panel::Rack });
 }
 
+/// The menu of track `i` (`playlist.track<i>.menu.<item>`), from a right-click on its name or a
+/// click on its menu key: the command chosen and its parameters ([`RENAME`] to rename it).
 fn track_menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, i: usize, track: &Track) -> Option<(&'static str, Value)> {
     let menu = format!("playlist.track{i}.menu");
     let on = |key: &str, value: Value| json!({"track": i, key: value});
@@ -515,7 +521,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             &format!("playlist.pattern{i}"),
             row,
             Sense::click(),
-            "Pattern: click to select it, then click the grid to place it; double-click to open it in the piano roll",
+            "Pattern: click to select it, then click the grid to place it; double-click to open it in the piano roll, or the channel rack when it is only steps",
         );
         app.focus.cell(ui, resp.id, item(i));
         let selected = app.session.pattern == i && app.playlist.source.is_none();
@@ -1291,8 +1297,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     app.playlist.selected = with_group(vec![i]);
                 }
                 match c.source {
-                    // A double-click opens the pattern in the piano roll, on the first channel
-                    // with notes in it (else the selected one), and brings the roll forward.
+                    // A double-click opens the pattern in its editor.
                     ClipSource::Pattern { index } if twice => open_pattern(app, &project, index),
                     ClipSource::Pattern { index } => {
                         app.playlist.source = None;

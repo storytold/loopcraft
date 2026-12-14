@@ -60,7 +60,7 @@ impl Beats {
 /// The row's lit steps as a bit mask, when its notes are steps: none longer than a step and no
 /// two in one cell, at any key and however late within the cell. `None` means melodic notes,
 /// which the row shows as a miniature of the piano roll.
-fn step_mask(notes: &[Note]) -> Option<u64> {
+pub(crate) fn step_mask(notes: &[Note]) -> Option<u64> {
     notes.iter().try_fold(0u64, |mask, n| {
         // Steps past the last one a row can show have no bit, and nothing to collide with.
         let bit = 1u64.checked_shl(n.start / STEP).unwrap_or(0);
