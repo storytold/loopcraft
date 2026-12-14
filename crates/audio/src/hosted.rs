@@ -210,6 +210,11 @@ impl Hosts {
         self.rate == rate && project.hosted().all(tried) && project.hosted().count() == self.live.len() + self.failed.len()
     }
 
+    /// The sample rate the copies were loaded at.
+    pub fn rate(&self) -> f32 {
+        self.rate
+    }
+
     /// The loaded copy of the hosted plugin `uid`.
     pub fn get(&self, uid: u64) -> Option<&Shared> {
         self.live.get(&uid).map(|(_, shared)| shared)

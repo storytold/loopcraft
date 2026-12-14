@@ -378,9 +378,12 @@ impl Renderer {
     #[must_use = "drop what was replaced after letting go of the renderer"]
     pub fn install(&mut self, mut staged: Staged) -> Staged {
         if let Some((rate, impulses)) = &mut staged.rate {
+            // The frames a hosted plugin is told go on from the same time, counted at a new rate;
+            // at the same one (the device opened again) they go on as they were.
+            if self.sample_rate.to_bits() != rate.to_bits() {
+                self.clock_frames = (self.secs * f64::from(*rate)).round() as i64;
+            }
             self.sample_rate = *rate;
-            // The frames a hosted plugin is told go on from the same time, counted at the new rate.
-            self.clock_frames = (self.secs * f64::from(self.sample_rate)).round() as i64;
             std::mem::swap(&mut self.impulses, impulses);
             self.retain_voices(|_| false);
             // What the Envelope Controllers heard of those notes ends with them.

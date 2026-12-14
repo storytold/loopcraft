@@ -70,23 +70,29 @@ impl Hosted for Touched {
     }
 }
 
-/// The stand-in that keeps where the song was at each block it is handed, by its uid, in [`CLOCKED`].
-struct Clock(u64);
+/// The stand-in that keeps where the song was at each block it is handed, by its uid, in
+/// [`CLOCKED`], with the sample rate it was loaded at (what a VST3 plugin is told with it).
+struct Clock(u64, f32);
 
-static CLOCKED: Mutex<Vec<(u64, usize, Transport)>> = Mutex::new(Vec::new());
+static CLOCKED: Mutex<Vec<(u64, usize, f32, Transport)>> = Mutex::new(Vec::new());
 
 impl Hosted for Clock {
     fn process(&mut self, _notes: &[Note], transport: &Transport, l: &mut [f32], _r: &mut [f32]) {
-        CLOCKED.lock().unwrap().push((self.0, l.len(), *transport));
+        CLOCKED.lock().unwrap().push((self.0, l.len(), self.1, *transport));
     }
 }
 
 /// What the stand-in [`Clock`] with `uid` was handed, each block's length and transport, and forgets it.
 fn clocked(uid: u64) -> Vec<(usize, Transport)> {
+    clocked_at(uid).into_iter().map(|(frames, _, t)| (frames, t)).collect()
+}
+
+/// [`clocked`], with the rate the copy handed each block was loaded at.
+fn clocked_at(uid: u64) -> Vec<(usize, f32, Transport)> {
     let mut all = CLOCKED.lock().unwrap();
-    let (ours, rest): (Vec<_>, Vec<_>) = all.drain(..).partition(|(u, _, _)| *u == uid);
+    let (ours, rest): (Vec<_>, Vec<_>) = all.drain(..).partition(|(u, ..)| *u == uid);
     *all = rest;
-    ours.into_iter().map(|(_, frames, t)| (frames, t)).collect()
+    ours.into_iter().map(|(_, frames, rate, t)| (frames, rate, t)).collect()
 }
 
 /// The loads of the plugin with uid [`COUNTED`], which only the test that counts them uses: the
@@ -97,7 +103,7 @@ const COUNTED: u64 = 77;
 struct Stand;
 
 impl Loader for Stand {
-    fn load(&self, entry: &Entry, _state: &[u8], _rate: f32, max_block: usize) -> Result<Box<dyn Hosted>, String> {
+    fn load(&self, entry: &Entry, _state: &[u8], rate: f32, max_block: usize) -> Result<Box<dyn Hosted>, String> {
         assert_eq!(max_block, hosted::MAX_BLOCK);
         if entry.uid == COUNTED {
             LOADS.fetch_add(1, Ordering::SeqCst);
@@ -106,7 +112,7 @@ impl Loader for Stand {
             "held" => Ok(Box::new(Held(Vec::new()))),
             "half" => Ok(Box::new(Half)),
             "touched" => Ok(Box::new(Touched)),
-            "clock" => Ok(Box::new(Clock(entry.uid))),
+            "clock" => Ok(Box::new(Clock(entry.uid, rate))),
             "late" => Ok(Box::new(Late(std::iter::repeat_n((0.0, 0.0), LATE).collect()))),
             _ => Err(format!("no plugin {}", entry.id)),
         }
@@ -261,7 +267,12 @@ fn a_hosted_plugin_is_told_every_frame_played_from_a_seek_half_way_between_two()
     r.seek(12.0);
     r.play();
     let mut out = vec![0.0; 2 * 256];
-    for _ in 0..4 {
+    for block in 0..4 {
+        // Half way, the device is opened again at the rate it had (another buffer size, say).
+        if block == 2 {
+            let staged = r.basis().retune(48000.0);
+            drop(r.install(staged));
+        }
         r.render(&mut out);
     }
     let samples: Vec<i64> = clocked(67).iter().map(|(_, t)| t.samples).collect();
@@ -289,15 +300,21 @@ fn a_hosted_plugin_is_told_the_frames_at_the_new_rate_when_the_rate_changes_whil
         r.render(&mut out);
     }
     drop(clocked(68));
+    // The output goes to 48 kHz; the copy loaded at 44.1 kHz plays one more block before its
+    // new copy is loaded, and is told the time in its own frames.
     let staged = r.basis().retune(48000.0);
     drop(r.install(staged));
+    r.render(&mut out);
+    let reloaded = Hosts::build(&r.project, 48000.0, &r.hosts());
+    drop(r.set_hosts(Arc::new(reloaded)));
     for _ in 0..3 {
         r.render(&mut out);
     }
     // 25600 frames at 44.1 kHz are 27863.9 at 48 kHz: the time goes on, now counted at 48 kHz.
-    let told: Vec<(f64, i64)> = clocked(68).iter().map(|(_, t)| (t.seconds, t.samples)).collect();
-    assert_eq!(told.iter().map(|(_, samples)| *samples).collect::<Vec<_>>(), [27864, 28120, 28376], "{told:?}");
-    for (n, (seconds, _)) in told.iter().enumerate() {
+    let told: Vec<(f32, f64, i64)> = clocked_at(68).iter().map(|(_, rate, t)| (*rate, t.seconds, t.samples)).collect();
+    let counted: Vec<(f32, i64)> = told.iter().map(|(rate, _, samples)| (*rate, *samples)).collect();
+    assert_eq!(counted, [(44100.0, 25600), (48000.0, 28120), (48000.0, 28376), (48000.0, 28632)], "{told:?}");
+    for (n, (_, seconds, _)) in told.iter().enumerate() {
         assert!((seconds - (25600.0 / 44100.0 + (n * 256) as f64 / 48000.0)).abs() < 1e-9, "block {n}: {seconds}");
     }
 }
@@ -330,6 +347,79 @@ fn a_pause_keeps_the_time_a_hosted_plugin_is_told_and_a_seek_reads_it_anew() {
     r.render(&mut out);
     let read = clocked(69).first().map(|(_, t)| *t).unwrap_or_default();
     assert!((read.seconds - at / f64::from(PPQ)).abs() < 1e-9, "a quarter a second at 60 BPM: {read:?}");
+}
+
+#[test]
+fn a_pause_marker_keeps_the_time_a_hosted_plugin_is_told() {
+    // A pause marker at tick 770, which falls between two frames, just past quarter 8 (four
+    // seconds in at 120 BPM); the tempo drops to 60 on the way, which would put it at eight.
+    let mut r = clocked_song(70, 8000.0);
+    let pause = loopcraft_project::Marker { tick: 770, kind: MarkerKind::Pause, ..Default::default() };
+    r.set_project(Arc::new(Project { markers: vec![pause], ..(*r.project).clone() }));
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    for _ in 0..125 {
+        r.render(&mut out);
+    }
+    r.set_project(Arc::new(Project { tempo: 60.0, ..(*r.project).clone() }));
+    // Two ticks at 60 BPM are 166.7 frames: 167 are played, and the playhead is put back on the marker.
+    r.render(&mut out);
+    assert!(!r.playing && r.pos == 770.0, "paused on the marker at {}", r.pos);
+    r.render(&mut out);
+    r.play();
+    r.render(&mut out);
+    r.render(&mut out);
+    let told: Vec<_> = clocked(70).into_iter().skip(125).map(|(_, t)| (t.playing, (t.seconds * 1e6).round() / 1e6, t.samples)).collect();
+    assert_eq!(told, [(true, 4.0, 32000), (false, 4.020875, 32167), (true, 4.020875, 32167), (true, 4.052875, 32423)]);
+}
+
+#[test]
+fn a_hosted_plugin_is_told_the_tempo_where_a_loop_wraps_to() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip, TEMPO_RANGE};
+    // A 60 BPM tempo clip from quarter 4 on, the loop the first eight quarters: the stored 120 BPM
+    // plays where the loop starts.
+    let mut r = clocked_song(71, 8000.0);
+    let mut p = (*r.project).clone();
+    let sixty = (60.0 - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
+    p.automation.push(AutomationClip { target: Target::Tempo, points: vec![AutoPoint::at(0, sixty)], ..AutomationClip::default() });
+    let source = ClipSource::Automation { index: 0 };
+    p.clips.push(Clip { track: 1, start: 4 * PPQ, len: 8 * PPQ, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    r.set_project(Arc::new(p));
+    r.set_loop(Some((0, 8 * PPQ)));
+    // The block starts at the loop's end, under the 60 BPM clip, and wraps at once.
+    r.seek(f64::from(8 * PPQ));
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    r.render(&mut out);
+    let told = clocked(71).first().map(|(_, t)| *t).unwrap_or_default();
+    assert!(told.quarters == 0.0 && told.tempo == 120.0, "the loop's start and its tempo: {told:?}");
+}
+
+#[test]
+fn a_tempo_map_of_a_dense_curve_is_made_in_a_moment_and_reads_the_curve_as_drawn() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip};
+    // A tempo clip of 200 000 points: read from its first point at each, its map would take
+    // hours; found by halving, a moment.
+    let mut p = project();
+    let points = (0..200_000u32).map(|i| AutoPoint::at(i * 4, (i % 7) as f32 / 6.0)).collect();
+    p.automation.push(AutomationClip { target: Target::Tempo, points, ..AutomationClip::default() });
+    let source = ClipSource::Automation { index: 0 };
+    p.clips.push(Clip { track: 1, start: 0, len: 800_000, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    let started = std::time::Instant::now();
+    let map = TempoMap::of(&p);
+    assert!(started.elapsed().as_secs_f64() < 5.0, "took {:?}", started.elapsed());
+    assert!(map.secs(&p, 800_000.0) > 0.0);
+    // Between points, bent and stepped, and before the first and past the last, it reads as the clip does.
+    let mut bent = AutomationClip { target: Target::Tempo, ..AutomationClip::default() };
+    bent.points = [(0, 0.2, 0.7), (96, 0.9, -0.4), (100, 0.1, 0.0), (300, 0.6, 1.0)]
+        .into_iter()
+        .map(|(tick, value, tension)| AutoPoint { tension, ..AutoPoint::at(tick, value) })
+        .collect();
+    bent.lfo.on = true;
+    for tick in (-10..320).map(|t| f64::from(t) + 0.25) {
+        assert_eq!(curve_value(&bent, tick, 120.0), bent.value_at(tick, 120.0), "at {tick}");
+    }
+    assert_eq!(curve_value(&AutomationClip::default(), 5.0, 120.0), None);
 }
 
 #[test]
