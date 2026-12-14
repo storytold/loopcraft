@@ -224,20 +224,80 @@ fn hosted_plugins_are_told_the_tempo_the_signature_and_where_the_song_is() {
 }
 
 #[test]
-fn a_transport_moves_on_only_while_playing_and_counts_the_bars_it_crosses() {
-    // 120 BPM in 3/4 at 1000 frames a second: two quarter notes a second, a bar every 1.5 s.
-    let still = Transport { tempo: 120.0, beats: 3, unit: 4, quarters: 2.0, ..Transport::default() };
-    assert_eq!(still.later(4000, 1000.0), still);
-    let playing = Transport { playing: true, ..still };
-    let later = playing.later(4000, 1000.0);
-    assert_eq!((later.quarters, later.seconds, later.bar, later.bar_start), (10.0, 4.0, 3, 9.0));
-    assert_eq!(playing.later(500, 1000.0).bar, 1, "the bar line itself is the next bar");
-    // A rate that makes no sense moves nothing.
-    assert_eq!(playing.later(4000, 0.0), playing);
-    assert_eq!(playing.later(4000, f32::NAN), playing);
-    // In 6/8 a bar is three quarter notes.
-    let compound = Transport { beats: 6, unit: 8, quarters: 0.0, ..playing };
-    assert_eq!(compound.later(1500, 1000.0).bar_start, 3.0);
+fn the_time_a_hosted_plugin_is_told_runs_on_through_a_tempo_change() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip, TEMPO_RANGE};
+    // 120 BPM for two bars, then a tempo clip holds 60 BPM for two more.
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 62), true);
+    let sixty = (60.0 - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
+    p.automation.push(AutomationClip { target: Target::Tempo, points: vec![AutoPoint::at(0, sixty)], ..AutomationClip::default() });
+    for (track, (start, source)) in [(0, ClipSource::Pattern { index: 0 }), (8 * PPQ, ClipSource::Automation { index: 0 })].into_iter().enumerate() {
+        p.clips.push(Clip { track, start, len: 16 * PPQ - start, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    }
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    // Six seconds: four at 120 BPM, then two at 60.
+    for _ in 0..(6 * 8000 / 256) {
+        r.render(&mut out);
+    }
+    let told = clocked(62);
+    let block = 256.0 / 8000.0;
+    for pair in told.windows(2) {
+        let (a, b) = (pair[0].1, pair[1].1);
+        // The block the tempo changes in plays on at the tempo it started at: the time told after it
+        // makes up for the part of it the song had already slowed in.
+        let step = b.seconds - a.seconds;
+        assert!(step > block * 0.99 && step < block * 2.01, "the time runs on, it never jumps: {a:?} then {b:?}");
+        let samples = (b.seconds * 8000.0).round() - (a.seconds * 8000.0).round();
+        assert!((255.0..=513.0).contains(&samples), "{samples} samples between two blocks of 256");
+    }
+    let last = told.last().map(|(_, t)| *t).unwrap_or_default();
+    assert!((last.seconds - (4.0 + (last.quarters - 8.0) * 60.0 / last.tempo)).abs() < 1e-6, "a second a quarter note past the change: {last:?}");
+    assert!(last.quarters > 9.5 && (last.tempo - 60.0).abs() < 0.01, "{last:?}");
+}
+
+#[test]
+fn hosted_plugins_are_told_where_each_part_of_a_block_actually_starts() {
+    // At 312.5 BPM and 8000 frames a second a frame is 1/16 of a tick, exactly: a loop of one
+    // quarter note is six blocks of 256 frames, and the seventh starts where it wraps to.
+    let mut p = Project { tempo: 312.5, ..project() };
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 63), true);
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("clock", 64), false), ..EffectSlot::default() });
+    let pattern = ClipSource::Pattern { index: 0 };
+    p.clips.push(loopcraft_project::Clip { track: 0, start: 0, len: 4 * PPQ, offset: 0, source: pattern, muted: false, group: 0, audio: Default::default() });
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    r.set_loop(Some((0, PPQ)));
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    for _ in 0..7 {
+        r.render(&mut out);
+    }
+    for uid in [63, 64] {
+        let told = clocked(uid);
+        assert_eq!(told.len(), 7);
+        assert!((told[5].1.quarters - 5.0 / 6.0).abs() < 1e-9, "{:?}", told[5]);
+        assert_eq!((told[6].1.quarters, told[6].1.seconds, told[6].1.playing), (0.0, 0.0, true), "the wrap, not the loop's end");
+    }
+
+    // A count-in of a bar (3072 frames at 625 BPM) ends inside the first part of a long block:
+    // its second part is told the song plays, from where it has got to.
+    r.stop();
+    r.set_loop(None);
+    r.set_project(Arc::new(Project { tempo: 625.0, ..(*r.project).clone() }));
+    r.lead_in = LeadIn::Count;
+    r.play();
+    let mut long = vec![0.0; 2 * (hosted::MAX_BLOCK + 100)];
+    r.render(&mut long);
+    for uid in [63, 64] {
+        let parts = clocked(uid);
+        let [(_, first), (_, second)] = parts[..] else { panic!("two parts: {parts:?}") };
+        assert!(!first.playing && first.quarters == 0.0, "{first:?}");
+        let quarters = (hosted::MAX_BLOCK - 3072) as f64 * 0.125 / f64::from(PPQ);
+        assert!(second.playing && (second.quarters - quarters).abs() < 1e-9, "{second:?}");
+    }
 }
 
 #[test]

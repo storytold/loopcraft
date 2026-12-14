@@ -899,9 +899,8 @@ pub struct Vst3 {
     handle: u64,
     instrument: bool,
     processing: bool,
-    /// The rate it plays at, and the frames it has played since it was made.
+    /// The rate it plays at.
     rate: f64,
-    steady: i64,
     events: ComWrapper<Events>,
     changes: ComWrapper<Changes>,
     /// The sound handed to an effect, and room for output channels past the render's two.
@@ -941,7 +940,6 @@ impl Vst3 {
             instrument,
             processing: false,
             rate: f64::from(rate),
-            steady: 0,
             events: ComWrapper::new(Events { list: RefCell::new(Vec::with_capacity(512)) }),
             changes: ComWrapper::new(Changes { queues, count: Cell::new(0) }),
             input: room(ins),
@@ -952,14 +950,14 @@ impl Vst3 {
     }
 }
 
-/// Where the song is, as VST3 tells a plugin playing at `rate` that has played `steady` frames:
-/// its tempo, signature, play state and position in samples and in quarter notes. No loop is told.
-fn context_of(t: &Transport, rate: f64, steady: i64) -> ProcessContext {
+/// Where the song is, as VST3 tells a plugin playing at `rate`: its tempo, signature, play state
+/// and position in samples and in quarter notes. No loop, and no clock but the song's, is told.
+fn context_of(t: &Transport, rate: f64) -> ProcessContext {
     use ProcessContext_::StatesAndFlags_ as flag;
     let samples = |secs: f64| if (secs * rate).is_finite() { (secs * rate).round() as i64 } else { 0 };
     let music = |quarters: f64| if quarters.is_finite() { quarters } else { 0.0 };
     #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
-    let known = (flag::kTempoValid | flag::kTimeSigValid | flag::kProjectTimeMusicValid | flag::kBarPositionValid | flag::kContTimeValid) as u32;
+    let known = (flag::kTempoValid | flag::kTimeSigValid | flag::kProjectTimeMusicValid | flag::kBarPositionValid) as u32;
     #[allow(clippy::unnecessary_cast)]
     let playing = if t.playing { flag::kPlaying as u32 } else { 0 };
     ProcessContext {
@@ -967,7 +965,7 @@ fn context_of(t: &Transport, rate: f64, steady: i64) -> ProcessContext {
         sampleRate: rate,
         projectTimeSamples: samples(t.seconds),
         systemTime: 0,
-        continousTimeSamples: steady,
+        continousTimeSamples: 0,
         projectTimeMusic: music(t.quarters),
         barPositionMusic: music(t.bar_start),
         cycleStartMusic: 0.0,
@@ -1074,7 +1072,7 @@ impl Played for Vst3 {
             *first = bus(&mut self.out_ptrs, channels);
         }
         let (events, changes) = (self.events.as_com_ref::<IEventList>(), self.changes.as_com_ref::<IParameterChanges>());
-        let mut context = context_of(transport, self.rate, self.steady);
+        let mut context = context_of(transport, self.rate);
         let mut data = ProcessData {
             processMode: ProcessModes_::kRealtime as i32,
             symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
@@ -1097,7 +1095,6 @@ impl Played for Vst3 {
         // in `data` lives until the call returns.
         let done = instance.call(|| unsafe { processor.process(&mut data) });
         AUDIO.with(|audio| audio.set(false));
-        self.steady = self.steady.saturating_add(frames as i64);
         match done {
             Ok(_) if declared == 1 => r[..frames].copy_from_slice(&l[..frames]),
             Ok(_) => {}

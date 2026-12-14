@@ -234,6 +234,22 @@ pub struct Renderer {
     /// The frames rendered so far: the clock a gate's start ([`Gate::on`], from the block's start)
     /// is read on when an Envelope Controller asks whether it heard that note start ([`Envelope::listen`]).
     clock: f64,
+    /// Where the time of a tick of the song is read off (as staged with the project: [`TempoMap`]).
+    tempos: TempoMap,
+    /// Block scratch of the hosted plugins: where each stretch of the block the playhead plays
+    /// straight through starts ([`Mark`]), and from them where the song is at the start of each
+    /// [`hosted::MAX_BLOCK`] of the block, as the plugins are told it.
+    marks: Vec<Mark>,
+    transports: Vec<hosted::Transport>,
+}
+
+/// Where a stretch of a block starts: its first frame, the playhead there and the ticks a frame
+/// it moves on by from there (0 standing still: stopped, or counting in).
+#[derive(Clone, Copy, Debug)]
+struct Mark {
+    frame: usize,
+    pos: f64,
+    tps: f64,
 }
 
 /// A note as an Envelope Controller hears it: the id of the channel that plays it (which stays
@@ -269,6 +285,10 @@ impl Gate {
 
 /// Most touches kept for the next block; more are dropped.
 const MAX_TOUCHES: usize = 256;
+
+/// Most stretches a block is kept as for the hosted plugins ([`Mark`]); past them a stretch is
+/// told as the one before it went on (a loop of a few frames, wrapping many times a block).
+const MAX_MARKS: usize = 64;
 
 /// Most notes of built-in instruments kept for the Envelope Controllers ([`Renderer::keep_gate`]):
 /// one a voice, and as many again that no voice plays any more but end in the block to come.
@@ -380,6 +400,12 @@ impl Renderer {
             gate_seq: 0,
             enveloping: false,
             clock: 0.0,
+            tempos: TempoMap::default(),
+            // A wrap, a jump or a marker each starts a stretch; a block played straight through has one.
+            marks: Vec::with_capacity(MAX_MARKS),
+            // One for each part of a block the callback renders ([`hosted::MAX_BLOCK`] at most), and
+            // of an offline render's.
+            transports: Vec::with_capacity(4),
         };
         // As for any project it is given later: its effect chains and scratch are made here.
         let staged = renderer.basis().stage(project);
@@ -1242,6 +1268,7 @@ impl Renderer {
                     break;
                 }
             }
+            self.mark(frame, tps);
             // A marker that acts, or a jump that waits, cuts the stretch short where it lies.
             let stop = self.next_stop(end);
             let end = stop.map_or(end, |(at, _)| Some(end.map_or(at, |end| end.min(at))));
@@ -1279,6 +1306,30 @@ impl Renderer {
                 }
             }
         }
+        // Stopped part-way (at the end, or by a marker): the rest of the block stands where it stopped.
+        if frame < frames && !self.playing {
+            self.mark(frame, 0.0);
+        }
+    }
+
+    /// Notes that a stretch of the block starts at `frame`, from the playhead, moving on `tps` a frame.
+    fn mark(&mut self, frame: usize, tps: f64) {
+        if self.marks.len() < MAX_MARKS {
+            self.marks.push(Mark { frame, pos: self.pos, tps });
+        }
+    }
+
+    /// Where the song is at `frame` of the block just advanced, as a hosted plugin is told it, at
+    /// the block's `tempo`: on from the stretch that frame is in ([`Mark`]).
+    fn transport_at(&self, frame: usize, tempo: f32) -> hosted::Transport {
+        let still = Mark { frame: 0, pos: self.pos, tps: 0.0 };
+        let mark = self.marks.iter().rev().find(|m| m.frame <= frame).copied().unwrap_or(still);
+        let pos = mark.pos + (frame - mark.frame) as f64 * mark.tps;
+        let secs = match self.mode {
+            PlayMode::Song => self.tempos.secs(&self.project, pos),
+            PlayMode::Pattern(_) => pos / f64::from(PPQ) * 60.0 / f64::from(sane_tempo(self.project.tempo)),
+        };
+        host_transport(pos, &self.metre(pos), tempo, mark.tps > 0.0, secs)
     }
 
     /// Renders the next block into interleaved stereo `out` (`out.len() / 2` frames). A warm
@@ -1355,8 +1406,10 @@ impl Renderer {
     /// Plays the block of each hosted instrument into its mixer track: the notes that start and end
     /// in it, at their frames, then what it rings on with. One whose copy is busy (its editor holds
     /// it) or not loaded sits the block out; the notes it missed reach it at the start of the next.
-    /// `transport` is where the song was as the block started.
-    fn play_hosted(&mut self, channels: &[Channel], frames: usize, inserts: usize, transport: &hosted::Transport) {
+    /// Each part of the block is told where the song is at its start ([`Renderer::transports`]),
+    /// at the block's `tempo` past them.
+    fn play_hosted(&mut self, channels: &[Channel], frames: usize, inserts: usize, tempo: f32) {
+        let still = hosted::Transport { tempo: f64::from(tempo), ..hosted::Transport::default() };
         let span = frames as f64;
         for (index, ch) in channels.iter().enumerate().filter(|(_, ch)| ch.plugin.kind == PluginKind::HostedInstrument) {
             self.notes.clear();
@@ -1386,8 +1439,7 @@ impl Renderer {
                     }
                     // In blocks no longer than a plugin is told to expect, each with its own notes
                     // and where the song is at its start.
-                    let mut transport = *transport;
-                    for start in (0..frames).step_by(hosted::MAX_BLOCK) {
+                    for (part, start) in (0..frames).step_by(hosted::MAX_BLOCK).enumerate() {
                         let end = (start + hosted::MAX_BLOCK).min(frames);
                         let (from, to) = (start as u32, end as u32);
                         let first = self.notes.partition_point(|n| n.at < from);
@@ -1398,8 +1450,7 @@ impl Renderer {
                         let (Some(bl), Some(br), Some(notes)) = (l.get_mut(start..end), r.get_mut(start..end), self.notes.get(first..first + count)) else {
                             break;
                         };
-                        plugin.process(notes, &transport, bl, br);
-                        transport = transport.later(end - start, self.sample_rate);
+                        plugin.process(notes, self.transports.get(part).unwrap_or(&still), bl, br);
                     }
                     true
                 }
@@ -1462,10 +1513,19 @@ impl Renderer {
             tps: if moving { self.ticks_per_sample(tempo) } else { 0.0 },
             bar: f64::from(metre.len),
             stopped: !moving,
-            host: host_transport(at, &metre, tempo, moving),
         };
+        // The block stands where it starts until the playhead moves: what it plays, and where it
+        // wraps, jumps or stops, are the stretches it plays ([`Renderer::advance`]).
+        self.marks.clear();
+        self.marks.push(Mark { frame: 0, pos: at, tps: 0.0 });
         if self.playing {
             self.advance(channels, frames, self.ticks_per_sample(tempo));
+        }
+        // Where the song is at the start of each part of the block a hosted plugin is handed.
+        self.transports.clear();
+        for start in (0..frames).step_by(hosted::MAX_BLOCK) {
+            let transport = self.transport_at(start, tempo);
+            self.transports.push(transport);
         }
         self.envelopes(channels, mixer, frames);
         // The master pitch is worked out once a block; a change of it is a line across the block.
@@ -1504,7 +1564,7 @@ impl Renderer {
         for bend in &mut self.bends {
             bend[0] = bend[1];
         }
-        self.play_hosted(channels, frames, inserts, &song.host);
+        self.play_hosted(channels, frames, inserts, tempo);
         // What is played straight into a track waits for what reaches it late over the sends.
         for (hold, buf) in self.pdc.direct.iter_mut().zip(self.mix.bufs.iter_mut()) {
             hold.delay(buf);
@@ -1515,12 +1575,12 @@ impl Renderer {
         }
 
         self.fx.resize_with(inserts, FxChain::default);
-        let (impulses, hosts) = (&*self.impulses, &*self.hosts);
+        let (impulses, hosts, transports) = (&*self.impulses, &*self.hosts, &self.transports[..]);
         let mut unstaged = 0;
         let mut strip = |index: usize, buf: &mut [Vec<f32>; 2], key: &[Vec<f32>; 2], fx: &mut FxChain, peak: &mut [f32; 2]| {
             let Some(ins) = mixer.get(index) else { return };
             let [l, r] = buf;
-            unstaged += u32::from(fx.process_at(&ins.effects, l, r, key, impulses, hosts, self.sample_rate, tempo, song));
+            unstaged += u32::from(fx.process_at(&ins.effects, l, r, key, impulses, hosts, transports, self.sample_rate, tempo, song));
             let (pl, pr) = pan_gains(ins.pan);
             let gain = if project.insert_audible(index) { ins.volume.clamp(0.0, 4.0) } else { 0.0 };
             *peak = [0.0; 2];
@@ -1704,12 +1764,9 @@ fn metre(bars: &Bars, mode: PlayMode, pos: f64) -> Section {
     if mode == PlayMode::Song { *bars.at(pos as Tick) } else { bars.base }
 }
 
-/// Where the song is at tick `pos`, in the section `metre` of the time signature, at `tempo`, as a
-/// hosted plugin is told it ([`hosted::Transport`]).
-/// shortcut: its seconds are its quarter notes at `tempo`, as if the tempo had been that from the
-/// start; under a tempo automation clip they are off (plugins that keep time go by the quarter
-/// notes). Keep a running clock of the song's seconds, set where the playhead jumps, if that is heard.
-fn host_transport(pos: f64, metre: &Section, tempo: f32, playing: bool) -> hosted::Transport {
+/// Where the song is at tick `pos`, `secs` from its start, in the section `metre` of the time
+/// signature, at `tempo`, as a hosted plugin is told it ([`hosted::Transport`]).
+fn host_transport(pos: f64, metre: &Section, tempo: f32, playing: bool, secs: f64) -> hosted::Transport {
     let pos = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
     let (from, len) = (f64::from(metre.tick), f64::from(metre.len.max(1)));
     let bars = ((pos - from) / len).floor().max(0.0);
@@ -1724,7 +1781,7 @@ fn host_transport(pos: f64, metre: &Section, tempo: f32, playing: bool) -> hoste
         quarters,
         bar_start: (from + bars * len) / ppq,
         bar: metre.bar.saturating_add(bars as u32),
-        seconds: quarters * 60.0 / tempo,
+        seconds: if secs.is_finite() { secs.max(0.0) } else { 0.0 },
     }
 }
 
@@ -1778,23 +1835,53 @@ const MAX_TEMPO_STEPS: usize = 4096;
 /// Seconds from the start of the song to `tick` in song mode: the project tempo, and under a
 /// tempo automation clip the tempo of its curve.
 pub fn song_secs(project: &Project, tick: f64) -> f64 {
-    // Between these ticks the tempo is a straight line: where clips start and end and where their curves bend.
-    let mut edges = vec![0.0, tick.max(0.0)];
-    // (Only tempo clips bend time: other automation, however dense, adds no edges.)
-    for clip in &project.clips {
-        let ClipSource::Automation { index } = clip.source else { continue };
-        let Some(auto) = project.automation.get(index).filter(|auto| auto.target == Target::Tempo) else { continue };
-        let (start, offset) = (f64::from(clip.start), f64::from(clip.offset));
-        edges.extend([start, f64::from(clip.end())]);
-        edges.extend(auto.points.iter().map(|pt| start + f64::from(pt.tick) - offset));
-        // A tempo curve that bends between its points (a shape, an LFO) is cut into steps, each close to a straight line.
-        if !auto.straight() {
-            edges.extend((clip.start..clip.end()).step_by(STEP as usize).take(MAX_TEMPO_STEPS).map(f64::from));
+    TempoMap::of(project).secs(project, tick)
+}
+
+/// Where the tempo of a song bends, each tick with the seconds from the start of the song to it:
+/// between two of them the tempo is a straight line, so the time of any tick is read off the one
+/// before it ([`TempoMap::secs`]) without allocating. Made off the audio thread, with the project
+/// it is the map of ([`realtime::Basis::stage`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TempoMap(Vec<(f64, f64)>);
+
+impl TempoMap {
+    pub(crate) fn of(project: &Project) -> TempoMap {
+        // Where clips start and end and where their curves bend.
+        let mut edges = vec![0.0];
+        // (Only tempo clips bend time: other automation, however dense, adds no edges.)
+        for clip in &project.clips {
+            let ClipSource::Automation { index } = clip.source else { continue };
+            let Some(auto) = project.automation.get(index).filter(|auto| auto.target == Target::Tempo) else { continue };
+            let (start, offset) = (f64::from(clip.start), f64::from(clip.offset));
+            edges.extend([start, f64::from(clip.end())]);
+            edges.extend(auto.points.iter().map(|pt| start + f64::from(pt.tick) - offset));
+            // A tempo curve that bends between its points (a shape, an LFO) is cut into steps, each close to a straight line.
+            if !auto.straight() {
+                edges.extend((clip.start..clip.end()).step_by(STEP as usize).take(MAX_TEMPO_STEPS).map(f64::from));
+            }
         }
+        edges.retain(|e| e.is_finite() && *e >= 0.0);
+        edges.sort_by(f64::total_cmp);
+        edges.dedup();
+        let mut secs = 0.0;
+        let knots = edges
+            .windows(2)
+            .map(|w| {
+                secs += span_time(project, w[0], w[1]) * 60.0 / f64::from(PPQ);
+                (w[1], secs)
+            })
+            .collect();
+        TempoMap(knots)
     }
-    edges.retain(|e| (0.0..=tick).contains(e));
-    edges.sort_by(f64::total_cmp);
-    edges.windows(2).map(|w| span_time(project, w[0], w[1])).sum::<f64>() * 60.0 / f64::from(PPQ)
+
+    /// Seconds from the start of the song to `tick` of `project` (the one it is the map of).
+    pub(crate) fn secs(&self, project: &Project, tick: f64) -> f64 {
+        let tick = if tick.is_finite() { tick.max(0.0) } else { 0.0 };
+        let before = self.0.partition_point(|(at, _)| *at <= tick);
+        let (at, secs) = before.checked_sub(1).and_then(|i| self.0.get(i)).copied().unwrap_or((0.0, 0.0));
+        secs + span_time(project, at, tick) * 60.0 / f64::from(PPQ)
+    }
 }
 
 /// The time the song takes from tick `a` to tick `b` where the tempo is a straight line between

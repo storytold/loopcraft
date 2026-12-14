@@ -55,16 +55,11 @@ impl IComponentTrait for Stand {
     unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
         kResultOk
     }
-    #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
     unsafe fn getBusCount(&self, kind: MediaType, dir: BusDirection) -> int32 {
-        const AUDIO: u32 = MediaTypes_::kAudio as u32;
-        const EVENT: u32 = MediaTypes_::kEvent as u32;
-        const IN: u32 = BusDirections_::kInput as u32;
-        const OUT: u32 = BusDirections_::kOutput as u32;
         match (kind as u32, dir as u32) {
-            (AUDIO, OUT) => 1,
-            (AUDIO, IN) => i32::from(!self.instrument),
-            (EVENT, IN) => i32::from(self.instrument),
+            (MediaTypes_::kAudio, BusDirections_::kOutput) => 1,
+            (MediaTypes_::kAudio, BusDirections_::kInput) => i32::from(!self.instrument),
+            (MediaTypes_::kEvent, BusDirections_::kInput) => i32::from(self.instrument),
             _ => 0,
         }
     }
@@ -282,11 +277,11 @@ fn a_plugin_is_told_where_the_song_is() {
     let at = Transport { playing: true, tempo: 90.0, beats: 3, unit: 4, quarters: 10.0, bar_start: 9.0, bar: 3, seconds: 10.0 * 60.0 / 90.0 };
     half.process(&[], &at, &mut l, &mut r);
     let Some(told) = TOLD.with(Cell::get) else { panic!("a process context is handed over") };
-    let known = (flag::kTempoValid | flag::kTimeSigValid | flag::kProjectTimeMusicValid | flag::kBarPositionValid | flag::kContTimeValid) as u32;
+    let known = (flag::kTempoValid | flag::kTimeSigValid | flag::kProjectTimeMusicValid | flag::kBarPositionValid) as u32;
     assert_eq!(told.state, known | flag::kPlaying as u32);
     assert_eq!((told.sampleRate, told.tempo, told.timeSigNumerator, told.timeSigDenominator), (48000.0, 90.0, 3, 4));
     assert_eq!((told.projectTimeMusic, told.barPositionMusic, told.projectTimeSamples), (10.0, 9.0, 320_000));
-    assert_eq!(told.continousTimeSamples, 0, "the first block it plays");
+    assert_eq!(told.state & flag::kContTimeValid as u32, 0, "no clock but the song's is told");
 
     // Stopped, and with what makes no sense in it: told as standing still, never as a nonsense time.
     let broken = Transport { tempo: f64::NAN, quarters: f64::INFINITY, seconds: f64::NAN, beats: 0, unit: 0, ..Transport::default() };
@@ -294,5 +289,4 @@ fn a_plugin_is_told_where_the_song_is() {
     let Some(told) = TOLD.with(Cell::get) else { panic!("a process context is handed over") };
     assert_eq!(told.state, known, "not playing");
     assert_eq!((told.tempo, told.projectTimeMusic, told.projectTimeSamples, told.timeSigNumerator, told.timeSigDenominator), (120.0, 0.0, 0, 1, 1));
-    assert_eq!(told.continousTimeSamples, 32, "counted on from the block before");
 }

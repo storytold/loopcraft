@@ -346,7 +346,7 @@ impl FxChain {
     /// [`FxChain::process_at`] with the song standing still.
     #[cfg(test)]
     pub fn process(&mut self, effects: &[EffectSlot], l: &mut [f32], r: &mut [f32], key: &[Vec<f32>; 2], impulses: &Impulses, sr: f32, tempo: f32) -> bool {
-        self.process_at(effects, l, r, key, impulses, &Hosts::default(), sr, tempo, Song::default())
+        self.process_at(effects, l, r, key, impulses, &Hosts::default(), &[], sr, tempo, Song::default())
     }
 
     /// How many of `effects` smart disable has asleep: left out of the render until sound reaches them.
@@ -383,7 +383,9 @@ impl FxChain {
 
     /// Runs the insert's effects over `l` and `r`; `key` is its sidechain bus, `impulses` what the
     /// convolution reverbs convolve with, `hosts` the loaded installed effects, `song` where the song is as the block starts, for the
-    /// effects that go by it. Answers whether the chain had to be made first (see
+    /// effects that go by it. `transports` is where the song is as installed effects are told it,
+    /// at the start of each [`crate::hosted::MAX_BLOCK`] of the block; past its end, standing still
+    /// at the start at `tempo`. Answers whether the chain had to be made first (see
     /// [`FxChain::new`]): an allocation on the caller's thread.
     pub fn process_at(
         &mut self,
@@ -393,6 +395,7 @@ impl FxChain {
         key: &[Vec<f32>; 2],
         impulses: &Impulses,
         hosts: &Hosts,
+        transports: &[crate::hosted::Transport],
         sr: f32,
         tempo: f32,
         song: Song,
@@ -445,10 +448,10 @@ impl FxChain {
                             keep.extend_from_slice(side);
                         }
                     }
-                    let mut transport = crate::hosted::Transport { tempo: f64::from(tempo), ..song.host };
-                    for (bl, br) in l.chunks_mut(crate::hosted::MAX_BLOCK).zip(r.chunks_mut(crate::hosted::MAX_BLOCK)) {
-                        plugin.process(&[], &transport, bl, br);
-                        transport = transport.later(bl.len(), sr);
+                    let still = crate::hosted::Transport { tempo: f64::from(tempo), ..Default::default() };
+                    let parts = l.chunks_mut(crate::hosted::MAX_BLOCK).zip(r.chunks_mut(crate::hosted::MAX_BLOCK));
+                    for (n, (bl, br)) in parts.enumerate() {
+                        plugin.process(&[], transports.get(n).unwrap_or(&still), bl, br);
                     }
                     if mix < 1.0 {
                         for (side, keep) in [&mut *l, &mut *r].into_iter().zip(dry.iter()) {

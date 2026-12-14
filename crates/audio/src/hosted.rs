@@ -55,7 +55,7 @@ pub struct Transport {
     /// Where the bar the playhead is in starts, in quarter notes, and its number counted from 0.
     pub bar_start: f64,
     pub bar: u32,
-    /// The playhead in seconds from the start.
+    /// The playhead in seconds from the start, through every tempo change on the way.
     pub seconds: f64,
 }
 
@@ -63,22 +63,6 @@ impl Default for Transport {
     /// Standing still at the start, at 120 BPM in 4/4.
     fn default() -> Self {
         Transport { playing: false, tempo: 120.0, beats: 4, unit: 4, quarters: 0.0, bar_start: 0.0, bar: 0, seconds: 0.0 }
-    }
-}
-
-impl Transport {
-    /// Where it is `frames` on at `rate`: as it is, standing still; moved on at its tempo, playing
-    /// (for the part of a block past the first [`MAX_BLOCK`] frames).
-    pub fn later(&self, frames: usize, rate: f32) -> Transport {
-        let rate = f64::from(rate);
-        if !self.playing || !rate.is_finite() || rate <= 0.0 {
-            return *self;
-        }
-        let secs = frames as f64 / rate;
-        let quarters = self.quarters + secs * self.tempo / 60.0;
-        let bar_len = f64::from(self.beats) * 4.0 / f64::from(self.unit.max(1));
-        let bars = if bar_len > 0.0 { ((quarters - self.bar_start) / bar_len).floor().max(0.0) } else { 0.0 };
-        Transport { quarters, bar_start: self.bar_start + bars * bar_len, bar: self.bar.saturating_add(bars as u32), seconds: self.seconds + secs, ..*self }
     }
 }
 

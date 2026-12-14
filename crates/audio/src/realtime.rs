@@ -25,7 +25,7 @@ use crate::fx::{FxChain, kinds};
 use crate::more::Envelope;
 use crate::pdc::{Pdc, Plan};
 use crate::perform::Lane;
-use crate::{Impulses, LeadIn, Load, Renderer, SampleBank, automation_at, sane_rate};
+use crate::{Impulses, LeadIn, Load, Renderer, SampleBank, TempoMap, automation_at, sane_rate};
 
 /// The frames per block the scratch is made for at least: what the offline renders and most
 /// devices ask for. A device that asks for more has it grow once (and counted).
@@ -240,8 +240,8 @@ pub struct Basis {
 
 /// A change made ready for [`Renderer::install`], and afterwards what it replaced.
 pub struct Staged {
-    /// The project, its copy for automation and its bar map.
-    project: Option<(Arc<Project>, Option<Live>, Bars)>,
+    /// The project, its copy for automation, its bar map and its tempo map.
+    project: Option<(Arc<Project>, Option<Live>, Bars, TempoMap)>,
     /// Per insert: its new effect chain, or one not built where the renderer keeps its own.
     fx: Vec<FxChain>,
     /// The delays that make up for the effects that look ahead, when they are not the ones before.
@@ -294,7 +294,16 @@ impl Basis {
         ids.sort_unstable();
         let rack = Some((enveloping, ids));
         let envelopes = self.moved(&project);
-        Staged { fx, pdc, scratch, rate: None, lanes, rack, envelopes, project: Some((project.clone(), Live::of(&project), project.bars())) }
+        Staged {
+            fx,
+            pdc,
+            scratch,
+            rate: None,
+            lanes,
+            rack,
+            envelopes,
+            project: Some((project.clone(), Live::of(&project), project.bars(), TempoMap::of(&project))),
+        }
     }
 
     /// Makes the renderer ready for an output at `rate`: every effect chain and the impulse
@@ -388,7 +397,7 @@ impl Renderer {
                 envelopes.push(envelope);
             }
         }
-        if let Some((project, live, bars)) = &mut staged.project {
+        if let Some((project, live, bars, tempos)) = &mut staged.project {
             // The same project again (a command that changed nothing) keeps the copy as the last
             // block left it; another takes over what drove its controllers there.
             if !Arc::ptr_eq(&self.project, project) || self.live.is_none() {
@@ -399,6 +408,7 @@ impl Renderer {
             }
             std::mem::swap(&mut self.project, project);
             std::mem::swap(&mut self.bars, bars);
+            std::mem::swap(&mut self.tempos, tempos);
         }
         // The notes the Envelope Controllers hear are kept only while there is one, and those of
         // a channel that is gone are heard no more.
