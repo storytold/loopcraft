@@ -149,6 +149,13 @@ fn main() -> eframe::Result {
         Ok(launch) => launch,
         Err(error) => {
             eprintln!("LoopCraft launch profile: {error}");
+            // The release build has no console on Windows: without a message box it would just vanish.
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("LoopCraft cannot start")
+                .set_description(launch_profile::failure_message(&error))
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
             std::process::exit(1);
         }
     };
