@@ -517,6 +517,8 @@ impl Renderer {
         self.pos = tick.max(0.0);
         self.seeked = true;
         self.jump = None;
+        // The song clock is read off the tempo map again, even when the playhead lands where it was.
+        self.clock_at = f64::NAN;
         self.release_all();
     }
 
@@ -1533,13 +1535,10 @@ impl Renderer {
             stopped: !moving,
         };
         // Where the song is at the start of each part of the block a hosted plugin is handed, noted
-        // as the playhead passes it ([`Renderer::parts`]). Standing, its clock is read off the tempo
-        // map, which an edit may have changed.
+        // as the playhead passes it ([`Renderer::parts`]). A pause keeps the clock where playing left
+        // it; only a move of the playhead ([`Renderer::seek`], a wrap, a jump) reads it off the map.
         self.transports.clear();
         self.block_tempo = tempo;
-        if !self.playing {
-            self.clock_at = f64::NAN;
-        }
         self.anchor();
         if self.playing {
             self.advance(channels, frames, self.ticks_per_sample(tempo));
@@ -1908,13 +1907,17 @@ impl TempoMap {
     }
 
     /// Whether the map of `was` is that of `now` too: both have the same stored tempo and the same
-    /// tempo clips, on tracks muted alike. (The rest of a project, however large, is not compared.)
+    /// tempo clips where it counts: placed, trimmed and muted alike, on tracks muted alike, with
+    /// the same curves. (A clip's name, colour or group, and the rest of a project, however large,
+    /// are not compared.)
     pub(crate) fn fits(was: &Project, now: &Project) -> bool {
-        fn tempo_clips(p: &Project) -> impl Iterator<Item = (&Clip, Option<bool>, &loopcraft_project::AutomationClip)> {
+        type Timing<'a> = ((Tick, Tick, Tick, bool), Option<bool>, &'a [loopcraft_project::AutoPoint], &'a loopcraft_project::Lfo);
+        fn tempo_clips(p: &Project) -> impl Iterator<Item = Timing<'_>> {
             p.clips.iter().filter_map(move |clip| {
                 let ClipSource::Automation { index } = clip.source else { return None };
                 let auto = p.automation.get(index).filter(|auto| auto.target == Target::Tempo)?;
-                Some((clip, p.tracks.get(clip.track).map(|t| t.muted), auto))
+                let placed = (clip.start, clip.len, clip.offset, clip.muted);
+                Some((placed, p.tracks.get(clip.track).map(|t| t.muted), auto.points.as_slice(), &auto.lfo))
             })
         }
         std::ptr::eq(was, now) || (was.tempo.to_bits() == now.tempo.to_bits() && tempo_clips(was).eq(tempo_clips(now)))

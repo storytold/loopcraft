@@ -268,6 +268,70 @@ fn a_hosted_plugin_is_told_every_frame_played_from_a_seek_half_way_between_two()
     assert_eq!(samples, [2813, 3069, 3325, 3581], "each block exactly the 256 frames played after the one before");
 }
 
+/// A song of four bars at 120 BPM whose one channel is the stand-in [`Clock`] with `uid`.
+fn clocked_song(uid: u64, rate: f32) -> Renderer {
+    use loopcraft_project::Clip;
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", uid), true);
+    let source = ClipSource::Pattern { index: 0 };
+    p.clips.push(Clip { track: 0, start: 0, len: 16 * PPQ, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), rate);
+    r.mode = PlayMode::Song;
+    r
+}
+
+#[test]
+fn a_hosted_plugin_is_told_the_frames_at_the_new_rate_when_the_rate_changes_while_playing() {
+    let mut r = clocked_song(68, 44100.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    for _ in 0..100 {
+        r.render(&mut out);
+    }
+    drop(clocked(68));
+    let staged = r.basis().retune(48000.0);
+    drop(r.install(staged));
+    for _ in 0..3 {
+        r.render(&mut out);
+    }
+    // 25600 frames at 44.1 kHz are 27863.9 at 48 kHz: the time goes on, now counted at 48 kHz.
+    let told: Vec<(f64, i64)> = clocked(68).iter().map(|(_, t)| (t.seconds, t.samples)).collect();
+    assert_eq!(told.iter().map(|(_, samples)| *samples).collect::<Vec<_>>(), [27864, 28120, 28376], "{told:?}");
+    for (n, (seconds, _)) in told.iter().enumerate() {
+        assert!((seconds - (25600.0 / 44100.0 + (n * 256) as f64 / 48000.0)).abs() < 1e-9, "block {n}: {seconds}");
+    }
+}
+
+#[test]
+fn a_pause_keeps_the_time_a_hosted_plugin_is_told_and_a_seek_reads_it_anew() {
+    // Quarter 8 at 120 BPM is four seconds in; the tempo then drops to 60, which would put it at eight.
+    let mut r = clocked_song(69, 8000.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    for _ in 0..125 {
+        r.render(&mut out);
+    }
+    r.set_project(Arc::new(Project { tempo: 60.0, ..(*r.project).clone() }));
+    r.pause();
+    r.render(&mut out);
+    r.render(&mut out);
+    r.play();
+    r.render(&mut out);
+    let told: Vec<Transport> = clocked(69).into_iter().skip(125).map(|(_, t)| t).collect();
+    let still = |t: &Transport| (t.playing, (t.seconds * 1e6).round() / 1e6, t.samples);
+    assert_eq!(told.iter().map(still).collect::<Vec<_>>(), [(false, 4.0, 32000), (false, 4.0, 32000), (true, 4.0, 32000)]);
+    r.render(&mut out);
+    let on = clocked(69).iter().map(|(_, t)| still(t)).collect::<Vec<_>>();
+    assert_eq!(on, [(true, 4.032, 32256)], "playing on from where it paused");
+    // Put back where it stands, the playhead is told the time of the tempo it plays at now.
+    r.pause();
+    let at = r.pos;
+    r.seek(at);
+    r.render(&mut out);
+    let read = clocked(69).first().map(|(_, t)| *t).unwrap_or_default();
+    assert!((read.seconds - at / f64::from(PPQ)).abs() < 1e-9, "a quarter a second at 60 BPM: {read:?}");
+}
+
 #[test]
 fn staging_keeps_the_tempo_map_until_the_tempo_changes() {
     use loopcraft_project::{AutoPoint, AutomationClip, Clip};
@@ -289,6 +353,10 @@ fn staging_keeps_the_tempo_map_until_the_tempo_changes() {
     p.mixer[1].volume = 0.25;
     r.set_project(Arc::new(p.clone()));
     assert!(Arc::ptr_eq(&first, &r.tempos), "kept across an edit that leaves the tempo alone");
+    // So is a tempo clip renamed, recoloured, starred or grouped: it bends time as it did.
+    (p.automation[0].name, p.automation[0].color, p.automation[0].favorite, p.clips[0].group) = ("Ride".into(), [1, 2, 3], true, 4);
+    r.set_project(Arc::new(p.clone()));
+    assert!(Arc::ptr_eq(&first, &r.tempos), "kept across an edit of what the tempo clip is called and looks like");
     // The stored tempo, a tempo clip's curve, its place or a mute on its track each make it anew.
     let edits: [fn(&mut Project); 4] =
         [|p| p.tempo = 90.0, |p| p.automation[0].points[1].value = 0.75, |p| p.clips[0].start = PPQ, |p| p.tracks[1].muted = true];
