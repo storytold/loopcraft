@@ -242,20 +242,67 @@ fn the_time_a_hosted_plugin_is_told_runs_on_through_a_tempo_change() {
     for _ in 0..(6 * 8000 / 256) {
         r.render(&mut out);
     }
+    // The time told is the time played: each block 256 frames on from the one before, to the sample.
     let told = clocked(62);
-    let block = 256.0 / 8000.0;
-    for pair in told.windows(2) {
-        let (a, b) = (pair[0].1, pair[1].1);
-        // The block the tempo changes in plays on at the tempo it started at: the time told after it
-        // makes up for the part of it the song had already slowed in.
-        let step = b.seconds - a.seconds;
-        assert!(step > block * 0.99 && step < block * 2.01, "the time runs on, it never jumps: {a:?} then {b:?}");
-        let samples = (b.seconds * 8000.0).round() - (a.seconds * 8000.0).round();
-        assert!((255.0..=513.0).contains(&samples), "{samples} samples between two blocks of 256");
+    for (n, (_, t)) in told.iter().enumerate() {
+        assert!((t.seconds - (n * 256) as f64 / 8000.0).abs() < 1e-9, "block {n}: {t:?}");
+        assert_eq!((t.seconds * 8000.0).round(), (n * 256) as f64, "block {n} in samples");
     }
     let last = told.last().map(|(_, t)| *t).unwrap_or_default();
-    assert!((last.seconds - (4.0 + (last.quarters - 8.0) * 60.0 / last.tempo)).abs() < 1e-6, "a second a quarter note past the change: {last:?}");
-    assert!(last.quarters > 9.5 && (last.tempo - 60.0).abs() < 0.01, "{last:?}");
+    assert!(last.quarters > 9.5 && (last.tempo - 60.0).abs() < 0.01, "past the change: {last:?}");
+}
+
+#[test]
+fn the_time_a_hosted_plugin_is_told_never_runs_back_under_a_pulsing_tempo() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip, CurveMode, TEMPO_RANGE};
+    // A tempo that pulses between 60 and 120 BPM in two steps over 36 ticks, played from tick 17.
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 65), true);
+    let bpm = |bpm: f32| (bpm - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
+    let pulse = AutoPoint { mode: CurveMode::Pulse, steps: 2, ..AutoPoint::at(0, bpm(60.0)) };
+    p.automation.push(AutomationClip { target: Target::Tempo, points: vec![pulse, AutoPoint::at(36, bpm(120.0))], ..AutomationClip::default() });
+    for (track, (len, source)) in [(4 * PPQ, ClipSource::Pattern { index: 0 }), (36, ClipSource::Automation { index: 0 })].into_iter().enumerate() {
+        p.clips.push(Clip { track, start: 0, len, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    }
+    let p = Arc::new(p);
+    let mut r = Renderer::new(p.clone(), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    r.seek(17.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 128];
+    for _ in 0..40 {
+        r.render(&mut out);
+    }
+    let told = clocked(65);
+    let start = told.first().map_or(f64::NAN, |(_, t)| t.seconds);
+    assert!((start - TempoMap::of(&p).secs(&p, 17.0)).abs() < 1e-9, "it starts where the map has tick 17: {start}");
+    for (n, (_, t)) in told.iter().enumerate() {
+        assert!((t.seconds - start - (n * 128) as f64 / 8000.0).abs() < 1e-9, "block {n} runs on by the frames played: {t:?}");
+    }
+    assert!(told.last().is_some_and(|(_, t)| t.quarters > 36.0 / f64::from(PPQ)), "it played through the pulse");
+}
+
+#[test]
+fn a_loop_that_wraps_many_times_a_block_tells_each_part_where_it_is_in_the_loop() {
+    // At 48 kHz and 522 BPM a loop of one tick wraps about seventy times before the second part of
+    // a long block: that part starts inside the loop.
+    let mut p = Project { tempo: 522.0, ..project() };
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 66), true);
+    let pattern = ClipSource::Pattern { index: 0 };
+    p.clips.push(loopcraft_project::Clip { track: 0, start: 0, len: 4 * PPQ, offset: 0, source: pattern, muted: false, group: 0, audio: Default::default() });
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 48000.0);
+    r.mode = PlayMode::Song;
+    r.set_loop(Some((PPQ, PPQ + 1)));
+    r.seek(f64::from(PPQ));
+    r.play();
+    let mut long = vec![0.0; 2 * (2 * hosted::MAX_BLOCK)];
+    r.render(&mut long);
+    let parts = clocked(66);
+    assert_eq!(parts.len(), 2);
+    for (_, t) in parts {
+        let tick = t.quarters * f64::from(PPQ);
+        assert!(t.playing && (f64::from(PPQ)..f64::from(PPQ) + 1.0).contains(&tick), "inside the loop: {t:?}");
+    }
 }
 
 #[test]
