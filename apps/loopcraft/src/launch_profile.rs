@@ -22,9 +22,10 @@ pub fn prepare_launch(flavor: BuildFlavor, args: impl IntoIterator<Item = OsStri
 }
 
 /// Whether a person started this process, so a refused launch may stop to show them why. The app
-/// starts itself with `--scan-plugin <file>` to look inside one plugin, and that run waits for nobody.
+/// starts itself with `--scan-plugin <file>` to look inside one plugin, and a script asking for
+/// `--help` or `--version` reads the console: neither run waits for anybody to close a box.
 pub fn is_interactive(args: &[OsString]) -> bool {
-    !args.iter().any(|arg| arg == "--scan-plugin")
+    !args.iter().any(|arg| ["--scan-plugin", "--help", "-h", "--version", "-V"].iter().any(|flag| arg == flag))
 }
 
 /// What the person who launched the app is told when [`prepare_launch`] refuses to start: the
@@ -105,6 +106,15 @@ mod tests {
         let message = failure_message(&other);
         assert!(message.contains("has not started"), "{message}");
         assert!(message.ends_with(&other.to_string()), "{message}");
+    }
+
+    #[test]
+    fn command_line_queries_are_refused_without_a_message_box() {
+        for flag in ["--help", "-h", "--version", "-V"] {
+            assert!(!is_interactive(&args(&[flag])), "{flag}");
+            assert!(!is_interactive(&args(&["beat.loopproj", flag])), "{flag}");
+            assert!(!is_interactive(&craft_nightly::launch_arguments(Path::new(absolute()), &args(&[flag]))), "{flag}");
+        }
     }
 
     #[test]
