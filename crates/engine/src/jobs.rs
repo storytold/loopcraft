@@ -402,7 +402,8 @@ pub struct Jobs {
     /// ended, not placed.
     pub held: Option<u64>,
     /// The host carries the jobs on in frames of its own, once it has read its input (a pressed
-    /// Cancel): [`Session::control`] leaves them to it.
+    /// Cancel): [`Session::control`] leaves them to it, and [`Session::advance_jobs`] leaves it
+    /// the jobs that end.
     pub framed: bool,
     /// Workers told to stop that may still be at it.
     stopping: Vec<JoinHandle<()>>,
@@ -487,18 +488,28 @@ impl Session {
     /// has ended places what it rendered and files its result under [`Jobs::finished`]. A host
     /// calls this once a frame; the control protocol calls it before every request.
     pub fn poll_jobs(&mut self) {
-        self.advance_jobs(SLICE);
+        self.step_jobs(SLICE, true);
     }
 
     /// As [`Session::poll_jobs`], with the jobs no thread has advanced by some `frames`. The job
-    /// [`Jobs::held`] names is left as it is.
+    /// [`Jobs::held`] names is left as it is. Where the host has frames ([`Jobs::framed`]), a job
+    /// that ends here is settled (its audio placed) by the next frame's poll, once that frame has
+    /// read its input: a Cancel pressed meanwhile still stops it.
     pub fn advance_jobs(&mut self, frames: usize) {
+        self.step_jobs(frames, !self.jobs.framed);
+    }
+
+    /// Advances the jobs by some `frames`, and with `settle` takes in those that ended.
+    fn step_jobs(&mut self, frames: usize, settle: bool) {
         let mut ended = Vec::new();
         let held = self.jobs.held;
         for job in self.jobs.running.iter_mut().filter(|job| Some(job.id) != held) {
             let slices = frames.div_ceil(SLICE).max(1);
             if (0..slices).any(|_| !job.local.as_mut().is_some_and(|local| advance(local.as_mut(), &job.shared))) {
                 job.local = None;
+            }
+            if !settle {
+                continue;
             }
             if let Some(result) = job.shared.state.lock().unwrap_or_else(PoisonError::into_inner).1.take() {
                 ended.push((job.id, result));

@@ -309,3 +309,37 @@ fn sound_cost() {
         println!("4 s reverb, fading all the time {fading}: {share:.2}% of real time, the slowest 64-frame block {:.0} us", worst * 1e6);
     }
 }
+
+/// Checking whether the copies fit is done after every command: in a long playlist of long audio
+/// clips it reads the tempo only where a tempo curve lies, and only off the tempo clips.
+#[test]
+fn checking_the_copies_of_a_long_playlist_is_quick() {
+    use std::time::Instant;
+    let (mut p, mut bank) = (Project::default(), SampleBank::new());
+    bank.insert("long".into(), Arc::new(AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 8000]] }));
+    let plugin = Plugin { sample: "long".into(), ..Plugin::new(PluginKind::Sampler) };
+    let ch = p.add_channel(Channel { plugin, ..Channel::default() }).unwrap();
+    let channel = p.channels[ch].id;
+    // Sixteen four-minute audio clips at 120 BPM among 400 clips.
+    let minutes = 4 * 120 * PPQ;
+    for k in 0..400u32 {
+        let source = if k % 25 == 0 { ClipSource::Audio { channel } } else { ClipSource::Pattern { index: 0 } };
+        p.clips.push(clip((k % 20) as usize, k * PPQ, if k % 25 == 0 { minutes } else { PPQ }, source));
+    }
+    let bank = Arc::new(bank);
+    let timed = |p: &Project| {
+        let start = Instant::now();
+        let made = Stretched::build(p, &bank, &Stretched::default());
+        assert!(made.fits(p, &bank));
+        (start.elapsed(), made)
+    };
+    let (took, made) = timed(&p);
+    let timed_at = |made: &Stretched, p: &Project, k: usize| made.timing(channel, &p.clips[k], 10.0).is_some();
+    assert!(!timed_at(&made, &p, 0) && took.as_secs_f64() < 0.02, "at a fixed tempo: {took:?}");
+    // A bar of tempo curve under one of them: only that one is read along it.
+    let points = vec![AutoPoint::at(0, 0.2), AutoPoint::at(4 * PPQ, 0.3)];
+    p.automation.push(AutomationClip { target: Target::Tempo, points, ..AutomationClip::default() });
+    p.clips.push(clip(21, 0, 4 * PPQ, ClipSource::Automation { index: 0 }));
+    let (took, made) = timed(&p);
+    assert!(timed_at(&made, &p, 0) && !timed_at(&made, &p, 25) && took.as_secs_f64() < 0.02, "under a curve: {took:?}");
+}

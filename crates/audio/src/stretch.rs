@@ -27,7 +27,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use loopcraft_dsp::{AudioBuffer, MAX_RATIO, Quality};
-use loopcraft_project::{AudioProps, CLIP_STRETCH, Clip, ClipSource, PPQ, Plugin, PluginKind, Project, Tick, sampler};
+use loopcraft_project::{AudioProps, CLIP_STRETCH, Clip, ClipSource, PPQ, Plugin, PluginKind, Project, Target, Tick, sampler};
 
 use crate::{SampleBank, key_ratio, sane_tempo, span_time};
 
@@ -178,12 +178,28 @@ fn timing(project: &Project, clip: &Clip, channel: u32, p: &Plugin) -> Option<Be
 }
 
 /// The timings ([`timing`]) of the clips of `project` that play their sample as it is under a tempo curve.
+/// The tempo is read off the tempo clips alone: only clips that lie under one are read at all.
 fn timings(project: &Project) -> Vec<Bend> {
+    let is_tempo = |clip: &Clip| match clip.source {
+        ClipSource::Automation { index } => project.automation.get(index).is_some_and(|auto| auto.target == Target::Tempo),
+        _ => false,
+    };
+    let curves: Vec<(Tick, Tick)> = project.clips.iter().filter(|c| is_tempo(c)).map(|c| (c.start, c.end())).collect();
+    let under = |clip: &Clip| curves.iter().any(|(start, end)| *start < clip.end() && clip.start < *end);
     let mut made: Vec<Bend> = Vec::new();
-    for clip in &project.clips {
+    // What the tempo is read from: the tempo clips (in their order), the tracks they are on and the curves.
+    let mut tempo: Option<Project> = None;
+    for clip in project.clips.iter().filter(|c| under(c)) {
         let ClipSource::Audio { channel } = clip.source else { continue };
         let Some(plugin) = project.channels.iter().find(|ch| ch.id == channel).map(|ch| &ch.plugin) else { continue };
-        if let Some(bend) = timing(project, clip, channel, plugin).filter(|bend| !made.contains(bend)) {
+        let tempo = tempo.get_or_insert_with(|| Project {
+            tempo: project.tempo,
+            tracks: project.tracks.clone(),
+            automation: project.automation.clone(),
+            clips: project.clips.iter().filter(|c| is_tempo(c)).cloned().collect(),
+            ..Project::default()
+        });
+        if let Some(bend) = timing(tempo, clip, channel, plugin).filter(|bend| !made.contains(bend)) {
             made.push(bend);
         }
     }

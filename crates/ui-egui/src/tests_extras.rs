@@ -404,15 +404,18 @@ fn cancel_in_the_render_strip_wins_over_stems_ready_to_be_placed() {
         rig.h.state_mut().session.poll_jobs();
     }
     rig.h.state_mut().session.jobs.held = None;
-    // Its Cancel is pressed, in the frame that also answers a control request (which comes before
-    // the frame reads the press), and held: meanwhile the first job ends and is placed, the
-    // second's row moves up into the first's place, and more control requests come. The second
-    // waits all the while.
+    // Its Cancel is pressed, in the frame that also answers control requests, one of which moves
+    // the jobs on with the clock (they come before the frame reads the press), and held:
+    // meanwhile the first job ends and is placed, the second's row moves up into the first's
+    // place, and more control requests come. The second waits all the while.
     let button = |pressed| egui::Event::PointerButton { pos: cancel, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     let inspected = rig.post("engine.inspect", json!({}));
+    let advanced = rig.post("harness.advance", json!({"seconds": 1}));
     rig.h.input_mut().events.extend([egui::Event::PointerMoved(cancel), button(true)]);
     rig.frames(1);
-    assert_eq!(inspected.try_recv().map(|reply| reply["ok"].clone()), Ok(json!(true)), "answered in the frame of the press");
+    for reply in [inspected, advanced] {
+        assert_eq!(reply.try_recv().map(|reply| reply["ok"].clone()), Ok(json!(true)), "answered in the frame of the press");
+    }
     assert!(rig.app().session.jobs().iter().any(|j| j.id == job), "the request did not place the stems");
     rig.frames(29);
     rig.send("engine.inspect", json!({}));
