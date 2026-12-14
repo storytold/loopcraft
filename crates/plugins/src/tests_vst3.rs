@@ -10,7 +10,8 @@ use std::sync::Arc;
 use loopcraft_audio::hosted::{Note, Plugin as Played, Touch};
 use vst3::Steinberg::Vst::{
     AudioBusBuffers, BusDirection, BusDirections_, BusInfo, Event, Event_, IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentTrait, IEventListTrait,
-    IoMode, MediaType, MediaTypes_, ProcessData, ProcessSetup, RoutingInfo, SpeakerArr, SpeakerArrangement,
+    IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, IoMode, MediaType, MediaTypes_, ParamID, ProcessData, ProcessSetup,
+    RoutingInfo, SpeakerArr, SpeakerArrangement,
 };
 use vst3::Steinberg::{
     FIDString, FUnknown, IBStream, IBStreamTrait, IPluginBase, IPluginBaseTrait, IPluginFactory, IPluginFactoryTrait, PClassInfo, PFactoryInfo, TBool, TUID,
@@ -51,10 +52,13 @@ impl IComponentTrait for Stand {
         kResultOk
     }
     unsafe fn getBusCount(&self, kind: MediaType, dir: BusDirection) -> int32 {
+        #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
+        let (audio, event, input, output) =
+            (MediaTypes_::kAudio as u32, MediaTypes_::kEvent as u32, BusDirections_::kInput as u32, BusDirections_::kOutput as u32);
         match (kind as u32, dir as u32) {
-            (MediaTypes_::kAudio, BusDirections_::kOutput) => 1,
-            (MediaTypes_::kAudio, BusDirections_::kInput) => i32::from(!self.instrument),
-            (MediaTypes_::kEvent, BusDirections_::kInput) => i32::from(self.instrument),
+            (k, d) if (k, d) == (audio, output) => 1,
+            (k, d) if (k, d) == (audio, input) => i32::from(!self.instrument),
+            (k, d) if (k, d) == (event, input) => i32::from(self.instrument),
             _ => 0,
         }
     }
@@ -122,9 +126,13 @@ impl IAudioProcessorTrait for Stand {
             if !self.instrument {
                 let input: &AudioBusBuffers = &*data.inputs;
                 let (a, b) = (*input.__field0.channelBuffers32, *input.__field0.channelBuffers32.add(1));
+                // It reports its level as an output parameter, as a meter does; with nowhere to
+                // report it, it plays nothing.
+                let level = f64::from((*a).abs() * 0.5);
+                let reported = report(data.outputParameterChanges, level, frames as int32 - 1);
                 for i in 0..frames {
-                    *l.add(i) = *a.add(i) * 0.5;
-                    *r.add(i) = *b.add(i) * 0.5;
+                    *l.add(i) = if reported { *a.add(i) * 0.5 } else { 0.0 };
+                    *r.add(i) = if reported { *b.add(i) * 0.5 } else { 0.0 };
                 }
                 return kResultOk;
             }
@@ -156,6 +164,39 @@ impl IAudioProcessorTrait for Stand {
     }
     unsafe fn getTailSamples(&self) -> uint32 {
         0
+    }
+}
+
+/// The stand-in effect's meter, as a parameter it reports.
+const METER: ParamID = 7;
+
+/// Reports `level` for [`METER`] at frame `at` into a block's output changes, as a plugin does:
+/// the list starts empty, a second ask for the same parameter finds its queue again, and the
+/// points read back as written. False when any of it fails.
+unsafe fn report(changes: *mut IParameterChanges, level: f64, at: int32) -> bool {
+    let Some(changes) = (unsafe { ComRef::from_raw(changes) }) else { return false };
+    unsafe {
+        if changes.getParameterCount() != 0 {
+            return false;
+        }
+        let (mut first, mut again) = (-1, -1);
+        let queue = changes.addParameterData(&METER, &mut first);
+        let same = changes.addParameterData(&METER, &mut again);
+        let Some(queue) = ComRef::<IParamValueQueue>::from_raw(queue) else { return false };
+        if same != queue.as_ptr() || first != 0 || again != 0 || changes.getParameterCount() != 1 {
+            return false;
+        }
+        let add = |offset: int32, value: f64| {
+            let mut index = -1;
+            (queue.addPoint(offset, value, &mut index) == kResultOk).then_some(index)
+        };
+        let point = |index: int32| {
+            let (mut offset, mut value) = (0, 0.0);
+            (queue.getPoint(index, &mut offset, &mut value) == kResultOk).then_some((offset, value))
+        };
+        // The level, then an earlier point that goes before it, then that point again, replaced.
+        let added = add(at, level) == Some(0) && add(0, 0.0) == Some(0) && add(0, 1.0) == Some(0);
+        added && queue.getParameterId() == METER && queue.getPointCount() == 2 && point(0) == Some((0, 1.0)) && point(1) == Some((at, level))
     }
 }
 
@@ -253,8 +294,11 @@ fn an_instrument_plays_its_notes_at_their_frames_and_keeps_its_state() {
 fn an_effect_works_on_what_it_is_handed_and_says_how_late_it_is() {
     let _module = module();
     let mut half = copy(&HALF, &[]);
-    let (mut l, mut r) = (vec![0.8f32; 32], vec![-0.4f32; 32]);
-    half.process(&[], &mut l, &mut r);
-    assert!(l.iter().all(|x| (*x - 0.4).abs() < 1e-6) && r.iter().all(|x| (*x + 0.2).abs() < 1e-6));
+    // Twice: each block hands it the changes it reports anew, empty.
+    for _ in 0..2 {
+        let (mut l, mut r) = (vec![0.8f32; 32], vec![-0.4f32; 32]);
+        half.process(&[], &mut l, &mut r);
+        assert!(l.iter().all(|x| (*x - 0.4).abs() < 1e-6) && r.iter().all(|x| (*x + 0.2).abs() < 1e-6));
+    }
     assert_eq!(half.latency(), LATE as usize);
 }
