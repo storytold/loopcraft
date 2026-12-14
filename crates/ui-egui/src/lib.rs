@@ -1513,10 +1513,15 @@ impl LoopcraftApp {
             bound.sort_by_key(|(s, _)| std::cmp::Reverse(u8::from(s.modifiers.shift) + u8::from(s.modifiers.alt) + u8::from(s.modifiers.command)));
             self.bound = (Some(revision), bound);
         }
+        // A key the typing keyboard plays is the piano's, whatever letter the layout prints on it.
+        let piano = self.piano_keys(ctx);
         // Lent out while the commands run: they borrow the whole app.
         let bound = std::mem::take(&mut self.bound.1);
         for (shortcut, target) in &bound {
             let shortcut = *shortcut;
+            if !shortcut.modifiers.any() && piano.contains(&shortcut.logical_key) {
+                continue;
+            }
             // Over the playlist, cut, copy, paste and duplicate are the playlist's; over the audio editor, its own.
             if let Bound::Command(id) = target
                 && (self.playlist.claims(ctx, id) || audioedit::claims(ctx, id))
@@ -1702,27 +1707,41 @@ impl LoopcraftApp {
     /// Q 2 W 3 E… from C6 (see [`Self::play`]). The keys are where those are on a US keyboard,
     /// whatever the system's layout prints on them, so QWERTZ and AZERTY play the same shape.
     fn typing_keyboard(&mut self, ctx: &egui::Context) {
-        use egui::Key as K;
         if !self.session.typing_keyboard || ctx.text_edit_focused() {
             return;
         }
-        let events: Vec<(K, bool)> = ctx.input(|i| {
+        let events: Vec<(u8, bool)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
-                    // The key's place on the keyboard; a key sent by name (control channel, tests) has none.
                     egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers } if !modifiers.any() => {
-                        Some((physical_key.unwrap_or(*key), *pressed))
+                        Some((typing_note(*key, *physical_key)?, *pressed))
                     }
                     _ => None,
                 })
                 .collect()
         });
-        for (key, pressed) in events {
-            if let Some(offset) = typing_note(key) {
-                self.play(loopcraft_project::ROOT_KEY + offset, pressed, None);
-            }
+        for (offset, pressed) in events {
+            self.play(loopcraft_project::ROOT_KEY + offset, pressed, None);
         }
+    }
+
+    /// The keys pressed this frame that the typing keyboard plays, by the name they are pressed
+    /// under: a shortcut with no modifier on one of those (L where Colemak prints it on the U
+    /// key) leaves it to the piano.
+    fn piano_keys(&self, ctx: &egui::Context) -> Vec<egui::Key> {
+        if !self.session.typing_keyboard || ctx.text_edit_focused() {
+            return Vec::new();
+        }
+        ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } if !modifiers.any() => typing_note(*key, *physical_key).map(|_| *key),
+                    _ => None,
+                })
+                .collect()
+        })
     }
 
     fn begin_frame(&mut self, ctx: &egui::Context) {
@@ -2966,10 +2985,17 @@ pub(crate) fn follow(scroll: &mut f32, tick: f32, page: f32, bar: u32) {
     }
 }
 
-/// The semitone above C5 that a key of the typing keyboard plays, by its place on a US keyboard;
-/// `None` for a key that plays nothing.
-fn typing_note(key: egui::Key) -> Option<u8> {
+/// The semitone above C5 that a key of the typing keyboard plays: `key` is the name the layout
+/// gives it, `physical` its place on a US keyboard (none for a key sent by name, from the control
+/// channel or a test: its name is its place). `None` for a key that plays nothing, and for a
+/// keypad digit that moves the cursor with Num Lock off (it has a digit's place).
+fn typing_note(key: egui::Key, physical: Option<egui::Key>) -> Option<u8> {
     use egui::Key as K;
+    let moves = [K::ArrowDown, K::ArrowLeft, K::ArrowRight, K::ArrowUp, K::Home, K::End, K::PageUp, K::PageDown, K::Insert, K::Delete];
+    if moves.contains(&key) {
+        return None;
+    }
+    let key = physical.unwrap_or(key);
     const KEYS: [(K, u8); 25] = [
         (K::Z, 0),
         (K::S, 1),
@@ -3062,11 +3088,19 @@ mod tests {
     #[test]
     fn the_typing_keyboard_maps_the_us_rows_and_ignores_every_other_key() {
         use egui::Key as K;
-        let notes: Vec<_> = [K::Z, K::S, K::X, K::M, K::Q, K::Num2, K::W, K::Y, K::Num7, K::U, K::I].into_iter().map(typing_note).collect();
+        let notes: Vec<_> =
+            [K::Z, K::S, K::X, K::M, K::Q, K::Num2, K::W, K::Y, K::Num7, K::U, K::I].into_iter().map(|key| typing_note(key, Some(key))).collect();
         assert_eq!(notes, [0, 1, 2, 11, 12, 13, 14, 21, 22, 23, 24].map(Some));
         for key in [K::A, K::F, K::K, K::L, K::O, K::P, K::Num1, K::Num4, K::Num8, K::Num0, K::Escape, K::Space, K::Enter, K::F1, K::Comma] {
-            assert_eq!(typing_note(key), None, "{key:?} plays nothing");
+            assert_eq!((typing_note(key, Some(key)), typing_note(key, None)), (None, None), "{key:?} plays nothing");
         }
+        // Keypad 2, 3, 6, 7 with Num Lock off move the cursor, though they are where digits are.
+        for (key, place) in [(K::ArrowDown, K::Num2), (K::PageDown, K::Num3), (K::ArrowRight, K::Num6), (K::Home, K::Num7), (K::Delete, K::Z)] {
+            assert_eq!(typing_note(key, Some(place)), None, "{key:?} plays nothing");
+        }
+        // A number-row key plays by its place whatever the layout prints on it (AZERTY's " on 3).
+        assert_eq!(typing_note(K::Num2, Some(K::Num2)), Some(13));
+        assert_eq!(typing_note(K::Quote, Some(K::Num3)), Some(15));
     }
 
     #[test]
@@ -3098,6 +3132,20 @@ mod tests {
         assert_eq!(strike(&mut h, K::X, None), [root + 2]);
         assert!(strike(&mut h, K::Q, Some(K::A)).is_empty());
         assert!(strike(&mut h, K::A, None).is_empty());
+        // Keypad 2 with Num Lock off is Down, not C♯6.
+        assert!(strike(&mut h, K::ArrowDown, Some(K::Num2)).is_empty());
+
+        // Colemak prints L, Pattern / song mode's key, where U is: that key plays B6 and the mode stays.
+        let song = h.state().session.song_mode;
+        assert_eq!(strike(&mut h, K::L, Some(K::U)), [root + 23]);
+        assert_eq!(h.state().session.song_mode, song, "the piano key is not the shortcut");
+        // Where L is on a US keyboard it plays nothing, so it is the shortcut there.
+        assert!(strike(&mut h, K::L, Some(K::L)).is_empty());
+        assert_ne!(h.state().session.song_mode, song);
+        // With the typing keyboard off every key is a shortcut again.
+        h.state_mut().session.typing_keyboard = false;
+        assert!(strike(&mut h, K::L, Some(K::U)).is_empty());
+        assert_eq!(h.state().session.song_mode, song);
     }
 
     #[test]
