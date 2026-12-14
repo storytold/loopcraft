@@ -832,6 +832,30 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_and_its_original_moved_or_pasted_over_each_other_are_told_apart() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        let instances = |s: &Session| s.project.mixer[2].effects.iter().map(|slot| slot.instance).collect::<Vec<_>>();
+        // A controller and its copy beside it: set the same, but two effects for the renderer.
+        run(&mut s, "mixer.addEffect", json!({"insert": 2, "kind": "envelope-controller"}));
+        run(&mut s, "mixer.copyEffect", json!({"insert": 2, "slot": 0}));
+        run(&mut s, "mixer.pasteEffect", json!({"insert": 2}));
+        let [original, copy] = instances(&s)[..] else { panic!("two controllers") };
+        assert_ne!(original, copy);
+        // Moving one past the other is a change, and undone like one.
+        let revision = s.revision;
+        run(&mut s, "mixer.moveEffect", json!({"insert": 2, "slot": 1, "to": 0}));
+        assert_eq!(instances(&s), [copy, original], "the move is kept");
+        assert_eq!(s.revision, revision + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(instances(&s), [original, copy]);
+        // A paste over its like is a new effect there.
+        run(&mut s, "mixer.pasteEffect", json!({"insert": 2, "slot": 1}));
+        let pasted = instances(&s);
+        assert!(pasted[0] == original && pasted[1] != copy && pasted[1] != original, "{pasted:?}");
+    }
+
+    #[test]
     fn effects_are_replaced_copied_and_pasted_and_automation_follows_a_moved_one() {
         use loopcraft_project::Target;
         let mut s = Session::default();

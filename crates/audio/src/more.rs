@@ -160,7 +160,7 @@ impl More {
 
 /// The Envelope Controller: an attack, decay, sustain and release that each triggering note starts
 /// from where the envelope stands, read once a block by the renderer as the Peak Controller is.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Envelope {
     level: f32,
     /// Rising toward the top, until it gets there or the notes are let go.

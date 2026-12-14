@@ -151,9 +151,6 @@ pub(crate) struct FxChain {
     /// Per slot, what it has made of the nothing it was handed.
     rest: Vec<Rest>,
     sample_rate: f32,
-    /// Per Envelope Controller that was one of the chain this one replaces: its slot here and the
-    /// slot it had there ([`FxChain::pair_envelopes`]).
-    paired: Vec<(usize, usize)>,
 }
 
 /// The memory of an effect under which it is taken for nothing once nothing comes in
@@ -337,7 +334,7 @@ impl FxChain {
             })
             .collect();
         let rest = slots.iter().map(|(_, state)| Rest::of(state, true)).collect();
-        FxChain { slots, quiet: vec![0; effects.len()], rest, sample_rate: sr, paired: Vec::new() }
+        FxChain { slots, quiet: vec![0; effects.len()], rest, sample_rate: sr }
     }
 
     /// Whether nothing is left in any effect's memory.
@@ -373,41 +370,6 @@ impl FxChain {
         match self.slots.get_mut(slot) {
             Some((_, State::More(More::Envelope(envelope)))) => Some(envelope),
             _ => None,
-        }
-    }
-
-    /// Pairs the Envelope Controllers of `now`, the effects this chain is made for, with those of
-    /// `before`, the effects of the chain it replaces: each with the one that is the same effect
-    /// ([`EffectSlot::instance`]), wherever the effects added, removed, moved or edited around it
-    /// have taken it. One with nothing to pair with (a new one, a paste) starts afresh. Call it
-    /// where the chain is made ([`FxChain::new`]): it allocates.
-    pub(crate) fn pair_envelopes(&mut self, now: &[EffectSlot], before: &[EffectSlot]) {
-        let controller = |slot: &EffectSlot| slot.plugin.kind == PluginKind::EnvelopeController;
-        let mut taken = vec![false; before.len()];
-        self.paired = now
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| controller(slot))
-            .filter_map(|(new, slot)| {
-                let same = |(i, was): &(usize, &EffectSlot)| taken.get(*i) == Some(&false) && controller(was) && was.instance == slot.instance;
-                let (old, _) = before.iter().enumerate().find(same)?;
-                if let Some(taken) = taken.get_mut(old) {
-                    *taken = true;
-                }
-                Some((new, old))
-            })
-            .collect();
-    }
-
-    /// Hands where the Envelope Controllers of `old` stand on to those of this chain they were
-    /// paired with ([`FxChain::pair_envelopes`]): a chain made again for a change of the other
-    /// effects of its insert leaves the envelopes where the notes have taken them. Nothing is allocated.
-    pub(crate) fn keep_envelopes(&mut self, old: &mut FxChain) {
-        for i in 0..self.paired.len() {
-            let Some(&(new, was)) = self.paired.get(i) else { break };
-            if let (Some(new), Some(was)) = (self.envelope(new), old.envelope(was)) {
-                std::mem::swap(new, was);
-            }
         }
     }
 

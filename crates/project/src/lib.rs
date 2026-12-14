@@ -681,6 +681,14 @@ impl Default for EffectSlot {
     }
 }
 
+/// Whether every mixer track of `a` and `b` holds the same effects in the same order, as the
+/// renderer knows them ([`EffectSlot::instance`]): where projects that compare equal still differ
+/// for it (a copy and its original moved past each other, a paste over its like).
+pub fn same_effects(a: &Project, b: &Project) -> bool {
+    let same = |x: &Insert, y: &Insert| x.effects.len() == y.effects.len() && x.effects.iter().zip(&y.effects).all(|(s, t)| s.instance == t.instance);
+    a.mixer.len() == b.mixer.len() && a.mixer.iter().zip(&b.mixer).all(|(x, y)| same(x, y))
+}
+
 impl PartialEq for EffectSlot {
     fn eq(&self, other: &Self) -> bool {
         let EffectSlot { plugin, enabled, mix, smart_disable, link, instance: _ } = self;

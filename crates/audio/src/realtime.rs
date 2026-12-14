@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 use loopcraft_project::{Bars, ClipSource, EffectSlot, Plugin, PluginKind, Project, Target};
 
 use crate::fx::{FxChain, kinds};
+use crate::more::Envelope;
 use crate::pdc::{Pdc, Plan};
 use crate::perform::Lane;
 use crate::{Impulses, LeadIn, Load, Renderer, SampleBank, automation_at, sane_rate};
@@ -139,6 +140,27 @@ impl Live {
         })
     }
 
+    /// Takes over from `old`, the copy of the project before this one, what each controller that is
+    /// still there was driven by as the last block left it: whether it is on, its Base and its
+    /// Amount ([`Live::automate`] reads them so). Without, the next block would read them as they
+    /// are stored, and a controller automation has switched off would drive its target for a block.
+    /// Nothing is allocated.
+    fn carry(&mut self, old: &Live) {
+        for slot in self.project.mixer.iter_mut().flat_map(|insert| &mut insert.effects) {
+            let Some((base, amount)) = slot.plugin.kind.controller() else { continue };
+            let mut olds = old.project.mixer.iter().flat_map(|insert| &insert.effects);
+            let Some(was) = olds.find(|was| was.instance == slot.instance && was.plugin.kind == slot.plugin.kind) else { continue };
+            slot.enabled = was.enabled;
+            for param in [base, amount] {
+                if let (Some(value), Some(was)) = (slot.plugin.params.get_mut(param), was.plugin.params.get(param)) {
+                    *value = *was;
+                }
+            }
+            // What the copy holds is not what is stored: the next block puts that back first.
+            self.moved = true;
+        }
+    }
+
     /// Puts back everything automation can write ([`Project::apply_automation`]) as `stored` has it.
     fn restore(&mut self, stored: &Project) {
         let params = |live: &mut Plugin, stored: &Plugin| {
@@ -232,9 +254,35 @@ pub struct Staged {
     /// Whether the project has an Envelope Controller, and the ids of its channels in order: the
     /// gates of the channels that are gone are let go of ([`Renderer::enveloping`]).
     rack: Option<(bool, Vec<u32>)>,
+    /// Where each Envelope Controller is now and where it was ([`Basis::moved`]), and the room
+    /// [`Renderer::install`] reads their envelopes into before the chains change under them.
+    envelopes: (Vec<Moved>, Vec<Envelope>),
 }
 
+/// An Envelope Controller's mixer track and slot in the project staged, and in the one before
+/// (`None`: it is new, or a copy).
+type Moved = ((usize, usize), Option<(usize, usize)>);
+
 impl Basis {
+    /// Finds each Envelope Controller of `project` in the renderer's project by which effect it is
+    /// ([`EffectSlot::instance`]), wherever the edit has taken it: another slot, another mixer track.
+    fn moved(&self, project: &Project) -> (Vec<Moved>, Vec<Envelope>) {
+        fn controllers(project: &Project) -> impl Iterator<Item = ((usize, usize), u64)> + '_ {
+            let slots = project.mixer.iter().enumerate().flat_map(|(i, insert)| insert.effects.iter().enumerate().map(move |(n, slot)| ((i, n), slot)));
+            slots.filter(|(_, slot)| slot.plugin.kind == PluginKind::EnvelopeController).map(|(at, slot)| (at, slot.instance))
+        }
+        let mut before: Vec<(Option<(usize, usize)>, u64)> = controllers(&self.project).map(|(at, instance)| (Some(at), instance)).collect();
+        let moved: Vec<Moved> = controllers(project)
+            .map(|(at, instance)| {
+                // Each is found once: a copy that slipped through as the same effect starts afresh.
+                let was = before.iter_mut().find(|(was, of)| was.is_some() && *of == instance).and_then(|(was, _)| was.take());
+                (at, was)
+            })
+            .collect();
+        let room = Vec::with_capacity(moved.len());
+        (moved, room)
+    }
+
     /// Makes `project` ready to play: the effect chains of the inserts whose effects are not the
     /// ones before, the scratch if it needs other sizes, the copy automation writes to. This
     /// allocates and takes its time, so call it while not holding the renderer.
@@ -245,7 +293,8 @@ impl Basis {
         let mut ids: Vec<u32> = if enveloping { project.channels.iter().map(|ch| ch.id).collect() } else { Vec::new() };
         ids.sort_unstable();
         let rack = Some((enveloping, ids));
-        Staged { fx, pdc, scratch, rate: None, lanes, rack, project: Some((project.clone(), Live::of(&project), project.bars())) }
+        let envelopes = self.moved(&project);
+        Staged { fx, pdc, scratch, rate: None, lanes, rack, envelopes, project: Some((project.clone(), Live::of(&project), project.bars())) }
     }
 
     /// Makes the renderer ready for an output at `rate`: every effect chain and the impulse
@@ -255,7 +304,8 @@ impl Basis {
         let (fx, pdc, scratch) = self.fit(&self.project, rate);
         let impulses =
             if self.impulses.rate() == rate { self.impulses.clone() } else { Arc::new(Impulses::build(&self.project, &self.bank, rate, &self.impulses)) };
-        Staged { fx, pdc, scratch, rate: Some((rate, impulses)), project: None, lanes: None, rack: None }
+        let envelopes = self.moved(&self.project);
+        Staged { fx, pdc, scratch, rate: Some((rate, impulses)), project: None, lanes: None, rack: None, envelopes }
     }
 
     fn fit(&self, project: &Project, rate: f32) -> (Vec<FxChain>, Option<Pdc>, Option<Scratch>) {
@@ -263,22 +313,12 @@ impl Basis {
         fn effects(project: &Project, insert: usize) -> &[EffectSlot] {
             project.mixer.get(insert).map_or(&[], |insert| &insert.effects)
         }
-        /// Which effect each Envelope Controller of `effects` is ([`EffectSlot::instance`]), and where.
-        fn envelopes(effects: &[EffectSlot]) -> impl Iterator<Item = (usize, u64)> + '_ {
-            effects.iter().enumerate().filter(|(_, slot)| slot.plugin.kind == PluginKind::EnvelopeController).map(|(at, slot)| (at, slot.instance))
-        }
         let chain = |i: usize| {
             let (now, before) = (effects(project, i), effects(&self.project, i));
-            // The renderer's chain keeps its memory while it is still the right one: its Envelope
-            // Controllers the same ones in the same places too, or what each heard would be another's.
-            let kept = rate == self.rate && i < self.inserts && kinds(now).eq(kinds(before)) && envelopes(now).eq(envelopes(before));
-            if kept {
-                FxChain::default()
-            } else {
-                let mut chain = FxChain::new(now, rate);
-                chain.pair_envelopes(now, before);
-                chain
-            }
+            // The renderer's chain keeps its memory while it is still the right one. (Its Envelope
+            // Controllers are put where they have moved to whatever the chain: [`Renderer::install`].)
+            let kept = rate == self.rate && i < self.inserts && kinds(now).eq(kinds(before));
+            if kept { FxChain::default() } else { FxChain::new(now, rate) }
         };
         let bounds = bounds(project);
         let grown = inserts != self.inserts || bounds.0 > self.bounds.0 || bounds.1 > self.bounds.1;
@@ -339,9 +379,25 @@ impl Renderer {
             // What the Envelope Controllers heard of those notes ends with them.
             self.gates.clear();
         }
+        // Where each Envelope Controller stands, read before the chains change under it.
+        let (moved, envelopes) = &mut staged.envelopes;
+        envelopes.clear();
+        for (_, was) in moved.iter() {
+            let envelope = was.and_then(|(insert, slot)| self.fx.get_mut(insert)?.envelope(slot).copied()).unwrap_or_default();
+            if envelopes.len() < envelopes.capacity() {
+                envelopes.push(envelope);
+            }
+        }
         if let Some((project, live, bars)) = &mut staged.project {
+            // The same project again (a command that changed nothing) keeps the copy as the last
+            // block left it; another takes over what drove its controllers there.
+            if !Arc::ptr_eq(&self.project, project) || self.live.is_none() {
+                if let (Some(new), Some(old)) = (live.as_mut(), self.live.as_ref()) {
+                    new.carry(old);
+                }
+                std::mem::swap(&mut self.live, live);
+            }
             std::mem::swap(&mut self.project, project);
-            std::mem::swap(&mut self.live, live);
             std::mem::swap(&mut self.bars, bars);
         }
         // The notes the Envelope Controllers hear are kept only while there is one, and those of
@@ -359,15 +415,16 @@ impl Renderer {
             }
             std::mem::swap(&mut self.perform.lanes, lanes);
         }
-        for (new, own) in staged.fx.iter_mut().zip(&mut self.fx) {
-            if new.built() {
-                // A chain made anew keeps where the Envelope Controllers it still has stand.
-                new.keep_envelopes(own);
-            } else {
-                std::mem::swap(new, own);
-            }
+        for (new, own) in staged.fx.iter_mut().zip(&mut self.fx).filter(|(new, _)| !new.built()) {
+            std::mem::swap(new, own);
         }
         std::mem::swap(&mut self.fx, &mut staged.fx);
+        // Each Envelope Controller stands where it stood, wherever it has moved; a new one at rest.
+        for (((insert, slot), _), envelope) in moved.iter().zip(envelopes.iter()) {
+            if let Some(at) = self.fx.get_mut(*insert).and_then(|chain| chain.envelope(*slot)) {
+                *at = *envelope;
+            }
+        }
         if let Some(pdc) = &mut staged.pdc {
             std::mem::swap(&mut self.pdc, pdc);
         }

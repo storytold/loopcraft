@@ -786,6 +786,89 @@ fn envelope_controllers_moved_past_each_other_keep_their_own_envelopes() {
 }
 
 #[test]
+fn envelope_controllers_moved_past_each_other_leave_the_delay_beside_them_ringing() {
+    let bank = Arc::new(SampleBank::new());
+    // Channel 1 plays into mixer track 3 through a delay that repeats it, above two controllers
+    // that listen to channels 1 and 2.
+    let mut p = keyed(&[(ev::TRIGGER, 1.0), (ev::CHANNEL, 1.0)]);
+    p.channels[0].insert = 3;
+    let mut delay = Plugin::new(PluginKind::Delay);
+    for (id, value) in [("feedback", 0.7), ("wet", 0.5)] {
+        if let Some(param) = PluginKind::Delay.param_index(id) {
+            delay.set(param, value);
+        }
+    }
+    let mut second = EffectSlot { plugin: p.mixer[3].effects[0].plugin.clone(), ..EffectSlot::default() };
+    second.plugin.set(ev::CHANNEL, 2.0);
+    p.mixer[3].effects.insert(0, slot(delay));
+    p.mixer[3].effects.push(second);
+    let mut moved = p.clone();
+    moved.mixer[3].effects.swap(1, 2);
+    // The note is let go, and while its echoes ring the controllers change places.
+    let run = |edit: bool| {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), RATE as f32);
+        r.note_on(0, 60, 1.0);
+        blocks(&mut r, 4);
+        r.note_off(0, 60);
+        blocks(&mut r, 10);
+        if edit {
+            r.set_project(Arc::new(moved.clone()));
+        }
+        blocks(&mut r, 40)
+    };
+    let (still, moved) = (run(false), run(true));
+    assert!(still.iter().skip(20).any(|peak| *peak > 0.01), "the delay rings on: {still:?}");
+    assert_eq!(still, moved, "and rings on the same through the move");
+}
+
+#[test]
+fn an_envelope_keeps_its_place_when_its_mixer_track_moves() {
+    let bank = Arc::new(SampleBank::new());
+    // A slow attack that falls to nothing after it: a note held through the move rises on.
+    let p = keyed(&[(ev::ATTACK, 200.0), (ev::SUSTAIN, 0.0)]);
+    let mut r = Renderer::new(Arc::new(p.clone()), bank, RATE as f32);
+    r.note_on(0, 60, 1.0);
+    blocks(&mut r, 4);
+    let before = envelope_level(&r);
+    assert!(before > 0.1 && before < 0.5, "part way up: {before}");
+    // Mixer track 3 moves to 4.
+    let mut moved = p.clone();
+    moved.mixer.swap(3, 4);
+    r.set_project(Arc::new(moved));
+    blocks(&mut r, 2);
+    let after = r.fx.get(4).and_then(|chain| chain.level(0)).unwrap_or(f32::NAN);
+    assert!(after > before, "still rising: {after} after {before}");
+}
+
+#[test]
+fn an_edit_elsewhere_never_lets_a_controller_switched_off_by_automation_drive_for_a_block() {
+    // The beats' song with the controller stored on and switched off by an automation clip: the
+    // pad plays on at its stored level.
+    let mut p = enveloped(&[]);
+    let clip = |track: usize, source: ClipSource| Clip { track, start: 0, len: 384, offset: 0, source, muted: false, group: 0, audio: Default::default() };
+    p.clips.push(clip(0, ClipSource::Pattern { index: 0 }));
+    let target = Target::EffectEnabled { insert: 3, slot: 0 };
+    p.automation.push(loopcraft_project::AutomationClip { target, points: vec![loopcraft_project::AutoPoint::at(0, 0.0)], ..Default::default() });
+    p.clips.push(clip(1, ClipSource::Automation { index: 0 }));
+    let p = Arc::new(p);
+    let mut r = Renderer::new(p.clone(), Arc::new(SampleBank::new()), RATE as f32);
+    r.mode = PlayMode::Song;
+    r.play();
+    // Before every block the project is set again: unchanged (a command that changed nothing),
+    // or changed somewhere else.
+    let mut peaks = Vec::new();
+    for n in 0..80 {
+        if n % 2 == 0 {
+            r.set_project(p.clone());
+        } else {
+            r.set_project(Arc::new(Project { title: format!("take {n}"), ..(*p).clone() }));
+        }
+        peaks.extend(blocks(&mut r, 1));
+    }
+    assert!(peaks.iter().skip(8).all(|peak| *peak > 0.01), "{peaks:?}");
+}
+
+#[test]
 fn an_attack_ends_at_the_top_wherever_a_block_ends() {
     // No attack: a note from half way up is at the top at once, and the decay starts from there,
     // whether the block ends between the two frames or not.
