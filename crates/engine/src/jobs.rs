@@ -401,6 +401,9 @@ pub struct Jobs {
     /// frame's, the control protocol's) leaves it as it is, not advanced and, should it have
     /// ended, not placed.
     pub held: Option<u64>,
+    /// The host carries the jobs on in frames of its own, once it has read its input (a pressed
+    /// Cancel): [`Session::control`] leaves them to it.
+    pub framed: bool,
     /// Workers told to stop that may still be at it.
     stopping: Vec<JoinHandle<()>>,
 }

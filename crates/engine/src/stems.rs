@@ -24,8 +24,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use std::hash::{DefaultHasher, Hash, Hasher};
-
 use loopcraft_audio::{SampleBank, Stretched};
 use loopcraft_audiofile::{WavFormat, encode_wav};
 use loopcraft_dsp::AudioBuffer;
@@ -135,8 +133,9 @@ fn create_new(dir: &Path, name: impl Fn(u32) -> String) -> Result<(PathBuf, std:
 
 impl StemJob {
     /// The stems as the project takes them: as many as the layout has, each in the mix's shape
-    /// (anything else would not add up to it), never NaN and never louder than full scale (what
-    /// plays is what the file holds).
+    /// (anything else would not add up to it), and never NaN. A stem may peak above full scale
+    /// where another cancels it: it is kept so (the files hold floating point), so that the stems
+    /// still add up to the mix.
     fn check(&self, mut stems: Vec<AudioBuffer>) -> Result<Vec<AudioBuffer>> {
         let Shape { rate, channels, frames } = self.shape;
         if stems.len() != self.names.len() {
@@ -152,7 +151,9 @@ impl StemJob {
                 )));
             }
             for x in stem.channels.iter_mut().flatten() {
-                *x = if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 };
+                if !x.is_finite() {
+                    *x = 0.0;
+                }
             }
         }
         Ok(stems)
@@ -170,7 +171,7 @@ impl StemJob {
         self.temps.push(temp.clone());
         self.written += 1;
         // A WAV file is never empty: no bytes is an encoding that failed (audio at no sample rate).
-        let bytes = encode_wav(audio, WavFormat::Pcm24);
+        let bytes = encode_wav(audio, WavFormat::Float32);
         if bytes.is_empty() {
             return Err(Error::Io(format!("{name}: the stem could not be encoded as a WAV file ({} Hz)", audio.sample_rate)));
         }
@@ -308,7 +309,7 @@ fn source(s: &Session, p: &Value, layout: &Layout) -> Result<Origin> {
         return Err(Error::BadParam(format!("clip {i} is on a frozen track: unfreeze it (playlist.unfreezeTrack) to separate the clip")));
     }
     room(s, layout)?;
-    let baked = baked(&s.project, &clip);
+    let baked = baked(&s.project, &s.bank(), &clip);
     Ok(Origin { clip, sample, arrangement: s.project.arrangement, era: s.arrangement_era, baked })
 }
 
@@ -323,28 +324,15 @@ pub fn plays_stretched(project: &Project, clip: &Clip) -> bool {
 }
 
 /// What the stretched copy a time-stretched `clip` plays is made by, and its stems are placed only
-/// while it holds: its sampler, the tempo, and the song's time along the clip (a tempo curve under
-/// it). `null` for a clip that plays its sample as it is, whose stems are its sample's.
-fn baked(project: &Project, clip: &Clip) -> Value {
+/// while it holds: its sampler, and the recipe the copy is made by (the stretch, the tempo and
+/// the song's time along the clip where a tempo curve lies under it,
+/// [`Stretched::recipe_of_clip`]). `null` for a clip that plays its sample as it is, whose stems
+/// are its sample's.
+fn baked(project: &Project, bank: &SampleBank, clip: &Clip) -> Value {
     let ClipSource::Audio { channel } = clip.source else { return Value::Null };
     match project.channels.iter().find(|c| c.id == channel).filter(|_| plays_stretched(project, clip)) {
-        Some(channel) => json!({"plugin": channel.plugin, "tempo": project.tempo, "timing": timing(project, clip)}),
+        Some(channel) => json!({"plugin": channel.plugin, "recipe": Stretched::recipe_of_clip(project, bank, clip)}),
         None => Value::Null,
-    }
-}
-
-/// The song's time along `clip`, read every few ticks, as a number that any change to a tempo
-/// curve under it changes.
-fn timing(project: &Project, clip: &Clip) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    let (step, end) = ((clip.len / 4096).max(12), clip.end());
-    let mut tick = clip.start;
-    loop {
-        loopcraft_audio::song_secs(project, f64::from(tick)).to_bits().hash(&mut hasher);
-        if tick >= end {
-            return hasher.finish();
-        }
-        tick = tick.saturating_add(step).min(end);
     }
 }
 
@@ -422,7 +410,7 @@ fn separate(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Places the stems (written as the `staged` files) of what `origin` names: each played by a
 /// copy of the clip's channel (its settings, routing and the part of the sample it plays the
-/// same, and the automation of its level, pan and parameters) and put as a copy of the clip on a
+/// same, and the automation of it, [`automate`]) and put as a copy of the clip on a
 /// new track of its own, muted as the clip's is, the stems' tracks in the layout's order right
 /// under the clip's. The stems of a time-stretched clip are of the stretched copy it played
 /// (`along` a tempo curve: of what the clip plays of it only), so they play as they are. Were the
@@ -440,7 +428,8 @@ fn place(s: &mut Session, layout: &Layout, origin: &Origin, staged: Staged, stem
     }
     // (A clip whose sampler took to stretching or stopped, or whose stretched copy changed with its
     // sampler, the tempo or a tempo curve, has changed too.)
-    let same = s.arrangement_era == *era && s.project.arrangement == *arrangement && s.project.clips.contains(clip) && baked(&s.project, clip) == *was;
+    let same =
+        s.arrangement_era == *era && s.project.arrangement == *arrangement && s.project.clips.contains(clip) && baked(&s.project, &s.bank(), clip) == *was;
     let Some(channel) = channel.filter(|_| same) else {
         let warning =
             "The clip changed while it was separated, or another arrangement is in use: the playlist is left as it is, and the stems are kept as files";
@@ -500,26 +489,46 @@ fn place(s: &mut Session, layout: &Layout, origin: &Origin, staged: Staged, stem
     Ok(json!({"stems": layout.stems, "files": staged.keep(), "tracks": tracks, "channels": channels, "clips": clips}))
 }
 
-/// Has the automation of channel `from`'s level, pan and parameters drive each of the channels
-/// `to` as well, where it plays: a copy of each such automation clip per channel, in the same
-/// places in the playlist. The parameters in `skip` are left out.
+/// Has the automation of channel `from` (its level, pan, pitch, parameters and settings) drive
+/// each of the channels `to` as well, where it plays: a copy of each such automation clip per
+/// channel, placed where it is and in the same order in the playlist (where clips of one target
+/// overlap, the last plays). The parameters in `skip` are left out.
 fn automate(project: &mut Project, from: u32, to: &[u32], skip: &[usize]) {
     let retarget = |target: &Target, id: u32| match *target {
         Target::ChannelVolume { channel } if channel == from => Some(Target::ChannelVolume { channel: id }),
         Target::ChannelPan { channel } if channel == from => Some(Target::ChannelPan { channel: id }),
+        Target::ChannelPitch { channel } if channel == from => Some(Target::ChannelPitch { channel: id }),
         Target::ChannelParam { channel, param } if channel == from && !skip.contains(&param) => Some(Target::ChannelParam { channel: id, param }),
+        Target::ChannelSetting { channel, setting } if channel == from => Some(Target::ChannelSetting { channel: id, setting }),
         _ => None,
     };
+    // Each automation of the channel's, with its copies: one per channel of `to`.
+    let mut copies: Vec<(usize, Vec<usize>)> = Vec::new();
     for index in 0..project.automation.len() {
-        let placed: Vec<Clip> = project.clips.iter().filter(|c| c.source == ClipSource::Automation { index }).cloned().collect();
+        let mut made = Vec::new();
         for id in to {
-            let Some(target) = project.automation.get(index).and_then(|a| retarget(&a.target, *id)) else { continue };
-            let Some(automation) = project.automation.get(index).cloned() else { continue };
-            project.automation.push(loopcraft_project::AutomationClip { target, ..automation });
-            let copy = project.automation.len() - 1;
-            project.clips.extend(placed.iter().map(|c| Clip { source: ClipSource::Automation { index: copy }, ..c.clone() }));
+            let Some(automation) = project.automation.get(index) else { continue };
+            let Some(target) = retarget(&automation.target, *id) else { continue };
+            project.automation.push(loopcraft_project::AutomationClip { target, ..automation.clone() });
+            made.push(project.automation.len() - 1);
+        }
+        if !made.is_empty() {
+            copies.push((index, made));
         }
     }
+    // Placed in the playlist's order.
+    let placed: Vec<Clip> = project
+        .clips
+        .iter()
+        .flat_map(|c| {
+            let made = match c.source {
+                ClipSource::Automation { index } => copies.iter().find(|(i, _)| *i == index).map_or(&[][..], |(_, made)| made.as_slice()),
+                _ => &[],
+            };
+            made.iter().map(|copy| Clip { source: ClipSource::Automation { index: *copy }, ..c.clone() })
+        })
+        .collect();
+    project.clips.extend(placed);
 }
 
 #[cfg(test)]
@@ -527,7 +536,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use loopcraft_audio::{PlayMode, render_offline};
+    use loopcraft_audio::{PlayMode, render_offline, render_span};
+    use loopcraft_project::Tick;
 
     use super::*;
 
@@ -541,6 +551,8 @@ mod tests {
         Mono,
         /// Stems a frame short.
         Short,
+        /// The first two stems far past full scale, each the other's opposite there.
+        Loud,
     }
 
     /// A stand-in for a model: a chain of crossovers. Each stem but the last is the band between
@@ -612,6 +624,11 @@ mod tests {
                 Fault::TooFew => drop(stems.pop()),
                 Fault::Mono => stems.iter_mut().for_each(|stem| stem.channels.truncate(1)),
                 Fault::Short => stems.iter_mut().flat_map(|stem| stem.channels.iter_mut()).for_each(|c| c.truncate(c.len().saturating_sub(1))),
+                Fault::Loud => {
+                    for (k, shift) in [(0, 1.5), (1, -1.5)] {
+                        stems[k].channels.iter_mut().flatten().enumerate().for_each(|(n, x)| *x += if n % 2 == 0 { shift } else { -shift });
+                    }
+                }
             }
             Ok(Some(stems))
         }
@@ -663,10 +680,23 @@ mod tests {
     /// The song as it sounds with only the clips `keep` says sound (and automation), on tracks
     /// none of which is muted.
     fn render(s: &Session, keep: impl Fn(&Clip) -> bool) -> AudioBuffer {
+        render_from(s, keep, None)
+    }
+
+    /// [`render`], played from `span`'s start to its end where there is one.
+    fn render_from(s: &Session, keep: impl Fn(&Clip) -> bool, span: Option<(Tick, Tick)>) -> AudioBuffer {
         let mut project = (*s.project).clone();
         project.clips.retain(|c| matches!(c.source, ClipSource::Automation { .. }) || keep(c));
         project.tracks.iter_mut().for_each(|t| t.muted = false);
-        render_offline(Arc::new(project), s.bank(), RATE, PlayMode::Song, 0.0)
+        match span {
+            None => render_offline(Arc::new(project), s.bank(), RATE, PlayMode::Song, 0.0),
+            Some(span) => render_span(Arc::new(project), s.bank(), RATE, PlayMode::Song, Some(span), 0.0).0,
+        }
+    }
+
+    /// The most two renders are apart, sample for sample.
+    fn apart(a: &AudioBuffer, b: &AudioBuffer) -> f32 {
+        a.channels.iter().flatten().zip(b.channels.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
     }
 
     #[test]
@@ -941,6 +971,13 @@ mod tests {
             assert!(clip_only.peak() > 0.05 && stems_only.frames() == clip_only.frames(), "{what}");
             let off = stems_only.channels.iter().flatten().zip(clip_only.channels.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(off < 1e-3, "{what}: the stems play {off} off the clip");
+            // Played from partway through the clip (off a reading of the tempo), they are as far in as it is.
+            let span = Some((source.start + source.len / 2 + 5, source.end()));
+            let stems_later = render_from(s, |c| matches!(c.source, ClipSource::Audio { .. }) && c.track != 1, span);
+            let clip_later = render_from(s, |c| *c == source, span);
+            assert!(clip_later.peak() > 0.05, "{what}");
+            let off = apart(&stems_later, &clip_later);
+            assert!(off < 1e-3, "{what}: played from partway, the stems play {off} off the clip");
             s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(*s.project, *before);
         };
@@ -960,13 +997,16 @@ mod tests {
         nulls(&mut s, "a tempo curve", true);
         assert_eq!(recordings(&dir).len(), 12);
 
-        // Its sampler, the tempo or the tempo curve changed while it is separated: the stems are
-        // kept as files.
+        // Its sampler, its own tempo or the tempo curve changed while it is separated: the stems
+        // are kept as files.
         let changes: [fn(&mut Session, usize, usize); 4] = [
             |s, at, _| {
                 s.edit().channels[at].plugin.set(sampler::STRETCH, 0.0);
             },
-            |s, _, _| s.edit().tempo += 10.0,
+            |s, at, _| {
+                let tempo = s.project.channels[at].plugin.get(sampler::TEMPO);
+                s.edit().channels[at].plugin.set(sampler::TEMPO, tempo + 10.0);
+            },
             |s, at, _| {
                 s.edit().channels[at].plugin.set(sampler::QUALITY, 1.0);
             },
@@ -984,6 +1024,35 @@ mod tests {
             assert!(result["warning"].is_string() && Arc::ptr_eq(&s.project, &changed), "{n}: {result}");
             assert_eq!(recordings(&dir).len(), 16 + 4 * n);
         }
+        // Two short steps of the tempo inside the first stretch the curve is read along, swapped:
+        // the song's time is the same where the stretch starts and ends, but not in the middle of
+        // it, which the copy is made by.
+        let steps = |s: &mut Session, from: Tick, tempos: [f32; 2]| {
+            for (k, tempo) in tempos.into_iter().enumerate() {
+                let value = (tempo - 10.0) / 512.0;
+                let points = json!([[0, value], [4, value]]);
+                let index = s.execute("automation.add", &json!({"target": {"type": "tempo"}, "points": points})).unwrap()["automation"].as_u64().unwrap();
+                let placed = s.execute("playlist.addClip", &json!({"automation": index, "track": 7, "start": from + 4 * k as Tick})).unwrap();
+                let placed = placed["clip"].as_u64().unwrap() as usize;
+                s.edit().clips[placed].len = 4;
+            }
+        };
+        let start = s.project.clips[i].start;
+        steps(&mut s, start + 4, [100.0, 200.0]);
+        s.edit().channels[at].plugin.set(sampler::STRETCH, 1.0);
+        let was = (loopcraft_audio::song_secs(&s.project, f64::from(start + 12)), baked(&s.project, &s.bank(), &s.project.clips[i]));
+        s.execute("tools.stems", &json!({"clip": i})).unwrap();
+        let steps_at: Vec<usize> = (0..s.project.clips.len()).filter(|k| s.project.clips[*k].track == 7).collect();
+        s.edit().clips[steps_at[0]].start = start + 8;
+        s.edit().clips[steps_at[1]].start = start + 4;
+        let now = (loopcraft_audio::song_secs(&s.project, f64::from(start + 12)), baked(&s.project, &s.bank(), &s.project.clips[i]));
+        assert!((was.0 - now.0).abs() < 1e-12 && was.1 != now.1, "{was:?} {now:?}");
+        let changed = s.project.clone();
+        while s.jobs.busy() {
+            s.poll_jobs();
+        }
+        let result = s.jobs.finished.last().unwrap().result.clone().unwrap();
+        assert!(result["warning"].is_string() && Arc::ptr_eq(&s.project, &changed), "{result}");
         // And a clip that took to stretching while it was separated as it was.
         s.edit().channels[at].plugin.set(sampler::STRETCH, 0.0);
         s.execute("tools.stems", &json!({"clip": i})).unwrap();
@@ -992,6 +1061,65 @@ mod tests {
             s.poll_jobs();
         }
         assert!(s.jobs.finished.last().unwrap().result.clone().unwrap()["warning"].is_string());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stems_past_full_scale_that_cancel_out_are_kept_as_they_are() {
+        let (mut s, dir, i) = session("loud");
+        s.separator = Some(model(Fault::Loud));
+        let source = s.project.clips[i].clone();
+        let out = separated(&mut s, json!({"clip": i})).unwrap();
+        // The files hold the stems as they came, and still add up to the mix.
+        let files: Vec<AudioBuffer> = out["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| loopcraft_audiofile::decode(std::fs::read(f.as_str().unwrap()).unwrap(), Some("wav")).unwrap())
+            .collect();
+        assert!(files[0].peak() > 1.5 && files[1].peak() > 1.5, "{} {}", files[0].peak(), files[1].peak());
+        let mix = mix();
+        let mut sum = vec![vec![0.0f32; mix.frames()]; 2];
+        for stem in &files {
+            for (into, from) in sum.iter_mut().zip(&stem.channels) {
+                into.iter_mut().zip(from).for_each(|(a, b)| *a += b);
+            }
+        }
+        let worst = sum.iter().flatten().zip(mix.channels.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(worst < 1e-5, "the stems are {worst} off the mix");
+        // Played together, they sound as the clip did.
+        let stems_only = render(&s, |c| matches!(c.source, ClipSource::Audio { .. }) && c.track != 1);
+        let clip_only = render(&s, |c| *c == source);
+        let off = apart(&stems_only, &clip_only);
+        assert!(clip_only.peak() > 0.1 && off < 1e-3, "the stems play {off} off the clip");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_channels_automation_drives_the_stems_as_it_does_the_clip() {
+        let (mut s, dir, i) = session("automation");
+        let ClipSource::Audio { channel } = s.project.clips[i].source else { panic!("not audio") };
+        let source = s.project.clips[i].clone();
+        // Two level curves over the clip, placed in the playlist the other way round from how
+        // they were made: where both play, the one placed last does.
+        let curve = |s: &mut Session, target: Value, value: f32| {
+            let made = s.execute("automation.add", &json!({"target": target, "place": true, "points": [[0, value], [800, value]]})).unwrap();
+            made["clip"].as_u64().unwrap() as usize
+        };
+        let low = curve(&mut s, json!({"type": "channel-volume", "channel": channel}), 0.2);
+        let high = curve(&mut s, json!({"type": "channel-volume", "channel": channel}), 0.9);
+        s.edit().clips.swap(low, high);
+        // And the channel's pitch moved by a curve where the clip starts.
+        curve(&mut s, json!({"type": "channel-pitch", "channel": channel}), 0.75);
+        let before = s.project.clone();
+        let stems_only = |s: &Session| render(s, |c| matches!(c.source, ClipSource::Audio { .. }) && c.track != 1);
+        let clip_only = render(&s, |c| *c == source);
+        assert!(clip_only.peak() > 0.05, "the clip sounds");
+        separated(&mut s, json!({"clip": i})).unwrap();
+        let off = apart(&stems_only(&s), &clip_only);
+        assert!(off < 1e-3, "the stems play {off} off the clip");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(*s.project, *before);
         let _ = std::fs::remove_dir_all(dir);
     }
 

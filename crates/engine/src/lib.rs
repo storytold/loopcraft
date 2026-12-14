@@ -724,8 +724,10 @@ impl Session {
     pub fn control(&mut self, method: &str, p: &Value) -> Option<std::result::Result<Value, String>> {
         // A host with no frames of its own (the headless MCP server) carries its jobs on here. Not
         // before a cancel: a job that ended since the caller last looked would be placed by it.
+        // One with frames (the desktop app) does it there, after the frame's input.
         let command = p.get("command").and_then(Value::as_str);
-        if !(method == "engine.execute" && command == Some("job.cancel")) {
+        let cancel = method == "engine.execute" && command == Some("job.cancel");
+        if !(self.jobs.framed || cancel) {
             self.poll_jobs();
         }
         Some(match method {

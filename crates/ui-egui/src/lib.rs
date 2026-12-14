@@ -707,9 +707,12 @@ impl LoopcraftApp {
         self.updates.startup();
     }
 
-    pub fn new(session: Session) -> Self {
+    pub fn new(mut session: Session) -> Self {
         #[cfg(test)]
         rig::scratch_data();
+        // Jobs move on in the frame, once the render strip has read a press on a Cancel button
+        // (`jobs::show`): a control request answered before it leaves them alone.
+        session.jobs.framed = true;
         LoopcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             updates: Default::default(),
