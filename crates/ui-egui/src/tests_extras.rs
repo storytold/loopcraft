@@ -292,7 +292,13 @@ fn stem_separation_takes_the_audio_clip_selected_in_the_playlist() {
         }
     }
 
+    // The project is saved in a folder of its own, where the job would write its stems; nothing
+    // the session does reads or writes the runner's own data folder.
+    scratch_data();
+    let dir = std::env::temp_dir().join(format!("loopcraft-ui-stems-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     let mut session = Session::default();
+    session.path = Some(dir.join("song.loopproj").to_string_lossy().into_owned());
     session.add_sample("tone.wav", AudioBuffer { sample_rate: 8000, channels: vec![(0..4000).map(|i| (i as f32 * 0.3).sin() * 0.5).collect()] });
     let clip = session.execute("record.import", &json!({"path": "tone.wav", "tick": 0, "track": 1})).unwrap()["clip"].as_u64().unwrap() as usize;
     session.execute("playlist.addClip", &json!({"track": 2, "start": 0})).unwrap();
@@ -323,4 +329,5 @@ fn stem_separation_takes_the_audio_clip_selected_in_the_playlist() {
     pick(&mut rig);
     let job = rig.app().session.jobs.finished.iter().find(|job| job.label.contains("stems")).map(|job| job.result.clone());
     assert!(matches!(&job, Some(Err(e)) if e.contains("the test model")), "{job:?} {}", rig.app().status);
+    let _ = std::fs::remove_dir_all(dir);
 }
