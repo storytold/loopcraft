@@ -954,7 +954,6 @@ impl Vst3 {
 /// and position in samples and in quarter notes. No loop, and no clock but the song's, is told.
 fn context_of(t: &Transport, rate: f64) -> ProcessContext {
     use ProcessContext_::StatesAndFlags_ as flag;
-    let samples = |secs: f64| if (secs * rate).is_finite() { (secs * rate).round() as i64 } else { 0 };
     let music = |quarters: f64| if quarters.is_finite() { quarters } else { 0.0 };
     #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
     let known = (flag::kTempoValid | flag::kTimeSigValid | flag::kProjectTimeMusicValid | flag::kBarPositionValid) as u32;
@@ -963,7 +962,8 @@ fn context_of(t: &Transport, rate: f64) -> ProcessContext {
     ProcessContext {
         state: known | playing,
         sampleRate: rate,
-        projectTimeSamples: samples(t.seconds),
+        // The render's own count of frames: one played is one more, however the seconds round.
+        projectTimeSamples: t.samples.max(0),
         systemTime: 0,
         continousTimeSamples: 0,
         projectTimeMusic: music(t.quarters),

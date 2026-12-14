@@ -246,10 +246,61 @@ fn the_time_a_hosted_plugin_is_told_runs_on_through_a_tempo_change() {
     let told = clocked(62);
     for (n, (_, t)) in told.iter().enumerate() {
         assert!((t.seconds - (n * 256) as f64 / 8000.0).abs() < 1e-9, "block {n}: {t:?}");
-        assert_eq!((t.seconds * 8000.0).round(), (n * 256) as f64, "block {n} in samples");
+        assert_eq!(t.samples, (n * 256) as i64, "block {n} in samples");
     }
     let last = told.last().map(|(_, t)| *t).unwrap_or_default();
     assert!(last.quarters > 9.5 && (last.tempo - 60.0).abs() < 0.01, "past the change: {last:?}");
+}
+
+#[test]
+fn a_hosted_plugin_is_told_every_frame_played_from_a_seek_half_way_between_two() {
+    // Tick 12 at 128 BPM is 2812.5 frames in at 48 kHz: rounded once, then 256 frames a block.
+    let mut p = Project { tempo: 128.0, ..project() };
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 67), true);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 48000.0);
+    r.seek(12.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    for _ in 0..4 {
+        r.render(&mut out);
+    }
+    let samples: Vec<i64> = clocked(67).iter().map(|(_, t)| t.samples).collect();
+    assert_eq!(samples, [2813, 3069, 3325, 3581], "each block exactly the 256 frames played after the one before");
+}
+
+#[test]
+fn staging_keeps_the_tempo_map_until_the_tempo_changes() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip};
+    let mut p = project();
+    p.automation.push(AutomationClip { target: Target::Tempo, points: vec![AutoPoint::at(0, 0.5), AutoPoint::at(PPQ, 0.25)], ..AutomationClip::default() });
+    p.clips.push(Clip {
+        track: 1,
+        start: 0,
+        len: PPQ,
+        offset: 0,
+        source: ClipSource::Automation { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    });
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000.0);
+    let first = r.tempos.clone();
+    // A mixer edit, or a note, leaves the tempo as it was: the map is kept, not made again.
+    p.mixer[1].volume = 0.25;
+    r.set_project(Arc::new(p.clone()));
+    assert!(Arc::ptr_eq(&first, &r.tempos), "kept across an edit that leaves the tempo alone");
+    // The stored tempo, a tempo clip's curve, its place or a mute on its track each make it anew.
+    let edits: [fn(&mut Project); 4] =
+        [|p| p.tempo = 90.0, |p| p.automation[0].points[1].value = 0.75, |p| p.clips[0].start = PPQ, |p| p.tracks[1].muted = true];
+    for edit in edits {
+        let before = r.tempos.clone();
+        let mut changed = p.clone();
+        edit(&mut changed);
+        r.set_project(Arc::new(changed.clone()));
+        assert!(!Arc::ptr_eq(&before, &r.tempos), "made anew");
+        assert_eq!(r.tempos.secs(&changed, f64::from(PPQ)), TempoMap::of(&changed).secs(&changed, f64::from(PPQ)));
+        r.set_project(Arc::new(p.clone()));
+    }
 }
 
 #[test]

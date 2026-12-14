@@ -274,7 +274,7 @@ fn a_plugin_is_told_where_the_song_is() {
     let mut half = copy(&HALF, &[]);
     let (mut l, mut r) = (vec![0.0f32; 32], vec![0.0f32; 32]);
     // Playing at 90 BPM in 3/4, a quarter note into the fourth bar (its first beat at 9 quarters).
-    let at = Transport { playing: true, tempo: 90.0, beats: 3, unit: 4, quarters: 10.0, bar_start: 9.0, bar: 3, seconds: 10.0 * 60.0 / 90.0 };
+    let at = Transport { playing: true, tempo: 90.0, beats: 3, unit: 4, quarters: 10.0, bar_start: 9.0, bar: 3, seconds: 10.0 * 60.0 / 90.0, samples: 320_000 };
     half.process(&[], &at, &mut l, &mut r);
     let Some(told) = TOLD.with(Cell::get) else { panic!("a process context is handed over") };
     let known = (flag::kTempoValid | flag::kTimeSigValid | flag::kProjectTimeMusicValid | flag::kBarPositionValid) as u32;
@@ -284,7 +284,7 @@ fn a_plugin_is_told_where_the_song_is() {
     assert_eq!(told.state & flag::kContTimeValid as u32, 0, "no clock but the song's is told");
 
     // Stopped, and with what makes no sense in it: told as standing still, never as a nonsense time.
-    let broken = Transport { tempo: f64::NAN, quarters: f64::INFINITY, seconds: f64::NAN, beats: 0, unit: 0, ..Transport::default() };
+    let broken = Transport { tempo: f64::NAN, quarters: f64::INFINITY, seconds: f64::NAN, samples: -5, beats: 0, unit: 0, ..Transport::default() };
     half.process(&[], &broken, &mut l, &mut r);
     let Some(told) = TOLD.with(Cell::get) else { panic!("a process context is handed over") };
     assert_eq!(told.state, known, "not playing");

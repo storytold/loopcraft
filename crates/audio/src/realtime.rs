@@ -227,6 +227,8 @@ impl Live {
 /// ([`Renderer::basis`]), used after it is let go.
 pub struct Basis {
     project: Arc<Project>,
+    /// The project's tempo map: kept by a change that leaves the tempo as it was ([`TempoMap::fits`]).
+    tempos: Arc<TempoMap>,
     impulses: Arc<Impulses>,
     /// The files the impulse responses are made from.
     bank: Arc<SampleBank>,
@@ -241,7 +243,7 @@ pub struct Basis {
 /// A change made ready for [`Renderer::install`], and afterwards what it replaced.
 pub struct Staged {
     /// The project, its copy for automation, its bar map and its tempo map.
-    project: Option<(Arc<Project>, Option<Live>, Bars, TempoMap)>,
+    project: Option<(Arc<Project>, Option<Live>, Bars, Arc<TempoMap>)>,
     /// Per insert: its new effect chain, or one not built where the renderer keeps its own.
     fx: Vec<FxChain>,
     /// The delays that make up for the effects that look ahead, when they are not the ones before.
@@ -294,16 +296,9 @@ impl Basis {
         ids.sort_unstable();
         let rack = Some((enveloping, ids));
         let envelopes = self.moved(&project);
-        Staged {
-            fx,
-            pdc,
-            scratch,
-            rate: None,
-            lanes,
-            rack,
-            envelopes,
-            project: Some((project.clone(), Live::of(&project), project.bars(), TempoMap::of(&project))),
-        }
+        // The tempo map is made again only when the tempo or what automates it changed.
+        let tempos = if TempoMap::fits(&self.project, &project) { self.tempos.clone() } else { Arc::new(TempoMap::of(&project)) };
+        Staged { fx, pdc, scratch, rate: None, lanes, rack, envelopes, project: Some((project.clone(), Live::of(&project), project.bars(), tempos)) }
     }
 
     /// Makes the renderer ready for an output at `rate`: every effect chain and the impulse
@@ -367,6 +362,7 @@ impl Renderer {
     pub fn basis(&self) -> Basis {
         Basis {
             project: self.project.clone(),
+            tempos: self.tempos.clone(),
             impulses: self.impulses.clone(),
             bank: self.bank.clone(),
             rate: self.sample_rate,

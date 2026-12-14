@@ -241,7 +241,7 @@ fn a_plugin_is_told_where_the_song_is() {
     let mut half = load("test.half", &[]);
     let (mut l, mut r) = (vec![0.0f32; 32], vec![0.0f32; 32]);
     // Playing at 90 BPM in 3/4, a quarter note into the fourth bar (its first beat at 9 quarters).
-    let at = Transport { playing: true, tempo: 90.0, beats: 3, unit: 4, quarters: 10.0, bar_start: 9.0, bar: 3, seconds: 10.0 * 60.0 / 90.0 };
+    let at = Transport { playing: true, tempo: 90.0, beats: 3, unit: 4, quarters: 10.0, bar_start: 9.0, bar: 3, seconds: 10.0 * 60.0 / 90.0, samples: 320_000 };
     half.process(&[], &at, &mut l, &mut r);
     let Some(told) = TOLD.with(Cell::get) else { panic!("a transport is handed over") };
     assert_eq!((told.header.type_, told.header.size as usize), (CLAP_EVENT_TRANSPORT, size_of::<clap_event_transport>()));

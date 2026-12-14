@@ -235,11 +235,14 @@ pub struct Renderer {
     /// is read on when an Envelope Controller asks whether it heard that note start ([`Envelope::listen`]).
     clock: f64,
     /// Where the time of a tick of the song is read off (as staged with the project: [`TempoMap`]).
-    tempos: TempoMap,
+    tempos: Arc<TempoMap>,
     /// The song's clock as the hosted plugins are told it: the seconds from the start of the song
     /// to the playhead at `clock_at` in `clock_mode`. Read off [`TempoMap`] where the playhead lands
     /// (a seek, a wrap, a jump), and while the song stands; moved on by the frames played from there.
+    /// The same clock in frames at the render's rate (`clock_frames`), rounded where it is read off
+    /// the map and moved on by whole frames, so a plugin counting samples sees each one played.
     secs: f64,
+    clock_frames: i64,
     clock_at: f64,
     clock_mode: PlayMode,
     /// The block's tempo, for the transports [`Renderer::advance`] notes.
@@ -393,8 +396,10 @@ impl Renderer {
             gate_seq: 0,
             enveloping: false,
             clock: 0.0,
-            tempos: TempoMap::default(),
+            // The map of the project it is made with, which staging it then keeps.
+            tempos: Arc::new(TempoMap::of(&project)),
             secs: 0.0,
+            clock_frames: 0,
             // Read off the map at the first block.
             clock_at: f64::NAN,
             clock_mode: PlayMode::Pattern(0),
@@ -1292,6 +1297,7 @@ impl Renderer {
             self.parts(frame, frame + n, tps);
             self.pos = t1;
             self.secs += n as f64 / f64::from(self.sample_rate);
+            self.clock_frames = self.clock_frames.saturating_add(n as i64);
             self.clock_at = t1;
             frame += n;
             if let Some((at, marker)) = stop.filter(|(at, _)| t1 >= *at) {
@@ -1319,6 +1325,9 @@ impl Renderer {
                 PlayMode::Song => self.tempos.secs(&self.project, self.pos),
                 PlayMode::Pattern(_) => self.pos / f64::from(PPQ) * 60.0 / f64::from(sane_tempo(self.project.tempo)),
             };
+            // Rounded to a frame once, here: from here on whole frames are added to it.
+            // (A float cast to an integer saturates, and is 0 for what is not a number.)
+            self.clock_frames = (self.secs * f64::from(self.sample_rate)).round() as i64;
             (self.clock_at, self.clock_mode) = (self.pos, self.mode);
         }
     }
@@ -1332,9 +1341,11 @@ impl Renderer {
             if at >= to {
                 break;
             }
-            let ahead = at.saturating_sub(from) as f64;
-            let (pos, secs) = if tps > 0.0 { (self.pos + ahead * tps, self.secs + ahead / f64::from(self.sample_rate)) } else { (self.pos, self.secs) };
-            let transport = host_transport(pos, &self.metre(pos), self.block_tempo, tps > 0.0, secs);
+            let ahead = if tps > 0.0 { at.saturating_sub(from) } else { 0 };
+            let pos = self.pos + ahead as f64 * tps;
+            let secs = self.secs + ahead as f64 / f64::from(self.sample_rate);
+            let samples = self.clock_frames.saturating_add(ahead as i64);
+            let transport = host_transport(pos, &self.metre(pos), self.block_tempo, tps > 0.0, (secs, samples));
             self.transports.push(transport);
         }
     }
@@ -1773,9 +1784,9 @@ fn metre(bars: &Bars, mode: PlayMode, pos: f64) -> Section {
     if mode == PlayMode::Song { *bars.at(pos as Tick) } else { bars.base }
 }
 
-/// Where the song is at tick `pos`, `secs` from its start, in the section `metre` of the time
-/// signature, at `tempo`, as a hosted plugin is told it ([`hosted::Transport`]).
-fn host_transport(pos: f64, metre: &Section, tempo: f32, playing: bool, secs: f64) -> hosted::Transport {
+/// Where the song is at tick `pos`, `secs` seconds and `samples` frames from its start, in the
+/// section `metre` of the time signature, at `tempo`, as a hosted plugin is told it ([`hosted::Transport`]).
+fn host_transport(pos: f64, metre: &Section, tempo: f32, playing: bool, (secs, samples): (f64, i64)) -> hosted::Transport {
     let pos = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
     let (from, len) = (f64::from(metre.tick), f64::from(metre.len.max(1)));
     let bars = ((pos - from) / len).floor().max(0.0);
@@ -1791,6 +1802,7 @@ fn host_transport(pos: f64, metre: &Section, tempo: f32, playing: bool, secs: f6
         bar_start: (from + bars * len) / ppq,
         bar: metre.bar.saturating_add(bars as u32),
         seconds: if secs.is_finite() { secs.max(0.0) } else { 0.0 },
+        samples: samples.max(0),
     }
 }
 
@@ -1893,6 +1905,19 @@ impl TempoMap {
             })
             .collect();
         TempoMap(knots)
+    }
+
+    /// Whether the map of `was` is that of `now` too: both have the same stored tempo and the same
+    /// tempo clips, on tracks muted alike. (The rest of a project, however large, is not compared.)
+    pub(crate) fn fits(was: &Project, now: &Project) -> bool {
+        fn tempo_clips(p: &Project) -> impl Iterator<Item = (&Clip, Option<bool>, &loopcraft_project::AutomationClip)> {
+            p.clips.iter().filter_map(move |clip| {
+                let ClipSource::Automation { index } = clip.source else { return None };
+                let auto = p.automation.get(index).filter(|auto| auto.target == Target::Tempo)?;
+                Some((clip, p.tracks.get(clip.track).map(|t| t.muted), auto))
+            })
+        }
+        std::ptr::eq(was, now) || (was.tempo.to_bits() == now.tempo.to_bits() && tempo_clips(was).eq(tempo_clips(now)))
     }
 
     /// Seconds from the start of the song to `tick` of `project` (the one it is the map of).

@@ -57,12 +57,14 @@ pub struct Transport {
     pub bar: u32,
     /// The playhead in seconds from the start, through every tempo change on the way.
     pub seconds: f64,
+    /// The same in frames at the render's rate: whole frames, moved on by the frames played.
+    pub samples: i64,
 }
 
 impl Default for Transport {
     /// Standing still at the start, at 120 BPM in 4/4.
     fn default() -> Self {
-        Transport { playing: false, tempo: 120.0, beats: 4, unit: 4, quarters: 0.0, bar_start: 0.0, bar: 0, seconds: 0.0 }
+        Transport { playing: false, tempo: 120.0, beats: 4, unit: 4, quarters: 0.0, bar_start: 0.0, bar: 0, seconds: 0.0, samples: 0 }
     }
 }
 
