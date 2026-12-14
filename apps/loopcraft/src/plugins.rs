@@ -5,8 +5,14 @@ use loopcraft_ui_egui::PluginHost;
 
 /// Makes the host what loads installed plugins, and the calling thread (the one eframe runs the
 /// interface on) the one they are made on. Before the session is made: a project opened at the
-/// start loads its plugins with it.
+/// start loads its plugins with it. Raises the open-files limit first: a plugin with a big sample
+/// library goes past the usual one.
 pub fn install() {
+    match loopcraft_plugins::open_files::raise() {
+        Ok(Some((before, after))) => log::info!("open-files limit raised from {before} to {after}"),
+        Ok(None) => {}
+        Err(e) => log::warn!("open-files limit left as it was: {e}"),
+    }
     loopcraft_plugins::claim_main_thread();
     loopcraft_plugins::install();
 }
