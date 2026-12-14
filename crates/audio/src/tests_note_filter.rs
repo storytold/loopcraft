@@ -32,7 +32,7 @@ fn project(kind: PluginKind, set: &[(usize, f32)], settings: &[(&str, f32)], not
     for (id, value) in settings {
         assert!(channel.settings.set(id, *value), "{id}");
     }
-    let ch = p.add_channel(channel);
+    let ch = p.add_channel(channel).unwrap();
     let id = p.channels[ch].id;
     let len = notes.iter().map(|n| n.start + n.len).max().unwrap_or(96);
     p.patterns[0].notes.insert(id, notes);
@@ -206,7 +206,7 @@ fn distant_echoes_of_many_channels_never_crowd_out_a_notes_filter() {
             for (id, value) in glide {
                 assert!(silent.settings.set(id, value));
             }
-            let ch = p.add_channel(silent);
+            let ch = p.add_channel(silent).unwrap();
             let id = p.channels[ch].id;
             p.patterns[0].notes.insert(id, crowd().collect());
         }
@@ -215,7 +215,7 @@ fn distant_echoes_of_many_channels_never_crowd_out_a_notes_filter() {
             for (id, value) in glide {
                 assert!(child.settings.set(id, value));
             }
-            let child = p.add_channel(child);
+            let child = p.add_channel(child).unwrap();
             let child = p.channels[child].id;
             for ch in p.channels.iter_mut().filter(|ch| ch.settings.mono()) {
                 ch.settings.layer = vec![child];
@@ -310,20 +310,20 @@ fn a_full_queue_keeps_a_ninth_layered_destinations_notes_in_order_at_any_block_s
     let crowd = [("mono", 1.0), ("porta", 5.0), ("echoes", 16.0), ("echo_time", 0.0), ("echo_feedback", 1.0)];
     let mut ids = Vec::new();
     for _ in 0..24 {
-        let ch = p.add_channel(channel(0.0, &crowd));
+        let ch = p.add_channel(channel(0.0, &crowd)).unwrap();
         ids.push(p.channels[ch].id);
     }
     let heard = [("mono", 1.0), ("porta", 5.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
     let layer: Vec<u32> = (0..9)
         .map(|i| {
             let ch = if i < 8 { channel(0.0, &[("mono", 1.0), ("porta", 5.0)]) } else { channel(1.0, &heard) };
-            let ch = p.add_channel(ch);
+            let ch = p.add_channel(ch).unwrap();
             p.channels[ch].id
         })
         .collect();
     let mut parent = channel(0.0, &[]);
     parent.settings.layer = layer;
-    let parent = p.add_channel(parent);
+    let parent = p.add_channel(parent).unwrap();
     let parent = p.channels[parent].id;
     let notes = vec![
         Note { key: 48, start: 0, len: 200, ..Note::default() },
@@ -428,7 +428,7 @@ fn a_waiting_echo_follows_its_channel_when_the_rack_is_reordered() {
     let set = [("mono", 1.0), ("porta", 5.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
     let (p, bank) = project(PluginKind::TripleOsc, &[], &set, vec![Note { key: 48, start: 0, len: 100, ..Note::default() }]);
     let mut p = (*p).clone();
-    let other = p.add_channel(Channel { volume: 0.0, plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() });
+    let other = p.add_channel(Channel { volume: 0.0, plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() }).unwrap();
     let other = p.channels[other].id;
     p.patterns[0].notes.insert(other, vec![Note { key: 60, start: 0, len: 400, ..Note::default() }]);
     let mut moved = p.clone();
@@ -481,7 +481,7 @@ fn a_waiting_echo_keeps_the_time_it_was_given_when_the_echo_time_changes() {
 #[test]
 fn a_full_waiting_list_lets_only_the_latest_go() {
     let event = Event { channel: 0, at: 0.0, key: 60, vel: 1.0, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, len: 1.0 };
-    let w = |frame: u64| Waiting { frame, order: frame, channel: 1, event, tps: 1.0, played: None, seed: 0 };
+    let w = |frame: u64| Waiting { frame, order: frame, channel: 1, event, tps: 1.0, played: None, seed: 0, lane: 0 };
     let (mut heap, mut cut) = (std::collections::BinaryHeap::with_capacity(8), None);
     for frame in (1..=8).map(|i| i * 10) {
         wait_for(&mut heap, &mut cut, 8, w(frame));

@@ -15,7 +15,7 @@ use loopcraft_project::{
 use crate::analyser::Analyser;
 use crate::hosted::Hosts;
 use crate::impulse::Impulses;
-use crate::more::{Ctx, More, Song, run};
+use crate::more::{Ctx, Envelope, More, Song, run};
 use crate::{cost, cutoff_hz, key_ratio};
 
 enum State {
@@ -365,7 +365,15 @@ impl FxChain {
         }
     }
 
-    /// The level the Peak Controller in `slot` has followed its input to, as of the last block.
+    /// The Envelope Controller in `slot`, for the renderer to run over the notes of a block.
+    pub(crate) fn envelope(&mut self, slot: usize) -> Option<&mut Envelope> {
+        match self.slots.get_mut(slot) {
+            Some((_, State::More(More::Envelope(envelope)))) => Some(envelope),
+            _ => None,
+        }
+    }
+
+    /// The level the controller in `slot` has followed its input or its notes to, as of the last block.
     pub fn level(&self, slot: usize) -> Option<f32> {
         match self.slots.get(slot) {
             Some((_, State::More(more))) => more.level(),
@@ -400,8 +408,10 @@ impl FxChain {
             // Smart disable: silence in and, for long enough, silence out is passed through as it
             // is, and the first block with sound in it is processed whole. The effect's memory
             // stays as it was (a free-running LFO stands still meanwhile).
+            // A Lo-Fi with hiss or crackle sounds on its own while the song runs: it wakes as the
+            // song starts, whatever comes in.
             if slot.smart_disable {
-                if !silent(l, r) {
+                if !silent(l, r) || (kind == PluginKind::LoFi && crate::lofi::LoFi::sounds(&slot.plugin, &song)) {
                     *quiet = 0;
                 } else if *quiet >= sleep_after(slot, sr) {
                     continue;

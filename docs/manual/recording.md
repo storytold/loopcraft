@@ -33,6 +33,9 @@ recording was checked against a scripted clock; what needs a device was not.
   - **Pitch wheel**: bends the selected channel by up to its **Bend range** (a channel setting, two
     semitones unless set) either way; it goes back to the middle when you select another channel.
     A plugin instrument is handed the wheel and bends by its own range.
+  - The pedal and the wheel can be [linked to a parameter](automation.md#midi-controller-links)
+    instead: while **Remote control** is on, a linked one moves its parameter and no longer holds or
+    bends the notes. Taking over, it lets go of the keys the pedal held and of the bend.
   - **Aftertouch**: channel and key pressure go to a plugin instrument (CLAP; key pressure only for
     VST3). The built-in instruments do not answer to it.
 
@@ -184,7 +187,7 @@ It listens on the MIDI inputs switched on in the settings.
 - A song left to go round at its end (no loop region) makes one long take, not a take per pass.
 - Arming follows a track's place: inserting or deleting a track above the armed one moves the light.
 - MIDI notes, the pedal, the wheel and pressure are taken once a screen frame, so they can sound up
-  to a frame late. Controller knobs are handled by
-  [controller links](automation.md#midi-controller-links); the sustain pedal is not one of them.
+  to a frame late. Controller knobs, and a linked pedal or wheel, are handled by
+  [controller links](automation.md#midi-controller-links).
 - A VST3 instrument is not handed channel pressure or the pitch wheel.
 - MIDI output is timed by the screen frame, not the sample.

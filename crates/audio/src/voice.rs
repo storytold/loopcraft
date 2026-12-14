@@ -550,6 +550,9 @@ pub(crate) struct Voice {
     /// The performance lane (playlist track) whose launched clip started it, counted from 1; 0
     /// for every other note ([`crate::perform`]).
     pub lane: usize,
+    /// The order its note was started in, which the Envelope Controllers know it by (the
+    /// renderer's gate of it); 0 for a voice no controller hears (an audio clip's).
+    pub cue: u64,
     /// Frames until another note cuts it off (mono, a cut group, the polyphony limit).
     choke: f64,
     env: Option<Env>,
@@ -794,6 +797,7 @@ impl Voice {
             gate,
             played: None,
             lane: 0,
+            cue: 0,
             choke: f64::INFINITY,
             env,
             fade: None,
@@ -818,7 +822,7 @@ impl Voice {
     /// a block from then on, so a parameter that is automated or turned by hand moves a held note.
     /// Oscillators and filters keep their state: the tone moves, nothing restarts.
     /// shortcut: the tone moves in steps of a block and only for the Triple Osc, Bass Line, FM,
-    /// SuperSaw and the Wavetable's position, LFO and filter (every other instrument still reads
+    /// SuperSaw, the Wavetable's position, LFO and filter and the String Ensemble's vibrato depth (every other instrument still reads
     /// its parameters as a note starts); ramp inside the block if a sweep is heard to step.
     pub fn follow(&mut self, ch: &Channel) {
         const SPREAD: [f32; 7] = [-0.11, -0.063, -0.02, 0.0, 0.02, 0.063, 0.11];
@@ -873,6 +877,7 @@ impl Voice {
                 }
                 (filter.1, filter.2) = low_pass(1, 2);
             }
+            (Source::Strings(ensemble), PluginKind::Strings) => ensemble.follow(p),
             (Source::Sample(_), PluginKind::Sampler) => {
                 if let Some(sculpt) = &mut self.sculpt {
                     sculpt.follow(p, shift);
@@ -971,6 +976,12 @@ impl Voice {
     /// Whether the note has started and is still held at block frame `at`.
     pub fn held_at(&self, at: usize) -> bool {
         self.fade.is_none() && self.delay <= at && self.delay as f64 + self.gate.min(self.choke) > at as f64
+    }
+
+    /// The block frame where another note cuts it off (a choke or a fade out), or infinity.
+    pub fn cut_at(&self) -> f64 {
+        let faded = self.fade.map_or(f64::INFINITY, |(gain, dec)| if dec > 0.0 { f64::from((gain - 1.0).max(0.0) / dec) } else { 0.0 });
+        self.delay as f64 + self.choke.min(faded).max(0.0)
     }
 
     /// Cuts the note off at block frame `at`, with the fade of a fast release; a note that starts
