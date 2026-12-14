@@ -32,7 +32,7 @@ use clap_sys::plugin::clap_plugin;
 use clap_sys::process::clap_process;
 use clap_sys::stream::{clap_istream, clap_ostream};
 use clap_sys::version::{CLAP_VERSION, clap_version_is_compatible};
-use loopcraft_audio::hosted::{Note, Plugin as Played, Touch, Transport};
+use loopcraft_audio::hosted::{Note, Plugin as Played, Saver, Touch, Transport};
 
 use crate::{guard, main_thread};
 
@@ -889,8 +889,12 @@ impl Played for Clap {
     }
 
     fn save(&mut self) -> Option<Vec<u8>> {
+        self.saver().and_then(|read| read())
+    }
+
+    fn saver(&self) -> Option<Saver> {
         let instance = self.instance.clone()?;
-        main_thread::run(move || instance.save()).ok().flatten()
+        Some(Box::new(move || main_thread::run(move || instance.save()).ok().flatten()))
     }
 
     fn handle(&self) -> u64 {

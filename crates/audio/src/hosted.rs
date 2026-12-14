@@ -84,6 +84,12 @@ pub trait Plugin: Send {
     fn save(&mut self) -> Option<Vec<u8>> {
         None
     }
+    /// What reads its state as [`Plugin::save`] does without holding the copy's lock: a plugin's
+    /// own state call waits for the main thread, which takes the lock to save the project, so a
+    /// worker that holds it waiting would hold that up. `None`: it is read with the lock held.
+    fn saver(&self) -> Option<Saver> {
+        None
+    }
     /// What the host names this copy by, for the interface to show its editor; 0 for none.
     fn handle(&self) -> u64 {
         0
@@ -91,6 +97,9 @@ pub trait Plugin: Send {
 }
 
 pub type Shared = Arc<Mutex<Box<dyn Plugin>>>;
+
+/// Reads a copy's state off its lock ([`Plugin::saver`]).
+pub type Saver = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
 
 /// What loads installed plugins: the host's.
 pub trait Loader: Send + Sync {
@@ -124,8 +133,12 @@ fn note_delay(uid: u64, frames: usize) {
     }
 }
 
-/// Names the copies the real-time render plays ([`LIVE`]).
+/// Names the copies the real-time render plays ([`LIVE`]), and the delays they reported
+/// ([`DELAYS`]): those of copies loaded since for another rate, and not played, are forgotten.
 pub fn set_live(hosts: &Arc<Hosts>) {
+    for (uid, frames) in &hosts.delays {
+        note_delay(*uid, *frames);
+    }
     *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(hosts.clone());
 }
 
@@ -161,6 +174,8 @@ pub struct Hosts {
     live: HashMap<u64, (Identity, Shared)>,
     failed: HashMap<u64, (Identity, String)>,
     rate: f32,
+    /// The frames each loaded copy delays what passes through it, as it said when it was loaded.
+    delays: Vec<(u64, usize)>,
 }
 
 impl Hosts {
@@ -174,6 +189,8 @@ impl Hosts {
             let kept = old.live.get(&entry.uid).filter(|(was, _)| *was == identity);
             if let Some((_, shared)) = kept.filter(|_| old.rate == rate) {
                 hosts.live.insert(entry.uid, (identity, shared.clone()));
+                let said = old.delays.iter().find(|(uid, _)| *uid == entry.uid).map_or_else(|| delay(entry.uid), |(_, frames)| *frames);
+                hosts.delays.push((entry.uid, said));
                 continue;
             }
             // One that would not load is not tried again until it names another plugin.
@@ -187,11 +204,13 @@ impl Hosts {
                     .as_ref()
                     .and_then(|live| live.live.get(&entry.uid).filter(|(was, _)| *was == identity).map(|(_, shared)| shared.clone()))
             };
-            let state = kept.map(|(_, shared)| shared.clone()).or_else(live).and_then(|shared| lock(&shared).save()).unwrap_or_else(|| entry.state_bytes());
+            let state = kept.map(|(_, shared)| shared.clone()).or_else(live).and_then(|shared| state_of(&shared)).unwrap_or_else(|| entry.state_bytes());
             let loaded = LOADER.get().ok_or_else(|| "this build of LoopCraft does not load installed plugins".to_string());
             match loaded.and_then(|loader| loader.load(entry, &state, rate, MAX_BLOCK)) {
                 Ok(plugin) => {
-                    note_delay(entry.uid, plugin.latency().min(MAX_DELAY));
+                    let said = plugin.latency().min(MAX_DELAY);
+                    note_delay(entry.uid, said);
+                    hosts.delays.push((entry.uid, said));
                     hosts.live.insert(entry.uid, (identity, Arc::new(Mutex::new(plugin)))).map(drop)
                 }
                 Err(reason) => hosts.failed.insert(entry.uid, (identity, reason)).map(drop),
@@ -245,4 +264,13 @@ impl Hosts {
 
 fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, Box<dyn Plugin>> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The state of `shared` as it saves it, read off its lock where it can be ([`Plugin::saver`]).
+fn state_of(shared: &Shared) -> Option<Vec<u8>> {
+    let saver = lock(shared).saver();
+    match saver {
+        Some(read) => read(),
+        None => lock(shared).save(),
+    }
 }

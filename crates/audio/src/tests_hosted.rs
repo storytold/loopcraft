@@ -70,6 +70,38 @@ impl Hosted for Touched {
     }
 }
 
+/// The stand-in whose state is read as an installed plugin's is, off its lock ([`Hosted::saver`]):
+/// the read waits in [`SAVING`] (1 while it does) until the test lets it go (2).
+struct Saving;
+
+static SAVING: (Mutex<u8>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+impl Hosted for Saving {
+    fn process(&mut self, _notes: &[Note], _transport: &Transport, _l: &mut [f32], _r: &mut [f32]) {}
+
+    fn saver(&self) -> Option<hosted::Saver> {
+        Some(Box::new(|| {
+            let (state, changed) = &SAVING;
+            let mut state = state.lock().unwrap();
+            *state = 1;
+            changed.notify_all();
+            let state = changed.wait_while(state, |state| *state != 2).unwrap();
+            Some(vec![*state])
+        }))
+    }
+}
+
+/// The stand-in that is as late as its rate is in thousands of frames a second.
+struct Rated(f32);
+
+impl Hosted for Rated {
+    fn process(&mut self, _notes: &[Note], _transport: &Transport, _l: &mut [f32], _r: &mut [f32]) {}
+
+    fn latency(&self) -> usize {
+        (self.0 / 1000.0) as usize
+    }
+}
+
 /// The stand-in that keeps where the song was at each block it is handed, by its uid, in
 /// [`CLOCKED`], with the sample rate it was loaded at (what a VST3 plugin is told with it).
 struct Clock(u64, f32);
@@ -113,6 +145,8 @@ impl Loader for Stand {
             "half" => Ok(Box::new(Half)),
             "touched" => Ok(Box::new(Touched)),
             "clock" => Ok(Box::new(Clock(entry.uid, rate))),
+            "saving" => Ok(Box::new(Saving)),
+            "rated" => Ok(Box::new(Rated(rate))),
             "late" => Ok(Box::new(Late(std::iter::repeat_n((0.0, 0.0), LATE).collect()))),
             _ => Err(format!("no plugin {}", entry.id)),
         }
@@ -322,6 +356,76 @@ fn a_hosted_plugin_is_told_the_frames_at_the_new_rate_when_the_rate_changes_whil
 }
 
 #[test]
+fn notes_held_across_a_change_of_rate_go_on_on_the_new_copy_and_end_where_they_would_have() {
+    // A note of the pattern half a second long (a quarter at 120 BPM), and a key held down live.
+    let mut p = project();
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: PPQ, vel: 1.0, ..Placed::default() }]);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 44100.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 100];
+    for _ in 0..100 {
+        r.render(&mut out);
+    }
+    r.note_on(0, 72, 0.5);
+    r.render(&mut out);
+    assert!((out[0] - 0.75).abs() < 1e-4, "both sound: {}", out[0]);
+    // The output goes to 48 kHz with 10 100 of the note's 22 050 frames played: 11 950 left, which
+    // are 13 006.8 at 48 kHz. The instrument is loaded again for it.
+    let staged = r.basis().retune(48000.0);
+    drop(r.install(staged));
+    let mut left: Vec<f32> = Vec::new();
+    for block in 0..150 {
+        if block == 140 {
+            r.note_off(0, 72);
+        }
+        r.render(&mut out);
+        left.extend(out.iter().step_by(2));
+    }
+    assert!((left[0] - 0.75).abs() < 1e-4, "both go on on the new copy: {}", left[0]);
+    let ends = left.iter().position(|x| (x - 0.75).abs() > 1e-4).unwrap_or(left.len());
+    assert!((13_005..=13_007).contains(&ends), "the pattern's note ends {ends} frames on");
+    assert!(left[ends..14_000].iter().all(|x| (x - 0.25).abs() < 1e-4), "the key held down holds on");
+    assert!(left[14_000..].iter().all(|x| *x == 0.0), "and ends when it is let go");
+}
+
+#[test]
+fn a_plugins_state_is_read_for_a_change_of_rate_without_holding_it() {
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("saving", 74), true);
+    let old = Arc::new(Hosts::build(&p, 44100.0, &Hosts::default()));
+    let shared = old.get(74).cloned().unwrap();
+    // The copies are loaded again at 48 kHz on a worker, which reads the old copy's state first...
+    let worker = {
+        let (p, old) = (p.clone(), old.clone());
+        std::thread::spawn(move || Hosts::build(&p, 48000.0, &old))
+    };
+    let (state, changed) = &SAVING;
+    drop(changed.wait_while(state.lock().unwrap(), |state| *state != 1).unwrap());
+    // ...while the project is saved: the copy is free for it.
+    assert!(shared.try_lock().is_ok(), "the copy is not held while its state is read");
+    let mut saved = p.clone();
+    old.store(&mut saved);
+    *state.lock().unwrap() = 2;
+    changed.notify_all();
+    assert!(worker.join().unwrap().get(74).is_some());
+}
+
+#[test]
+fn the_delays_named_are_those_of_the_plugins_that_play() {
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("rated", 75), true);
+    let playing = Arc::new(Hosts::build(&p, 48000.0, &Hosts::default()));
+    hosted::set_live(&playing);
+    // Copies loaded for another rate say other delays; until they play, the ones that do count.
+    let unplayed = Hosts::build(&p, 44100.0, &playing);
+    assert_eq!(hosted::delay(75), 44);
+    hosted::set_live(&playing);
+    assert_eq!(hosted::delay(75), 48);
+    drop(unplayed);
+}
+
+#[test]
 fn a_pause_keeps_the_time_a_hosted_plugin_is_told_and_a_seek_reads_it_anew() {
     // Quarter 8 at 120 BPM is four seconds in; the tempo then drops to 60, which would put it at eight.
     let mut r = clocked_song(69, 8000.0);
@@ -364,15 +468,26 @@ fn a_pause_marker_keeps_the_time_a_hosted_plugin_is_told() {
         r.render(&mut out);
     }
     r.set_project(Arc::new(Project { tempo: 60.0, ..(*r.project).clone() }));
-    // Two ticks at 60 BPM are 166.7 frames: 167 are played, and the playhead is put back on the marker.
+    // Two ticks at 60 BPM are 166.7 frames: 167 are played, the playhead is put back on the
+    // marker, and the rest of the block stands there, a block of its own.
     r.render(&mut out);
     assert!(!r.playing && r.pos == 770.0, "paused on the marker at {}", r.pos);
     r.render(&mut out);
     r.play();
     r.render(&mut out);
     r.render(&mut out);
-    let told: Vec<_> = clocked(70).into_iter().skip(125).map(|(_, t)| (t.playing, (t.seconds * 1e6).round() / 1e6, t.samples)).collect();
-    assert_eq!(told, [(true, 4.0, 32000), (false, 4.020875, 32167), (true, 4.020875, 32167), (true, 4.052875, 32423)]);
+    let told: Vec<_> = clocked(70).into_iter().skip(125).map(|(frames, t)| (frames, t.playing, (t.seconds * 1e6).round() / 1e6, t.samples)).collect();
+    let paused = (false, 4.020875, 32167);
+    assert_eq!(
+        told,
+        [
+            (167, true, 4.0, 32000),
+            (89, paused.0, paused.1, paused.2),
+            (256, paused.0, paused.1, paused.2),
+            (256, true, 4.020875, 32167),
+            (256, true, 4.052875, 32423)
+        ]
+    );
 }
 
 #[test]
@@ -399,6 +514,70 @@ fn a_hosted_plugin_is_told_the_tempo_where_a_loop_wraps_to() {
     let told: Vec<(f64, f64, f64)> = clocked(71).iter().map(|(_, t)| (t.quarters * f64::from(PPQ), t.tempo, t.seconds)).collect();
     let near = |(a, b, c): (f64, f64, f64), (x, y, z): (f64, f64, f64)| (a - x).abs() < 1e-9 && (b - y).abs() < 1e-9 && (c - z).abs() < 1e-9;
     assert!(near(told[0], (0.0, 120.0, 0.0)) && near(told[1], (6.144, 120.0, 0.032)), "the loop's start, its tempo, then on at it: {told:?}");
+}
+
+/// [`clocked_song`] with a 60 BPM tempo clip over quarters `from..to`; the stored tempo is 120.
+fn clocked_song_at_sixty(uid: u64, (from, to): (u32, u32)) -> Renderer {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip, TEMPO_RANGE};
+    let mut r = clocked_song(uid, 8000.0);
+    let mut p = (*r.project).clone();
+    let sixty = (60.0 - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
+    p.automation.push(AutomationClip { target: Target::Tempo, points: vec![AutoPoint::at(0, sixty)], ..AutomationClip::default() });
+    let source = ClipSource::Automation { index: 0 };
+    p.clips.push(Clip { track: 1, start: from * PPQ, len: (to - from) * PPQ, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    r.set_project(Arc::new(p));
+    r
+}
+
+/// 120 BPM at 8 kHz: ticks a frame.
+const AT_120: f64 = 120.0 * 96.0 / (60.0 * 8000.0);
+
+#[test]
+fn a_loop_that_wraps_inside_a_block_plays_on_at_the_tempo_where_it_starts() {
+    // The loop is the first eight quarters; the last four are under a 60 BPM clip, the first play
+    // at the stored 120. A block starts 100 frames or so before the loop's end.
+    let mut r = clocked_song_at_sixty(72, (4, 12));
+    r.set_loop(Some((0, 8 * PPQ)));
+    r.seek(f64::from(8 * PPQ) - 1.2);
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    r.render(&mut out);
+    // The plugin is handed the block up to the wrap at 60 BPM, then one from the loop's start at 120.
+    let told = clocked(72);
+    let [(before, up), (after, round)] = told.as_slice() else { panic!("two blocks: {told:?}") };
+    assert!(before + after == 256 && up.tempo == 60.0 && up.quarters < 8.0, "{told:?}");
+    assert!((round.quarters, round.tempo, round.seconds) == (0.0, 120.0, 0.0), "{round:?}");
+    // And the playhead moved on from the loop's start at 120 BPM, where the next block is told it is.
+    assert!((r.pos - *after as f64 * AT_120).abs() < 1e-9, "{} after {after} frames", r.pos);
+    r.render(&mut out);
+    let next = clocked(72).first().map(|(_, t)| *t).unwrap_or_default();
+    assert!((next.quarters * f64::from(PPQ) - *after as f64 * AT_120).abs() < 1e-9 && next.tempo == 120.0, "{next:?}");
+    assert!((next.seconds - *after as f64 / 8000.0).abs() < 1e-9, "{next:?}");
+}
+
+#[test]
+fn a_jump_that_waits_for_its_bar_lands_at_the_tempo_where_it_lands() {
+    // Under a 60 BPM clip over the first two bars, a jump marker on beat 3 waits for the bar line
+    // (quarter 4) and goes on to quarter 12, where the stored 120 BPM plays.
+    let mut r = clocked_song_at_sixty(73, (0, 8));
+    let jump = loopcraft_project::Marker { tick: 2 * PPQ, kind: MarkerKind::Jump, to: 12 * PPQ, ..Default::default() };
+    r.set_project(Arc::new(Project { markers: vec![jump], jumps: loopcraft_project::perform::Quantize::Bar, ..(*r.project).clone() }));
+    // From a tick in, so that the bar line falls inside a block (83.3 frames before 32000).
+    r.seek(1.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    // Four quarters at 60 BPM are four seconds: 32000 frames, and a little more.
+    for _ in 0..130 {
+        r.render(&mut out);
+    }
+    let told = clocked(73);
+    let landed = told.iter().position(|(_, t)| t.quarters >= 12.0).unwrap_or(told.len());
+    let ((before, up), (after, there)) = (told[landed - 1], told[landed]);
+    assert!(up.tempo == 60.0 && (up.quarters * f64::from(PPQ) + before as f64 * 0.012 - 4.0 * f64::from(PPQ)).abs() < 0.012, "up to the bar line: {up:?}");
+    // Where it lands is read off the song: eight quarters at 60 BPM, then four at 120, are 10 s.
+    assert!((there.quarters, there.tempo) == (12.0, 120.0) && (there.seconds - 10.0).abs() < 1e-9, "{there:?}");
+    let next = told[landed + 1].1;
+    assert!((next.quarters * f64::from(PPQ) - (12.0 * f64::from(PPQ) + after as f64 * AT_120)).abs() < 1e-9 && next.tempo == 120.0, "on at 120 BPM: {next:?}");
 }
 
 #[test]
@@ -488,8 +667,9 @@ fn the_time_a_hosted_plugin_is_told_never_runs_back_under_a_pulsing_tempo() {
 
 #[test]
 fn a_loop_that_wraps_many_times_a_block_tells_each_part_where_it_is_in_the_loop() {
-    // At 48 kHz and 522 BPM a loop of one tick wraps about seventy times before the second part of
-    // a long block: that part starts inside the loop.
+    // At 48 kHz and 522 BPM a loop of one tick wraps every 58 frames or so, well over a hundred
+    // times in a long block: the block ends at each wrap, and each the plugin is handed starts
+    // inside the loop.
     let mut p = Project { tempo: 522.0, ..project() };
     p.channels[0].plugin = Plugin::of_hosted(entry("clock", 66), true);
     let pattern = ClipSource::Pattern { index: 0 };
@@ -502,7 +682,8 @@ fn a_loop_that_wraps_many_times_a_block_tells_each_part_where_it_is_in_the_loop(
     let mut long = vec![0.0; 2 * (2 * hosted::MAX_BLOCK)];
     r.render(&mut long);
     let parts = clocked(66);
-    assert_eq!(parts.len(), 2);
+    assert!(parts.len() > 100, "{} blocks", parts.len());
+    assert_eq!(parts.iter().map(|(frames, _)| frames).sum::<usize>(), 2 * hosted::MAX_BLOCK, "every frame, once");
     for (_, t) in parts {
         let tick = t.quarters * f64::from(PPQ);
         assert!(t.playing && (f64::from(PPQ)..f64::from(PPQ) + 1.0).contains(&tick), "inside the loop: {t:?}");

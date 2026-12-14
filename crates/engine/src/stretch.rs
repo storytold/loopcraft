@@ -56,23 +56,52 @@ fn work(queue: &Mutex<Restretch>, renderer: &Mutex<Renderer>) {
                 }
             }
         };
-        let (old, responses, loaded, rate) = {
-            let r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
-            (r.stretched(), r.impulses(), r.hosts(), r.sample_rate())
-        };
-        let (made, responses) = (Arc::new(Stretched::build(&project, &bank, &old)), Arc::new(Impulses::build(&project, &bank, rate, &responses)));
-        let fresh = !loaded.fits(&project, rate);
-        let hosts = if fresh { Arc::new(Hosts::build(&project, rate, &loaded)) } else { loaded };
-        loopcraft_audio::hosted::set_live(&hosts);
-        // Plugins that were just loaded have said how late they are: the mixer's delays are planned
-        // again with that, off the renderer's lock like any staging.
-        let staged = fresh.then(|| renderer.lock().unwrap_or_else(PoisonError::into_inner).basis()).map(|basis| basis.stage(project.clone()));
-        let _replaced = {
-            let mut r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
-            let unstaged = staged.map(|staged| r.install(staged));
-            (r.set_stretched(made), r.set_impulses(responses), r.set_hosts(hosts), unstaged)
-        };
+        let made = make(renderer, &project, &bank);
+        commit(queue, renderer, (project, bank), made);
     }
+}
+
+/// What [`make`] made, for the renderer at `rate`.
+struct Made {
+    rate: f32,
+    stretched: Arc<Stretched>,
+    responses: Arc<Impulses>,
+    hosts: Arc<Hosts>,
+    staged: Option<loopcraft_audio::Staged>,
+}
+
+/// Makes what `project` plays at the renderer's rate, without holding the renderer.
+fn make(renderer: &Mutex<Renderer>, project: &Arc<Project>, bank: &Arc<SampleBank>) -> Made {
+    let (old, responses, loaded, rate) = {
+        let r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+        (r.stretched(), r.impulses(), r.hosts(), r.sample_rate())
+    };
+    let (stretched, responses) = (Arc::new(Stretched::build(project, bank, &old)), Arc::new(Impulses::build(project, bank, rate, &responses)));
+    let fresh = !loaded.fits(project, rate);
+    let hosts = if fresh { Arc::new(Hosts::build(project, rate, &loaded)) } else { loaded };
+    // Plugins that were just loaded have said how late they are: the mixer's delays are planned
+    // again with that, off the renderer's lock like any staging.
+    let staged = fresh.then(|| renderer.lock().unwrap_or_else(PoisonError::into_inner).basis()).map(|basis| basis.stage(project.clone()));
+    Made { rate, stretched, responses, hosts, staged }
+}
+
+/// Hands what was made to the renderer and names its plugins the live ones, unless the renderer
+/// changed rate meanwhile (the output device opened again at another, and loaded the plugins
+/// again for it): then all of it was made for the rate before, and `wanted` is asked for again.
+fn commit(queue: &Mutex<Restretch>, renderer: &Mutex<Renderer>, wanted: (Arc<Project>, Arc<SampleBank>), made: Made) {
+    let hosts = made.hosts.clone();
+    let _replaced = {
+        let mut r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+        if r.sample_rate() != made.rate {
+            drop(r);
+            // A newer request, if one came meanwhile, is the one that counts.
+            queue.lock().unwrap_or_else(PoisonError::into_inner).wanted.get_or_insert(wanted);
+            return;
+        }
+        let unstaged = made.staged.map(|staged| r.install(staged));
+        (r.set_stretched(made.stretched), r.set_impulses(made.responses), r.set_hosts(made.hosts), unstaged)
+    };
+    loopcraft_audio::hosted::set_live(&hosts);
 }
 
 /// The slowest tempo a sample is given: the slowest a project plays at.
@@ -235,5 +264,28 @@ mod tests {
             }
         }
         assert!(std::sync::Arc::ptr_eq(&before, &s.project));
+    }
+
+    #[test]
+    fn what_was_made_for_the_rate_before_the_output_changed_is_made_again_for_the_new_one() {
+        let (project, bank) = (Arc::new(Project::default()), Arc::new(SampleBank::new()));
+        let renderer = Mutex::new(Renderer::new(project.clone(), bank.clone(), 44100.0));
+        let queue = Mutex::new(Restretch::default());
+        // The worker makes what a command asks for at 44.1 kHz...
+        let made = make(&renderer, &project, &bank);
+        // ...while the output device opens at 48 kHz, its plugins loaded again for it...
+        {
+            let mut r = renderer.lock().unwrap();
+            let staged = r.basis().retune(48000.0);
+            drop(r.install(staged));
+        }
+        let opened = renderer.lock().unwrap().hosts();
+        // ...so what it made, for 44.1 kHz, is not handed over: the request goes again.
+        commit(&queue, &renderer, (project.clone(), bank.clone()), made);
+        assert!(Arc::ptr_eq(&renderer.lock().unwrap().hosts(), &opened), "the plugins stay those loaded at 48 kHz");
+        assert!(queue.lock().unwrap().wanted.is_some());
+        work(&queue, &renderer);
+        let r = renderer.lock().unwrap();
+        assert!(queue.lock().unwrap().wanted.is_none() && r.hosts().rate() == 48000.0 && r.impulses().rate() == 48000.0);
     }
 }
