@@ -665,9 +665,11 @@ impl Session {
     /// Runs a command by id. A failed command leaves the project untouched. Pass `"drag": "<key>"`
     /// in `params` to merge a continuous gesture (a knob drag) into one undo step.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
-        let result = self.run(id, params);
-        if result.is_ok() {
-            controllers::tweaked(self, id, params);
+        let mut result = self.run(id, params);
+        if let Ok(value) = &mut result
+            && let Some(failed) = controllers::tweaked(self, id, params)
+        {
+            controllers::warn(value, failed);
         }
         views::record(&mut self.log, id, params, result.as_ref().err());
         scripts::capture(self, id, params, result.is_ok());
@@ -687,6 +689,12 @@ impl Session {
         let pass = autoedit::follow(self, id, params, &before);
         if !Arc::ptr_eq(&before, &self.project) {
             prune(&mut self.project);
+            // A controller that drives several targets makes the project a newer format, which an
+            // older build warns of before it leaves them out; and the older again when it drives one.
+            let format = self.project.format();
+            if self.project.version != format {
+                Arc::make_mut(&mut self.project).version = format;
+            }
             midiio::follow_channel(self);
         }
         // A command that took the project to edit and left it as it was has changed nothing: no

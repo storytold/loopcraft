@@ -633,6 +633,133 @@ fn clipped(rig: &Rig) -> usize {
 }
 
 #[test]
+fn a_controller_that_drives_the_most_it_can_lists_every_link_and_says_why_one_more_is_not_linked() {
+    use loopcraft_project::{MAX_DRIVEN, Target};
+    // A Peak Controller on track 1 that drives the faders and pans of tracks 4 on: as many as a controller drives.
+    let (mut rig, _) = start("linklimit", |s| {
+        s.execute("mixer.addEffect", &json!({"insert": 1, "kind": "peak-controller"})).unwrap();
+        while s.project.mixer.len() < 4 + MAX_DRIVEN / 2 {
+            s.execute("mixer.addInsert", &json!({})).unwrap();
+        }
+        for n in 0..MAX_DRIVEN {
+            let kind = if n % 2 == 0 { "insert-volume" } else { "insert-pan" };
+            s.execute("mixer.linkEffect", &json!({"insert": 1, "slot": 0, "target": {"type": kind, "insert": 4 + n / 2}})).unwrap();
+        }
+    });
+    let links = |rig: &Rig| rig.app().session.project.mixer[1].effects[0].links.clone();
+    rig.h.state_mut().open_plugin(crate::PluginTarget::Effect(1, 0));
+    rig.frames(3);
+    let window = "plugin.Effect(1, 0)";
+
+    // Waiting for one more, a fader dragged over many frames is not linked, and says so to the end of the drag.
+    rig.click(&format!("{window}.link"));
+    // (The master's fader, in sight beside the last tracks the mixer scrolled to.)
+    let fader = rig.rect("mixer.0.volume").center();
+    rig.drag(fader, fader - vec2(0.0, 30.0));
+    rig.frames(3);
+    let status = rig.app().status.clone();
+    assert!(status.contains("not linked") && status.contains(&format!("at most {MAX_DRIVEN}")), "{status}");
+    assert_eq!((links(&rig).len(), rig.app().session.controllers.linking), (MAX_DRIVEN, None));
+    assert!(rig.app().session.project.mixer[0].volume < 1.0, "the fader moved");
+
+    // The menu of its links stays inside the window, and the last of them is there to be picked.
+    let row = rig.rect(&format!("{window}.link")).center();
+    rig.click_at(row, json!({"button": "secondary"}));
+    let all = rig.rect(&format!("{window}.link.menu.unlinkAll"));
+    assert!(all.bottom() <= 900.0, "Unlink all is in sight: {all:?}");
+    rig.click(&format!("{window}.link.menu.unlink{}", MAX_DRIVEN - 1));
+    let left = links(&rig);
+    assert_eq!((left.len(), left.last()), (MAX_DRIVEN - 1, Some(&Target::InsertVolume { insert: 3 + MAX_DRIVEN / 2 })), "{}", rig.app().status);
+
+    // By the keyboard: Shift+F10 opens the menu on its first link, End goes to Unlink all (the last,
+    // under the links, wherever the list is scrolled), and Up to the last link, out of sight above
+    // it; Enter pressed at once unlinks that one.
+    let row = format!("{window}.link");
+    rig.h.ctx.memory_mut(|m| m.request_focus(egui::Id::new(row.as_str())));
+    rig.frames(2);
+    chord(&mut rig, "shift", "F10");
+    rig.frames(3);
+    assert_eq!(on(&rig), format!("{row}.menu.unlink0"));
+    rig.key("End");
+    assert_eq!(on(&rig), format!("{row}.menu.unlinkAll"));
+    let last = format!("{row}.menu.unlink{}", MAX_DRIVEN - 2);
+    assert!(!in_sight(&rig, &last), "the last link is out of sight: {:?}", rig.rect(&last));
+    press_now(&mut rig, egui::Key::ArrowUp);
+    press_now(&mut rig, egui::Key::Enter);
+    rig.frames(3);
+    let left = links(&rig);
+    assert_eq!((left.len(), left.last()), (MAX_DRIVEN - 2, Some(&Target::InsertPan { insert: 2 + MAX_DRIVEN / 2 })), "{}", rig.app().status);
+}
+
+/// The control `id` was laid out last frame, and no scroll area had it out of sight.
+fn in_sight(rig: &Rig, id: &str) -> bool {
+    rig.has(id) && rig.app().last_clipped.iter().filter_map(|n| rig.app().last_widgets.get(*n)).all(|(clipped, _)| clipped != id)
+}
+
+/// `key` pressed and let go within a single frame, with no frames waited for after it.
+fn press_now(rig: &mut Rig, key: egui::Key) {
+    for pressed in [true, false] {
+        rig.h.event(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+    }
+    rig.frames(1);
+}
+
+#[test]
+fn the_keyboard_goes_down_a_long_list_of_controllers_past_what_is_in_sight_and_picks_the_one_it_is_on() {
+    // Two controllers on each of twelve tracks: more than the list of them shows.
+    let (mut rig, _) = start("controllerkeys", |s| {
+        while s.project.mixer.len() < 13 {
+            s.execute("mixer.addInsert", &json!({})).unwrap();
+        }
+        for insert in 1..13 {
+            for _ in 0..2 {
+                s.execute("mixer.addEffect", &json!({"insert": insert, "kind": "peak-controller"})).unwrap();
+            }
+        }
+    });
+    rig.frames(3);
+    // The master's fader: its menu's entries, then Link to internal controller, by its letter and Right.
+    let fader = "mixer.0.volume";
+    rig.h.ctx.memory_mut(|m| m.request_focus(egui::Id::new(fader)));
+    rig.frames(2);
+    chord(&mut rig, "shift", "F10");
+    for _ in 0..4 {
+        if on(&rig) != format!("{fader}.menu.internal") {
+            rig.key("L");
+        }
+    }
+    assert_eq!(on(&rig), format!("{fader}.menu.internal"));
+    rig.key("ArrowRight");
+    assert_eq!(on(&rig), format!("{fader}.menu.internal.1-0"));
+    // End: the last, scrolled into sight; Home: the first again.
+    rig.key("End");
+    let last = format!("{fader}.menu.internal.12-1");
+    assert_eq!(on(&rig), last);
+    assert!(in_sight(&rig, &last), "the last controller is in sight: {:?}", rig.rect(&last));
+    rig.key("Home");
+    let first = format!("{fader}.menu.internal.1-0");
+    assert_eq!(on(&rig), first);
+    // The wheel scrolls the list away from the row the keyboard is on, and it stays there; Home brings the row back.
+    rig.send("ui.scroll", json!({"id": format!("{fader}.menu.internal.2-0"), "dy": -2000.0}));
+    rig.frames(10);
+    assert!(!in_sight(&rig, &first) && in_sight(&rig, &last), "scrolled to the end: {:?} {:?}", rig.rect(&first), rig.rect(&last));
+    assert_eq!(on(&rig), first);
+    rig.key("Home");
+    assert!(in_sight(&rig, &first), "back in sight: {:?}", rig.rect(&first));
+    // Down twenty times a frame apiece, past the rows in sight, and Enter at once: the twenty-first is linked.
+    let twentieth = format!("{fader}.menu.internal.11-0");
+    assert!(!in_sight(&rig, &twentieth), "out of sight to begin with: {:?}", rig.rect(&twentieth));
+    for _ in 0..20 {
+        press_now(&mut rig, egui::Key::ArrowDown);
+    }
+    press_now(&mut rig, egui::Key::Enter);
+    rig.frames(3);
+    let linked: Vec<(usize, usize)> =
+        (1..13).flat_map(|i| (0..2).map(move |n| (i, n))).filter(|(i, n)| !project(&rig).mixer[*i].effects[*n].links.is_empty()).collect();
+    assert_eq!(linked, [(11, 0)], "{}", rig.app().status);
+}
+
+#[test]
 fn journey_14_mixing_in_depth() {
     use loopcraft_project::{Target, loudness};
     let (mut rig, dir, answers) = start_answering("journey14", |_| {});
@@ -664,8 +791,27 @@ fn journey_14_mixing_in_depth() {
     assert_eq!(rig.app().session.controllers.linking, Some((1, 0)));
     let fader = rig.rect("mixer.3.volume").center();
     rig.drag(fader, fader - vec2(0.0, 3.0));
-    let link = mixer(&rig, 1).effects[0].link.clone();
-    assert!(matches!(link, Some(Target::InsertVolume { insert: 3 })) && rig.app().session.controllers.linking.is_none(), "{link:?} {}", rig.app().status);
+    let link = mixer(&rig, 1).effects[0].links.clone();
+    assert!(matches!(link[..], [Target::InsertVolume { insert: 3 }]) && rig.app().session.controllers.linking.is_none(), "{link:?} {}", rig.app().status);
+    // LINK TO… again: the next fader is driven besides the first. Its menu takes one link away and leaves the other.
+    rig.click(&format!("{window}.link"));
+    let fader = rig.rect("mixer.4.volume").center();
+    rig.drag(fader, fader - vec2(0.0, 3.0));
+    assert_eq!(mixer(&rig, 1).effects[0].links, [Target::InsertVolume { insert: 3 }, Target::InsertVolume { insert: 4 }], "{}", rig.app().status);
+    let row = rig.rect(&format!("{window}.link")).center();
+    rig.pick(row, &format!("{window}.link.menu"), "unlink1");
+    assert_eq!(mixer(&rig, 1).effects[0].links, [Target::InsertVolume { insert: 3 }], "{}", rig.app().status);
+    // From the other end: a fader's own menu links it to the controller loaded on the kick's track, two faders in turn.
+    for insert in [4, 5] {
+        let fader = rig.rect(&format!("mixer.{insert}.volume")).center();
+        rig.pick(fader, &format!("mixer.{insert}.volume.menu"), "internal.1-0");
+    }
+    let volume = |insert| Target::InsertVolume { insert };
+    assert_eq!(mixer(&rig, 1).effects[0].links, [volume(3), volume(4), volume(5)], "{}", rig.app().status);
+    for _ in 0..2 {
+        rig.pick(row, &format!("{window}.link.menu"), "unlink1");
+    }
+    assert_eq!(mixer(&rig, 1).effects[0].links, [volume(3)], "{}", rig.app().status);
     let (near, far) = bar(&mut rig);
     assert!(near < far * 0.6, "the hat is ducked after the kick: {near} against {far}");
 
@@ -673,6 +819,11 @@ fn journey_14_mixing_in_depth() {
     // track moves one to the right, and all of it goes with it.
     let send = rig.rect("mixer.4.send").center();
     rig.pick(send, "mixer.4.send.menu", "sidechainToThisTrack");
+    // The send's own menu links its level to the controller, besides the fader it drives; and the controller's menu unlinks it again.
+    rig.pick(send, "mixer.4.send.menu", "internal.1-0");
+    assert_eq!(mixer(&rig, 1).effects[0].links, [volume(3), Target::SendLevel { insert: 1, to: 4 }], "{}", rig.app().status);
+    rig.pick(row, &format!("{window}.link.menu"), "unlink1");
+    assert_eq!(mixer(&rig, 1).effects[0].links, [volume(3)], "{}", rig.app().status);
     let fader = rig.rect("mixer.1.volume").center();
     rig.pick(fader, "mixer.1.volume.menu", "createAutomationClip");
     assert_eq!(project(&rig).automation[0].target, Target::InsertVolume { insert: 1 }, "{}", rig.app().status);
@@ -683,8 +834,8 @@ fn journey_14_mixing_in_depth() {
     assert_eq!(moved.mixer[2].sends.iter().map(|s| (s.to, s.sidechain)).collect::<Vec<_>>(), [(4, true)]);
     assert!(moved.mixer[1].sends.is_empty() && moved.mixer[1].effects.is_empty());
     assert_eq!(
-        (moved.automation[0].target.clone(), moved.mixer[2].effects[0].link.clone()),
-        (Target::InsertVolume { insert: 2 }, Some(Target::InsertVolume { insert: 3 }))
+        (moved.automation[0].target.clone(), moved.mixer[2].effects[0].links.clone()),
+        (Target::InsertVolume { insert: 2 }, vec![Target::InsertVolume { insert: 3 }])
     );
     assert_eq!(rig.app().plugin_windows, [crate::PluginTarget::Effect(2, 0)], "the effect's window follows it");
     let (near, far) = bar(&mut rig);

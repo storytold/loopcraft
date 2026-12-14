@@ -7,7 +7,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use egui::{Align2, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
 use loopcraft_engine::{MixerLayout, Session, presets, userpresets};
-use loopcraft_project::EffectSlot;
+use loopcraft_project::{EffectSlot, Target};
 use serde_json::{Value, json};
 
 use crate::theme::{self as t, font, line};
@@ -116,16 +116,183 @@ pub(crate) fn menu<const N: usize>(
     id: &str,
     items: impl FnOnce() -> [(&'static str, &'static str, Value); N],
 ) -> Option<(&'static str, Value)> {
+    linking_menu(app, resp, id, items, None)
+}
+
+/// [`menu`], with the controllers of the mixer on offer for `link` after the items, where no
+/// item links a hardware controller (whose target they are on offer for beside it).
+fn linking_menu<const N: usize>(
+    app: &mut LoopcraftApp,
+    resp: &Response,
+    id: &str,
+    items: impl FnOnce() -> [(&'static str, &'static str, Value); N],
+    link: Option<Value>,
+) -> Option<(&'static str, Value)> {
     let mut picked = None;
     resp.context_menu(|ui| {
         let menu = format!("{id}.menu");
         for (label, command, params) in items() {
             if widgets::menu_item(app, ui, &menu, &widgets::menu_id(label), label, true) {
-                picked = Some((command, params));
+                picked = Some((command, params.clone()));
             }
+            // Beside the hardware controller, the controllers loaded in the mixer.
+            if command == "controller.learn"
+                && let Some(link) = internal_controllers(app, ui, &menu, &params["target"])
+            {
+                picked = Some(link);
+            }
+        }
+        if let Some(target) = &link
+            && let Some(link) = internal_controllers(app, ui, &menu, target)
+        {
+            picked = Some(link);
         }
     });
     picked
+}
+
+/// A submenu of the Peak and Envelope Controllers in the mixer that can drive `target`, each
+/// picked to link it besides what it drives already (`<menu>.internal.<insert>-<slot>`). Nothing
+/// where the mixer has none, or the target is none a controller drives.
+pub(crate) fn internal_controllers(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, target: &Value) -> Option<(&'static str, Value)> {
+    let target_is = serde_json::from_value::<Target>(target.clone()).ok()?;
+    let controllers = controller_choices(&app.session, &target_is);
+    if controllers.is_empty() {
+        return None;
+    }
+    let mut picked = None;
+    let entry = widgets::sub_menu(ui, "Link to internal controller", |ui| {
+        // A mixer full of controllers scrolls; one it drives already is greyed out.
+        let rows: Vec<(String, String, bool)> =
+            controllers.iter().map(|((insert, slot), name, linked)| (format!("internal.{insert}-{slot}"), name.clone(), !linked)).collect();
+        if let Some(((insert, slot), ..)) = keyed_list(app, ui, menu, &rows, None).and_then(|n| controllers.get(n)) {
+            picked = Some(("mixer.linkEffect", json!({"insert": insert, "slot": slot, "target": target})));
+        }
+    });
+    widgets::submenu(app, ui, &format!("{menu}.internal"), "Link to internal controller", &entry);
+    picked
+}
+
+/// The rows of a long list in an open menu, `(item, label, enabled)` each, in a scroll area as tall
+/// as a mixer menu at most, and `tail` (a row for all of them) under it, always in sight. Each is
+/// a [`widgets::list_item`] of `menu`, so the list keeps its keyboard itself, as the Envelope
+/// Controller's channel list does: Up, Down, Home and End go along the rows that are enabled in
+/// their order, `tail` last. A row out of sight is scrolled to, and takes the keyboard once it is
+/// in sight; Enter or Space pressed on the way picks it as it gets there, and none picks a row
+/// while it is out of sight. Returns the row picked, by a click or by the keyboard (`tail` is
+/// `rows.len()`).
+pub(crate) fn keyed_list(
+    app: &mut LoopcraftApp,
+    ui: &mut Ui,
+    menu: &str,
+    rows: &[(String, String, bool)],
+    tail: Option<(String, String, bool)>,
+) -> Option<usize> {
+    use egui::{Key, Modifiers};
+    // The rows laid out last frame, the row the keyboard was on then, the row it is going to, and
+    // whether it is to be picked there; of the menu as it was open the frame before, not as it was
+    // the last time it was open.
+    type Kept = (u64, Vec<(egui::Id, usize)>, Option<usize>, Option<usize>, bool);
+    let (kept, pass) = (egui::Id::new((menu, "keyboard")), ui.ctx().cumulative_pass_nr());
+    let (laid, was, mut going, mut press) = ui
+        .data(|d| d.get_temp::<Kept>(kept))
+        .filter(|(then, ..)| then + 1 == pass)
+        .map(|(_, laid, was, going, press)| (laid, was, going, press))
+        .unwrap_or_default();
+    let on = ui.memory(|m| m.focused()).and_then(|at| laid.iter().find(|(row, _)| *row == at)).map(|(_, n)| *n);
+    let enabled: Vec<usize> = rows.iter().chain(&tail).enumerate().filter(|(_, (_, _, enabled))| *enabled).map(|(n, _)| n).collect();
+    let mut keyed = false;
+    if let Some(on) = on {
+        let keys = [Key::ArrowDown, Key::ArrowUp, Key::Home, Key::End];
+        if let Some(key) = ui.input_mut(|i| keys.into_iter().find(|key| i.consume_key(Modifiers::NONE, *key))) {
+            keyed = true;
+            // On from the row it is going to, if it is not there yet: no key pressed on the way is lost.
+            let from = going.unwrap_or(on);
+            let to = match key {
+                Key::ArrowDown => enabled.iter().find(|n| **n > from),
+                Key::ArrowUp => enabled.iter().rev().find(|n| **n < from),
+                Key::Home => enabled.first(),
+                _ => enabled.last(),
+            };
+            if let Some(to) = to {
+                (going, press) = (Some(*to).filter(|to| *to != on), false);
+            }
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
+    }
+    let spacing = ui.spacing().item_spacing.y;
+    let (mut picked, mut laid) = (None, Vec::with_capacity(rows.len() + 1));
+    let mut arrive = |ui: &Ui, n: usize, row: &Response, going: &mut Option<usize>, press: &mut bool| {
+        if row.clicked() {
+            picked = Some(n);
+        }
+        let clip = ui.clip_rect();
+        if *going == Some(n) && row.rect.top() >= clip.top() && row.rect.bottom() <= clip.bottom() {
+            row.request_focus();
+            if std::mem::take(press) {
+                picked = Some(n);
+                ui.close();
+            }
+            *going = None;
+        }
+        laid.push((row.id, n));
+    };
+    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+        let top = ui.cursor().top();
+        let place =
+            |n: usize| Rect::from_min_size(pos2(ui.max_rect().left(), top + n as f32 * (widgets::MENU_ROW_H + spacing)), vec2(1.0, widgets::MENU_ROW_H));
+        let clip = ui.clip_rect();
+        // Gone onto a row out of sight (a letter takes the keyboard to the next that begins with
+        // it), or a key pressed on one the wheel scrolled away: it is brought into sight first.
+        // Only then: the wheel scrolls away from the row the keyboard is on and stays.
+        let pressed = keyed || ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+        if let Some(on) = on.filter(|on| *on < rows.len() && going.is_none() && (was != Some(*on) || pressed) && !clip.contains_rect(place(*on))) {
+            going = Some(on);
+        }
+        // Enter and Space on the way are for the row it is going to, not the one it is on.
+        if going.is_some() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter) | i.consume_key(Modifiers::NONE, Key::Space)) {
+            press = true;
+        }
+        if let Some(to) = going.filter(|to| *to < rows.len()) {
+            ui.scroll_to_rect_animation(place(to), None, egui::style::ScrollAnimation::none());
+            ui.ctx().request_repaint();
+        }
+        for (n, (item, label, enabled)) in rows.iter().enumerate() {
+            let row = ui.push_id(n, |ui| ui.add_enabled_ui(*enabled, |ui| widgets::list_item(app, ui, menu, item, label)).inner).inner;
+            arrive(ui, n, &row, &mut going, &mut press);
+        }
+    });
+    if let Some((item, label, enabled)) = &tail {
+        let row = ui.add_enabled_ui(*enabled, |ui| widgets::list_item(app, ui, menu, item, label)).inner;
+        arrive(ui, rows.len(), &row, &mut going, &mut press);
+    }
+    // A row that cannot be picked now is gone to no more.
+    if going.is_none_or(|to| !enabled.contains(&to)) {
+        (going, press) = (None, false);
+    }
+    let now = ui.memory(|m| m.focused()).and_then(|at| laid.iter().find(|(row, _)| *row == at)).map(|(_, n)| *n);
+    ui.data_mut(|d| d.insert_temp::<Kept>(kept, (pass, laid, now, going, press)));
+    picked
+}
+
+/// The Peak and Envelope Controllers of the mixer that can drive `target` (none when it is nothing
+/// a controller drives): each with where it is, its name with its slot and mixer track (two of a
+/// kind on one track are told apart, and so are tracks of one name), and whether it drives
+/// `target` already. Not a controller whose own knob `target` is.
+pub(crate) fn controller_choices(session: &Session, target: &Target) -> Vec<((usize, usize), String, bool)> {
+    let project = &session.project;
+    if !project.can_link(target) {
+        return Vec::new();
+    }
+    let own = |at: (usize, usize)| matches!(*target, Target::EffectMix { insert, slot } | Target::EffectParam { insert, slot, .. } | Target::EffectEnabled { insert, slot } if (insert, slot) == at);
+    let slots = project.mixer.iter().enumerate().flat_map(|(i, insert)| insert.effects.iter().enumerate().map(move |(n, fx)| ((i, n), fx)));
+    slots
+        .filter(|(at, fx)| fx.plugin.kind.controller().is_some() && !own(*at))
+        .map(|((i, n), fx)| {
+            let name = format!("{} in slot {} of {} (track {i})", crate::workspace::kind_label(fx.plugin.kind), n + 1, insert_name(session, i));
+            ((i, n), name, fx.links.contains(target))
+        })
+        .collect()
 }
 
 /// What every control of a parameter offers on a right-click: an automation clip of `target`,
@@ -503,7 +670,9 @@ fn send(app: &mut LoopcraftApp, ui: &Ui, i: usize, center: Pos2) {
     // A plain send is the sidechain switched off: either way the send is made when it is missing.
     let sidechain = |on: bool| json!({"insert": from, "to": i, "on": on});
     let routes = || [only(), ("Sidechain to this track", "mixer.sidechain", sidechain(true)), ("Send to this track", "mixer.sidechain", sidechain(false))];
-    if let Some((command, params)) = menu(app, &resp, &id, routes) {
+    // A send that is there is a target a controller in the mixer can drive.
+    let level_target = src.sends.iter().any(|s| s.to == i).then(|| json!({"type": "send-level", "insert": from, "to": i}));
+    if let Some((command, params)) = linking_menu(app, &resp, &id, routes, level_target) {
         app.exec(command, params);
     } else if level == 0.0 && resp.clicked() {
         app.exec("mixer.send", json!({"insert": from, "to": i, "level": 1.0}));

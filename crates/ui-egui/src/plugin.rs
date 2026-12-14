@@ -15,7 +15,8 @@ use std::sync::Arc;
 use egui::{Align2, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use loopcraft_dsp::{AudioBuffer, gain_to_db};
 use loopcraft_project::{
-    ChannelSettings, Hosted, ParamDesc, Plugin, PluginKind, Project, analyser, envelope_controller, loudness, parametric_eq as peq, sampler, soundfont, tuner,
+    ChannelSettings, Hosted, ParamDesc, Plugin, PluginKind, Project, Target, analyser, envelope_controller, loudness, parametric_eq as peq, sampler, soundfont,
+    tuner,
 };
 use serde_json::{Value, json};
 
@@ -206,7 +207,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
     // A controller (Peak or Envelope), where it is, and what it drives.
     let link = match target {
         Place::Effect(insert, slot) if plugin.kind.controller().is_some() => {
-            Some(((insert, slot), project.mixer.get(insert).and_then(|m| m.effects.get(slot)?.link.as_ref())))
+            Some(((insert, slot), project.mixer.get(insert).and_then(|m| m.effects.get(slot)).map_or(&[][..], |fx| &fx.links[..])))
         }
         _ => None,
     };
@@ -416,20 +417,37 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         // Like linking a hardware controller, the other way round: it waits, and takes the next knob that moves.
         let row = Rect::from_min_size(plot.min, vec2(plot.width(), PRESET_ROW - 6.0));
         let waiting = app.session.controllers.linking == Some((insert, slot));
-        let hint = "Link to…: click, then move a knob or fader. Right-click unlinks";
-        let resp = widgets::hit(app, ui, &format!("{tag}.link"), row, Sense::click(), hint);
+        let hint = "Link to…: click, then move a knob or fader; each one linked is driven besides the others. Right-click unlinks";
+        let id = format!("{tag}.link");
+        let resp = widgets::hit(app, ui, &id, row, Sense::click(), hint);
         widgets::button_face(&p, row, &resp, t::BUTTON(), false);
-        p.text(row.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "LINK TO…", t::display(10.5), t::TEXT_DIM());
-        let (what, color) = match driven {
+        let label = p.text(row.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "LINK TO…", t::display(10.5), t::TEXT_DIM());
+        let names = link_names(&app.session, driven);
+        let (what, color) = match names.as_slice() {
             _ if waiting => ("Move a knob or fader".to_string(), t::ACCENT()),
-            Some(driven) => (loopcraft_engine::controllers::target_name(&app.session, driven), t::TEXT()),
-            None => ("Nothing yet".to_string(), t::TEXT_DIM()),
+            [] => ("Nothing yet".to_string(), t::TEXT_DIM()),
+            names => (link_summary(names), t::TEXT()),
         };
-        p.with_clip_rect(row).text(row.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, what, font(10.5), color);
+        // What it drives keeps clear of the label: a long name is cut short at its left.
+        let room = Rect::from_min_max(pos2(label.right() + 12.0, row.top()), row.max).intersect(row);
+        p.with_clip_rect(room).text(row.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, what, font(10.5), color);
         if resp.clicked() {
             app.exec("mixer.linkEffect", json!({"insert": insert, "slot": slot, "learn": !waiting}));
-        } else if resp.secondary_clicked() {
-            app.exec("mixer.linkEffect", json!({"insert": insert, "slot": slot, "clear": true}));
+        }
+        // Each link goes on its own, or all of them at once.
+        let mut unlink = None;
+        resp.context_menu(|ui| {
+            let menu = format!("{id}.menu");
+            // As many as a controller drives scroll, and Unlink all stays in sight under them, the
+            // last the keyboard goes to.
+            let rows: Vec<(String, String, bool)> = names.iter().enumerate().map(|(n, name)| (format!("unlink{n}"), format!("Unlink {name}"), true)).collect();
+            let all = ("unlinkAll".to_string(), "Unlink all".to_string(), !names.is_empty());
+            if let Some(n) = mixer::keyed_list(app, ui, &menu, &rows, Some(all)) {
+                unlink = Some(if n < rows.len() { json!(n) } else { Value::Null });
+            }
+        });
+        if let Some(link) = unlink {
+            app.exec("mixer.linkEffect", json!({"insert": insert, "slot": slot, "clear": true, "link": link}));
         }
     }
     top += display;
@@ -1034,9 +1052,119 @@ impl LoopcraftApp {
     }
 }
 
+/// What the Link to… row says a controller drives ([`link_names`], one at least): the one, or how
+/// many; the row's menu names each.
+fn link_summary(names: &[String]) -> String {
+    match names {
+        [one] => one.clone(),
+        many => format!("{} controls", many.len()),
+    }
+}
+
+/// What a controller drives, each named so that it is told from the others: an effect's knob with
+/// its mixer track and slot (two filters' cutoffs are not one); and one that is named as another
+/// is with the number of its mixer track, or its row in the rack (tracks and channels may share a
+/// name).
+fn link_names(session: &loopcraft_engine::Session, targets: &[Target]) -> Vec<String> {
+    let project = &session.project;
+    let named = |target: &Target| {
+        let name = loopcraft_engine::controllers::target_name(session, target);
+        match *target {
+            Target::EffectMix { insert, slot } | Target::EffectEnabled { insert, slot } | Target::EffectParam { insert, slot, .. } => {
+                format!("{name} ({}, slot {})", mixer::insert_name(session, insert), slot + 1)
+            }
+            _ => name,
+        }
+    };
+    let names: Vec<String> = targets.iter().map(named).collect();
+    let place = |target: &Target| match *target {
+        Target::ChannelVolume { channel }
+        | Target::ChannelPan { channel }
+        | Target::ChannelPitch { channel }
+        | Target::ChannelParam { channel, .. }
+        | Target::ChannelSetting { channel, .. } => project.channels.iter().position(|ch| ch.id == channel).map(|row| format!("row {}", row + 1)),
+        // A send by both its ends: two from one track may go to tracks of one name.
+        Target::SendLevel { insert, to } => Some(format!("track {insert} to track {to}")),
+        Target::InsertVolume { insert }
+        | Target::InsertPan { insert }
+        | Target::EffectMix { insert, .. }
+        | Target::EffectEnabled { insert, .. }
+        | Target::EffectParam { insert, .. } => Some(format!("track {insert}")),
+        Target::Tempo => None,
+    };
+    names
+        .iter()
+        .zip(targets)
+        .map(|(name, target)| match place(target) {
+            Some(place) if names.iter().filter(|other| *other == name).count() > 1 => format!("{name} ({place})"),
+            _ => name.clone(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_link_of_a_controller_is_named_apart_from_the_others() {
+        let mut s = loopcraft_engine::Session::default();
+        for (insert, kind) in [(1, "peak-controller"), (2, "filter"), (3, "filter")] {
+            s.execute("mixer.addEffect", &json!({"insert": insert, "kind": kind})).unwrap();
+        }
+        let cutoff = |insert| Target::EffectParam { insert, slot: 0, param: 0 };
+        let names = link_names(&s, &[cutoff(2), cutoff(3), Target::InsertVolume { insert: 2 }]);
+        assert!(names[0] != names[1] && names[0].contains("Insert 2, slot 1") && names[1].contains("Insert 3, slot 1"), "{names:?}");
+        assert_eq!(names[2], "Insert 2 volume");
+        // Two channels of one name: each by its row.
+        let first = s.project.channels[0].name.clone();
+        std::sync::Arc::make_mut(&mut s.project).channels[1].name = first;
+        let (a, b) = (s.project.channels[0].id, s.project.channels[1].id);
+        let names = link_names(&s, &[Target::ChannelVolume { channel: a }, Target::ChannelVolume { channel: b }]);
+        assert!(names[0].ends_with("(row 1)") && names[1].ends_with("(row 2)"), "{names:?}");
+        // Two mixer tracks of one name: faders and effects each by the number of the track.
+        for insert in [2, 3] {
+            s.execute("mixer.set", &json!({"insert": insert, "name": "Bass"})).unwrap();
+        }
+        let names = link_names(&s, &[cutoff(2), cutoff(3), Target::InsertVolume { insert: 2 }, Target::InsertVolume { insert: 3 }]);
+        assert!(names[0].contains("Bass, slot 1") && names[0].ends_with("(track 2)") && names[1].ends_with("(track 3)"), "{names:?}");
+        assert_eq!(names[2..], ["Bass volume (track 2)", "Bass volume (track 3)"]);
+        let unique: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+        // Two sends of one track to tracks of one name: each by both its ends.
+        for to in [2, 3] {
+            s.execute("mixer.send", &json!({"insert": 4, "to": to, "level": 0.5})).unwrap();
+        }
+        let names = link_names(&s, &[Target::SendLevel { insert: 4, to: 2 }, Target::SendLevel { insert: 4, to: 3 }]);
+        assert_eq!(names, ["Insert 4 send to Bass (track 4 to track 2)", "Insert 4 send to Bass (track 4 to track 3)"]);
+        // The row says the one it drives, or how many; never a list that runs into its label.
+        assert_eq!(link_summary(&names[..1]), names[0]);
+        assert_eq!(link_summary(&names), "2 controls");
+    }
+
+    #[test]
+    fn the_controllers_on_offer_for_a_control_are_told_apart() {
+        let mut s = loopcraft_engine::Session::default();
+        for _ in 0..2 {
+            s.execute("mixer.addEffect", &json!({"insert": 1, "kind": "peak-controller"})).unwrap();
+        }
+        s.execute("mixer.addEffect", &json!({"insert": 2, "kind": "peak-controller"})).unwrap();
+        for insert in [1, 2] {
+            s.execute("mixer.set", &json!({"insert": insert, "name": "Kick"})).unwrap();
+        }
+        let target = Target::InsertVolume { insert: 3 };
+        s.execute("mixer.linkEffect", &json!({"insert": 1, "slot": 1, "target": {"type": "insert-volume", "insert": 3}})).unwrap();
+        let choices = mixer::controller_choices(&s, &target);
+        let names: Vec<&str> = choices.iter().map(|(_, name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Peak Controller in slot 1 of Kick (track 1)", "Peak Controller in slot 2 of Kick (track 1)", "Peak Controller in slot 1 of Kick (track 2)"]
+        );
+        assert_eq!(choices.iter().map(|(at, _, linked)| (*at, *linked)).collect::<Vec<_>>(), [((1, 0), false), ((1, 1), true), ((2, 0), false)]);
+        // Its own knob is nothing it is offered for; the tempo nothing any is.
+        assert_eq!(mixer::controller_choices(&s, &Target::EffectMix { insert: 1, slot: 0 }).len(), 2);
+        assert!(mixer::controller_choices(&s, &Target::Tempo).is_empty());
+    }
 
     #[test]
     fn an_envelope_controllers_channel_is_picked_from_the_rack_by_name() {

@@ -13,8 +13,13 @@ use crate::{
 };
 
 /// The file format this build writes. A file from a later one loads with a warning: what this
-/// build does not know of it is left out.
-pub const VERSION: u32 = 3;
+/// build does not know of it is left out. Format 4 is a project in which a controller drives more
+/// than one target ([`crate::EffectSlot::links`]), written as a list that a build of format 3
+/// cannot read: it does not open the file, rather than drop all but one of them. Any other project
+/// is written as format 3 ([`VERSION_ONE_LINK`], [`Project::format`]), which such a build reads whole.
+pub const VERSION: u32 = 4;
+/// The format of a project in which no controller drives more than one target.
+pub const VERSION_ONE_LINK: u32 = 3;
 /// The last tick anything lies at or lasts for: half the range, so a start plus a length never overflows.
 pub const MAX_TICK: Tick = u32::MAX / 2;
 /// Arrangements a project holds at most.
@@ -32,6 +37,12 @@ pub const MAX_EFFECTS: usize = 10;
 pub const MAX_POINTS: usize = 1 << 14;
 /// The most controller links a project holds.
 pub const MAX_LINKS: usize = 256;
+/// The most targets one controller (Peak or Envelope) drives ([`crate::EffectSlot::links`]).
+pub const MAX_DRIVEN: usize = 64;
+/// The most targets a file lists for one controller: past the most it drives, so that those the
+/// project has are kept (the others dropped first, then what is past [`MAX_DRIVEN`]); a file that
+/// lists more is refused as it is read.
+pub const MAX_DRIVEN_READ: usize = 4 * MAX_DRIVEN;
 /// The longest path of a pad's file, in bytes: longer than a file system takes.
 pub const MAX_PATH: usize = 4096;
 /// The range of an audio clip's own gain, in decibels.
@@ -254,6 +265,14 @@ fn reaches(mixer: &[Insert], from: usize, goal: usize) -> bool {
 }
 
 impl Project {
+    /// The file format the project is written in, as it is: [`VERSION`] where a controller drives
+    /// more than one target, [`VERSION_ONE_LINK`] otherwise. Kept in [`Project::version`] by
+    /// [`Project::sanitise`], and by whatever edits the links after it.
+    pub fn format(&self) -> u32 {
+        let several = self.mixer.iter().flat_map(|insert| &insert.effects).any(|slot| slot.links.len() > 1);
+        if several { VERSION } else { VERSION_ONE_LINK }
+    }
+
     /// Brings a loaded project into the state every command expects and keeps: numbers inside
     /// their ranges (no number at all becomes the default), lists inside their limits, nothing
     /// that names a channel, pattern, track, mixer track, effect or automation clip the project
@@ -275,7 +294,6 @@ impl Project {
             let moved = self.automation.iter_mut().map(|clip| &mut clip.target).chain(self.controllers.iter_mut().map(|link| &mut link.target)).map(by_place);
             r.say("what drove a send by its place among the sends now names the track the send goes to", moved.sum());
         }
-        self.version = VERSION;
         r.float(&mut self.tempo, TEMPO_RANGE, 130.0, "the tempo was out of its range and was brought into it");
         r.float(&mut self.swing, (0.0, 1.0), 0.0, "the swing was out of its range and was brought into it");
         r.float(&mut self.master_pitch, (-MASTER_PITCH, MASTER_PITCH), 0.0, "the master pitch was out of its range and was brought into it");
@@ -322,13 +340,34 @@ impl Project {
         let mut kept = links.iter();
         r.keep(&mut self.controllers, "a controller link to nothing the project has was dropped", |_| kept.next() == Some(&true));
         r.cap(&mut self.controllers, MAX_LINKS, "a controller link past the most a project holds was dropped");
-        // A link is a controller's, and to something the project has.
-        let linked = |slot: &crate::EffectSlot| slot.plugin.kind.controller().is_some() && slot.link.as_ref().is_some_and(|target| self.can_link(target));
-        let dead: Vec<bool> = self.mixer.iter().flat_map(|insert| &insert.effects).map(|slot| slot.link.is_some() && !linked(slot)).collect();
-        for (slot, _) in self.mixer.iter_mut().flat_map(|insert| &mut insert.effects).zip(&dead).filter(|(_, dead)| **dead) {
-            slot.link = None;
-            r.say("a controller's link to nothing the project has was cleared", 1);
+        // A link is a controller's, and to something the project has; each target once, so many at most.
+        // What is kept never holds more than the most a controller drives, and is all that each link is compared with.
+        let slots: Vec<(usize, usize)> = self.mixer.iter().enumerate().flat_map(|(i, insert)| (0..insert.effects.len()).map(move |n| (i, n))).collect();
+        for (i, n) in slots {
+            let Some(slot) = self.slot_mut(i, n) else { continue };
+            let (links, controller) = (std::mem::take(&mut slot.links), slot.plugin.kind.controller().is_some());
+            let mut kept: Vec<Target> = Vec::with_capacity(links.len().min(MAX_DRIVEN));
+            let (mut dead, mut twice, mut over) = (0, 0, 0);
+            for target in links {
+                if !controller || !self.can_link(&target) {
+                    dead += 1;
+                } else if kept.contains(&target) {
+                    twice += 1;
+                } else if kept.len() >= MAX_DRIVEN {
+                    over += 1;
+                } else {
+                    kept.push(target);
+                }
+            }
+            r.say("a controller's link to nothing the project has was cleared", dead);
+            r.say("a controller's second link to the same target was dropped", twice);
+            r.say("a controller's link past the most it drives was dropped", over);
+            if let Some(slot) = self.slot_mut(i, n) {
+                slot.links = kept;
+            }
         }
+        // Read in whatever format, the project is the format its links make it now.
+        self.version = self.format();
 
         r.arrangements(self);
         // Every arrangement's playlist is held to the same, each in turn where the current one's is.
@@ -401,9 +440,9 @@ mod tests {
         let before = p.clone();
         assert!(p.sanitise().is_empty() && p == before);
         let mut old: Project = serde_json::from_str(r#"{"tempo": 90, "channels": [{"name": "X"}]}"#).unwrap();
-        assert_eq!((old.version, old.sanitise(), old.version), (0, Vec::new(), VERSION));
+        assert_eq!((old.version, old.sanitise(), old.version), (0, Vec::new(), VERSION_ONE_LINK));
         let mut newer = Project { version: VERSION + 1, ..Project::default() };
-        assert!(newer.sanitise()[0].contains("newer LoopCraft") && newer.version == VERSION);
+        assert!(newer.sanitise()[0].contains("newer LoopCraft") && newer.version == VERSION_ONE_LINK);
     }
 
     #[test]
@@ -495,7 +534,7 @@ mod tests {
         // The send to nowhere goes, and with it what drove it and what drove no send at all: the rest keep their own.
         let send = |to| Target::SendLevel { insert: 1, to };
         assert_eq!(p.automation.iter().map(|clip| clip.target.clone()).collect::<Vec<_>>(), [send(3), send(2)], "{said:?}");
-        assert_eq!((p.controllers[0].target.clone(), p.version), (send(2), VERSION));
+        assert_eq!((p.controllers[0].target.clone(), p.version), (send(2), VERSION_ONE_LINK));
         assert!(said.iter().any(|what| what.contains("names the track the send goes to")), "{said:?}");
         // Written in this format it is read as it is: nothing moves twice.
         let saved = serde_json::to_string(&p).unwrap();
@@ -507,16 +546,137 @@ mod tests {
     #[test]
     fn a_link_stays_with_a_peak_controller_that_has_something_to_drive() {
         let mut p = Project::default();
-        let slot = |kind, link| EffectSlot { plugin: Plugin::new(kind), link: Some(link), ..EffectSlot::default() };
+        let slot = |kind, links: &[Target]| EffectSlot { plugin: Plugin::new(kind), links: links.to_vec(), ..EffectSlot::default() };
         let volume = |insert| Target::InsertVolume { insert };
-        p.mixer[1].effects =
-            vec![slot(PluginKind::PeakController, volume(2)), slot(PluginKind::PeakController, volume(999)), slot(PluginKind::PeakController, Target::Tempo)];
-        p.mixer[2].effects = vec![slot(PluginKind::Reverb, volume(2))];
-        assert_eq!(p.sanitise(), ["a controller's link to nothing the project has was cleared (3 times)"]);
-        let links: Vec<_> = p.mixer.iter().flat_map(|insert| &insert.effects).map(|slot| slot.link.clone()).collect();
-        assert_eq!(links, [Some(volume(2)), None, None, None]);
-        // The link is part of the file, and a slot without one writes nothing of it.
+        p.mixer[1].effects = vec![
+            slot(PluginKind::PeakController, &[volume(2)]),
+            slot(PluginKind::PeakController, &[volume(999)]),
+            slot(PluginKind::PeakController, &[Target::Tempo]),
+        ];
+        p.mixer[2].effects = vec![slot(PluginKind::Reverb, &[volume(2)])];
+        // Of several links, each is held to the same on its own: the ones that drive nothing go, the others stay.
+        p.mixer[3].effects = vec![slot(PluginKind::PeakController, &[volume(4), volume(999), volume(5), volume(4)])];
+        assert_eq!(
+            p.sanitise(),
+            ["a controller's link to nothing the project has was cleared (4 times)", "a controller's second link to the same target was dropped"]
+        );
+        let links: Vec<_> = p.mixer.iter().flat_map(|insert| &insert.effects).map(|slot| slot.links.clone()).collect();
+        assert_eq!(links, [vec![volume(2)], vec![], vec![], vec![], vec![volume(4), volume(5)]]);
+        // The links are part of the file, and a slot without one writes nothing of them.
         let saved = serde_json::to_string(&p).unwrap();
-        assert_eq!((saved.matches(r#""link":"#).count(), serde_json::from_str::<Project>(&saved).unwrap() == p), (1, true));
+        assert_eq!((saved.matches(r#""link":"#).count(), serde_json::from_str::<Project>(&saved).unwrap() == p), (2, true));
+        // One target is written alone, as format 3 has it; several as a list, in format 4.
+        let file = serde_json::to_value(&p).unwrap();
+        let (one, several) = (&file["mixer"][1]["effects"][0]["link"], &file["mixer"][3]["effects"][0]["link"]);
+        assert_eq!(one, &serde_json::json!({"type": "insert-volume", "insert": 2}));
+        assert_eq!(several, &serde_json::json!([{"type": "insert-volume", "insert": 4}, {"type": "insert-volume", "insert": 5}]));
+        assert_eq!((p.version, &file["version"]), (VERSION, &serde_json::json!(VERSION)));
+        // A build of format 3 (its slots as it read them: `link` one target or none) opens a project
+        // whose controllers drive one target each whole, and one that drives several not at all,
+        // so it never saves that project with the others left out.
+        #[derive(serde::Deserialize)]
+        struct Format3Slot {
+            #[serde(default)]
+            #[allow(dead_code)]
+            link: Option<Target>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Format3Insert {
+            #[serde(default)]
+            #[allow(dead_code)]
+            effects: Vec<Format3Slot>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Format3 {
+            #[serde(default)]
+            #[allow(dead_code)]
+            mixer: Vec<Format3Insert>,
+        }
+        assert!(serde_json::from_value::<Format3>(file.clone()).is_err());
+        let mut single = p.clone();
+        single.mixer[3].effects[0].links.truncate(1);
+        assert!(serde_json::from_value::<Format3>(serde_json::to_value(&single).unwrap()).is_ok());
+        let mut older = p.clone();
+        older.version = VERSION_ONE_LINK;
+        older.mixer[3].effects[0].links.truncate(1);
+        assert!(older.sanitise().is_empty() && older.version == VERSION_ONE_LINK);
+        older.mixer[3].effects[0].links.push(volume(5));
+        assert!(older.sanitise().is_empty() && older.version == VERSION);
+        // A controller drives so many targets at most.
+        p.mixer.resize(MAX_DRIVEN, Insert::default());
+        let many: Vec<Target> = (0..MAX_DRIVEN).flat_map(|insert| [volume(insert), Target::InsertPan { insert }]).collect();
+        p.mixer[3].effects[0].links = many.clone();
+        assert_eq!(p.sanitise(), [format!("a controller's link past the most it drives was dropped ({MAX_DRIVEN} times)")]);
+        assert_eq!(p.mixer[3].effects[0].links, many[..MAX_DRIVEN]);
+        // A file of a great many links keeps the first that count, and is quick about it.
+        p.mixer[3].effects[0].links = many.iter().cycle().take(200_000).cloned().collect();
+        // (Of each round of the 128, the first 64 are kept already and the other 64 are past the most.)
+        let each = 64 * (200_000 / 128);
+        let said = p.sanitise();
+        assert_eq!(
+            said,
+            [
+                format!("a controller's link past the most it drives was dropped ({each} times)"),
+                format!("a controller's second link to the same target was dropped ({each} times)")
+            ]
+        );
+        assert_eq!(p.mixer[3].effects[0].links, many[..MAX_DRIVEN]);
+    }
+
+    #[test]
+    fn a_file_from_before_a_controller_drove_several_targets_loads_with_its_one_link() {
+        // As files wrote it: one target as `link`, and nothing at all for a slot without one.
+        let mut old = serde_json::to_value(Project::default()).unwrap();
+        old["mixer"][1]["effects"] = serde_json::json!([
+            {"plugin": {"kind": "peak-controller"}, "link": {"type": "insert-volume", "insert": 1}},
+            {"plugin": {"kind": "peak-controller"}, "link": null},
+            {"plugin": {"kind": "peak-controller"}}
+        ]);
+        let mut p: Project = serde_json::from_value(old).unwrap();
+        assert_eq!(p.sanitise(), Vec::<String>::new());
+        let links: Vec<_> = p.mixer[1].effects.iter().map(|slot| slot.links.clone()).collect();
+        assert_eq!(links, [vec![Target::InsertVolume { insert: 1 }], vec![], vec![]]);
+        // Saved again it is written as it was read, and reads back the same.
+        let saved = serde_json::to_string(&p).unwrap();
+        assert!(saved.contains(r#""link":{"type":"insert-volume","insert":1}"#), "{saved}");
+        // One link a controller is the format such a file was written in: a build from then reads it whole, and is not warned.
+        assert_eq!(p.version, VERSION_ONE_LINK);
+        assert_eq!(serde_json::from_str::<Project>(&saved).unwrap(), p);
+    }
+
+    #[test]
+    fn a_file_keeps_the_targets_of_a_controller_the_project_has_and_one_that_lists_too_many_does_not_open() {
+        let file = |targets: Vec<Target>| {
+            let mut file = serde_json::to_value(Project { mixer: vec![Insert::default(); MAX_INSERTS], ..Project::default() }).unwrap();
+            file["mixer"][1]["effects"] = serde_json::json!([{"plugin": {"kind": "peak-controller"}, "link": targets}]);
+            serde_json::to_string(&file).unwrap()
+        };
+        let volume = |insert| Target::InsertVolume { insert };
+        // Ten tracks the project lacks first, then one more than a controller drives of those it has:
+        // the ten go, and of the rest only the last, past the most it drives.
+        let lacking: Vec<Target> = (0..10).map(|n| volume(1000 + n)).collect();
+        let has: Vec<Target> = (0..=MAX_DRIVEN).map(volume).collect();
+        let mut p: Project = serde_json::from_str(&file([lacking, has.clone()].concat())).unwrap();
+        assert_eq!(p.mixer[1].effects[0].links.len(), 10 + MAX_DRIVEN + 1);
+        let said = p.sanitise();
+        assert_eq!(
+            said,
+            ["a controller's link past the most it drives was dropped", "a controller's link to nothing the project has was cleared (10 times)"],
+            "{said:?}"
+        );
+        assert_eq!(p.mixer[1].effects[0].links, has[..MAX_DRIVEN]);
+        // As many as a file lists at most load; one more does not.
+        let most = (0..MAX_DRIVEN_READ).map(|n| volume(n % MAX_INSERTS)).collect();
+        assert!(serde_json::from_str::<Project>(&file(most)).is_ok());
+        let more = (0..=MAX_DRIVEN_READ).map(|n| volume(n % MAX_INSERTS)).collect();
+        let refused = serde_json::from_str::<Project>(&file(more)).unwrap_err().to_string();
+        assert!(refused.contains(&format!("a controller lists {MAX_DRIVEN_READ} targets at most")), "{refused}");
+        // A list far longer is refused as it is read, the same.
+        let far = (0..100_000).map(|n| volume(n % MAX_INSERTS)).collect();
+        assert!(serde_json::from_str::<Project>(&file(far)).is_err());
+        // A list of something else is no target.
+        let mut odd = serde_json::to_value(Project::default()).unwrap();
+        odd["mixer"][1]["effects"] = serde_json::json!([{"plugin": {"kind": "peak-controller"}, "link": [1, 2]}]);
+        assert!(serde_json::from_value::<Project>(odd).is_err());
     }
 }

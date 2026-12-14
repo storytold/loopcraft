@@ -83,12 +83,21 @@ While you play, you hear the song that much later than the playhead shows it.
 ### Peak Controller
 
 The Peak Controller changes nothing about the sound of its track. It follows the track's level and
-moves one control somewhere else with it, for example the fader of a pad, down on every kick.
+moves controls somewhere else with it, for example the faders of a pad and a bass, down on every
+kick.
 
 1. Load it on the track to listen to (the kick's).
 2. Click **Link to…** in its window. The row reads **Move a knob or fader**.
 3. Move the control it should drive: a mixer fader or pan, a send knob, a channel's volume or pan,
    or any knob of an instrument or effect. The row now names it.
+4. To drive another control as well, click **Link to…** again and move that one: it is added to the
+   ones before. With more than one, the row says how many controls it drives (**2 controls**);
+   right-click it for the name of each. A controller drives up to 64 controls; past that, the
+   status line says the control was not linked.
+
+You can also start from the control: right-click a knob, a fader or a connected send knob and
+choose **Link to internal controller**, then the controller, named with its slot and its mixer
+track's name and number. A controller that already drives the control is greyed out.
 
 **Base** is where the linked control stands while the track is silent, and **Amount** how far a
 full-level sound moves it from there: negative moves it down (ducking), positive up. Both are on
@@ -96,21 +105,26 @@ the control's own scale from 0 to 1, where 0.8 is 0 dB on a mixer fader. **Attac
 set how fast it follows the level up and down. **Mute** silences the track's own sound after the
 controller has heard it, for a track that is only there to drive something.
 
-Click **Link to…** again to stop waiting; right-click it to remove the link. While a controller is
-linked, it sets that control: moving the control by hand changes the stored value, which you hear
-again when the controller is switched off or unlinked. The link follows the controller and its
-target when effects or mixer tracks are moved, and is cleared when the target is deleted.
+Click **Link to…** again to stop waiting. Right-click it for **Unlink** and the name of each control
+it drives (an effect's knob with its mixer track and slot, and the track number or rack row where
+two names are the same), to remove that one link and leave the
+others working, or **Unlink all**. While a
+controller is linked, it sets its controls: moving one by hand changes the stored value, which you
+hear again when the controller is switched off or unlinked. Each link follows the controller and its
+target when effects or mixer tracks are moved, and goes when its target is deleted; the other links
+stay.
 
-A copy of the track (**Copy state to**) and a saved track state (`.loopmix`) keep the link: the
-copy, or the state wherever you load it, drives the same control, named by its mixer track and slot
-or its channel. A link that drove one of the effects a copy or a state replaces goes with that effect.
-When a state is loaded into a project that has no such control (another project with fewer tracks
-or channels), the controller loads unlinked and the hint bar says so.
+A copy of the track (**Copy state to**) and a saved track state (`.loopmix`) keep the links: the
+copy, or the state wherever you load it, drives the same controls, each named by its mixer track and
+slot or its channel. A link that drove one of the effects a copy or a state replaces goes with that
+effect. When a state is loaded into a project that has no such control (another project with fewer
+tracks or channels), that link is dropped, the controller's other links stay, and the hint bar says
+so.
 
 ### Envelope Controller
 
 The Envelope Controller changes nothing about the sound of its track either. Each note that
-triggers it starts an envelope, and the envelope moves one control somewhere else: a filter that
+triggers it starts an envelope, and the envelope moves controls somewhere else: a filter that
 opens on every note of a bass line, or a pad's fader that swells with each chord.
 
 Load it on any mixer track and link it with **Link to…** as you link a Peak Controller. **Trigger**
@@ -251,17 +265,23 @@ stands still.
 
 ## Known limits
 
-- A Peak or Envelope Controller drives one control, and not the tempo. Its target follows the level
-  or the envelope one audio block late (a few milliseconds), and an automation clip or another
-  controller that moves its Base or Amount takes effect a block late too. Switched off, by hand, by
-  an automation clip or by another controller, a controller leaves its target as the target is
-  stored or automated from the next block on, and switched on it drives it again from the next block.
-  An Envelope Controller that is switched off still follows its notes, so switched back on it
-  drives its target from where its envelope has got to in the meantime.
+- A Peak or Envelope Controller drives up to 64 controls, all with the same Base and Amount, and not
+  the tempo. Its targets follow the level or the envelope one audio block late (a few milliseconds),
+  and an automation clip or another controller that moves its Base or Amount takes effect a block
+  late too. Switched off, by hand, by an automation clip or by another controller, a controller
+  leaves its targets as they are stored or automated from the next block on, and switched on it
+  drives them again from the next block. An Envelope Controller that is switched off still follows
+  its notes, so switched back on it drives its targets from where its envelope has got to in the
+  meantime.
 - An Envelope Controller is not triggered by audio clips.
-- A Peak or Envelope Controller's link in a saved track state names its target as the project it
-  was saved from knows it (a mixer track and slot, or a channel), so loaded into another project it
-  drives whatever that names there.
+- A Peak or Envelope Controller's links in a saved track state name their targets as the project it
+  was saved from knows them (a mixer track and slot, or a channel), so loaded into another project
+  they drive whatever those name there; a link to something that project lacks is dropped, with a
+  warning, and the controller's other links stay.
+- A project in which a controller drives several controls is saved in a newer file format, which a
+  LoopCraft from before then does not open (it says the file is not a project it can read), so it
+  cannot save the project with links left out. A project in which each controller drives one
+  control at most opens there whole.
 - Automating a Maximizer's look-ahead or its on/off switch moves its track out of time with the
   others while the automation plays. A Maximizer with look-ahead placed before a sidechained
   Compressor on the same track makes the compressor react early by the look-ahead.

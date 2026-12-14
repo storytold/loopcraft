@@ -23,7 +23,10 @@ pub use plugins::{
     freq_shifter, granular, imager, lofi, loudness, maximizer, multiband, osc3, parametric_eq, peak_controller, pitch_shifter, sampler, shaper, slicer,
     soundfont, strings, stutter, tone_gen, tuner, vocoder, wavetable,
 };
-pub use sanitise::{CLIP_GAIN_DB, MAX_ARRANGEMENTS, MAX_CHANNELS, MAX_EFFECTS, MAX_INSERTS, MAX_LINKS, MAX_PATH, MAX_POINTS, MAX_TICK, MAX_TRACKS, VERSION};
+pub use sanitise::{
+    CLIP_GAIN_DB, MAX_ARRANGEMENTS, MAX_CHANNELS, MAX_DRIVEN, MAX_DRIVEN_READ, MAX_EFFECTS, MAX_INSERTS, MAX_LINKS, MAX_PATH, MAX_POINTS, MAX_TICK, MAX_TRACKS,
+    VERSION, VERSION_ONE_LINK,
+};
 pub use settings::{ARPS, ChannelSettings, DIVISIONS, Setting, division};
 
 /// Ticks per quarter note.
@@ -650,8 +653,9 @@ fn track_height<'de, D: serde::Deserializer<'de>>(de: D) -> Result<f32, D::Error
     Height::deserialize(de)?.points().ok_or_else(|| serde::de::Error::custom("a track height is points or small, normal or large"))
 }
 
+/// Saved as a [`SlotFile`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "SlotFile", into = "SlotFile")]
 pub struct EffectSlot {
     pub plugin: Plugin,
     pub enabled: bool,
@@ -660,15 +664,95 @@ pub struct EffectSlot {
     /// Smart disable: the effect is left out of the render while it has nothing to work on and
     /// its tail has rung out, and is back with the first sound that reaches it.
     pub smart_disable: bool,
-    /// A controller only ([`PluginKind::controller`]): what its level drives ([`Project::can_link`]).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub link: Option<Target>,
+    /// A controller only ([`PluginKind::controller`]): what its level drives ([`Project::can_link`]),
+    /// each target once, in the order they were linked, [`MAX_DRIVEN`] at most.
+    pub links: Vec<Target>,
     /// Which effect this is while the app runs: the same through edits of the project (a copy of
     /// the project keeps it), another for every effect made, loaded or pasted
     /// ([`EffectSlot::renew`]). The renderer knows an effect by it as the effects around it change.
     /// Never saved, and no part of what the effect is ([`PartialEq`]).
-    #[serde(skip, default = "next_instance")]
     pub instance: u64,
+}
+
+/// An effect slot as a file has it. What a controller drives is `link`: its one target as it was
+/// before a controller drove more (format 3, which a build from then reads whole), or the list of
+/// its targets where it drives several (format 4, [`Project::format`]). A build of format 3 takes
+/// such a list for no target and does not open the file at all, rather than open it with one of
+/// them and save it so.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct SlotFile {
+    plugin: Plugin,
+    enabled: bool,
+    mix: f32,
+    smart_disable: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "write_links", deserialize_with = "read_links")]
+    link: Vec<Target>,
+}
+
+/// One target alone, as format 3 has it; several as a list ([`SlotFile`]).
+fn write_links<S: serde::Serializer>(links: &[Target], ser: S) -> Result<S::Ok, S::Error> {
+    match links {
+        [one] => one.serialize(ser),
+        several => several.serialize(ser),
+    }
+}
+
+/// A target alone, a list of them, or nothing ([`SlotFile`]). A list is read a target at a time:
+/// one of more than [`MAX_DRIVEN_READ`] is refused as it is read, before it takes the memory of all
+/// it holds. (What is past the most a controller drives is dropped once it is known which of the
+/// targets the project has: [`Project::sanitise`], or where a mixer track's state is loaded.)
+fn read_links<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Target>, D::Error> {
+    struct Links;
+    impl<'de> serde::de::Visitor<'de> for Links {
+        type Value = Vec<Target>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a target, a list of targets or null")
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, de: D2) -> Result<Self::Value, D2::Error> {
+            de.deserialize_any(self)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            Ok(vec![Target::deserialize(serde::de::value::MapAccessDeserializer::new(map))?])
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut links = Vec::new();
+            while let Some(target) = seq.next_element::<Target>()? {
+                if links.len() >= MAX_DRIVEN_READ {
+                    return Err(serde::de::Error::custom(format_args!("a controller lists {MAX_DRIVEN_READ} targets at most")));
+                }
+                links.push(target);
+            }
+            Ok(links)
+        }
+    }
+    de.deserialize_any(Links)
+}
+
+impl Default for SlotFile {
+    fn default() -> Self {
+        SlotFile::from(EffectSlot::default())
+    }
+}
+
+impl From<EffectSlot> for SlotFile {
+    fn from(slot: EffectSlot) -> Self {
+        let EffectSlot { plugin, enabled, mix, smart_disable, links, instance: _ } = slot;
+        SlotFile { plugin, enabled, mix, smart_disable, link: links }
+    }
+}
+
+impl From<SlotFile> for EffectSlot {
+    fn from(file: SlotFile) -> Self {
+        let SlotFile { plugin, enabled, mix, smart_disable, link } = file;
+        EffectSlot { plugin, enabled, mix, smart_disable, links: link, instance: next_instance() }
+    }
 }
 
 /// A number no effect made before has had ([`EffectSlot::instance`]).
@@ -687,7 +771,7 @@ impl EffectSlot {
 
 impl Default for EffectSlot {
     fn default() -> Self {
-        EffectSlot { plugin: Plugin::new(PluginKind::Reverb), enabled: true, mix: 1.0, smart_disable: false, link: None, instance: next_instance() }
+        EffectSlot { plugin: Plugin::new(PluginKind::Reverb), enabled: true, mix: 1.0, smart_disable: false, links: Vec::new(), instance: next_instance() }
     }
 }
 
@@ -701,8 +785,8 @@ pub fn same_effects(a: &Project, b: &Project) -> bool {
 
 impl PartialEq for EffectSlot {
     fn eq(&self, other: &Self) -> bool {
-        let EffectSlot { plugin, enabled, mix, smart_disable, link, instance: _ } = self;
-        (plugin, enabled, mix, smart_disable, link) == (&other.plugin, &other.enabled, &other.mix, &other.smart_disable, &other.link)
+        let EffectSlot { plugin, enabled, mix, smart_disable, links, instance: _ } = self;
+        (plugin, enabled, mix, smart_disable, links) == (&other.plugin, &other.enabled, &other.mix, &other.smart_disable, &other.links)
     }
 }
 
@@ -780,7 +864,8 @@ impl Arrangement {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Project {
-    /// The file format the project was written in ([`VERSION`]); 0 for a file from before it was kept.
+    /// The file format the project was written in ([`VERSION`]); 0 for a file from before it was
+    /// kept. Once loaded, the format it is written in ([`Project::format`]).
     #[serde(default)]
     pub version: u32,
     pub title: String,
@@ -828,7 +913,7 @@ impl Default for Project {
     /// The new-project template: a four-piece drum rack, one empty pattern.
     fn default() -> Self {
         let mut p = Project {
-            version: VERSION,
+            version: VERSION_ONE_LINK,
             title: String::new(),
             tempo: 130.0,
             swing: 0.0,
