@@ -302,6 +302,19 @@ const RENAME: &str = "";
 
 /// The menu of track `i` (`playlist.track<i>.menu.<item>`), from a right-click on its name or a
 /// click on its menu key: the command chosen and its parameters ([`RENAME`] to rename it).
+/// Opens a pattern in the piano roll, on the first channel with notes in it (else the selected one),
+/// and brings the roll forward: what a double-click on a pattern clip or a picker row does.
+fn open_pattern(app: &mut LoopcraftApp, project: &Project, index: usize) {
+    app.playlist.source = None;
+    app.exec("pattern.select", json!({"pattern": index}));
+    let notes = project.patterns.get(index).map(|pat| &pat.notes);
+    let played = project.channels.iter().position(|ch| notes.and_then(|n| n.get(&ch.id)).is_some_and(|n| !n.is_empty()));
+    if let Some(channel) = played {
+        app.exec("channel.select", json!({"channel": channel}));
+    }
+    app.show_window(crate::Panel::PianoRoll);
+}
+
 fn track_menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, i: usize, track: &Track) -> Option<(&'static str, Value)> {
     let menu = format!("playlist.track{i}.menu");
     let on = |key: &str, value: Value| json!({"track": i, key: value});
@@ -496,12 +509,21 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         if row.bottom() > picker.bottom() {
             break;
         }
-        let resp = widgets::hit(app, ui, &format!("playlist.pattern{i}"), row, Sense::click(), "Pattern: click to select it, then click the grid to place it");
+        let resp = widgets::hit(
+            app,
+            ui,
+            &format!("playlist.pattern{i}"),
+            row,
+            Sense::click(),
+            "Pattern: click to select it, then click the grid to place it; double-click to open it in the piano roll",
+        );
         app.focus.cell(ui, resp.id, item(i));
         let selected = app.session.pattern == i && app.playlist.source.is_none();
         picked(&p, picker, row, selected, resp.hovered(), t::rgb_of(pat.color));
         widgets::label(&p, row.shrink2(vec2(15.0, 0.0)), &pat.name, 13.5, if selected { t::TEXT() } else { t::TEXT_DIM() });
-        if resp.clicked() {
+        if resp.double_clicked() {
+            open_pattern(app, &project, i);
+        } else if resp.clicked() {
             app.playlist.source = None;
             app.exec("pattern.select", json!({"pattern": i}));
         }
@@ -1271,16 +1293,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 match c.source {
                     // A double-click opens the pattern in the piano roll, on the first channel
                     // with notes in it (else the selected one), and brings the roll forward.
-                    ClipSource::Pattern { index } if twice => {
-                        app.playlist.source = None;
-                        app.exec("pattern.select", json!({"pattern": index}));
-                        let notes = project.patterns.get(index).map(|pat| &pat.notes);
-                        let played = project.channels.iter().position(|ch| notes.and_then(|n| n.get(&ch.id)).is_some_and(|n| !n.is_empty()));
-                        if let Some(channel) = played {
-                            app.exec("channel.select", json!({"channel": channel}));
-                        }
-                        app.show_window(crate::Panel::PianoRoll);
-                    }
+                    ClipSource::Pattern { index } if twice => open_pattern(app, &project, index),
                     ClipSource::Pattern { index } => {
                         app.playlist.source = None;
                         app.exec("pattern.select", json!({"pattern": index}));

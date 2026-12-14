@@ -1381,5 +1381,16 @@ fn journey_19_the_windows_layout_and_a_pattern_clip_opened_in_the_piano_roll() {
     assert!(app.session.view.piano_roll && front(&rig) == Some(Panel::PianoRoll), "{}", app.status);
     assert_eq!((app.session.pattern, app.session.channel), (lead, channel));
     assert!(rig.has("piano.grid"));
+
+    // So does a double-click on the pattern's row in the picker beside the playlist.
+    rig.click("panel.pianoRoll.close");
+    assert!(!view(&rig).piano_roll);
+    let played = |pat: usize| project.channels.iter().position(|ch| project.patterns[pat].notes.get(&ch.id).is_some_and(|n| !n.is_empty()));
+    let (other, channel) = (0..project.patterns.len()).find_map(|i| played(i).filter(|c| i != lead && *c != channel).map(|c| (i, c))).unwrap();
+    assert!(rig.has(&format!("playlist.pattern{other}")));
+    rig.send("ui.click", json!({"id": format!("playlist.pattern{other}"), "double": true}));
+    let app = rig.app();
+    assert!(app.session.view.piano_roll && front(&rig) == Some(Panel::PianoRoll), "{}", app.status);
+    assert_eq!((app.session.pattern, app.session.channel), (other, channel));
     let _ = std::fs::remove_dir_all(dir);
 }
