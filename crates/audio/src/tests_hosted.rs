@@ -300,20 +300,22 @@ fn a_hosted_plugin_is_told_the_frames_at_the_new_rate_when_the_rate_changes_whil
         r.render(&mut out);
     }
     drop(clocked(68));
-    // The output goes to 48 kHz; the copy loaded at 44.1 kHz plays one more block before its
-    // new copy is loaded, and is told the time in its own frames.
+    // The output device opens again at 48 kHz, as the desktop app does it: staged, then installed
+    // before its first block. The plugin is loaded again at 48 kHz with it.
     let staged = r.basis().retune(48000.0);
     drop(r.install(staged));
-    r.render(&mut out);
-    let reloaded = Hosts::build(&r.project, 48000.0, &r.hosts());
-    drop(r.set_hosts(Arc::new(reloaded)));
-    for _ in 0..3 {
+    assert_eq!(r.hosts().rate(), 48000.0);
+    for _ in 0..2 {
         r.render(&mut out);
     }
+    // A copy that still runs at another rate (handed over late, made for the rate before) is told
+    // the time in its own frames.
+    drop(r.set_hosts(Arc::new(Hosts::build(&r.project, 44100.0, &r.hosts()))));
+    r.render(&mut out);
     // 25600 frames at 44.1 kHz are 27863.9 at 48 kHz: the time goes on, now counted at 48 kHz.
     let told: Vec<(f32, f64, i64)> = clocked_at(68).iter().map(|(_, rate, t)| (*rate, t.seconds, t.samples)).collect();
     let counted: Vec<(f32, i64)> = told.iter().map(|(rate, _, samples)| (*rate, *samples)).collect();
-    assert_eq!(counted, [(44100.0, 25600), (48000.0, 28120), (48000.0, 28376), (48000.0, 28632)], "{told:?}");
+    assert_eq!(counted, [(48000.0, 27864), (48000.0, 28120), (44100.0, 26070)], "{told:?}");
     for (n, (_, seconds, _)) in told.iter().enumerate() {
         assert!((seconds - (25600.0 / 44100.0 + (n * 256) as f64 / 48000.0)).abs() < 1e-9, "block {n}: {seconds}");
     }
@@ -391,12 +393,16 @@ fn a_hosted_plugin_is_told_the_tempo_where_a_loop_wraps_to() {
     r.play();
     let mut out = vec![0.0; 2 * 256];
     r.render(&mut out);
-    let told = clocked(71).first().map(|(_, t)| *t).unwrap_or_default();
-    assert!(told.quarters == 0.0 && told.tempo == 120.0, "the loop's start and its tempo: {told:?}");
+    // And it plays at it: 256 frames at 120 BPM and 8 kHz are 6.144 ticks, where the next block starts.
+    assert!((r.pos - 6.144).abs() < 1e-9, "played on at 120 BPM to {}", r.pos);
+    r.render(&mut out);
+    let told: Vec<(f64, f64, f64)> = clocked(71).iter().map(|(_, t)| (t.quarters * f64::from(PPQ), t.tempo, t.seconds)).collect();
+    let near = |(a, b, c): (f64, f64, f64), (x, y, z): (f64, f64, f64)| (a - x).abs() < 1e-9 && (b - y).abs() < 1e-9 && (c - z).abs() < 1e-9;
+    assert!(near(told[0], (0.0, 120.0, 0.0)) && near(told[1], (6.144, 120.0, 0.032)), "the loop's start, its tempo, then on at it: {told:?}");
 }
 
 #[test]
-fn a_tempo_map_of_a_dense_curve_is_made_in_a_moment_and_reads_the_curve_as_drawn() {
+fn a_tempo_map_of_a_dense_curve_is_made_in_a_moment() {
     use loopcraft_project::{AutoPoint, AutomationClip, Clip};
     // A tempo clip of 200 000 points: read from its first point at each, its map would take
     // hours; found by halving, a moment.
@@ -409,17 +415,6 @@ fn a_tempo_map_of_a_dense_curve_is_made_in_a_moment_and_reads_the_curve_as_drawn
     let map = TempoMap::of(&p);
     assert!(started.elapsed().as_secs_f64() < 5.0, "took {:?}", started.elapsed());
     assert!(map.secs(&p, 800_000.0) > 0.0);
-    // Between points, bent and stepped, and before the first and past the last, it reads as the clip does.
-    let mut bent = AutomationClip { target: Target::Tempo, ..AutomationClip::default() };
-    bent.points = [(0, 0.2, 0.7), (96, 0.9, -0.4), (100, 0.1, 0.0), (300, 0.6, 1.0)]
-        .into_iter()
-        .map(|(tick, value, tension)| AutoPoint { tension, ..AutoPoint::at(tick, value) })
-        .collect();
-    bent.lfo.on = true;
-    for tick in (-10..320).map(|t| f64::from(t) + 0.25) {
-        assert_eq!(curve_value(&bent, tick, 120.0), bent.value_at(tick, 120.0), "at {tick}");
-    }
-    assert_eq!(curve_value(&AutomationClip::default(), 5.0, 120.0), None);
 }
 
 #[test]

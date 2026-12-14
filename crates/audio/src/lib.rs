@@ -1263,8 +1263,6 @@ impl Renderer {
         let mut frame = self.lead_frames(frames, tps);
         // Counting in, the song stands where it is.
         self.parts(0, frame, 0.0);
-        // Where the playhead got to by playing: elsewhere, it has wrapped or jumped.
-        let mut along = self.pos;
         while self.playing && frame < frames {
             let (start, end) = self.wrap();
             if let Some(end) = end
@@ -1281,11 +1279,6 @@ impl Renderer {
             // Where the playhead has landed (a wrap here, a jump or a seek before), its clock is read
             // off the tempo map; played on from there, it runs on by the frames played.
             self.anchor();
-            // A hosted plugin is told the tempo where the playhead has landed, in song mode, where
-            // the tempo has a place (a pattern plays at the block's throughout).
-            if self.pos != along && self.mode == PlayMode::Song {
-                self.block_tempo = self.block_tempo();
-            }
             // A marker that acts, or a jump that waits, cuts the stretch short where it lies.
             let stop = self.next_stop(end);
             let end = stop.map_or(end, |(at, _)| Some(end.map_or(at, |end| end.min(at))));
@@ -1311,7 +1304,6 @@ impl Renderer {
             self.secs += n as f64 / f64::from(self.sample_rate);
             self.clock_frames = self.clock_frames.saturating_add(n as i64);
             self.clock_at = t1;
-            along = t1;
             frame += n;
             if let Some((at, marker)) = stop.filter(|(at, _)| t1 >= *at) {
                 // A pause or stop lets every note go: for the Envelope Controllers, where the
@@ -1374,6 +1366,18 @@ impl Renderer {
     /// renderer allocates nothing here (see [`realtime`]); what it does allocate it counts.
     pub fn render(&mut self, out: &mut [f32]) {
         let held = self.held();
+        // A playhead that stands where the loop wraps goes round before the block reads its tempo:
+        // the block plays, and tells a hosted plugin it plays, at the tempo where it goes on.
+        // (One that wraps inside the block plays on at the block's tempo, and says so.)
+        if self.playing
+            && self.looping
+            && self.lead.is_none()
+            && let (start, Some(end)) = self.wrap()
+            && self.pos >= end
+        {
+            self.pos = start;
+            self.seeked = true;
+        }
         // Automation is read where the block starts, so the notes the block starts play its values.
         // Its copy of the project is taken for the block, so that the rest can change while it is read.
         let (project, mut live) = (self.project.clone(), self.live.take());
@@ -1863,26 +1867,8 @@ fn automation_of(project: &Project, pos: f64, of: impl Fn(&Target) -> bool) -> i
         let ClipSource::Automation { index } = clip.source else { return None };
         let (start, end) = (f64::from(clip.start), f64::from(clip.end()));
         let auto = project.automation.get(index).filter(|auto| pos >= start && pos < end && of(&auto.target))?;
-        Some((&auto.target, curve_value(auto, pos - start + f64::from(clip.offset), project.tempo)?))
+        Some((&auto.target, auto.value_at(pos - start + f64::from(clip.offset), project.tempo)?))
     })
-}
-
-/// [`loopcraft_project::AutomationClip::value_at`], with the points either side of `tick` found
-/// by halving (they are sorted by tick): a dense curve costs little more to read than a sparse
-/// one, so a tempo map read off one at each of its points ([`TempoMap::of`]) grows with them, not
-/// with their square.
-fn curve_value(auto: &loopcraft_project::AutomationClip, tick: f64, tempo: f32) -> Option<f32> {
-    let points = &auto.points;
-    let level = match points.partition_point(|p| f64::from(p.tick) <= tick) {
-        0 => points.first()?.value,
-        after if after == points.len() => points.last()?.value,
-        after => {
-            let (a, b) = (points.get(after - 1)?, points.get(after)?);
-            let span = f64::from(b.tick.saturating_sub(a.tick)).max(1.0);
-            a.value + (b.value - a.value) * a.shape(((tick - f64::from(a.tick)) / span) as f32)
-        }
-    };
-    Some(auto.lfo.apply(level, tick, tempo))
 }
 
 /// The most steps a bent tempo curve is cut into for [`song_secs`] (some 250 bars).

@@ -25,7 +25,7 @@ use crate::fx::{FxChain, kinds};
 use crate::more::Envelope;
 use crate::pdc::{Pdc, Plan};
 use crate::perform::Lane;
-use crate::{Impulses, LeadIn, Load, Renderer, SampleBank, TempoMap, automation_at, sane_rate};
+use crate::{Hosts, Impulses, LeadIn, Load, Renderer, SampleBank, TempoMap, automation_at, hosted, sane_rate};
 
 /// The frames per block the scratch is made for at least: what the offline renders and most
 /// devices ask for. A device that asks for more has it grow once (and counted).
@@ -232,6 +232,8 @@ pub struct Basis {
     impulses: Arc<Impulses>,
     /// The files the impulse responses are made from.
     bank: Arc<SampleBank>,
+    /// The installed plugins, loaded again by a change of rate ([`Basis::retune`]).
+    hosts: Arc<Hosts>,
     rate: f32,
     /// How many inserts the renderer has scratch and effect chains for, the frames per block its
     /// scratch holds, and the spans and slides it has room for.
@@ -249,8 +251,9 @@ pub struct Staged {
     /// The delays that make up for the effects that look ahead, when they are not the ones before.
     pdc: Option<Pdc>,
     scratch: Option<Scratch>,
-    /// The sample rate and the impulse responses made for it.
-    rate: Option<(f32, Arc<Impulses>)>,
+    /// The sample rate, the impulse responses made for it, and the installed plugins loaded at it
+    /// when they were loaded at another.
+    rate: Option<(f32, Arc<Impulses>, Option<Arc<Hosts>>)>,
     /// The performance lanes, one per playlist track of the project.
     lanes: Option<Vec<Lane>>,
     /// Whether the project has an Envelope Controller, and the ids of its channels in order: the
@@ -301,15 +304,22 @@ impl Basis {
         Staged { fx, pdc, scratch, rate: None, lanes, rack, envelopes, project: Some((project.clone(), Live::of(&project), project.bars(), tempos)) }
     }
 
-    /// Makes the renderer ready for an output at `rate`: every effect chain and the impulse
-    /// responses again if the rate is another. As slow as [`Basis::stage`], and more so.
+    /// Makes the renderer ready for an output at `rate`: every effect chain, the impulse
+    /// responses and the installed plugins again if the rate is another. As slow as [`Basis::stage`], and more so.
     pub fn retune(&self, rate: f32) -> Staged {
         let rate = sane_rate(rate);
+        // The installed plugins are loaded again at the new rate, in the state they have now, to
+        // play from the first block at it; first, so the delays are planned with what they report.
+        let hosts = (self.hosts.rate() != rate).then(|| {
+            let hosts = Arc::new(Hosts::build(&self.project, rate, &self.hosts));
+            hosted::set_live(&hosts);
+            hosts
+        });
         let (fx, pdc, scratch) = self.fit(&self.project, rate);
         let impulses =
             if self.impulses.rate() == rate { self.impulses.clone() } else { Arc::new(Impulses::build(&self.project, &self.bank, rate, &self.impulses)) };
         let envelopes = self.moved(&self.project);
-        Staged { fx, pdc, scratch, rate: Some((rate, impulses)), project: None, lanes: None, rack: None, envelopes }
+        Staged { fx, pdc, scratch, rate: Some((rate, impulses, hosts)), project: None, lanes: None, rack: None, envelopes }
     }
 
     fn fit(&self, project: &Project, rate: f32) -> (Vec<FxChain>, Option<Pdc>, Option<Scratch>) {
@@ -365,6 +375,7 @@ impl Renderer {
             tempos: self.tempos.clone(),
             impulses: self.impulses.clone(),
             bank: self.bank.clone(),
+            hosts: self.hosts.clone(),
             rate: self.sample_rate,
             inserts: self.mix.bufs.len(),
             block: self.mix.bufs.first().map_or(0, |sides| sides[0].capacity()).max(MIN_BLOCK),
@@ -377,7 +388,7 @@ impl Renderer {
     /// the sounding notes: their pitch is bound to the old one.
     #[must_use = "drop what was replaced after letting go of the renderer"]
     pub fn install(&mut self, mut staged: Staged) -> Staged {
-        if let Some((rate, impulses)) = &mut staged.rate {
+        if let Some((rate, impulses, hosts)) = &mut staged.rate {
             // The frames a hosted plugin is told go on from the same time, counted at a new rate;
             // at the same one (the device opened again) they go on as they were.
             if self.sample_rate.to_bits() != rate.to_bits() {
@@ -385,6 +396,9 @@ impl Renderer {
             }
             self.sample_rate = *rate;
             std::mem::swap(&mut self.impulses, impulses);
+            if let Some(hosts) = hosts {
+                std::mem::swap(&mut self.hosts, hosts);
+            }
             self.retain_voices(|_| false);
             // What the Envelope Controllers heard of those notes ends with them.
             self.gates.clear();
