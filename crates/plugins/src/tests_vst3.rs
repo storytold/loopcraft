@@ -425,6 +425,13 @@ fn the_audio_classes_are_listed_by_their_ids() {
 }
 
 #[test]
+fn class_id_bytes_with_the_high_bit_set_read_as_themselves() {
+    let cid: TUID = [0xFF, 0x80, 0x7F, 0, 1, 0xFE, 0xAB, 0xCD, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x81_u8].map(|b| b as std::ffi::c_char);
+    assert_eq!(hex(&cid), "FF807F0001FEABCD1020304050607081");
+    assert_eq!(cid.map(byte)[..2], [0xFF, 0x80]);
+}
+
+#[test]
 fn a_copy_that_goes_lets_its_processor_go_before_its_component() {
     let _module = module();
     RELEASED.lock().unwrap().clear();
