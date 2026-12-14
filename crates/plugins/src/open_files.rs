@@ -21,14 +21,17 @@ pub fn raise() -> io::Result<Option<(u64, u64)>> {
 }
 
 /// [`raise`] with how the limits are read and written handed in, and the most the system lets one
-/// process open (`cap`, macOS, which refuses a soft limit above it).
+/// process open (`cap`, macOS, which refuses a soft limit above it). The limit after is read back:
+/// a system may grant less than was asked (FreeBSD clamps to `kern.maxfilesperproc` and says
+/// nothing).
 #[cfg(any(unix, test))]
-fn raise_with(get: impl FnOnce() -> io::Result<(u64, u64)>, cap: Option<u64>, set: impl FnOnce(u64, u64) -> io::Result<()>) -> io::Result<Option<(u64, u64)>> {
+fn raise_with(get: impl Fn() -> io::Result<(u64, u64)>, cap: Option<u64>, set: impl FnOnce(u64, u64) -> io::Result<()>) -> io::Result<Option<(u64, u64)>> {
     let (soft, hard) = get()?;
     match target(soft, hard, cap) {
         Some(raised) => {
             set(raised, hard)?;
-            Ok(Some((soft, raised)))
+            let applied = get().map_or(raised, |(now, _)| now);
+            Ok((applied > soft).then_some((soft, applied)))
         }
         None => Ok(None),
     }
@@ -125,17 +128,37 @@ mod tests {
 
     #[test]
     fn raising_sets_the_new_soft_limit_and_keeps_the_hard_one() {
+        let limits = Cell::new((1024, 4096));
         let asked = Cell::new(None);
         let raised = raise_with(
-            || Ok((1024, 4096)),
+            || Ok(limits.get()),
             None,
             |soft, hard| {
                 asked.set(Some((soft, hard)));
+                limits.set((soft, hard));
                 Ok(())
             },
         );
         assert_eq!(raised.ok(), Some(Some((1024, 4096))));
         assert_eq!(asked.get(), Some((4096, 4096)));
+    }
+
+    #[test]
+    fn the_limit_the_system_applied_is_reported() {
+        // FreeBSD: the request succeeds but both limits are clamped to kern.maxfilesperproc.
+        let limits = Cell::new((1024, 1_000_000));
+        let raised = raise_with(
+            || Ok(limits.get()),
+            None,
+            |_, _| {
+                limits.set((116_000, 116_000));
+                Ok(())
+            },
+        );
+        assert_eq!(raised.ok(), Some(Some((1024, 116_000))));
+        // A system that accepts the request and changes nothing has not raised it.
+        let unchanged = raise_with(|| Ok((1024, 4096)), None, |_, _| Ok(()));
+        assert_eq!(unchanged.ok(), Some(None));
     }
 
     #[test]
@@ -161,13 +184,32 @@ mod tests {
         assert!(unread.is_err());
     }
 
+    /// Lowers the real soft limit and raises it again, in a child process of its own so that the
+    /// other tests keep their limit.
     #[cfg(unix)]
     #[test]
-    fn the_real_limit_ends_at_least_as_high_as_it_started() {
-        let Ok((before, _)) = sys::get() else { return };
-        let _ = raise();
-        let Ok((after, hard)) = sys::get() else { return };
-        assert!(after >= before);
-        assert!(after <= hard);
+    fn the_real_soft_limit_is_raised() {
+        const CHILD: &str = "LOOPCRAFT_OPEN_FILES_CHILD";
+        const LOW: u64 = 64;
+        if std::env::var_os(CHILD).is_some() {
+            let (_, hard) = sys::get().expect("read the limit");
+            assert!(hard > LOW, "hard limit {hard} leaves no room to raise");
+            sys::set(LOW, hard).expect("lower the soft limit");
+            let raised = raise().expect("raise the limit");
+            let (soft, after_hard) = sys::get().expect("read the limit again");
+            assert_eq!(after_hard, hard, "the hard limit stays");
+            assert!(soft > LOW, "soft limit still {soft}");
+            assert_eq!(raised, Some((LOW, soft)));
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary");
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "open_files::tests::the_real_soft_limit_is_raised", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the child");
+        let report = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        // The child must have run this very test, not filtered it out.
+        assert!(out.status.success() && report.contains("1 passed"), "child failed: {report}");
     }
 }
