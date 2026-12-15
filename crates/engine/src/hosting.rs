@@ -301,16 +301,16 @@ mod tests {
         assert_eq!(s.project.mixer[1].effects[0].plugin.kind, PluginKind::HostedEffect);
         assert_ne!(added["uid"], slot["uid"]);
         assert!(s.execute("plugin.addInstalled", &json!({"plugin": 9})).is_err());
-        // An instrument takes the row `at` gives it; the channels from there down move down.
-        let row = s.project.channels[1].id;
-        let at = s.execute("plugin.addInstalled", &json!({"plugin": 0, "at": 1})).unwrap();
-        assert_eq!((at["channel"].clone(), s.channel, s.project.channels[2].id), (json!(1), 1, row));
-        assert_eq!(s.project.channels[1].plugin.kind, PluginKind::HostedInstrument);
         assert!(s.execute("plugin.addInstalled", &json!({"plugin": {"format": "vst3", "path": "x", "id": "verb"}})).is_err());
         assert_eq!(s.execute("plugin.installed", &json!({})).unwrap().as_array().unwrap().len(), 2);
         // Undo takes it away again, like any other edit.
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(s.project.mixer[1].effects.is_empty());
+        // An instrument takes the row `at` gives it; the channels from there down move down.
+        let row = s.project.channels[1].id;
+        let at = s.execute("plugin.addInstalled", &json!({"plugin": 0, "at": 1})).unwrap();
+        assert_eq!((at["channel"].clone(), s.channel, s.project.channels[2].id), (json!(1), 1, row));
+        assert_eq!(s.project.channels[1].plugin.kind, PluginKind::HostedInstrument);
     }
 
     #[test]
