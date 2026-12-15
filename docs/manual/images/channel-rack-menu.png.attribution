@@ -3,5 +3,5 @@ title:        The right-click menu of a channel in the channel rack
 author:       LoopCraft contributors
 source:       original work (headless render of LoopCraft's own UI: cargo run -p loopcraft-ui-egui --example snapshot)
 license:      MIT OR Apache-2.0
-added:        2026-10-13 by Claude (agent) for the ArtCraft Team; re-rendered 2026-11-01
-notes:        Shows only LoopCraft. The music on screen is the built-in demo song (crates/engine/src/demo.rs), an original composition played by LoopCraft's synthesised instruments, or steps and renders made from it for the manual. Cropped and reduced to a 256-colour palette. Re-rendered on 2026-11-01 with the interface lettering in the regular weight.
+added:        2026-10-13 by Claude (agent) for the ArtCraft Team; re-rendered 2026-11-01 and 2026-12-15
+notes:        Shows only LoopCraft. The music on screen is the built-in demo song (crates/engine/src/demo.rs), an original composition played by LoopCraft's synthesised instruments, or steps and renders made from it for the manual. Cropped and reduced to a 256-colour palette. Re-rendered on 2026-11-01 with the interface lettering in the regular weight, and on 2026-12-15 with the menu's Insert and Replace entries.
