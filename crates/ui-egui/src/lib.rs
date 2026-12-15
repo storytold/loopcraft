@@ -637,6 +637,8 @@ pub struct LoopcraftApp {
     /// Bumped at the start of every drag: the undo-merge key of continuous edits.
     pub(crate) gesture: u64,
     pub(crate) plugin_windows: Vec<PluginTarget>,
+    /// Plugin windows that should open their native editor as soon as they finish loading.
+    pub(crate) plugin_auto_editors: Vec<PluginTarget>,
     /// The project the open plugin windows were last checked against.
     pub(crate) plugins_held: Held,
     pub(crate) piano: piano::View,
@@ -743,6 +745,7 @@ impl LoopcraftApp {
             mixer: mixer::State::default(),
             gesture: 0,
             plugin_windows: Vec::new(),
+            plugin_auto_editors: Vec::new(),
             plugins_held: Held::default(),
             piano: piano::View::default(),
             playlist: playlist::View::default(),
@@ -1496,6 +1499,9 @@ impl LoopcraftApp {
     pub(crate) fn open_plugin(&mut self, target: PluginTarget) {
         if !self.plugin_windows.contains(&target) {
             self.plugin_windows.push(target);
+        }
+        if !self.plugin_auto_editors.contains(&target) {
+            self.plugin_auto_editors.push(target);
         }
     }
 
