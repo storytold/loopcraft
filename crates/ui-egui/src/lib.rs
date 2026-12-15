@@ -1115,10 +1115,12 @@ impl LoopcraftApp {
                 // as an error would be: the command still did what it could.
                 let warned: Vec<&str> = v["warnings"].as_array().map_or(Vec::new(), |w| w.iter().filter_map(Value::as_str).collect());
                 self.status = warned.join("; ");
-                // A plugin added by hand opens its editor. (A command from outside does not come
-                // this way, and a channel made for a file is not asked to show its knobs.)
+                // A plugin added by hand, or put in a channel's place, opens its editor. (A command
+                // from outside does not come this way, and a channel made for a file is not asked
+                // to show its knobs.)
                 let added = match id {
                     "channel.add" if params.get("sample").is_none() => v["id"].as_u64().map(|id| PluginTarget::Channel(id as u32)),
+                    "channel.replace" => v["id"].as_u64().map(|id| PluginTarget::Channel(id as u32)),
                     "mixer.addEffect" => {
                         let insert = params["insert"].as_u64().map_or(self.session.insert, |insert| insert as usize);
                         v["slot"].as_u64().map(|slot| PluginTarget::Effect(insert, slot as usize))
