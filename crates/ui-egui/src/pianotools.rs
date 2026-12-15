@@ -7,6 +7,7 @@
 //! The playlist's clip tools that take numbers (consolidating, a clip's pitch and stretch, chopping
 //! and stripping silence) use the same window: their commands are not `note.*`, the clip or clips
 //! they work on ride along as a fixed parameter, and Apply runs the command as the playlist does.
+//! So does the channel rack's Randomize: the row rides along, and Apply runs `step.randomize`.
 
 use egui::{Rect, Ui, pos2, vec2};
 use loopcraft_engine::pianoroll::{Dialog, SHAPES};
@@ -42,6 +43,19 @@ pub(crate) struct Tool {
 /// The properties of one note, and of several at once (as changes to each note's own).
 pub(crate) const PROPS: &str = "props";
 pub(crate) const PROPS_MANY: &str = "propsMany";
+/// The channel rack's Randomize, on a row's steps.
+pub(crate) const RANDOMIZE_STEPS: &str = "randomizeSteps";
+/// The count of commands that may relist the rack or the patterns ([`LoopcraftApp::relists`])
+/// when a rack tool was opened, not handed to the command. Its row and pattern are places in the
+/// rack and the pattern list, which such a command may fill with something else, even one that
+/// leaves the project as it was: the dialog closes once the count moves on. What only moves the
+/// transport, follows an external clock or selects leaves it open, settings and all.
+pub(crate) const RELISTS: &str = "relists";
+/// The rack and the pattern list as they were when a rack tool was opened ([`places`]), not
+/// handed to the command either. A command that does not count as relisting can still put an
+/// earlier rack back (cancelling a take steps back through the history to where it began): the
+/// dialog closes once they differ too.
+pub(crate) const PLACES: &str = "places";
 
 /// More ticks than a pattern is ever long.
 const TICKS: f64 = 1e6;
@@ -177,6 +191,19 @@ pub(crate) const TOOLS: &[Tool] = &[
         ],
     },
     Tool {
+        id: RANDOMIZE_STEPS,
+        label: "Randomize steps",
+        command: "step.randomize",
+        fields: &[
+            ("channel", "", Input::Fixed),
+            ("pattern", "", Input::Fixed),
+            (RELISTS, "", Input::Fixed),
+            (PLACES, "", Input::Fixed),
+            ("density", "Density", Input::Number(0.0, 1.0, 0.4, 0.05)),
+            SEED,
+        ],
+    },
+    Tool {
         id: PROPS,
         label: "Note properties",
         command: "note.props",
@@ -250,6 +277,12 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
         app.session.view.piano.dialog = None;
         return;
     };
+    // A rack tool's row and pattern are only sure while the project is as it was opened on.
+    if on_steps(tool) && moved_on(app, &shown.params) {
+        app.session.view.piano.dialog = None;
+        app.status = format!("{}: the project changed, so it closed without changing the steps", tool.label);
+        return;
+    }
     let mut params = shown.params.clone();
     let rows = tool.fields.iter().filter(|field| !matches!(field.2, Input::Fixed)).count();
     let size = vec2(WIDTH, rows as f32 * ROW + FOOT + 34.0);
@@ -263,6 +296,13 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
     done = done.or_else(|| app.entered(ctx, id).then_some(true));
     // A command that refuses its parameters keeps the dialog open on the reason (in the hint bar).
     let closed = match done.filter(|_| open) {
+        Some(true) if on_steps(tool) => match steps_target(app, &params) {
+            Some(sent) => app.exec(tool.command, Value::Object(sent)).is_some(),
+            None => {
+                app.status = format!("{}: the project changed, so it closed without changing the steps", tool.label);
+                true
+            }
+        },
         Some(true) if on_clips(tool) => app.clip_command(tool.command, Value::Object(params.clone())).is_some(),
         Some(true) => app.note_tool(tool.command, Value::Object(params.clone())),
         Some(false) => true,
@@ -271,9 +311,45 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
     app.session.view.piano.dialog = (!closed).then_some(Dialog { params, ..shown });
 }
 
-/// Whether the tool is one of the playlist's, on clips, not one of the piano roll's, on notes.
+/// Whether the tool is one of the playlist's, on clips, not one of the piano roll's, on notes,
+/// nor the channel rack's, on a row's steps.
 fn on_clips(tool: &Tool) -> bool {
-    !tool.command.starts_with("note.")
+    !tool.command.starts_with("note.") && !on_steps(tool)
+}
+
+/// Whether the tool is the channel rack's, on the steps of the row it was opened for.
+fn on_steps(tool: &Tool) -> bool {
+    tool.command.starts_with("step.")
+}
+
+/// What a rack tool's command takes: the row and pattern it was opened for, as long as no
+/// command that may relist the rack or the patterns has run since (so neither can have moved or
+/// been replaced). `None` otherwise, so Apply never lands on another row or pattern.
+fn steps_target(app: &LoopcraftApp, params: &Map<String, Value>) -> Option<Map<String, Value>> {
+    (params.get(RELISTS)?.as_u64().is_some() && params.get(PLACES)?.as_u64().is_some() && !moved_on(app, params)).then_some(())?;
+    let mut sent = params.clone();
+    sent.remove(RELISTS);
+    sent.remove(PLACES);
+    Some(sent)
+}
+
+/// Whether, since a rack tool's dialog was opened, a command that may relist the rack or the
+/// patterns ran, or the rack or the pattern list is another (by the marks it was opened with;
+/// one it lacks is not counted).
+fn moved_on(app: &LoopcraftApp, params: &Map<String, Value>) -> bool {
+    let at = |key: &str| params.get(key).and_then(Value::as_u64);
+    at(RELISTS).is_some_and(|at| at != app.relists) || at(PLACES).is_some_and(|at| at != places(&app.session.project))
+}
+
+/// A fingerprint of what is where: the rack's channels by id, in order, and the patterns by
+/// name, in order. Notes, tempo and every setting leave it as it is.
+pub(crate) fn places(project: &loopcraft_project::Project) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    project.channels.iter().for_each(|ch| ch.id.hash(&mut hash));
+    project.patterns.len().hash(&mut hash);
+    project.patterns.iter().for_each(|p| p.name.hash(&mut hash));
+    hash.finish()
 }
 
 /// Paints the dialog and applies what is clicked to `params`. Returns what its buttons said:
@@ -315,7 +391,9 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: &Tool, params: &m
     let foot = Rect::from_min_max(pos2(area.left(), area.bottom() - 24.0), area.max);
     let (target, buttons) = foot.split_left_right_at_x(foot.right() - 172.0);
     let clips = params.get("clips").and_then(Value::as_array).map_or(1, Vec::len);
+    let row = params.get("channel").and_then(Value::as_u64).and_then(|i| app.session.project.channels.get(usize::try_from(i).ok()?));
     let on = match app.note_targets() {
+        _ if on_steps(tool) => row.map_or_else(|| "On the row's steps".to_string(), |ch| format!("On the steps of {}", ch.name)),
         _ if on_clips(tool) && clips == 1 => "On the clip".to_string(),
         _ if on_clips(tool) => format!("On the {clips} selected clips"),
         Some(notes) if app.piano.selected.is_empty() => format!("On the {} notes in the time selection", notes.len()),
@@ -325,13 +403,19 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: &Tool, params: &m
     };
     widgets::label(ui.painter(), target, &on, 12.0, t::TEXT_DIM());
     let (left, right) = buttons.split_left_right_at_fraction(0.5);
-    let what = if on_clips(tool) { "clips" } else { "notes" };
+    let what = if on_steps(tool) {
+        "steps"
+    } else if on_clips(tool) {
+        "clips"
+    } else {
+        "notes"
+    };
     let leave = widgets::text_button(
         app,
         ui,
         "piano.dialog.cancel",
         left.shrink2(vec2(2.0, 0.0)),
-        "Close",
+        if on_steps(tool) { "Cancel" } else { "Close" },
         false,
         &format!("Close without changing the {what} (Escape)"),
     );
@@ -372,6 +456,8 @@ fn number(app: &mut LoopcraftApp, ui: &mut Ui, (id, caption): (&str, &str), rect
     (look.inactive.weak_bg_fill, look.inactive.bg_stroke) = (egui::Color32::TRANSPARENT, egui::Stroke::NONE);
     let field = inside.add(egui::DragValue::new(&mut typed).range(min..=max).speed(step / 4.0).max_decimals(if step >= 1.0 { 0 } else { 2 }));
     app.register(id, field.rect);
+    // Assistive technology names the field by its caption, not by its number alone.
+    widgets::access(app, &inside, field.id, |node| node.set_label(caption));
     if field.hovered() {
         app.hint = "Drag to change, click to type a value".into();
     }

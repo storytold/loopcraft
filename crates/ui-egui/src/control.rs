@@ -178,8 +178,11 @@ impl LoopcraftApp {
         }
     }
 
-    fn handle(&mut self, method: &str, p: &Value) -> Result<Value, String> {
+    pub(crate) fn handle(&mut self, method: &str, p: &Value) -> Result<Value, String> {
         if let Some(result) = self.session.control(method, p) {
+            if let (Some(command), Ok(answer)) = (p.get("command").and_then(Value::as_str).filter(|_| method == "engine.execute"), &result) {
+                self.count_relist(command, answer);
+            }
             return result;
         }
         match method {

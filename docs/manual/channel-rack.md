@@ -87,7 +87,7 @@ Right-click a channel's name.
 | Piano roll | Opens the channel's notes |
 | Fill each 2 steps, Fill each 4 steps | Lights every second or fourth step |
 | Rotate left, Rotate right | Moves the steps round by one; the bar wraps |
-| Randomize | Replaces the steps with a random pattern |
+| Randomize… | Replaces the steps with a random pattern, after asking for its settings (see [Randomize](#randomize)) |
 | Copy steps, Paste steps | Carries one row's steps to another |
 | Clear steps | Removes the steps and keeps longer notes |
 | Clear notes in this pattern | Removes everything the channel plays in this pattern |
@@ -95,6 +95,20 @@ Right-click a channel's name.
 | Route to free mixer track | Gives the channel a mixer track nothing else uses |
 | Move up, Move down, Clone, Delete | Act on the channel, or on the selection |
 | Save state…, Load state… | Writes the channel's sound to a `.loopchan` file, or takes one over: the instrument, the [channel settings](#channel-settings), level, pan, pitch, name and colour. The channel keeps its notes, its mixer track, its group and its layer |
+
+## Randomize
+
+**Randomize…** opens a small window for the row. **Density** (0 to 1) is the chance that each step
+of the bar is lit: 1 lights them all, 0 none. **Seed** picks the roll: the same seed and density give
+the same steps every time, so a pattern you like can be got back. The seed it offers changes with every
+edit to the project. **Apply** replaces the row's steps in the first bar of the pattern with the
+random ones, as one step to undo; longer notes and the notes after the first bar stay. The window
+keeps to the row and pattern it was opened for, and to its settings, even if another pattern or
+row is selected meanwhile. Any other command while it is open (a step clicked, the rack reordered,
+a channel or pattern added or deleted, an undo, a project opened, even the same one again) closes
+it without changing the row, as does cancelling a take, which takes back what was done during it.
+Selecting, playing (an external clock it follows included, with its tempo), playing or recording
+notes and opening windows do not. **Cancel** or Escape leaves the row as it was.
 
 ## Selecting several channels
 
@@ -145,5 +159,4 @@ Its CHANNEL bar then reads **Layer:** and the names. **Clear layer** undoes it.
 ## Known limits
 
 - The step grid is sixteenths only.
-- Randomize takes no settings from the menu.
 - The channel settings were checked by setting them and reading them back, not by ear.
