@@ -1990,15 +1990,7 @@ impl LoopcraftApp {
                             chosen = Some(c.id);
                         }
                         // The instruments, built in and installed, scroll as one list.
-                        (add_kind, add_installed) = widgets::menu_scroll(ui, id, |ui| {
-                            let mut kind = None;
-                            for k in loopcraft_engine::workspace::visible_kinds().into_iter().filter(|k| k.is_generator()) {
-                                if widgets::menu_item(self, ui, id, k.id(), &workspace::kind_label(k), true) {
-                                    kind = Some(k);
-                                }
-                            }
-                            (kind, widgets::installed_instruments(self, ui, id))
-                        });
+                        (add_kind, add_installed) = widgets::instruments(self, ui, id);
                     }
                     if top == "Help" {
                         #[cfg(not(target_arch = "wasm32"))]

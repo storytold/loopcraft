@@ -1,5 +1,5 @@
 use super::*;
-use loopcraft_project::{ClipSource, STEP};
+use loopcraft_project::{Channel, ClipSource, STEP, Target};
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
@@ -658,4 +658,41 @@ fn note_commands_that_change_nothing_leave_no_undo_step_and_no_unsaved_work() {
     assert!(Session::new(old.clone()).project.patterns[0].notes.is_empty());
     s.replace_project(old, None);
     assert!(s.project.patterns[0].notes.is_empty());
+}
+
+#[test]
+fn an_instrument_takes_a_channels_place_and_the_channel_keeps_the_rest() {
+    let mut s = Session::default();
+    run(&mut s, "channel.step", json!({"channel": 1, "step": 0}));
+    let before = s.project.channels[1].clone();
+    let id = before.id;
+    // What drives the channel, and what drives its instrument's own parameters.
+    run(&mut s, "automation.add", json!({"target": {"type": "channel-volume", "channel": id}}));
+    run(&mut s, "automation.add", json!({"target": {"type": "channel-param", "channel": id, "param": 0}}));
+    run(&mut s, "controller.link", json!({"target": {"type": "channel-param", "channel": id, "param": 0}, "cc": 74}));
+    let kind = PluginKind::from_id("pluck").unwrap();
+    let out = run(&mut s, "channel.replace", json!({"channel": 1, "kind": "pluck"}));
+    assert_eq!((out["channel"].clone(), out["id"].clone(), s.channel), (json!(1), json!(id), 1));
+    let after = s.project.channels[1].clone();
+    assert_eq!((after.plugin.kind, after.name.as_str()), (kind, kind.label()));
+    // Its id, notes, mixer track, group and settings are the same; only the instrument and its name changed.
+    assert_eq!(Channel { plugin: before.plugin.clone(), name: before.name.clone(), ..after }, before);
+    assert!(s.project.patterns[0].notes.get(&id).is_some_and(|notes| !notes.is_empty()));
+    let targets: Vec<Target> = s.project.automation.iter().map(|clip| clip.target.clone()).collect();
+    assert_eq!(targets, [Target::ChannelVolume { channel: id }]);
+    assert!(s.project.controllers.is_empty());
+    // One undo step brings the old instrument back, with what drove it.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((&s.project.channels[1], s.project.automation.len(), s.project.controllers.len()), (&before, 2, 1));
+
+    // Refused: no instrument named, an effect, a channel that is not there, a channel audio clips play.
+    let effect = PluginKind::ALL.iter().find(|k| !k.is_generator()).unwrap().id();
+    for wrong in [json!({"channel": 1}), json!({"channel": 1, "kind": effect}), json!({"channel": 99, "kind": "pluck"})] {
+        assert!(s.execute("channel.replace", &wrong).is_err(), "{wrong}");
+    }
+    let sampler = run(&mut s, "channel.add", json!({"kind": "sampler"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "playlist.addClip", json!({"start": 0, "audio": sampler}));
+    let held = s.project.channels[sampler].clone();
+    assert!(s.execute("channel.replace", &json!({"channel": sampler, "kind": "pluck"})).is_err());
+    assert_eq!(s.project.channels[sampler], held);
 }

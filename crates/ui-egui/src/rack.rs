@@ -540,7 +540,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
         let mut action: Option<(&str, serde_json::Value)> = None;
         let (mut rename, mut new_group) = (false, false);
-        resp.context_menu(|ui| {
+        // Its entries close it when chosen: a click on the scroll bar of a long list of
+        // instruments must not.
+        egui::Popup::context_menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             let menu = id("menu");
             // The channels layered under this one, by index, and with the selected ones added.
             let layer: Vec<usize> = ch.settings.layer.iter().filter_map(|child| project.channels.iter().position(|c| c.id == *child)).collect();
@@ -548,6 +550,19 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             rename = widgets::menu_item(app, ui, &menu, "rename", "Rename…", true);
             if let Some(color) = widgets::color_menu(app, ui, &menu, ch.color, "Channel colour") {
                 action = Some(("channel.set", json!({"channels": targets(i), "color": color})));
+            }
+            // Another instrument: a new channel at this row (the ones from here down move down),
+            // or in this channel's place, which keeps its notes, mixer track and settings.
+            for (sub, verb) in [("Insert", "insert"), ("Replace", "replace")] {
+                let list = format!("{menu}.{verb}");
+                let entry = widgets::sub_menu(ui, sub, |ui| match (verb, widgets::instruments(app, ui, &list)) {
+                    ("insert", (Some(kind), _)) => action = Some(("channel.add", json!({"kind": kind.id(), "at": i}))),
+                    ("insert", (_, Some(plugin))) => action = Some(("plugin.addInstalled", json!({"plugin": plugin, "at": i}))),
+                    (_, (Some(kind), _)) => action = Some(("channel.replace", json!({"channel": i, "kind": kind.id()}))),
+                    (_, (_, Some(plugin))) => action = Some(("channel.replace", json!({"channel": i, "plugin": plugin}))),
+                    _ => {}
+                });
+                widgets::submenu(app, ui, &list, sub, &entry);
             }
             let entry = widgets::sub_menu(ui, "Move to group", |ui| {
                 for (n, group) in ["Unsorted"].into_iter().chain(groups.iter().copied()).enumerate() {
@@ -1043,6 +1058,44 @@ mod tests {
         let starts: Vec<u32> = project.patterns[0].notes[&project.channels[0].id].iter().map(|n| n.start).collect();
         assert_eq!(starts, [0], "the last step of the 3/4 bar wraps to the first");
         assert!(!has(&h, "rack.0.menu.rotateRight"), "choosing an item closes the menu");
+    }
+
+    #[test]
+    fn a_channels_menu_inserts_an_instrument_at_its_row_or_puts_one_in_its_place() {
+        crate::pickers::tests::installed();
+        let mut rig = crate::rig::Rig::sized(Session::default(), 1.0 / 60.0, vec2(1200.0, 480.0), 1.0, |app| app);
+        let row = |rig: &crate::rig::Rig, n: usize| rig.rect(&format!("rack.{n}.name")).center();
+        let ids = |rig: &crate::rig::Rig| rig.app().session.project.channels.iter().map(|c| c.id).collect::<Vec<_>>();
+        let pluck = PluginKind::Pluck;
+        // Insert ▸ a built-in instrument: a channel of it takes the row, the ones from there down move down.
+        let before = ids(&rig);
+        rig.pick(row(&rig, 1), "rack.1.menu", &format!("insert.{}", pluck.id()));
+        let after = ids(&rig);
+        assert!(after.len() == before.len() + 1 && after[..1] == before[..1] && after[2..] == before[1..], "{after:?}");
+        assert_eq!(rig.app().session.project.channels[1].plugin.kind, pluck);
+        // Insert ▸ an installed one far down the list, brought into sight: the same.
+        rig.pick(row(&rig, 3), "rack.3.menu", "insert.installed.59");
+        let inserted = &rig.app().session.project.channels[3];
+        assert_eq!((inserted.plugin.kind, inserted.name.as_str()), (PluginKind::HostedInstrument, "Pad 59"));
+        // Replace ▸: the channel keeps its id and row, its notes and mixer track, under the new name.
+        rig.run("channel.step", json!({"channel": 0, "step": 0}));
+        let kept = rig.app().session.project.channels[0].clone();
+        rig.pick(row(&rig, 0), "rack.0.menu", "replace.installed.0");
+        let project = &rig.app().session.project;
+        let replaced = &project.channels[0];
+        assert_eq!((replaced.id, replaced.insert, replaced.name.as_str(), replaced.plugin.kind), (kept.id, kept.insert, "Keys", PluginKind::HostedInstrument));
+        assert!(project.patterns[0].notes.get(&kept.id).is_some_and(|notes| !notes.is_empty()));
+        rig.pick(row(&rig, 0), "rack.0.menu", &format!("replace.{}", pluck.id()));
+        assert_eq!((rig.app().session.project.channels[0].plugin.kind, ids(&rig).len()), (pluck, after.len() + 1));
+
+        // The list is longer than the window: a click low on its scroll bar scrolls it and leaves the menu open.
+        rig.click_at(row(&rig, 0), json!({"button": "secondary"}));
+        rig.click("rack.0.menu.replace");
+        let first = rig.rect(&format!("rack.0.menu.replace.{}", pluck.id()));
+        assert!(rig.app().out_of_sight("rack.0.menu.replace.installed.59"));
+        rig.click_at(pos2(first.right() - 3.0, rig.h.ctx.content_rect().bottom() - 40.0), json!({}));
+        let moved = rig.rect(&format!("rack.0.menu.replace.{}", pluck.id()));
+        assert!(rig.has("rack.0.menu.rename") && moved.top() < first.top(), "the menu stays open, scrolled");
     }
 
     #[test]

@@ -117,6 +117,14 @@ pub const CORE: &[Command] = &[
     cmd("channel.clone", "Clone channel", "", "", MANY, |s, p| each(s, p, true, channel_clone)),
     cmd("channel.move", "Move channel", "", "", "channel?, to", channel_move),
     cmd(
+        "channel.replace",
+        "Replace instrument",
+        "",
+        "",
+        "channel?, kind (plugin id) | plugin ({format, path, id} of one `plugin.installed` lists, or its place there): the channel keeps its id, notes, steps, mixer track, group and settings; what drove the old instrument's own parameters goes with it",
+        channel_replace,
+    ),
+    cmd(
         "channel.set",
         "Channel settings",
         "",
@@ -519,15 +527,53 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
     let group = shown_group(s);
     let was = channel_ids(s);
     let end = s.edit().add_channel(Channel { name, plugin, group, ..Channel::default() }).ok_or_else(rack_full)?;
-    // `at` gives it a row among the others: they move down to make room.
+    let i = to_row(s, p, end, &was)?;
+    let warnings = s.load_samples();
+    Ok(json!({"channel": i, "id": s.project.channels.get(i).map(|c| c.id), "warnings": warnings}))
+}
+
+/// Moves the channel just added at the end of the rack (row `end`) to the row `at` gives it (the
+/// end when omitted), the channels from there down making room, and selects it. `was` is the
+/// rack's ids before it was added. Returns its row.
+pub(crate) fn to_row(s: &mut Session, p: &Value, end: usize, was: &[u32]) -> Result<usize> {
     let i = index(p, "at", end)?.min(end);
     if let Some(below) = s.edit().channels.get_mut(i..) {
         below.rotate_right(1);
     }
-    s.edit().follow_channels(&was);
+    s.edit().follow_channels(was);
+    s.channel = i;
+    Ok(i)
+}
+
+/// Puts another instrument, built in (`kind`) or installed (`plugin`), in a channel's place, under
+/// its name. The channel stays itself: its id, so its notes and steps in every pattern, its mixer
+/// track, group, volume, pan and the rest of its settings.
+fn channel_replace(s: &mut Session, p: &Value) -> Result<Value> {
+    let i = index(p, "channel", s.channel)?;
+    let id = s.project.channels.get(i).ok_or_else(|| missing("channel", i))?.id;
+    // An audio clip plays its channel's sample: another instrument would leave it nothing to play.
+    if s.project.all_clips().any(|c| matches!(c.source, ClipSource::Audio { channel } if channel == id)) {
+        return Err(Error::BadParam("audio clips play this channel's sample: its instrument stays".into()));
+    }
+    let (plugin, name) = if p.get("plugin").is_some() {
+        crate::hosting::instrument(s, p)?
+    } else if text(p, "kind").is_some() {
+        let kind = plugin_kind(p, true)?;
+        (Plugin::new(kind), kind.label().to_string())
+    } else {
+        return Err(Error::BadParam("'kind' or 'plugin' is required".into()));
+    };
+    let channel = s.edit().channels.get_mut(i).ok_or_else(|| missing("channel", i))?;
+    channel.plugin = plugin;
+    channel.name = name.chars().take(64).collect();
+    // What drove the old instrument's own parameters goes with it; what drives the channel stays.
+    crate::routing::retarget(
+        s,
+        |target| !matches!(target, Target::ChannelParam { channel, .. } | Target::ChannelPluginParam { channel, .. } if *channel == id),
+    );
     s.channel = i;
     let warnings = s.load_samples();
-    Ok(json!({"channel": i, "id": s.project.channels.get(i).map(|c| c.id), "warnings": warnings}))
+    Ok(json!({"channel": i, "id": id, "warnings": warnings}))
 }
 
 fn channel_remove(s: &mut Session, p: &Value) -> Result<Value> {

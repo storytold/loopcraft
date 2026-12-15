@@ -18,7 +18,7 @@ pub const COMMANDS: &[Command] = &[
         "Add installed plugin",
         "",
         "",
-        "plugin ({format, path, id} of one `plugin.installed` lists, or its place there), insert? (an effect goes on this mixer track; the selected one when omitted)",
+        "plugin ({format, path, id} of one `plugin.installed` lists, or its place there), at? (the row an instrument's channel takes; the end when omitted), insert? (an effect goes on this mixer track; the selected one when omitted)",
         add_installed,
     ),
     cmd("plugin.installed", "Installed plugins", "", "", "", installed),
@@ -205,8 +205,20 @@ fn found(p: &Value) -> Result<Found> {
     }
 }
 
-/// Adds the installed plugin `plugin` names: an instrument as a new channel (selected), an
-/// effect on the mixer track `insert`.
+/// The installed instrument `plugin` names, as a channel's instrument with a uid of its own, and
+/// the name a channel of it takes. An effect is refused.
+pub(crate) fn instrument(s: &Session, p: &Value) -> Result<(Plugin, String)> {
+    let found = found(p)?;
+    if !found.instrument {
+        return Err(Error::BadParam(format!("{} is an effect, not an instrument", found.name)));
+    }
+    let uid = s.project.fresh_uid();
+    let hosted = Hosted { format: found.format, path: found.path, id: found.id, name: found.name.clone(), vendor: found.vendor, state: String::new(), uid };
+    Ok((Plugin::of_hosted(hosted, true), found.name))
+}
+
+/// Adds the installed plugin `plugin` names: an instrument as a new channel (selected, at the row
+/// `at` gives it), an effect on the mixer track `insert`.
 fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     let found = found(p)?;
     if found.instrument {
@@ -217,8 +229,9 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     let plugin = Plugin::of_hosted(hosted, found.instrument);
     if found.instrument {
         let name = found.name.chars().take(64).collect();
-        let i = s.edit().add_channel(Channel { name, plugin, ..Channel::default() }).ok_or_else(crate::commands::rack_full)?;
-        s.channel = i;
+        let was = crate::commands::channel_ids(s);
+        let end = s.edit().add_channel(Channel { name, plugin, ..Channel::default() }).ok_or_else(crate::commands::rack_full)?;
+        let i = crate::commands::to_row(s, p, end, &was)?;
         return Ok(json!({"channel": i, "id": s.project.channels.get(i).map(|c| c.id), "uid": uid}));
     }
     let insert = index(p, "insert", s.insert)?;
@@ -258,6 +271,24 @@ mod tests {
     }
 
     #[test]
+    fn an_installed_instrument_takes_a_channels_place_and_an_effect_cannot() {
+        install();
+        let mut s = Session::default();
+        let id = s.project.channels[0].id;
+        let out = s.execute("channel.replace", &json!({"channel": 0, "plugin": {"format": "clap", "path": "c:/plugins/maker.clap", "id": "synth"}})).unwrap();
+        let channel = &s.project.channels[0];
+        assert_eq!((channel.id, channel.plugin.kind, channel.name.as_str(), channel.plugin.name()), (id, PluginKind::HostedInstrument, "SYNTH", "SYNTH"));
+        assert_eq!(out["id"], id);
+        let uid = channel.plugin.hosted.as_ref().map(|h| h.uid);
+        // Another copy of it has a uid of its own; an effect is no instrument.
+        s.execute("channel.replace", &json!({"channel": 1, "plugin": 0})).unwrap();
+        assert_ne!(s.project.channels[1].plugin.hosted.as_ref().map(|h| h.uid), uid);
+        let kept = s.project.channels[2].clone();
+        assert!(s.execute("channel.replace", &json!({"channel": 2, "plugin": 1})).is_err());
+        assert_eq!(s.project.channels[2], kept);
+    }
+
+    #[test]
     fn an_installed_instrument_becomes_a_channel_and_an_effect_a_slot_each_with_a_uid_of_its_own() {
         install();
         let mut s = Session::default();
@@ -270,6 +301,11 @@ mod tests {
         assert_eq!(s.project.mixer[1].effects[0].plugin.kind, PluginKind::HostedEffect);
         assert_ne!(added["uid"], slot["uid"]);
         assert!(s.execute("plugin.addInstalled", &json!({"plugin": 9})).is_err());
+        // An instrument takes the row `at` gives it; the channels from there down move down.
+        let row = s.project.channels[1].id;
+        let at = s.execute("plugin.addInstalled", &json!({"plugin": 0, "at": 1})).unwrap();
+        assert_eq!((at["channel"].clone(), s.channel, s.project.channels[2].id), (json!(1), 1, row));
+        assert_eq!(s.project.channels[1].plugin.kind, PluginKind::HostedInstrument);
         assert!(s.execute("plugin.addInstalled", &json!({"plugin": {"format": "vst3", "path": "x", "id": "verb"}})).is_err());
         assert_eq!(s.execute("plugin.installed", &json!({})).unwrap().as_array().unwrap().len(), 2);
         // Undo takes it away again, like any other edit.

@@ -83,6 +83,8 @@ Right-click a channel's name.
 | Item | What it does |
 |---|---|
 | Rename…, Color… | The name and the colour of the row |
+| Insert | Lists the instruments, built in then installed, as the **Add** menu does: the chosen one becomes a new channel at this row, and the channels from here down move down |
+| Replace | The same list: the chosen instrument takes the place of the channel's, under its name. The channel keeps its notes and steps in every pattern, its mixer track, group, level, pan and [channel settings](#channel-settings); automation clips and controller links of the old instrument's own parameters go with it. A channel that audio clips play keeps its instrument |
 | Move to group | Files the channel into a group, or makes a new one |
 | Piano roll | Opens the channel's notes |
 | Fill each 2 steps, Fill each 4 steps | Lights every second or fourth step |

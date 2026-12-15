@@ -6,7 +6,7 @@
 
 use egui::accesskit::{Node, Role};
 use egui::{Align2, Color32, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
-use loopcraft_project::Rgb;
+use loopcraft_project::{PluginKind, Rgb};
 
 use crate::theme::{self as t, font, line};
 use crate::{LoopcraftApp, focus};
@@ -347,6 +347,22 @@ pub fn installed_instruments(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str) ->
         }
     }
     picked
+}
+
+/// The instruments on offer in a menu, built in then installed (favourites first, hidden ones left
+/// out), as entries `<menu>.<kind id>` and `<menu>.installed.<n>` in one list that scrolls (lay it
+/// out after the menu's other entries). Returns the built-in kind clicked, or the installed
+/// instrument as `plugin.addInstalled` takes it ([`installed_instruments`]).
+pub fn instruments(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str) -> (Option<PluginKind>, Option<serde_json::Value>) {
+    menu_scroll(ui, menu, |ui| {
+        let mut kind = None;
+        for k in loopcraft_engine::workspace::visible_kinds().into_iter().filter(|k| k.is_generator()) {
+            if menu_item(app, ui, menu, k.id(), &crate::workspace::kind_label(k), true) {
+                kind = Some(k);
+            }
+        }
+        (kind, installed_instruments(app, ui, menu))
+    })
 }
 
 /// The rest of an open menu, `body`, in a scroll area no taller than the room the window leaves
