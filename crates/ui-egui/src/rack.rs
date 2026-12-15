@@ -1066,7 +1066,7 @@ mod tests {
         let mut rig = crate::rig::Rig::sized(Session::default(), 1.0 / 60.0, vec2(1200.0, 480.0), 1.0, |app| app);
         let row = |rig: &crate::rig::Rig, n: usize| rig.rect(&format!("rack.{n}.name")).center();
         let ids = |rig: &crate::rig::Rig| rig.app().session.project.channels.iter().map(|c| c.id).collect::<Vec<_>>();
-        // The instrument chosen opens its editor, as one added from the Add menu does; closed
+        // The channel inserted opens its editor, as one added from the Add menu does; closed
         // again, it leaves the rack in sight.
         let opened = |rig: &mut crate::rig::Rig, n: usize| {
             let id = rig.app().session.project.channels[n].id;
@@ -1094,10 +1094,8 @@ mod tests {
         let replaced = &project.channels[0];
         assert_eq!((replaced.id, replaced.insert, replaced.name.as_str(), replaced.plugin.kind), (kept.id, kept.insert, "Keys", PluginKind::HostedInstrument));
         assert!(project.patterns[0].notes.get(&kept.id).is_some_and(|notes| !notes.is_empty()));
-        opened(&mut rig, 0);
         rig.pick(row(&rig, 0), "rack.0.menu", &format!("replace.{}", pluck.id()));
         assert_eq!((rig.app().session.project.channels[0].plugin.kind, ids(&rig).len()), (pluck, after.len() + 1));
-        opened(&mut rig, 0);
 
         // The list is longer than the window: a click low on its scroll bar scrolls it and leaves the menu open.
         rig.click_at(row(&rig, 0), json!({"button": "secondary"}));
