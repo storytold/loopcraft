@@ -309,6 +309,14 @@ fn fade_line(corner: f32, reach: f32, top: f32, floor: f32, shape: FadeCurve) ->
     (0..=steps).map(|step| pos2(corner + reach * at(step), floor + (top - floor) * shape.level(f64::from(at(step))) as f32)).collect()
 }
 
+/// The level an audio clip plays at `age` ticks into it with `left` ticks to go, as the renderer
+/// shapes it: its gain, under the lower of its two fades.
+fn clip_level(audio: &loopcraft_project::AudioProps, age: f32, left: f32) -> f32 {
+    let ramp = |at: f32, fade: u32, curve: FadeCurve| if fade > 0 { curve.level(f64::from((at / fade as f32).clamp(0.0, 1.0))) as f32 } else { 1.0 };
+    let fades = ramp(age, audio.fade_in, audio.curve_in).min(ramp(left, audio.fade_out, audio.curve_out));
+    loopcraft_dsp::db_to_gain(audio.gain.clamp(CLIP_GAIN_DB.0, CLIP_GAIN_DB.1)) * fades
+}
+
 /// What `playlist.crossfade` is asked to cross over: one clip with its neighbours, or several with each other.
 fn crossing(clips: &[usize]) -> Value {
     if let [one] = clips { json!({"clip": one}) } else { json!({"clips": clips, "inSight": true}) }
@@ -714,6 +722,13 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             "Tempo and time signature lane: the tempo along the song and its changes of signature, under the ruler",
             "playlist.tempoLane",
             lane_on,
+        ),
+        (
+            "playlist.waveformPreviews",
+            "WAV",
+            "Waveform previews: audio clips drawn as their gain and fades shape them; off, the recording as it is",
+            "playlist.waveformPreviews",
+            !app.session.view.arrange.plain_waveforms,
         ),
     ];
     let keys = captioned.len() as f32;
@@ -1174,7 +1189,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             let inner =
                 Rect::from_min_size(pos2(cr.left() - lead * ppt, cr.top() + CLIP_TITLE + 1.0), vec2((ticks * ppt).max(1.0), cr.height() - CLIP_TITLE - 3.0));
             let c = g.with_clip_rect(cr.intersect(grid));
-            crate::plugin::waveform_from(&c, inner, buf, clip.audio.reversed);
+            // With the previews on, shaped by the clip's gain and fades as it plays; off, the recording as it is.
+            let shaped = !app.session.view.arrange.plain_waveforms;
+            let level = |x: f32| if shaped { clip_level(&clip.audio, (x - cr.left()) / ppt, (cr.right() - x) / ppt) } else { 1.0 };
+            crate::plugin::waveform_shaped(&c, inner, buf, clip.audio.reversed, level);
             // The fades: what each takes away is shaded, under the ramp the level follows, with a
             // handle where the ramp reaches full level.
             let (top, audio) = (cr.top() + CLIP_TITLE + 1.0, clip.audio);
@@ -2203,5 +2221,30 @@ mod tests {
         send("ui.click", json!({"id": "piano.dialog.stretch.more"}), "");
         let (clips, _, open) = send("ui.click", json!({"id": "piano.dialog.go"}), "");
         assert!(!open && clips[1].audio.transpose == 1.0 && (clips[1].audio.stretch - 1.05).abs() < 1e-6 && clips[1].len == 806, "{:?}", clips[1]);
+    }
+
+    /// The waveform previews draw a clip at the level it plays at: a straight fade-in and −6 dB
+    /// rise from nothing to about half height, and a fade-out takes it down again at the end.
+    #[test]
+    fn a_waveform_preview_follows_the_clips_gain_and_fades() {
+        let audio = loopcraft_project::AudioProps { gain: -6.0, fade_in: 96, fade_out: 48, ..Default::default() };
+        let at = |age: f32| clip_level(&audio, age, 384.0 - age);
+        assert_eq!(at(0.0), 0.0);
+        assert!((at(48.0) - 0.25).abs() < 0.01 && (at(96.0) - 0.5).abs() < 0.01 && at(200.0) == at(96.0), "{} {}", at(48.0), at(96.0));
+        assert!((at(384.0 - 24.0) - at(48.0)).abs() < 1e-6 && at(384.0) == 0.0);
+        assert_eq!(clip_level(&loopcraft_project::AudioProps::default(), 0.0, 0.0), 1.0, "no gain and no fades: the recording as it is");
+
+        // The strip's key turns the previews off and on again: a switch of the view, not of the song.
+        crate::rig::scratch_data();
+        let mut session = Session::default();
+        session.view.browser = false;
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        rig.frames(3);
+        rig.click("playlist.waveformPreviews");
+        assert!(rig.app().session.view.arrange.plain_waveforms);
+        rig.click("playlist.waveformPreviews");
+        assert!(!rig.app().session.view.arrange.plain_waveforms);
+        rig.run("playlist.waveformPreviews", json!({"on": false}));
+        assert_eq!(rig.app().session.inspect()["view"]["arrange"]["plain_waveforms"], true);
     }
 }

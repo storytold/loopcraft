@@ -139,6 +139,7 @@ An audio clip's own fields are part of the clip in `engine.inspect` (`project.cl
 | Command | Parameters |
 |---|---|
 | `playlist.clipProps` | `clip`, and any of `gain` (dB), `fade_in`, `fade_out` (ticks), `curve_in`, `curve_out`, `reversed`, `transpose` (semitones, ±24), `fine` (cents, ±100), and one of `stretch` (0.25 to 4), `len` (ticks to stretch the clip to) or `bars`. A new stretch scales the clip's `len`, `offset` and fades; the answer has the `audio` fields and `len` |
+| `playlist.waveformPreviews` | `on?` (toggles when omitted). Audio clips' waveforms shaped by their gain and fades; off, the recording as it is (`view.arrange.plain_waveforms`). Only the drawing changes. Answers `on` |
 | `playlist.crossfade` | `clips` (those of them that overlap or meet) or `clip` (with its neighbours), `curve?` (`equalPower`), `len?` (ticks two clips that only meet are made to overlap by; 24). Answers `crossfades`: `[{from, to, len}]`. An error when nothing can be crossed |
 | `playlist.split` | `clips`, `tick?` (the playhead). Cuts those the tick lies inside; answers `clips`, the new parts last |
 | `playlist.chop` | `clip`, `sensitivity?` (0 to 1; 0.5). Answers `clips`: the clip and the parts after it |

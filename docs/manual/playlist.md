@@ -141,6 +141,11 @@ Chopping and stripping silence are each one undo step, and need a clip that play
 
 The fade and gain handles sit in the upper half of the clip: take hold of an edge below them.
 
+The waveform shows the clip as it plays: its gain and fades shape the peaks, so a fade in rises from
+nothing and −6 dB draws them at about half height. The **WAV** key in the tool strip turns these
+waveform previews off to show the recording as it is, and on again. It changes only the drawing,
+never what you hear.
+
 ### Crossfades
 
 When two audio clips of the same sound overlap on a track, **Crossfade** (or

@@ -24,6 +24,9 @@ pub struct State {
     pub tool: crate::views::Tool,
     /// Whether the lane of the tempo curve and the signature changes shows under the ruler.
     pub tempo_lane: bool,
+    /// Whether audio clips draw their recording as it is, instead of shaped by their gain and
+    /// fades (`playlist.waveformPreviews` off). Only the drawing: what plays is the same.
+    pub plain_waveforms: bool,
     /// The playlist track that is armed for recording: audio takes go to it.
     /// shortcut: a place, not the track itself: inserting, deleting or moving a track above it
     /// leaves the light where it was. Follow the track if arming is ever kept with the project.
@@ -35,7 +38,7 @@ pub struct State {
 impl State {
     /// What is the user's and not the project's or a window's: it stays when those go.
     pub(crate) fn kept(&self) -> State {
-        State { tool: self.tool, tempo_lane: self.tempo_lane, snap: self.snap, ..State::default() }
+        State { tool: self.tool, tempo_lane: self.tempo_lane, plain_waveforms: self.plain_waveforms, snap: self.snap, ..State::default() }
     }
 }
 
@@ -170,6 +173,18 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("playlist.zoomFit", "Zoom to fit the song", "", "Ctrl+Shift+F", "", zoom_fit),
     cmd("playlist.zoomSelection", "Zoom to selection", "", "Ctrl+Shift+E", "clips? (indexes; the time selection when omitted)", zoom_selection),
+    cmd(
+        "playlist.waveformPreviews",
+        "Waveform previews",
+        "",
+        "",
+        "on? (toggles when omitted): audio clips draw their waveform shaped by their gain and fades; off, the recording as it is",
+        |s, p| {
+            let plain = &mut s.view.arrange.plain_waveforms;
+            *plain = !flag(p, "on").unwrap_or(*plain);
+            Ok(json!({"on": !*plain}))
+        },
+    ),
     cmd(
         "marker.add",
         "Add time marker",

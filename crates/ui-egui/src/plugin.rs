@@ -1056,13 +1056,19 @@ fn envelope(ctx: &egui::Context, buf: &Arc<AudioBuffer>, columns: usize) -> Arc<
 
 /// [`waveform`], drawn from the right edge back when `mirrored`: the samples as they play reversed.
 pub fn waveform_from(p: &egui::Painter, rect: Rect, buf: &Arc<AudioBuffer>, mirrored: bool) {
+    waveform_shaped(p, rect, buf, mirrored, |_| 1.0);
+}
+
+/// [`waveform_from`], each column scaled by the `level` the sound has at its x.
+pub fn waveform_shaped(p: &egui::Painter, rect: Rect, buf: &Arc<AudioBuffer>, mirrored: bool, level: impl Fn(f32) -> f32) {
     let envelope = envelope(p.ctx(), buf, rect.width().max(1.0) as usize);
     let seen = p.clip_rect().x_range().expand(1.0);
     let y = |v: f32| rect.center().y - v.clamp(-1.0, 1.0) * rect.height() / 2.0;
     // The columns in sight, in one go.
     p.extend(envelope.iter().enumerate().filter_map(|(x, (lo, hi))| {
         let px = if mirrored { rect.right() - 1.0 - x as f32 } else { rect.left() + x as f32 };
-        seen.contains(px).then(|| Shape::line_segment([pos2(px, y(*hi) - 0.5), pos2(px, y(*lo) + 0.5)], Stroke::new(1.0, t::LED())))
+        let k = seen.contains(px).then(|| level(px))?;
+        Some(Shape::line_segment([pos2(px, y(hi * k) - 0.5), pos2(px, y(lo * k) + 0.5)], Stroke::new(1.0, t::LED())))
     }));
 }
 
