@@ -136,6 +136,8 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("note.slice", "Slice notes", "", "", addressed!(", tick"), slice),
     cmd("note.glue", "Glue notes", "", "", addressed!(""), glue),
+    cmd("note.group", "Group notes", "", "", "channel?, pattern?, indexes (at least two notes)", |s, p| regroup(s, p, true)),
+    cmd("note.ungroup", "Ungroup notes", "", "", "channel?, pattern?, indexes (members of the groups to dissolve)", |s, p| regroup(s, p, false)),
     cmd("note.mute", "Mute notes", "", "", addressed!(", muted? (each note toggles when omitted)"), |s, p| switch(s, p, "muted", |n| &mut n.muted)),
     cmd("note.slide", "Slide notes", "", "", addressed!(", on? (each note toggles when omitted)"), |s, p| switch(s, p, "on", |n| &mut n.slide)),
     cmd("note.porta", "Portamento notes", "", "", addressed!(", on? (each note toggles when omitted)"), |s, p| switch(s, p, "on", |n| &mut n.porta)),
@@ -280,6 +282,44 @@ fn picked<'a>(s: &'a mut Session, p: &Value) -> Result<(&'a mut Vec<Note>, Vec<u
     out.sort_unstable();
     out.dedup();
     Ok((notes, out))
+}
+
+/// Append notes from one channel and pattern, keeping its groups distinct from those already here.
+pub(crate) fn append_notes(notes: &mut Vec<Note>, incoming: Vec<Note>) {
+    let from = notes.len();
+    notes.extend(incoming);
+    if from != 0 {
+        crate::workspace::fresh_groups(notes, from, |n| &mut n.group);
+    }
+}
+
+/// Expand movement and selection targets while Enable groups is on.
+pub fn grouped(notes: &[Note], indexes: Vec<usize>) -> Vec<usize> {
+    if crate::workspace::groups_on() { group_members(notes, indexes) } else { indexes }
+}
+
+/// Include the other members of every group touched in this channel and pattern.
+fn group_members(notes: &[Note], mut indexes: Vec<usize>) -> Vec<usize> {
+    let groups: BTreeSet<_> = indexes.iter().filter_map(|&i| notes.get(i)).map(|n| n.group).filter(|&g| g != 0).collect();
+    if !groups.is_empty() {
+        indexes.extend(notes.iter().enumerate().filter(|(_, n)| groups.contains(&n.group)).map(|(i, _)| i));
+        indexes.sort_unstable();
+        indexes.dedup();
+    }
+    indexes
+}
+
+fn regroup(s: &mut Session, p: &Value, group: bool) -> Result<Value> {
+    if !p["indexes"].is_array() {
+        return Err(bad("Select notes first".into()));
+    }
+    let (notes, indexes) = picked(s, p)?;
+    let indexes = group_members(notes, indexes);
+    if indexes.is_empty() || group && indexes.len() < 2 {
+        return Err(bad("Select a group or at least two notes".into()));
+    }
+    let id = if group { crate::workspace::free_group(&notes.iter().map(|n| n.group).collect()) } else { 0 };
+    Ok(change(notes, &indexes, |n| n.group = id))
 }
 
 /// Applies `f` to each picked note and reports how many it changed.
@@ -828,6 +868,7 @@ fn switch(s: &mut Session, p: &Value, key: &str, of: fn(&mut Note) -> &mut bool)
 fn transpose(s: &mut Session, p: &Value) -> Result<Value> {
     let semitones = ranged(p, "semitones", -127.0, 127.0, None)? as i64;
     let (notes, indexes) = picked(s, p)?;
+    let indexes = grouped(notes, indexes);
     // Every note moves by the same amount, so chords keep their shape at the keyboard's ends.
     let keys = || indexes.iter().filter_map(|i| notes.get(*i)).map(|n| i64::from(n.key));
     let by = semitones.clamp(-keys().min().unwrap_or(0), 127 - keys().max().unwrap_or(127));
@@ -1106,6 +1147,40 @@ mod tests {
     }
 
     #[test]
+    fn disabled_groups_move_by_member_and_can_still_be_regrouped() {
+        let mut s = session(&[(0, 24, 60), (0, 24, 64), (0, 24, 67)]);
+        run(&mut s, "options.groups", json!({"on": false}));
+        run(&mut s, "note.group", json!({"indexes": [0, 1]}));
+        run(&mut s, "note.group", json!({"indexes": [1, 2]}));
+        run(&mut s, "note.transpose", json!({"indexes": [1], "semitones": 1}));
+        run(&mut s, "pianoRoll.moveRight", json!({"start": 0, "key": 65, "grid": 96}));
+        assert_eq!(notes(&s), [(0, 24, 60), (96, 24, 65), (0, 24, 67)]);
+        assert_eq!(group_members(stored(&s), vec![2]), [0, 1, 2]);
+        run(&mut s, "note.ungroup", json!({"indexes": [1]}));
+        assert!(stored(&s).iter().all(|n| n.group == 0));
+    }
+
+    #[test]
+    fn note_groups_are_undoable_and_copies_have_their_own_groups() {
+        let mut s = session(&[(0, 24, 60), (0, 24, 64), (96, 24, 67)]);
+        for invalid in [json!({}), json!({"indexes": [1, 1]}), json!({"indexes": [0, 3]})] {
+            assert!(s.execute("note.group", &invalid).is_err());
+        }
+        run(&mut s, "note.group", json!({"indexes": [0, 1]}));
+        run(&mut s, "note.ungroup", json!({"indexes": [1]}));
+        assert!(stored(&s).iter().all(|n| n.group == 0));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "edit.paste", json!({"start": 192}));
+        run(&mut s, "note.duplicate", json!({"indexes": [0, 1, 2]}));
+        run(&mut s, "note.pastePattern", json!({"from": 0, "start": 384}));
+        for i in (0..18).step_by(3) {
+            assert_eq!(grouped(stored(&s), vec![i]), [i, i + 1]);
+            assert_eq!(stored(&s)[i + 2].group, 0);
+        }
+    }
+
+    #[test]
     fn mute_and_slide_flip_each_note_or_set_them_all() {
         let mut s = session(&[(0, 24, 60), (24, 24, 62), (48, 24, 64)]);
         let muted = |s: &Session| stored(s).iter().map(|n| n.muted).collect::<Vec<_>>();
@@ -1203,7 +1278,8 @@ mod tests {
                 release: 0.0,
                 muted: false,
                 slide: false,
-                porta: false
+                porta: false,
+                group: 0
             }
         );
     }
@@ -1215,8 +1291,18 @@ mod tests {
             p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             p
         };
-        // The stamp is the one that takes no notes: it only adds.
-        for c in COMMANDS.iter().filter(|c| c.id != "note.stamp") {
+        // Grouping commands require an explicit, nonempty selection.
+        let mut chord = session(&[(5, 30, 61), (5, 30, 66)]);
+        run(&mut chord, "note.group", json!({"indexes": [0, 1]}));
+        let before = chord.project.clone();
+        for id in ["note.group", "note.ungroup"] {
+            for selection in [json!({}), json!({"indexes": []})] {
+                assert!(matches!(chord.execute(id, &selection), Err(Error::BadParam(_))), "{id} {selection}");
+                assert_eq!(chord.project, before, "{id} {selection}");
+            }
+        }
+        // Stamping adds notes. The remaining tools succeed even when there are no targets.
+        for c in COMMANDS.iter().filter(|c| !matches!(c.id, "note.stamp" | "note.group" | "note.ungroup")) {
             let mut empty = Session::default();
             run(&mut empty, c.id, params(json!({})));
             assert!(notes(&empty).is_empty(), "{}", c.id);
@@ -1493,7 +1579,8 @@ mod tests {
                 release: -0.75,
                 muted: true,
                 slide: true,
-                porta: true
+                porta: true,
+                group: 0
             }
         );
         // Relative filter changes stop at the ends of their range.

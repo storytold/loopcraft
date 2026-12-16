@@ -73,6 +73,10 @@ pub struct Note {
     /// to its own key over the channel's porta time. Left out of the file when off.
     #[serde(skip_serializing_if = "is_false")]
     pub porta: bool,
+    /// Notes of one channel in one pattern that share a group (0 is none) are selected and moved
+    /// as one in the piano roll. Left out of the file when none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub group: u32,
 }
 
 impl Default for Note {
@@ -90,6 +94,7 @@ impl Default for Note {
             muted: false,
             slide: false,
             porta: false,
+            group: 0,
         }
     }
 }
