@@ -15,15 +15,20 @@ use serde_json::json;
 use crate::midi::MidiControl;
 use crate::theme as t;
 use crate::widgets::{self, LINE};
-use crate::{LoopcraftApp, piano};
+use crate::{LoopcraftApp, Source, piano};
 
 const PAD: f32 = 12.0;
 const REMOTE: egui::Vec2 = vec2(400.0, 270.0);
-/// The touch controller: a 4×4 grid of pads beside two octaves of keys, both from C5 up.
+/// The touch controller: a 4×4 grid of pads from C5 up beside two octaves of keys and the top
+/// one, from the typing keyboard's octave up (the keys the typing keyboard plays).
 const PAD_SIZE: f32 = 44.0;
 const GAP: f32 = 6.0;
 const WHITE_W: f32 = 28.0;
 const OCTAVES: u8 = 2;
+/// The span of the keys in semitones: two octaves and the top C.
+const KEYS: u8 = OCTAVES * 12;
+/// The height of the strip over them, and the width of its square keys.
+const STRIP: f32 = 24.0;
 /// The softest a key or pad plays, pressed at its very top; its foot plays full.
 const SOFTEST: f32 = 0.3;
 
@@ -45,8 +50,13 @@ pub(crate) struct State {
     notes: (Option<(u64, bool, usize)>, Vec<Span>),
     /// Notes sent and not yet ended: MIDI channel, key, and the tick each ends at.
     sounding: Vec<(u8, u8, f64)>,
-    /// The key or pad the pointer holds on the touch controller.
+    /// The key or pad the pointer holds on the touch controller, and whether it is a key.
     touch: Option<u8>,
+    touch_key: bool,
+    /// The keys' lowest note when the held key went down, and whether the octave has moved since:
+    /// a key held across an octave change sounds until the pointer lets go.
+    touch_root: u8,
+    touch_shifted: bool,
     /// How many parameters waited for a controller last frame.
     waiting: usize,
     /// The tempo of an external clock, from when its clocks came.
@@ -268,13 +278,22 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
         app.session.view.touch_controller = window(app, ctx, "Touch controller", at, workspace, frame, |app, ui| pressed = touch(app, ui));
     }
     // One pointer, one note: it sounds until the pointer lets go, slides off, or the window closes.
-    let now = pressed.map(|(note, _)| note);
-    if now != app.controllers.touch {
+    // A key held while the octave moves (and back again) keeps sounding until the pointer lets
+    // go: the keys moved under it, it did not slide off.
+    let root = app.session.keyboard_root();
+    let c = &mut app.controllers;
+    c.touch_shifted |= c.touch.is_some() && c.touch_key && root != c.touch_root;
+    let held = pressed.is_none() && c.touch_shifted && app.session.view.touch_controller && ctx.input(|i| i.pointer.primary_down());
+    let kept = c.touch.filter(|_| held);
+    let now = pressed.map(|(note, _, _)| note).or(kept);
+    if now != app.controllers.touch || pressed.is_some_and(|(_, _, key)| key != app.controllers.touch_key) {
+        let of = |key: bool| if key { Source::Touch } else { Source::TouchPad };
         if let Some(old) = std::mem::replace(&mut app.controllers.touch, now) {
-            app.play(old, false, None);
+            app.press(of(app.controllers.touch_key), old, false, None);
         }
-        if let Some((note, vel)) = pressed {
-            app.play(note, true, Some(vel));
+        if let Some((note, vel, key)) = pressed {
+            (app.controllers.touch_key, app.controllers.touch_root, app.controllers.touch_shifted) = (key, root, false);
+            app.press(of(key), note, true, Some(vel));
         }
     }
     if now.is_some() {
@@ -355,12 +374,105 @@ fn force(rect: Rect, at: Option<egui::Pos2>) -> f32 {
     SOFTEST + (1.0 - SOFTEST) * depth
 }
 
-/// The pads and the keys. Returns the note the pointer holds and how hard it was pressed.
-fn touch(app: &mut LoopcraftApp, ui: &mut Ui) -> Option<(u8, f32)> {
-    let side = 4.0 * PAD_SIZE + 3.0 * GAP;
-    let white_keys = f32::from(OCTAVES) * 7.0;
-    let area = well(ui, vec2(side + white_keys * WHITE_W + PAD + 2.0 * (PAD + 8.0), side + 2.0 * (PAD + 8.0)));
+/// The strip over the pads and keys: the keys' octave, the channel they play, and the switches
+/// that matter while playing in: play, record, the metronome and the typing keyboard.
+fn strip(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     let p = ui.painter().clone();
+    let mut x = rect.left();
+    let mut slot = |width: f32| {
+        let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
+        x += width + GAP;
+        cell
+    };
+
+    // The octave: its keys step it down and up, and between them the keys it spans.
+    let root = app.session.keyboard_root();
+    let down = slot(STRIP);
+    let octave = slot(74.0);
+    let up = slot(STRIP);
+    // The buttons read as what they change, not as their marks.
+    let named = |app: &mut LoopcraftApp, ui: &Ui, id: &str, name: &str| widgets::access(app, ui, egui::Id::new(id), |node| node.set_label(name));
+    if widgets::text_button(app, ui, "touch.octaveDown", down, "-", false, &widgets::shortcut_hint("Octave down", "options.keyboardOctaveDown")) {
+        app.exec("options.keyboardOctaveDown", json!({}));
+    }
+    named(app, ui, "touch.octaveDown", "Octave down");
+    widgets::sunken(&p, octave, 3.0, t::INSET());
+    let top = root.saturating_add(KEYS).min(127);
+    let span = format!("{}–{}", piano::key_name(root), piano::key_name(top));
+    p.text(octave.center(), Align2::CENTER_CENTER, &span, t::display(13.0), t::TEXT());
+    widgets::readout(app, ui, "touch.octave", octave, "Keys", &span, "The keys' octave: what the lowest and the highest key play");
+    if widgets::text_button(app, ui, "touch.octaveUp", up, "+", false, &widgets::shortcut_hint("Octave up", "options.keyboardOctaveUp")) {
+        app.exec("options.keyboardOctaveUp", json!({}));
+    }
+    named(app, ui, "touch.octaveUp", "Octave up");
+    slot(GAP);
+
+    // The channel the keys play: the one selected in the rack, stepped through here.
+    let count = app.session.project.channels.len();
+    let selected = app.session.channel;
+    let name = app.session.project.channels.get(selected).map_or_else(String::new, |channel| channel.name.clone());
+    let previous = slot(STRIP);
+    let channel = slot(140.0);
+    let next = slot(STRIP);
+    let step = |app: &mut LoopcraftApp, by: isize| {
+        if count > 0 {
+            let to = (selected as isize + by).rem_euclid(count as isize);
+            app.exec("channel.select", json!({"channel": to}));
+        }
+    };
+    if widgets::bare_button(app, ui, "touch.channelPrev", previous, widgets::Icon::Left, false, t::TEXT(), "Play the previous channel").clicked() {
+        step(app, -1);
+    }
+    widgets::sunken(&p, channel, 3.0, t::INSET());
+    let caption = if count == 0 { "No channel".to_string() } else { format!("{} {name}", selected + 1) };
+    widgets::label(&p, channel.shrink2(vec2(6.0, 0.0)), &caption, 12.0, t::TEXT());
+    widgets::readout(app, ui, "touch.channel", channel, "Channel", &caption, "The channel the keys play: the one selected in the channel rack");
+    if widgets::bare_button(app, ui, "touch.channelNext", next, widgets::Icon::Right, false, t::TEXT(), "Play the next channel").clicked() {
+        step(app, 1);
+    }
+    slot(GAP);
+
+    // Play, record and the metronome, as on the toolbar; and the typing keyboard's switch.
+    let playing = app.transport.playing;
+    let hint = widgets::shortcut_hint("Play / stop", "transport.toggle");
+    if widgets::icon_button(app, ui, "touch.play", slot(STRIP), widgets::Icon::Play, playing, t::TEXT(), &hint).clicked() {
+        app.exec("transport.toggle", json!({}));
+    }
+    let recording = app.recording;
+    let hint = widgets::shortcut_hint("Record: what is played goes into the playing pattern", "transport.record");
+    if widgets::icon_button(app, ui, "touch.record", slot(STRIP), widgets::Icon::Record, recording, t::RECORD(), &hint).clicked() {
+        app.exec("transport.record", json!({}));
+    }
+    let metronome = app.session.metronome;
+    let hint = widgets::shortcut_hint("Metronome", "options.metronome");
+    if widgets::icon_button(app, ui, "touch.metronome", slot(STRIP), widgets::Icon::Metronome, metronome, t::KNOB_MARK(), &hint).clicked() {
+        app.exec("options.metronome", json!({}));
+    }
+    let typing = app.session.typing_keyboard;
+    let hint = widgets::shortcut_hint("Typing keyboard to piano: the letters on the keys play them", "options.typingKeyboard");
+    if widgets::icon_button(app, ui, "touch.typing", slot(STRIP), widgets::Icon::Keyboard, typing, t::KNOB_MARK(), &hint).clicked() {
+        app.exec("options.typingKeyboard", json!({}));
+    }
+}
+
+/// The letter of the computer keyboard that plays the key `offset` semitones above the lowest.
+fn letter(offset: u8) -> Option<&'static str> {
+    crate::TYPING_KEYS.iter().find(|(_, at)| *at == offset).map(|(key, _)| key.symbol_or_name())
+}
+
+/// The pads and the keys. Returns the note the pointer holds, how hard it was pressed and
+/// whether it is a key (not a pad).
+fn touch(app: &mut LoopcraftApp, ui: &mut Ui) -> Option<(u8, f32, bool)> {
+    let side = 4.0 * PAD_SIZE + 3.0 * GAP;
+    let white_keys = f32::from(OCTAVES) * 7.0 + 1.0;
+    let height = STRIP + GAP + side;
+    let area = well(ui, vec2(side + white_keys * WHITE_W + PAD + 2.0 * (PAD + 8.0), height + 2.0 * (PAD + 8.0)));
+    let (head, area) = area.split_top_bottom_at_y(area.top() + STRIP);
+    strip(app, ui, head);
+    let area = area.with_min_y(area.top() + GAP);
+    let p = ui.painter().clone();
+    let typing = app.session.typing_keyboard;
+    let root = app.session.keyboard_root();
     let mut pressed = None;
     // A key or pad: registered, and noted when the pointer is on it. A click that came and went
     // within one frame still plays.
@@ -368,7 +480,7 @@ fn touch(app: &mut LoopcraftApp, ui: &mut Ui) -> Option<(u8, f32)> {
         let hint = format!("{}: plays the selected channel, harder the lower you press", piano::key_name(note));
         let resp = widgets::hit(app, ui, &id, rect, Sense::click(), &hint);
         if resp.is_pointer_button_down_on() || resp.clicked() {
-            pressed = Some((note, force(rect, resp.interact_pointer_pos())));
+            pressed = Some((note, force(rect, resp.interact_pointer_pos()), id.starts_with("touch.key")));
         }
         (resp, app.controllers.touch == Some(note) || app.held.iter().any(|held| held.0 == note))
     };
@@ -384,30 +496,39 @@ fn touch(app: &mut LoopcraftApp, ui: &mut Ui) -> Option<(u8, f32)> {
     }
 
     // The keys, drawn as the piano roll draws its own: white ones side by side, the black ones
-    // shorter and on top, so they are laid out (and hit) after them.
+    // shorter and on top, so they are laid out (and hit) after them. They start at the typing
+    // keyboard's octave, and while it plays, each shows the letter that plays it.
     let keys = Rect::from_min_max(pos2(area.left() + side + PAD, area.top()), area.max);
     widgets::sunken(&p, keys.expand(2.0), 2.0, t::BORDER());
-    let notes = (0..OCTAVES * 12).map(|n| (n, matches!(n % 12, 1 | 3 | 6 | 8 | 10)));
+    let notes = (0..=KEYS).filter(|n| root.checked_add(*n).is_some_and(|note| note < 128)).map(|n| (n, matches!(n % 12, 1 | 3 | 6 | 8 | 10)));
     let mut white = 0.0;
     let mut black_keys = Vec::new();
     for (n, black) in notes {
         let left = keys.left() + white * WHITE_W;
+        let note = root + n;
         if black {
             black_keys.push((n, Rect::from_min_size(pos2(left - WHITE_W * 0.31, keys.top()), vec2(WHITE_W * 0.62, keys.height() * 0.62))));
             continue;
         }
         white += 1.0;
         let rect = Rect::from_min_size(pos2(left, keys.top()), vec2(WHITE_W, keys.height())).shrink2(vec2(0.5, 0.0));
-        let (_, sounding) = key(app, format!("touch.key{}", ROOT_KEY + n), rect, ROOT_KEY + n);
+        let (_, sounding) = key(app, format!("touch.key{note}"), rect, note);
         p.rect_filled(rect, egui::CornerRadius { nw: 0, ne: 0, sw: 2, se: 2 }, if sounding { t::ACCENT() } else { t::KEY_WHITE() });
         p.rect_filled(Rect::from_min_max(pos2(rect.left(), rect.bottom() - 3.0), rect.max), 0.0, egui::Color32::from_black_alpha(40));
         if n % 12 == 0 {
-            p.text(rect.center_bottom() - vec2(0.0, 6.0), Align2::CENTER_BOTTOM, piano::key_name(ROOT_KEY + n), t::font(9.0), t::TEXT_DARK());
+            p.text(rect.center_bottom() - vec2(0.0, 6.0), Align2::CENTER_BOTTOM, piano::key_name(note), t::font(9.0), t::TEXT_DARK());
+        }
+        if let Some(letter) = letter(n).filter(|_| typing) {
+            p.text(rect.center_bottom() - vec2(0.0, 22.0), Align2::CENTER_BOTTOM, letter, t::font(10.0), t::TEXT_DARK().gamma_multiply(0.6));
         }
     }
     for (n, rect) in black_keys {
-        let (_, sounding) = key(app, format!("touch.key{}", ROOT_KEY + n), rect, ROOT_KEY + n);
+        let note = root + n;
+        let (_, sounding) = key(app, format!("touch.key{note}"), rect, note);
         widgets::raised(&p, rect, 1.0, if sounding { t::ACCENT() } else { t::KEY_BLACK() }, false);
+        if let Some(letter) = letter(n).filter(|_| typing) {
+            p.text(rect.center_bottom() - vec2(0.0, 5.0), Align2::CENTER_BOTTOM, letter, t::font(9.0), t::TEXT().gamma_multiply(0.7));
+        }
     }
     pressed
 }
@@ -648,6 +769,126 @@ mod tests {
         clocked(&mut app, SyncMessage::Stop, 1_000_000);
         clocked(&mut app, SyncMessage::Position(16), 1_000_000);
         assert_eq!(app.session.with_renderer(|r| (r.playing, r.pos_ticks())), (false, 384.0));
+    }
+
+    #[test]
+    fn the_touch_controller_keys_follow_the_typing_keyboards_octave_and_a_held_key_ends_its_own_note() {
+        let mut session = Session::default();
+        session.view.browser = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_eframe(|_| LoopcraftApp::new(session));
+        h.run_steps(3);
+        h.state_mut().exec("view.touchController", json!({}));
+        h.run_steps(3);
+        let shown = |h: &egui_kittest::Harness<'_, LoopcraftApp>, id: &str| h.state().widgets.iter().any(|(w, _)| w == id);
+        let place = |h: &egui_kittest::Harness<'_, LoopcraftApp>, id: &str| {
+            h.state().widgets.iter().rev().find(|(w, _)| w == id).unwrap_or_else(|| panic!("no control '{id}' on screen")).1
+        };
+        let key = |h: &mut egui_kittest::Harness<'_, LoopcraftApp>, key: egui::Key, pressed: bool| {
+            h.event(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+            h.run_steps(2);
+        };
+        assert!(shown(&h, "touch.key60") && shown(&h, "touch.key84") && !shown(&h, "touch.key85"), "two octaves and the top C from C5");
+
+        // Z plays the lowest key; the octave moves while it is held, and letting go ends the C5.
+        key(&mut h, egui::Key::Z, true);
+        assert_eq!(h.state().held.iter().map(|held| held.0).collect::<Vec<_>>(), [60]);
+        let up = place(&h, "touch.octaveUp").center();
+        h.event(egui::Event::PointerMoved(up));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: up, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.run_steps(1);
+        }
+        h.run_steps(2);
+        assert_eq!(h.state().session.keyboard_root(), 72);
+        key(&mut h, egui::Key::Z, false);
+        assert!(h.state().held.is_empty());
+        key(&mut h, egui::Key::Z, true);
+        assert_eq!(h.state().held.iter().map(|held| held.0).collect::<Vec<_>>(), [72]);
+        key(&mut h, egui::Key::Z, false);
+        assert!(shown(&h, "touch.key72") && shown(&h, "touch.key96") && !shown(&h, "touch.key60"), "the keys moved up with it");
+
+        // A touch key held while the octave moves keeps sounding until the pointer lets go.
+        h.state_mut().exec("options.keyboardOctave", json!({"octave": 0}));
+        h.run_steps(2);
+        let low = place(&h, "touch.key60").center();
+        h.event(egui::Event::PointerMoved(low));
+        h.event(egui::Event::PointerButton { pos: low, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+        assert_eq!(h.state().held.iter().map(|held| held.0).collect::<Vec<_>>(), [60]);
+        key(&mut h, egui::Key::CloseBracket, true);
+        key(&mut h, egui::Key::CloseBracket, false);
+        assert_eq!(h.state().session.keyboard_root(), 72);
+        assert_eq!(h.state().held.iter().map(|held| held.0).collect::<Vec<_>>(), [60], "the pointer still holds C5");
+        // Back down again, the key is under the pointer once more and still sounds.
+        key(&mut h, egui::Key::OpenBracket, true);
+        key(&mut h, egui::Key::OpenBracket, false);
+        assert_eq!(h.state().held.iter().map(|held| held.0).collect::<Vec<_>>(), [60], "and back");
+        h.event(egui::Event::PointerButton { pos: low, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+        assert!(h.state().held.is_empty());
+        // So does one the octave leaves on the keys, somewhere else (C6 is then the lowest key).
+        let c6 = place(&h, "touch.key72").center();
+        h.event(egui::Event::PointerMoved(c6));
+        h.event(egui::Event::PointerButton { pos: c6, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+        key(&mut h, egui::Key::CloseBracket, true);
+        key(&mut h, egui::Key::CloseBracket, false);
+        assert_eq!(h.state().held.iter().map(|held| held.0).collect::<Vec<_>>(), [72], "C6 still sounds");
+        h.event(egui::Event::PointerButton { pos: c6, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+        assert!(h.state().held.is_empty());
+
+        // Two keys on one note: Q at C6, then Z an octave up is C6 too. It sounds until both are up.
+        h.state_mut().exec("options.keyboardOctave", json!({"octave": 0}));
+        key(&mut h, egui::Key::Q, true);
+        h.state_mut().exec("options.keyboardOctaveUp", json!({}));
+        key(&mut h, egui::Key::Z, true);
+        let held = |h: &egui_kittest::Harness<'_, LoopcraftApp>| h.state().held.iter().map(|held| (held.0, held.1)).collect::<Vec<_>>();
+        let channel = h.state().session.channel;
+        assert_eq!(held(&h), [(72, channel)]);
+        key(&mut h, egui::Key::Z, false);
+        assert_eq!(held(&h), [(72, channel)], "Q still holds it");
+        // On another channel the same note sounds too, and each ends with its own key.
+        h.state_mut().exec("channel.select", json!({"channel": channel + 1}));
+        key(&mut h, egui::Key::Z, true);
+        assert_eq!(held(&h), [(72, channel), (72, channel + 1)]);
+        key(&mut h, egui::Key::Q, false);
+        assert_eq!(held(&h), [(72, channel + 1)]);
+        // Two MIDI keyboards, or two MIDI channels of one, on the same key: each lets go of its own.
+        let midi = |port, channel| Source::Midi { port, channel, key: 50 };
+        for (a, b) in [(midi(1, 0), midi(2, 0)), (midi(1, 0), midi(1, 9))] {
+            h.state_mut().press(a, 50, true, Some(0.8));
+            h.state_mut().press(b, 50, true, Some(0.8));
+            h.state_mut().press(a, 50, false, None);
+            assert!(held(&h).contains(&(50, channel + 1)), "{b:?} still holds it");
+            h.state_mut().press(b, 50, false, None);
+            assert!(!held(&h).contains(&(50, channel + 1)));
+        }
+        // A key let go with a modifier held, or after the typing keyboard went off, does not stick.
+        h.event(egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::SHIFT });
+        h.run_steps(2);
+        assert!(held(&h).is_empty());
+        key(&mut h, egui::Key::X, true);
+        assert_eq!(held(&h).len(), 1);
+        h.state_mut().exec("options.typingKeyboard", json!({"on": false}));
+        h.run_steps(2);
+        assert!(held(&h).is_empty(), "switched off, the typing keyboard lets go");
+        key(&mut h, egui::Key::X, false);
+        h.state_mut().exec("options.typingKeyboard", json!({"on": true}));
+        h.state_mut().exec("channel.select", json!({"channel": 0}));
+        h.state_mut().exec("options.keyboardOctave", json!({"octave": 1}));
+        h.run_steps(2);
+
+        // The strip steps through the channels the keys play.
+        let channels = h.state().session.project.channels.len();
+        let next = place(&h, "touch.channelNext").center();
+        h.event(egui::Event::PointerMoved(next));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: next, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.run_steps(1);
+        }
+        h.run_steps(2);
+        assert_eq!(h.state().session.channel, 1 % channels);
     }
 
     #[test]

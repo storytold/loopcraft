@@ -61,3 +61,17 @@ fn favourite_items_and_tags_are_kept_in_the_library_and_read_again_on_a_new_star
     }
     assert!(!s.can_undo(), "starring and tagging are not edits");
 }
+
+#[test]
+fn the_typing_keyboard_moves_by_octaves_within_the_midi_keys() {
+    let mut s = Session::default();
+    assert_eq!((s.keyboard_octave, s.keyboard_root()), (0, 60));
+    assert_eq!(s.execute("options.keyboardOctaveUp", &json!({})).unwrap()["root"], 72);
+    assert_eq!(s.execute("options.keyboardOctave", &json!({"delta": -3})).unwrap()["root"], 36);
+    assert_eq!(s.execute("options.keyboardOctave", &json!({"octave": 9})).unwrap()["octave"], 3, "the top key stays a MIDI key");
+    assert_eq!(s.execute("options.keyboardOctave", &json!({"octave": -9})).unwrap()["root"], 0);
+    s.execute("options.keyboardOctaveDown", &json!({})).unwrap();
+    assert_eq!(s.keyboard_root(), 0, "and no lower than the lowest");
+    assert!(s.execute("options.keyboardOctave", &json!({})).is_err());
+    assert_eq!(s.inspect()["transport"]["keyboard_octave"], -5);
+}

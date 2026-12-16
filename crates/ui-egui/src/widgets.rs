@@ -624,6 +624,8 @@ pub enum Icon {
     Select,
     Follow,
     Keyboard,
+    /// The touch controller: pads over a row of keys.
+    Pads,
     StepEdit,
     Cut,
     Mic,
@@ -851,6 +853,15 @@ pub fn icon(p: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
                 dot(x, -0.15);
             }
             path(&[(-0.42, 0.25), (0.42, 0.25)]);
+        }
+        // Two pads over a strip of keys.
+        Icon::Pads => {
+            frame(-0.8, -0.8, -0.1, -0.15, 0.15);
+            frame(0.1, -0.8, 0.8, -0.15, 0.15);
+            frame(-0.8, 0.15, 0.8, 0.8, 0.12);
+            for x in [-0.27, 0.27] {
+                path(&[(x, 0.15), (x, 0.8)]);
+            }
         }
         // A grid of steps.
         Icon::StepEdit => {
