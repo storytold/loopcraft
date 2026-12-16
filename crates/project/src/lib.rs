@@ -233,7 +233,7 @@ pub const CLIP_STRETCH: (f32, f32) = (0.25, 4.0);
 pub const CLIP_TRANSPOSE: f32 = 24.0;
 pub const CLIP_FINE: f32 = 100.0;
 
-/// How a clip plays its sample, plus placement properties for automation trims and frozen tracks.
+/// How a clip plays its sample, plus placement properties for automation trims and freeze instances.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioProps {
@@ -258,6 +258,10 @@ pub struct AudioProps {
     /// frozen). The clip of that channel carries it, and so do the clips it stands for, which
     /// stay in the project muted until the track is unfrozen ([`Clip::frozen_original`]).
     pub frozen: u32,
+    /// Distinguishes appended copies that share a frozen audio channel in one arrangement.
+    /// Zero identifies the original freeze, including in projects saved before append.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub freeze_instance: u32,
     /// Whether this automation placement has its own length. Absent in older files and on other clip types.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automation_trimmed: Option<bool>,
@@ -277,6 +281,7 @@ impl Default for AudioProps {
             transpose: 0.0,
             fine: 0.0,
             frozen: 0,
+            freeze_instance: 0,
             automation_trimmed: None,
         }
     }

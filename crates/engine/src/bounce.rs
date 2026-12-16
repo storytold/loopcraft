@@ -1,6 +1,7 @@
 //! Turning what plays into audio that can be arranged: rendering a pattern to a file and placing
 //! it as an audio clip. Also project templates and the project's own notes.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use loopcraft_audio::PlayMode;
@@ -48,7 +49,7 @@ pub const COMMANDS: &[Command] = &[
         "track; tail? (seconds, as playlist.consolidate), sample_rate?, background? (its clips are rendered through their channels and effects to one audio clip and stay, muted, behind it)",
         freeze,
     ),
-    cmd("playlist.unfreezeTrack", "Unfreeze track", "", "", "track (its clips sound again; the frozen audio's clip and channel go)", unfreeze),
+    cmd("playlist.unfreezeTrack", "Unfreeze track", "", "", "track (restore its original clips and remove the rendered clip)", unfreeze),
     cmd("options.projectInfo", "Project info", "", "", "author?, genre?, comments?", project_info),
     cmd("file.saveAsTemplate", "Save as template…", "File/Save as template…", "", "name", save_template),
     cmd("file.exportData", "Project data files…", "File/Export/Project data files…", "", "path (folder the project's samples are copied into)", export_data),
@@ -329,22 +330,38 @@ fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "frozen": places.len()}))
 }
 
-/// Thaws a frozen track: the clips its audio stood for sound again, and the audio's clip and
-/// channel go. The file stays in the recordings folder.
+/// Thaws a frozen track: its originals sound again and its rendered clips go. Other arrangements
+/// can keep playing the same audio channel. The file stays in the recordings folder.
 fn unfreeze(s: &mut Session, p: &Value) -> Result<Value> {
     let track = crate::arrange::track_at(s, p)?;
-    let mut ids: Vec<u32> = s.project.clips.iter().filter(|c| c.track == track && c.audio.frozen != 0).map(|c| c.audio.frozen).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    if ids.is_empty() {
+    let instance = |clip: &Clip| (clip.audio.frozen, clip.audio.freeze_instance);
+    let on_lane = s.project.clips.iter().filter(|c| c.track == track && c.audio.frozen != 0);
+    let mut instances: BTreeSet<_> = on_lane.clone().filter(|c| !c.frozen_original()).map(instance).collect();
+    if instances.is_empty() {
+        instances.extend(on_lane.map(instance));
+    }
+    if instances.is_empty() {
         return Err(Error::BadParam(format!("track {} is not frozen", track + 1)));
     }
     let mut restored = 0;
-    for clip in s.edit().clips.iter_mut().filter(|c| ids.contains(&c.audio.frozen) && c.frozen_original()) {
-        (clip.muted, clip.audio.frozen) = (false, 0);
+    let project = s.edit();
+    project.clips.retain_mut(|clip| {
+        if !instances.contains(&instance(clip)) {
+            return true;
+        }
+        if !clip.frozen_original() {
+            return false;
+        }
+        (clip.muted, clip.audio.frozen, clip.audio.freeze_instance) = (false, 0, 0);
         restored += 1;
+        true
+    });
+    let mut ids: Vec<_> = instances.into_iter().map(|(channel, _)| channel).collect();
+    ids.dedup();
+    ids.retain(|&id| !project.all_clips().any(|clip| clip.audio.frozen == id || clip.source == ClipSource::Audio { channel: id }));
+    if !ids.is_empty() {
+        crate::commands::remove_channels(s, &ids);
     }
-    crate::commands::remove_channels(s, &ids);
     Ok(json!({"track": track, "restored": restored}))
 }
 
@@ -500,6 +517,56 @@ mod tests {
     /// The song as it plays, with three seconds for what rings on after it.
     fn played(s: &Session) -> Vec<f32> {
         loopcraft_audio::render_offline(s.project.clone(), s.bank(), 44100, PlayMode::Song, 3.0).channels.swap_remove(0)
+    }
+
+    #[test]
+    fn unfreezing_an_appended_track_preserves_the_frozen_source() {
+        let (mut s, dir) = saved_session("append");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        s.execute("playlist.addClip", &json!({"start": 0})).unwrap();
+        s.execute("playlist.freezeTrack", &json!({"track": 0})).unwrap();
+        let frozen = s.project.clips.clone();
+        let audio = played(&s);
+        assert!(audio.iter().any(|sample| sample.abs() > 1e-5));
+        s.execute("arrangement.clone", &json!({})).unwrap();
+        let source = s.project.clips.clone();
+        s.execute("arrangement.select", &json!({"arrangement": 0})).unwrap();
+        s.execute("arrangement.append", &json!({"arrangement": 1})).unwrap();
+        // Both hidden originals stay on lane 0 when only the appended render moves.
+        s.execute("playlist.moveClips", &json!({"clips": [3], "dtrack": 1})).unwrap();
+        assert_eq!((s.project.clips[2].track, s.project.clips[3].track), (0, 1));
+        s.execute("file.save", &json!({})).unwrap();
+        let path = s.path.clone().unwrap();
+        s.execute("file.open", &json!({"path": path})).unwrap();
+        let moved = s.project.clone();
+        s.execute("playlist.track", &json!({"track": 0, "muted": true})).unwrap();
+        let only_moved_render = s.project.clone();
+        assert_eq!(s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap()["restored"], 1);
+        assert_eq!(&s.project.clips[1..], &moved.clips[2..]);
+        assert!(played(&s).iter().any(|x| x.abs() > 1e-5), "the moved render still plays");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, only_moved_render);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, moved);
+        assert_eq!(s.execute("playlist.unfreezeTrack", &json!({"track": 1})).unwrap()["restored"], 1);
+        assert_eq!(&s.project.clips[..2], &frozen);
+        assert_eq!(s.project.clips.len(), 3);
+        let thawed = &s.project.clips[2];
+        assert!(thawed.track == 0 && !thawed.muted && thawed.audio.frozen == 0 && thawed.audio.freeze_instance == 0);
+        assert!(played(&s)[..4096] == audio[..4096], "the first lane still plays its frozen audio");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, moved);
+        s.execute("edit.redo", &json!({})).unwrap();
+        s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap();
+        s.execute("arrangement.select", &json!({"arrangement": 1})).unwrap();
+        assert_eq!(s.project.clips, source);
+        assert!(played(&s) == audio, "the source still plays its frozen audio");
+        s.execute("playlist.moveClips", &json!({"clips": [1], "dtrack": 1})).unwrap();
+        // A lane with only hidden originals can still unfreeze its moved render.
+        assert_eq!(s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap()["restored"], 1);
+        assert!(played(&s).iter().any(|sample| sample.abs() > 1e-5), "the restored original is audible");
+        assert!(!s.project.channels.iter().any(|channel| channel.id == frozen[0].audio.frozen));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
