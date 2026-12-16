@@ -43,7 +43,7 @@ pub const COMMANDS: &[Command] = &[
         tag,
     ),
     cmd("browser.tags", "List browser tags", "", "", "", |_, _| Ok(json!(tags()))),
-    cmd("browser.preview", "Preview audio file", "", "", "path", preview),
+    cmd("browser.preview", "Preview audio file", "", "", "path, at? (0: where across the waveform to start, 0 to 1)", preview),
     cmd("browser.stopPreview", "Stop preview", "", "", "", |s, _| {
         s.with_renderer(|r| r.preview(None));
         Ok(Value::Null)
@@ -314,19 +314,42 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"matches": matches, "truncated": truncated}))
 }
 
-fn preview(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = path_of(p)?;
+/// Decodes a Browser sample for audition or display, within the preview size limit.
+pub fn decode_preview(path: &str) -> Result<loopcraft_dsp::AudioBuffer> {
     let size = std::fs::metadata(path).map_err(|e| Error::Io(format!("{path}: {e}")))?.len();
     if size > MAX_PREVIEW_BYTES {
         return Err(Error::BadParam(format!("{path} is too large to preview ({} MB)", size / (1024 * 1024))));
     }
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     let bytes = crate::read_file(path).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    let audio = loopcraft_audiofile::decode(bytes, ext.as_deref()).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    let seconds = audio.frames() as f64 / f64::from(audio.sample_rate.max(1));
-    let info = json!({"seconds": seconds, "sample_rate": audio.sample_rate, "channels": audio.channels.len()});
-    let audio = std::sync::Arc::new(audio);
-    s.with_renderer(|r| r.preview(Some(audio)));
+    loopcraft_audiofile::decode(bytes, ext.as_deref()).map_err(|e| Error::Io(format!("{path}: {e}")))
+}
+
+impl Session {
+    /// Seeks in the displayed waveform. The command still records its file path for macro playback.
+    pub fn preview_waveform(&mut self, path: &str, at: f32, audio: std::sync::Arc<loopcraft_dsp::AudioBuffer>) -> Result<Value> {
+        self.browser_preview = Some(audio);
+        self.execute("browser.preview", &json!({"path": path, "at": at}))
+    }
+}
+
+fn preview(s: &mut Session, p: &Value) -> Result<Value> {
+    let displayed = s.browser_preview.take();
+    let path = path_of(p)?;
+    let at = match p.get("at") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => v.as_f64().filter(|at| (0.0..=1.0).contains(at)).ok_or_else(|| Error::BadParam("'at' must be a number from 0 to 1".into()))?,
+    };
+    let audio = match displayed {
+        Some(audio) => audio,
+        None => std::sync::Arc::new(decode_preview(path)?),
+    };
+    let frames = audio.frames();
+    let seconds = frames as f64 / f64::from(audio.sample_rate.max(1));
+    // The audition starts that far across the waveform, a fraction of its length.
+    let from = (at * frames as f64) as usize;
+    let info = json!({"seconds": seconds, "sample_rate": audio.sample_rate, "channels": audio.channels.len(), "from": from});
+    s.with_renderer(|r| r.preview_at(Some(audio), from));
     Ok(info)
 }
 
@@ -382,6 +405,48 @@ mod tests {
             assert!(s.execute(id, &bad).is_err(), "{id} {bad}");
         }
         assert!(!s.can_undo(), "browsing is not an edit");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn preview_starts_where_asked_across_the_waveform() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-library-seek-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A low tone in the first half, a high one in the second.
+        let tone = |i: usize| (i as f32 * std::f32::consts::TAU * if i < 4000 { 100.0 } else { 2000.0 } / 8000.0).sin();
+        let buf = loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![(0..8000).map(|i| tone(i) * 0.5).collect()] };
+        let wav = dir.join("low high.wav");
+        std::fs::write(&wav, loopcraft_audiofile::encode_wav(&buf, loopcraft_audiofile::WavFormat::Pcm16)).unwrap();
+        let path = wav.to_str().unwrap();
+
+        let mut s = Session::default();
+        s.execute("transport.seek", &json!({"tick": 384})).unwrap();
+        let before = s.with_renderer(|r| r.pos_ticks());
+        // Sign changes in the left channel of the next block: many for the high tone, few for the low.
+        let crossings = |s: &mut Session| {
+            let mut block = vec![0.0f32; 2400];
+            s.with_renderer(|r| r.render(&mut block));
+            let left: Vec<f32> = block.iter().step_by(2).copied().filter(|x| x.abs() > 1e-4).collect();
+            left.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count()
+        };
+
+        let info = s.execute("browser.preview", &json!({"path": path, "at": 0.75})).unwrap();
+        assert_eq!(info["from"], 6000);
+        assert_eq!(s.with_renderer(|r| r.preview_audio().unwrap().frames()), buf.frames(), "the renderer auditions the whole buffer from its offset");
+        let high = crossings(&mut s);
+        s.execute("browser.preview", &json!({"path": path, "at": 0.0})).unwrap();
+        let low = crossings(&mut s);
+        assert!(high > 4 * low && low > 0, "three-quarters across is the high tone at once ({high} against {low}); seeking again replaces it");
+
+        s.execute("browser.stopPreview", &json!({})).unwrap();
+        assert_eq!(crossings(&mut s), 0);
+        assert_eq!(s.with_renderer(|r| (r.playing, r.pos_ticks())), (false, before), "the transport is where it was");
+        assert!(!s.can_undo(), "the project is untouched");
+        s.execute("browser.preview", &json!({"path": path, "at": 1.0})).unwrap();
+        assert_eq!(s.with_renderer(|r| r.preview_pos()), None, "at the end there are no frames left to audition");
+        for at in [json!(-0.1), json!(1.5), json!("half")] {
+            assert!(s.execute("browser.preview", &json!({"path": path, "at": at})).is_err(), "{at}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
