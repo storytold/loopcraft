@@ -16,8 +16,12 @@ Open it with <kbd>F5</kbd>. The transport must read **SONG** (<kbd>L</kbd>) for 
   [tempo and signature lane](#tempo-and-time-signature) under the ruler, and **ARR**, the
   [arrangements](#arrangements), then the snap box: **Main** (the default) follows the toolbar's
   snap, or pick a grid of the playlist's own for clips, which leaves the piano roll's as it is. In a narrow window the snap box moves below the title bar. The title says which arrangement the playlist shows.
-- **The list at the left**: the project's patterns, and under them its automation clips. Click one
-  to select it (<kbd>Space</kbd> from the keyboard); the draw and paint tools then place it.
+- **The list at the left**: the project's patterns, under them its automation clips, and then its
+  sampler channels with an assigned sample. Scroll the list or use the up and down arrow keys.
+  Files imported through **File ▸ Import ▸ Audio file…** appear here before you place them and
+  stay available when you remove their last clip. Click a source to select it
+  (<kbd>Space</kbd> from the keyboard); the draw and paint tools then place it. An audio clip placed
+  again plays the same sampler channel: no new channel, and the file is not loaded again.
   Double-click a pattern, here or as a clip in the playlist, to open it for editing
   (<kbd>Enter</kbd> on a pattern in the list does the same, and so does the pencil key at the
   right end of its row, **Open for editing**). A pattern the channel rack can show as
@@ -100,9 +104,9 @@ clips; `effects` and `tail` are the dialog's two settings.
 ## Audio clips
 
 An audio clip is drawn with its waveform. Make one by dragging a sound from the
-[browser](browser.md) onto the grid, by **File ▸ Import ▸ Audio file…**, by recording (see
+[browser](browser.md) onto the grid, by placing an imported sample from the picker, by recording (see
 [Recording](recording.md)) or by rendering a pattern (**Patterns ▸ Quick render as audio clip**).
-Each one plays a sampler channel that is added to the rack.
+Each audio clip plays through its sampler channel in the rack.
 
 ![The menu of an audio clip](images/playlist-audio-clip-menu.png)
 
@@ -342,7 +346,7 @@ Right-click the selected stretch of the ruler.
 
 With the keyboard on the grid, a cursor a snap step wide stands on one track. The arrows move it
 (<kbd>Ctrl</kbd>+<kbd>←</kbd> <kbd>→</kbd>: a bar), <kbd>Enter</kbd> or <kbd>Insert</kbd> places
-the selected pattern (or the automation clip picked in the list) there, <kbd>Delete</kbd> removes
+the selected pattern (or the automation or audio clip picked in the list) there, <kbd>Delete</kbd> removes
 the clip under it, <kbd>Shift</kbd>+arrows select, <kbd>Alt</kbd>+arrows move the selection and
 <kbd>+</kbd> and <kbd>−</kbd> make it longer or shorter. The full table is under
 [Keyboard and screen readers](interface.md#keyboard-and-screen-readers).
