@@ -714,28 +714,37 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // The zooms, then the switch of the tempo and signature lane: keys with a caption.
     let lane_on = app.session.view.arrange.tempo_lane;
     let captioned = [
-        ("playlist.zoom.fit", "FIT", "Zoom to fit the song", "playlist.zoomFit", false),
-        ("playlist.zoom.selection", "SEL", "Zoom to the selected clips or time", "playlist.zoomSelection", false),
+        ("playlist.zoom.fit", "FIT", "Zoom to fit the song", "playlist.zoomFit", None),
+        ("playlist.zoom.selection", "SEL", "Zoom to the selected clips or time", "playlist.zoomSelection", None),
         (
             "playlist.tempoLane",
             "BPM",
             "Tempo and time signature lane: the tempo along the song and its changes of signature, under the ruler",
             "playlist.tempoLane",
-            lane_on,
+            Some(lane_on),
         ),
         (
             "playlist.waveformPreviews",
             "WAV",
             "Waveform previews: audio clips drawn as their gain and fades shape them; off, the recording as it is",
             "playlist.waveformPreviews",
-            !app.session.view.arrange.plain_waveforms,
+            Some(!app.session.view.arrange.plain_waveforms),
         ),
     ];
     let keys = captioned.len() as f32;
-    for (n, (id, caption, label, command, on)) in captioned.into_iter().enumerate() {
+    // (`switch`: whether the key is a switch, and whether it is on.)
+    for (n, (id, caption, label, command, switch)) in captioned.into_iter().enumerate() {
         let key = Rect::from_min_size(key_at(TOOLS.len() as f32 + 1.6).min + vec2(33.0 * n as f32, 0.0), vec2(31.0, 21.0));
         let key = place(key);
+        let on = switch == Some(true);
         let resp = widgets::strip_button(app, ui, &p, id, key, None, on, &widgets::shortcut_hint(label, command));
+        // Assistive technology hears the caption first, and a switch's state, on or off.
+        widgets::access(app, ui, resp.id, |node| {
+            node.set_label(format!("{caption}: {label}"));
+            if let Some(on) = switch {
+                node.set_toggled(on.into());
+            }
+        });
         p.text(key.center(), Align2::CENTER_CENTER, caption, font(10.5), if on { t::TEXT_DARK() } else { t::TEXT_DIM() });
         if resp.clicked() {
             app.exec(command, json!({"clips": app.playlist.selected, "inSight": true}));
@@ -1191,7 +1200,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             let c = g.with_clip_rect(cr.intersect(grid));
             // With the previews on, shaped by the clip's gain and fades as it plays; off, the recording as it is.
             let shaped = !app.session.view.arrange.plain_waveforms;
-            let level = |x: f32| if shaped { clip_level(&clip.audio, (x - cr.left()) / ppt, (cr.right() - x) / ppt) } else { 1.0 };
+            // (Counted from the clip's start and end ticks: its rect stops a point short of the end.)
+            let (from, to) = (x_of(clip.start as f32), x_of(clip.end() as f32));
+            let level = |x: f32| if shaped { clip_level(&clip.audio, (x - from) / ppt, (to - x) / ppt) } else { 1.0 };
             crate::plugin::waveform_shaped(&c, inner, buf, clip.audio.reversed, level);
             // The fades: what each takes away is shaded, under the ramp the level follows, with a
             // handle where the ramp reaches full level.
@@ -2234,17 +2245,72 @@ mod tests {
         assert!((at(384.0 - 24.0) - at(48.0)).abs() < 1e-6 && at(384.0) == 0.0);
         assert_eq!(clip_level(&loopcraft_project::AudioProps::default(), 0.0, 0.0), 1.0, "no gain and no fades: the recording as it is");
 
-        // The strip's key turns the previews off and on again: a switch of the view, not of the song.
+        // A sustained tone in a clip of two bars, with a straight fade in over its first bar, a
+        // beat of fade out and −6 dB.
         crate::rig::scratch_data();
         let mut session = Session::default();
         session.view.browser = false;
+        let tone = (0..80_000).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+        session.add_sample("tone.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![tone] });
+        let channel = session.execute("channel.add", &json!({"kind": "sampler", "sample": "tone.wav"})).unwrap()["channel"].clone();
+        session.execute("playlist.addClip", &json!({"audio": channel, "start": 0, "len": 768})).unwrap();
+        session.execute("playlist.clipProps", &json!({"clip": 0, "gain": -6, "fade_in": 384, "fade_out": 96})).unwrap();
+        let audio = session.project.clips[0].audio;
         let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
         rig.frames(3);
-        rig.click("playlist.waveformPreviews");
-        assert!(rig.app().session.view.arrange.plain_waveforms);
-        rig.click("playlist.waveformPreviews");
-        assert!(!rig.app().session.view.arrange.plain_waveforms);
-        rig.run("playlist.waveformPreviews", json!({"on": false}));
-        assert_eq!(rig.app().session.inspect()["view"]["arrange"]["plain_waveforms"], true);
+        // The waveform's columns over the clip, by x: the height of each peak.
+        let peaks = |rig: &crate::rig::Rig| -> Vec<(f32, f32)> {
+            let clip = rig.rect("playlist.clip0");
+            let shapes = &rig.h.output().shapes;
+            let mut columns: Vec<(f32, f32)> = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    Shape::LineSegment { points: [a, b], stroke } if stroke.color == t::LED() && a.x == b.x && clip.contains(*a) && clip.contains(*b) => {
+                        Some((a.x, (b.y - a.y).abs() - 1.0))
+                    }
+                    _ => None,
+                })
+                .collect();
+            columns.sort_by(|a, b| a.0.total_cmp(&b.0));
+            columns
+        };
+        let render = |rig: &crate::rig::Rig| {
+            let s = &rig.app().session;
+            loopcraft_audio::render_offline(s.project.clone(), s.bank(), 8000, loopcraft_audio::PlayMode::Song, 0.0).channels
+        };
+        // A screen reader hears the key by its caption, and whether it is on.
+        let key = |rig: &crate::rig::Rig| {
+            let name = "WAV: Waveform previews: audio clips drawn as their gain and fades shape them; off, the recording as it is";
+            rig.h.get_by_role_and_label(egui::accesskit::Role::Button, name).accesskit_node().toggled()
+        };
+        let heard = render(&rig);
+        for zoom in [View::default().px_per_tick, 0.4] {
+            rig.h.state_mut().playlist.px_per_tick = zoom;
+            rig.run("playlist.waveformPreviews", json!({"on": true}));
+            rig.frames(3);
+            let shaped = peaks(&rig);
+            assert_eq!(key(&rig), Some(egui::accesskit::Toggled::True));
+            // Off (the strip's key), the recording's own peaks; the song sounds the same.
+            rig.click("playlist.waveformPreviews");
+            assert!(rig.app().session.view.arrange.plain_waveforms && key(&rig) == Some(egui::accesskit::Toggled::False));
+            assert_eq!(rig.app().session.inspect()["view"]["arrange"]["plain_waveforms"], true);
+            let plain = peaks(&rig);
+            assert!(render(&rig) == heard, "what plays does not follow the drawing");
+            assert!(shaped.len() > 100 && shaped.len() == plain.len(), "{} {}", shaped.len(), plain.len());
+
+            // Each column at the level the clip plays at there, counted from its start and end ticks.
+            let (start, ppt) = (rig.rect("playlist.clip0").left(), zoom);
+            let ratio = |x: f32| shaped.iter().zip(&plain).find(|(s, _)| s.0 >= x).map(|(s, p)| s.1 / p.1).unwrap_or(f32::NAN);
+            assert!(ratio(start) < 0.05, "from nothing: {}", ratio(start));
+            assert!((ratio(start + 192.0 * ppt) - 0.25).abs() < 0.03, "a quarter halfway in: {}", ratio(start + 192.0 * ppt));
+            assert!((ratio(start + 400.0 * ppt) - 0.5).abs() < 0.03, "about half after the fade in: {}", ratio(start + 400.0 * ppt));
+            for ((x, high), (_, full)) in shaped.iter().zip(&plain) {
+                let expected = clip_level(&audio, (x - start) / ppt, 768.0 - (x - start) / ppt);
+                assert!((high / full - expected).abs() < 0.02, "at {x}, zoom {zoom}: {} for {expected}", high / full);
+            }
+            // The plain peaks are all of a height: the tone is sustained.
+            let tallest = plain.iter().map(|p| p.1).fold(0.0, f32::max);
+            assert!(plain.iter().all(|p| p.1 > tallest * 0.9), "{plain:?}");
+        }
     }
 }
