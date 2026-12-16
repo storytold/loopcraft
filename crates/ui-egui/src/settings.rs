@@ -1266,6 +1266,15 @@ mod tests {
         assert_eq!(prefs::shortcut_of("transport.panic"), "Z");
         assert!(app.held.is_empty() && app.session.with_renderer(|r| r.voice_count()) == 0);
 
+        // A note held when a cell starts waiting ends: the cell takes its key-up.
+        let stroke = |key, pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        frame(&mut app, &ctx, vec![stroke(Key::X, true)]);
+        assert_eq!(app.held.len(), 1);
+        app.settings.capture = Some(Bound::Command("transport.panic"));
+        frame(&mut app, &ctx, vec![stroke(Key::X, false)]);
+        assert!(app.held.is_empty() && app.settings.capture.is_some());
+        app.settings.capture = None;
+
         // Esc backs out; Backspace and Delete leave the command without a shortcut.
         app.settings.capture = panic();
         press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
@@ -1473,8 +1482,8 @@ mod tests {
         // A key struck again under the pedal ends the note it held and starts over; the typing keyboard is held too.
         app.transport.tick = 48.0;
         play(&mut app, "Keys", [0x90, 60, 127]);
-        app.play(62, true, None);
-        app.play(62, false, None);
+        app.press(crate::Source::Typed(egui::Key::X), 62, true, None);
+        app.press(crate::Source::Typed(egui::Key::X), 62, false, None);
         play(&mut app, "Keys", [0x80, 60, 0]);
         assert_eq!(notes(&app), [(60, 0, 48, 1.0)], "fixed at full, as Pads has it, though struck softly");
         assert_eq!(app.held.len(), 2);
@@ -1537,7 +1546,8 @@ mod tests {
         // The pedal holds the key let go; lifted, it lets it go.
         play(&mut app, [0xB0, 64, 127]);
         play(&mut app, [0x80, 69, 0]);
-        assert_eq!((app.held.len(), app.sustained.as_slice()), (1, &[69][..]));
+        let channel = app.session.channel;
+        assert_eq!((app.held.len(), app.sustained.as_slice()), (1, &[(channel, 69)][..]));
         play(&mut app, [0xB0, 64, 0]);
         assert!(app.held.is_empty() && app.sustained.is_empty());
 
@@ -1582,7 +1592,7 @@ mod tests {
         play(&mut app, [0xB0, 64, 0]);
         play(&mut app, [0xE0, 0, 0x40]);
         assert!(app.session.project.channels[ch].volume == 0.0 && app.session.project.tempo < TEMPO_RANGE.1);
-        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice(), app.bent), (&[1][..], &[62][..], Some((ch, 1))));
+        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice(), app.bent), (&[1][..], &[(ch, 62)][..], Some((ch, 1))));
 
         // The pedal learns the volume it is linked to, and with multilink on, tweaked, the volume
         // waits for a controller again. In one poll the pedal moves it, a knob relearns it, and the
@@ -1600,7 +1610,7 @@ mod tests {
         assert_eq!((app.pedal.as_slice(), app.session.project.channels[ch].volume), (&[1, 0][..], 1.0));
         // One pedal coming up leaves what the other still holds.
         play(&mut app, [0xB1, 64, 0]);
-        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice()), (&[0][..], &[62][..]));
+        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice()), (&[0][..], &[(ch, 62)][..]));
         play(&mut app, [0xB0, 64, 0]);
         play(&mut app, [0xE1, 0, 0x40]);
         assert!(app.pedal.is_empty() && app.sustained.is_empty() && app.held.is_empty() && app.bent.is_none());

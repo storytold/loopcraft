@@ -61,3 +61,31 @@ fn favourite_items_and_tags_are_kept_in_the_library_and_read_again_on_a_new_star
     }
     assert!(!s.can_undo(), "starring and tagging are not edits");
 }
+
+#[test]
+fn the_typing_keyboard_moves_by_octaves_within_the_midi_keys() {
+    let mut s = Session::default();
+    assert_eq!((s.keyboard_octave, s.keyboard_root()), (0, 60));
+    assert_eq!(s.execute("options.keyboardOctaveUp", &json!({})).unwrap()["root"], 72);
+    assert_eq!(s.execute("options.keyboardOctave", &json!({"delta": -3})).unwrap()["root"], 36);
+    assert_eq!(s.execute("options.keyboardOctave", &json!({"octave": 9})).unwrap()["octave"], 3, "the top key stays a MIDI key");
+    assert_eq!(s.execute("options.keyboardOctave", &json!({"octave": -9})).unwrap()["root"], 0);
+    s.execute("options.keyboardOctaveDown", &json!({})).unwrap();
+    assert_eq!(s.keyboard_root(), 0, "and no lower than the lowest");
+    assert!(s.execute("options.keyboardOctave", &json!({})).is_err());
+    assert_eq!(s.inspect()["transport"]["keyboard_octave"], -5);
+}
+
+#[test]
+fn the_keyboards_play_a_chord_of_the_kind_set_from_each_key() {
+    let mut s = Session::default();
+    assert_eq!(s.keyboard_tones(60), [60]);
+    assert_eq!(s.execute("options.keyboardChord", &json!({"kind": "minor"})).unwrap()["kind"], "minor");
+    assert_eq!(s.keyboard_tones(57), [57, 60, 64], "A minor from A");
+    s.execute("options.keyboardChord", &json!({"kind": "dom7"})).unwrap();
+    assert_eq!(s.keyboard_tones(120), [120, 124, 127], "what would pass the top key is left out");
+    assert!(s.execute("options.keyboardChord", &json!({"kind": "mystery"})).is_err());
+    assert_eq!(s.inspect()["transport"]["keyboard_chord"], "dom7");
+    s.execute("options.keyboardChord", &json!({"kind": "off"})).unwrap();
+    assert_eq!((s.keyboard_chord, s.keyboard_tones(60)), (None, vec![60]));
+}

@@ -673,13 +673,19 @@ pub struct LoopcraftApp {
     lead: LeadIn,
     /// The note-recording pass as the last frame saw it: whether one ran, and where the playhead was.
     pass: (bool, f64),
-    /// Notes held on the typing keyboard and on MIDI inputs: the note, its channel, the tick it
-    /// went down and how hard (see [`LoopcraftApp::play`]).
+    /// Notes sounding from the keyboards: the note, its channel, the tick it went down and how
+    /// hard (see [`LoopcraftApp::press`]).
     held: Vec<(u8, usize, f64, Option<f32>)>,
-    /// The MIDI channels whose sustain pedal is down, and the keys let go while one is, still
-    /// sounding.
+    /// The keys of the keyboards that are down, each with the channel and notes it struck: what
+    /// sounds is what they hold (see [`LoopcraftApp::press`]).
+    strikes: Vec<Strike>,
+    /// The MIDI channels whose sustain pedal is down, and the notes (channel, key) let go while
+    /// one is, still sounding.
     pedal: Vec<u8>,
-    sustained: Vec<u8>,
+    sustained: Vec<(usize, u8)>,
+    /// Counts the times every key was up and one went down: keys held together (a chord) are
+    /// one gesture, and what step edit writes of it is one undo step.
+    together: u64,
     /// The channel a MIDI keyboard's pitch wheel bent, while it is off its middle, and the MIDI
     /// channel of that wheel.
     bent: Option<(usize, u8)>,
@@ -707,6 +713,79 @@ pub struct LoopcraftApp {
     /// Where the keyboard is among the painted controls (see [`focus`]).
     pub(crate) focus: focus::Focus,
 }
+
+/// What holds a key of a keyboard down (see [`LoopcraftApp::press`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// A key of the computer keyboard as the typing keyboard.
+    Typed(egui::Key),
+    /// The touch controller's key under the pointer.
+    Touch,
+    /// The touch controller's pad under the pointer.
+    TouchPad,
+    /// The drum pads' pad under the pointer.
+    Pad,
+    /// A key of a MIDI keyboard: the input port (by a hash of its name), the MIDI channel and the
+    /// key, so two keyboards, or two channels of one, holding the same key each let go of their own.
+    Midi { port: u64, channel: u8, key: u8 },
+}
+
+/// A MIDI input port told apart from the others by its name.
+fn port_id(port: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    port.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Source {
+    /// Whether a key of it plays a chord while the keyboards are set to (`options.keyboardChord`):
+    /// the keys of the keyboards do, the pads play their own note.
+    fn plays_chords(self) -> bool {
+        matches!(self, Source::Typed(_) | Source::Touch | Source::Midi { .. })
+    }
+}
+
+/// A key of a keyboard held down: what holds it, and the channel and notes it struck.
+pub(crate) struct Strike {
+    source: Source,
+    channel: usize,
+    notes: Vec<u8>,
+    vel: Option<f32>,
+}
+
+/// The computer keyboard as piano keys: each key and the semitones it plays above the lowest
+/// (Z S X D C… for the first octave, Q 2 W 3 E… for the second, I for the top C).
+pub(crate) const TYPING_KEYS: [(egui::Key, u8); 25] = {
+    use egui::Key as K;
+    [
+        (K::Z, 0),
+        (K::S, 1),
+        (K::X, 2),
+        (K::D, 3),
+        (K::C, 4),
+        (K::V, 5),
+        (K::G, 6),
+        (K::B, 7),
+        (K::H, 8),
+        (K::N, 9),
+        (K::J, 10),
+        (K::M, 11),
+        (K::Q, 12),
+        (K::Num2, 13),
+        (K::W, 14),
+        (K::Num3, 15),
+        (K::E, 16),
+        (K::R, 17),
+        (K::Num5, 18),
+        (K::T, 19),
+        (K::Num6, 20),
+        (K::Y, 21),
+        (K::Num7, 22),
+        (K::U, 23),
+        (K::I, 24),
+    ]
+};
 
 impl LoopcraftApp {
     /// Show the last update's result once the native window begins drawing.
@@ -782,8 +861,10 @@ impl LoopcraftApp {
             lead: LeadIn::None,
             pass: (false, 0.0),
             held: Vec::new(),
+            strikes: Vec::new(),
             pedal: Vec::new(),
             sustained: Vec::new(),
+            together: 0,
             bent: None,
             bound: (None, Vec::new()),
             recorder: None,
@@ -1632,45 +1713,93 @@ impl LoopcraftApp {
         });
     }
 
-    /// A key of the typing keyboard or of a MIDI keyboard going down (`on`) or coming up, on the
-    /// selected channel. While a MIDI keyboard's sustain pedal is down a key let go keeps sounding
-    /// (and recording) until the pedal lifts ([`Self::pedal`]); struck again, it ends and starts
-    /// over. `vel` (0–1) is how hard the key was struck; keys with no touch leave it to the engine.
-    fn play(&mut self, note: u8, on: bool, vel: Option<f32>) {
-        let sustained = self.sustained.iter().position(|key| *key == note).map(|at| self.sustained.swap_remove(at));
-        if on && sustained.is_some() {
-            self.sound(note, false, None);
-        } else if !on && !self.pedal.is_empty() && self.held.iter().any(|held| held.0 == note) {
-            self.sustained.push(note);
-            return;
+    /// A key of a keyboard going down (`on`) or coming up: `source` says which keyboard and which
+    /// of its keys. Going down, it strikes `note` on the selected channel; coming up, it lets go
+    /// of what it struck, whatever the channel or octave is by then. A note sounds while any key
+    /// holds it, so two keys on one note (or a key and a pad) end it only when both are up, and
+    /// the same note on two channels sounds on both. While a MIDI keyboard's sustain pedal is
+    /// down a note let go keeps sounding (and recording) until the pedal lifts ([`Self::pedal`]);
+    /// struck again, it ends and starts over. `vel` (0–1) is how hard the key was struck; keys
+    /// with no touch leave it to the engine.
+    pub(crate) fn press(&mut self, source: Source, note: u8, on: bool, vel: Option<f32>) {
+        self.strikes.retain(|strike| strike.source != source);
+        if on {
+            let channel = self.session.channel;
+            // A key of a keyboard plays the chord the keyboards are set to; a pad its own note.
+            let notes = if source.plays_chords() { self.session.keyboard_tones(note) } else { vec![note] };
+            for note in &notes {
+                if let Some(at) = self.sustained.iter().position(|held| *held == (channel, *note)) {
+                    self.sustained.swap_remove(at);
+                    self.sound(*note, channel, false, None);
+                }
+            }
+            self.strikes.push(Strike { source, channel, notes, vel });
         }
-        self.sound(note, on, vel);
+        self.settle();
+    }
+
+    /// A key of its own going down or up, as a MIDI keyboard's `note` does: for tests.
+    #[cfg(test)]
+    fn play(&mut self, note: u8, on: bool, vel: Option<f32>) {
+        self.press(Source::Midi { port: 0, channel: 0, key: note }, note, on, vel);
+    }
+
+    /// Lets go of every key of the keyboards that `which` picks.
+    fn release(&mut self, which: impl Fn(&Source) -> bool) {
+        let before = self.strikes.len();
+        self.strikes.retain(|strike| !which(&strike.source));
+        if self.strikes.len() != before {
+            self.settle();
+        }
+    }
+
+    /// Brings what sounds in line with the keys held: a note no key holds any more ends (or,
+    /// with a pedal down, is sustained), and a note a key holds that is not sounding starts.
+    fn settle(&mut self) {
+        let wanted: Vec<(usize, u8, Option<f32>)> =
+            self.strikes.iter().flat_map(|strike| strike.notes.iter().map(move |note| (strike.channel, *note, strike.vel))).collect();
+        let held = |channel: usize, note: u8| wanted.iter().any(|w| (w.0, w.1) == (channel, note));
+        let ending: Vec<(u8, usize)> = self.held.iter().filter(|h| !held(h.1, h.0)).map(|h| (h.0, h.1)).collect();
+        for (note, channel) in ending {
+            if self.pedal.is_empty() {
+                self.sound(note, channel, false, None);
+            } else if !self.sustained.contains(&(channel, note)) {
+                self.sustained.push((channel, note));
+            }
+        }
+        for (channel, note, vel) in wanted.iter().copied() {
+            if !self.held.iter().any(|h| (h.0, h.1) == (note, channel)) {
+                self.sound(note, channel, true, vel);
+            }
+        }
     }
 
     /// The sustain pedal of MIDI channel `channel` went down, or came up: with no pedal down any
-    /// more, the keys they held end.
+    /// more, the notes it held that no key holds end.
     fn pedal(&mut self, channel: u8, down: bool) {
         self.pedal.retain(|c| *c != channel);
         if down {
             self.pedal.push(channel);
         } else if self.pedal.is_empty() {
-            for key in std::mem::take(&mut self.sustained) {
-                self.sound(key, false, None);
-            }
+            self.sustained.clear();
+            self.settle();
         }
     }
 
-    /// A key going down or up as [`Self::play`] has it, the pedal aside. With Record armed and a
+    /// A note on `channel` going down or up as [`Self::press`] has it, the pedal aside. With Record armed and a
     /// pattern playing, what is played is written into that pattern, snapped to the grid; what
     /// else a key does while recording (starting a song that waits for input, step edit) is the
     /// engine's `record.key`.
-    fn sound(&mut self, note: u8, on: bool, vel: Option<f32>) {
+    fn sound(&mut self, note: u8, channel: usize, on: bool, vel: Option<f32>) {
         let (tick, rolling, now) = (self.transport.tick, self.rolling(), self.now);
         let grid = self.snap_grid(STEP, self.session.project.bar_ticks());
-        let key = |channel: usize| json!({"channel": channel, "key": note, "on": on, "vel": vel, "seconds": now, "grid": grid});
-        match (on, self.held.iter().position(|h| h.0 == note)) {
+        if on && self.held.is_empty() {
+            self.together += 1;
+        }
+        let drag = format!("keys{}", self.together);
+        let key = |channel: usize| json!({"channel": channel, "key": note, "on": on, "vel": vel, "seconds": now, "grid": grid, "drag": drag});
+        match (on, self.held.iter().position(|h| (h.0, h.1) == (note, channel))) {
             (true, None) => {
-                let channel = self.session.channel;
                 self.exec("record.key", key(channel));
                 self.held.push((note, channel, tick, vel));
             }
@@ -1713,7 +1842,8 @@ impl LoopcraftApp {
                 midi::MidiEvent::Note(note) if perform::midi(self, note) => {}
                 midi::MidiEvent::Note(note) => {
                     let vel = prefs::velocity_of(&port).apply(note.vel);
-                    self.play(note.key, vel > 0, Some(f32::from(vel) / 127.0));
+                    let source = Source::Midi { port: port_id(&port), channel: note.channel, key: note.key };
+                    self.press(source, note.key, vel > 0, Some(f32::from(vel) / 127.0));
                 }
                 midi::MidiEvent::Control(control) => {
                     let routing = routing.get_or_insert_with(|| controllers::Routing::new(self));
@@ -1761,7 +1891,10 @@ impl LoopcraftApp {
     /// takes the computer keyboard whole.
     fn keyboards(&mut self, ctx: &egui::Context) {
         self.forget_said();
-        if !settings::capture(self, ctx) {
+        if settings::capture(self, ctx) {
+            // The cell takes the key-ups too: the typing keyboard lets go of its keys first.
+            self.release(|source| matches!(source, Source::Typed(_)));
+        } else {
             self.shortcuts(ctx);
             focus::keys(self, ctx);
             self.typing_keyboard(ctx);
@@ -1773,25 +1906,36 @@ impl LoopcraftApp {
     }
 
     /// The computer keyboard as a two-octave piano for the selected channel: Z S X D C… from C5,
-    /// Q 2 W 3 E… from C6 (see [`Self::play`]). The keys are where those are on a US keyboard,
-    /// whatever the system's layout prints on them, so QWERTZ and AZERTY play the same shape.
+    /// Q 2 W 3 E… from C6, both moved by the keyboard's octave (`options.keyboardOctave`, [ and ])
+    /// (see [`Self::press`]). The keys are where those are on a US keyboard, whatever the system's
+    /// layout prints on them, so QWERTZ and AZERTY play the same shape.
     fn typing_keyboard(&mut self, ctx: &egui::Context) {
-        if !self.session.typing_keyboard || ctx.text_edit_focused() {
+        // Switched off, the keys it holds let go.
+        if !self.session.typing_keyboard {
+            self.release(|source| matches!(source, Source::Typed(_)));
             return;
         }
-        let events: Vec<(u8, bool)> = ctx.input(|i| {
+        // A key coming up always lets go, whatever has the keyboard by then or is held with it;
+        // only going down asks for no field being typed in and no modifier.
+        let typing = ctx.text_edit_focused();
+        let events: Vec<(egui::Key, Option<u8>, bool)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers } if !modifiers.any() => {
-                        Some((typing_note(*key, *physical_key)?, *pressed))
+                    egui::Event::Key { key, pressed: false, .. } => Some((*key, None, false)),
+                    egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } if !modifiers.any() && !typing => {
+                        Some((*key, Some(typing_note(*key, *physical_key)?), true))
                     }
                     _ => None,
                 })
                 .collect()
         });
-        for (offset, pressed) in events {
-            self.play(loopcraft_project::ROOT_KEY + offset, pressed, None);
+        let root = self.session.keyboard_root();
+        for (key, offset, pressed) in events {
+            match offset.and_then(|offset| root.checked_add(offset)).filter(|note| *note < 128) {
+                Some(note) if pressed => self.press(Source::Typed(key), note, true, None),
+                _ => self.release(|source| *source == Source::Typed(key)),
+            }
         }
     }
 
@@ -2342,7 +2486,7 @@ impl LoopcraftApp {
         menu_ui.spacing_mut().item_spacing.x = 1.0;
         self.menus(&mut menu_ui);
         const ROW_TWO: [(&str, f32); 7] =
-            [("volume", 30.0), ("volume.pitch", 39.0), ("seek", 190.0), ("modes", 63.0), ("snap", 92.0), ("patterns", 170.0), ("windows", 195.0)];
+            [("volume", 30.0), ("volume.pitch", 39.0), ("seek", 190.0), ("modes", 63.0), ("snap", 92.0), ("patterns", 170.0), ("windows", 228.0)];
         let away = Row::away(&ROW_TWO, &["seek", "modes", "volume.pitch", "volume"], right - menus.right() - 120.0);
         let mut row = Row::new(menus.right() + 2.0, y2, 33.0, right, away);
         if row.group(&p, "volume") {
@@ -2433,6 +2577,7 @@ impl LoopcraftApp {
                 ("view.mixer", Icon::Mixer, v.mixer, "View mixer"),
                 ("view.browser", Icon::Browser, v.browser, "View browser"),
                 ("view.pluginPicker", Icon::Plug, v.tools.picker.is_some(), "Plugin picker"),
+                ("view.touchController", Icon::Pads, v.touch_controller, "Touch controller: keys to play in and record, with their octave and channel"),
             ] {
                 // An open window lights its key's glyph, not the key: there are often several.
                 let glyph_color = if open { t::ACCENT() } else { t::KNOB_MARK() };
@@ -3135,34 +3280,7 @@ fn typing_note(key: egui::Key, physical: Option<egui::Key>) -> Option<u8> {
         return None;
     }
     let key = physical.unwrap_or(key);
-    const KEYS: [(K, u8); 25] = [
-        (K::Z, 0),
-        (K::S, 1),
-        (K::X, 2),
-        (K::D, 3),
-        (K::C, 4),
-        (K::V, 5),
-        (K::G, 6),
-        (K::B, 7),
-        (K::H, 8),
-        (K::N, 9),
-        (K::J, 10),
-        (K::M, 11),
-        (K::Q, 12),
-        (K::Num2, 13),
-        (K::W, 14),
-        (K::Num3, 15),
-        (K::E, 16),
-        (K::R, 17),
-        (K::Num5, 18),
-        (K::T, 19),
-        (K::Num6, 20),
-        (K::Y, 21),
-        (K::Num7, 22),
-        (K::U, 23),
-        (K::I, 24),
-    ];
-    KEYS.iter().find(|(k, _)| *k == key).map(|&(_, offset)| offset)
+    TYPING_KEYS.iter().find(|(k, _)| *k == key).map(|&(_, offset)| offset)
 }
 
 #[cfg(test)]
@@ -3390,6 +3508,26 @@ mod tests {
         app.play(72, true, None);
         app.play(72, false, None);
         assert_eq!(notes(&app).last(), Some(&(3 * BEAT, 72, BEAT)));
+        // Keys held together are one undo step: Undo takes the whole chord, then the note before.
+        app.exec("options.keyboardChord", json!({"kind": "major"}));
+        app.press(Source::Typed(egui::Key::Z), 60, true, Some(0.5));
+        app.press(Source::Typed(egui::Key::Z), 60, false, None);
+        assert_eq!(notes(&app).len(), 7, "C major on the next step");
+        app.invoke("edit.undo");
+        assert_eq!(notes(&app).len(), 4);
+        app.invoke("edit.undo");
+        assert_eq!(notes(&app).len(), 3);
+        // Undone while its key is still down, the next key held with it is a step of its own.
+        app.invoke("edit.redo");
+        app.press(Source::Typed(egui::Key::Z), 60, true, Some(0.5));
+        assert_eq!(notes(&app).len(), 7);
+        app.invoke("edit.undo");
+        app.press(Source::Typed(egui::Key::X), 62, true, Some(0.5));
+        app.press(Source::Typed(egui::Key::X), 62, false, None);
+        app.press(Source::Typed(egui::Key::Z), 60, false, None);
+        assert_eq!(notes(&app).len(), 7, "D major in place of the C major undone");
+        app.invoke("edit.undo");
+        assert_eq!(notes(&app).len(), 4, "the D major alone");
     }
 
     #[test]

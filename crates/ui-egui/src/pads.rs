@@ -188,7 +188,7 @@ pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: 
     let was = ui.data(|d| d.get_temp::<u8>(struck_at));
     if was != struck.map(|(key, _)| key) {
         if let Some(key) = was {
-            app.play(key, false, None);
+            app.press(crate::Source::Pad, key, false, None);
         }
         ui.data_mut(|d| d.remove::<u8>(struck_at));
         if let Some((key, vel)) = struck {
@@ -196,7 +196,7 @@ pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: 
             if app.session.channel != channel {
                 app.exec("channel.select", json!({"channel": channel}));
             }
-            app.play(key, true, Some(vel));
+            app.press(crate::Source::Pad, key, true, Some(vel));
             ui.data_mut(|d| d.insert_temp(struck_at, key));
         }
     }

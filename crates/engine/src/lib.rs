@@ -321,6 +321,9 @@ fn prune(project: &mut Arc<Project>) {
 
 const UNDO_LIMIT: usize = 200;
 pub const DEFAULT_SAMPLE_RATE: f32 = 48000.0;
+/// How far the typing keyboard's octave goes down and up from C5: its two octaves and a key
+/// stay within the 128 MIDI keys (C0 to C8 at the lowest key).
+pub const KEYBOARD_OCTAVES: std::ops::RangeInclusive<i8> = -5..=3;
 
 pub struct Session {
     pub project: Arc<Project>,
@@ -342,6 +345,12 @@ pub struct Session {
     pub loop_range: Option<(u32, u32)>,
     /// The computer keyboard plays the selected channel.
     pub typing_keyboard: bool,
+    /// Octaves the typing keyboard and the touch controller's keys are moved by from C5
+    /// ([`KEYBOARD_OCTAVES`] bounds it): its lowest key plays [`Session::keyboard_root`].
+    pub keyboard_octave: i8,
+    /// While set, a key of the typing keyboard, the touch controller or a MIDI keyboard plays
+    /// this chord (a kind of [`pianoroll::CHORDS`]) from itself rather than one note.
+    pub keyboard_chord: Option<&'static str>,
     /// With Record armed, Play also captures the audio input into the playlist.
     pub record_audio: bool,
     /// The live audio input is passed on to the output (through the mixer track the
@@ -397,6 +406,20 @@ impl Default for Session {
 }
 
 impl Session {
+    /// The key the typing keyboard's lowest key (Z) plays, and the touch controller's first key:
+    /// C5 moved by [`Session::keyboard_octave`].
+    pub fn keyboard_root(&self) -> u8 {
+        let octave = self.keyboard_octave.clamp(*KEYBOARD_OCTAVES.start(), *KEYBOARD_OCTAVES.end());
+        (i16::from(loopcraft_project::ROOT_KEY) + 12 * i16::from(octave)).clamp(0, 127) as u8
+    }
+
+    /// The keys a key going down at `key` plays: the key alone, or the chord the keyboards are
+    /// set to play built on it (the tones past the top MIDI key left out).
+    pub fn keyboard_tones(&self, key: u8) -> Vec<u8> {
+        let above = self.keyboard_chord.and_then(|kind| pianoroll::CHORDS.iter().find(|(k, _)| *k == kind)).map_or(&[][..], |(_, tones)| *tones);
+        std::iter::once(key).chain(above.iter().filter_map(|step| key.checked_add(*step).filter(|tone| *tone < 128))).collect()
+    }
+
     pub fn new(project: Project) -> Self {
         let mut project = Arc::new(project);
         prune(&mut project);
@@ -415,6 +438,8 @@ impl Session {
             metronome: false,
             loop_range: None,
             typing_keyboard: true,
+            keyboard_octave: 0,
+            keyboard_chord: None,
             record_audio: false,
             monitor_input: false,
             record: recopts::RecordOptions::default(),
@@ -634,6 +659,8 @@ impl Session {
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
         to.push((std::mem::replace(&mut self.project, p), label));
+        // A gesture that goes on after an undo or redo is a step of its own.
+        self.last_drag = None;
         self.dirty = true;
         midiio::forget_places(self);
         true
@@ -757,7 +784,7 @@ impl Session {
         json!({
             "project": &*self.project,
             "selection": {"pattern": self.pattern, "channel": self.channel, "insert": self.insert},
-            "transport": {"playing": playing, "tick": pos, "mode": if self.song_mode { "song" } else { "pattern" }, "loop": self.looped(pos).map(|(start, end)| json!({"start": start, "end": end})), "metronome": self.metronome, "typing_keyboard": self.typing_keyboard, "song_ticks": self.project.song_len(), "song_secs": loopcraft_audio::song_secs(&self.project, f64::from(self.project.song_len())), "pattern_ticks": self.project.pattern_len(self.pattern)},
+            "transport": {"playing": playing, "tick": pos, "mode": if self.song_mode { "song" } else { "pattern" }, "loop": self.looped(pos).map(|(start, end)| json!({"start": start, "end": end})), "metronome": self.metronome, "typing_keyboard": self.typing_keyboard, "keyboard_octave": self.keyboard_octave, "keyboard_chord": self.keyboard_chord, "song_ticks": self.project.song_len(), "song_secs": loopcraft_audio::song_secs(&self.project, f64::from(self.project.song_len())), "pattern_ticks": self.project.pattern_len(self.pattern)},
             "options": self.options(),
             "controllers": &self.controllers,
             "view": &self.view,

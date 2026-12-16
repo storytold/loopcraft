@@ -115,6 +115,17 @@ pub const CORE: &[Command] = &[
         s.typing_keyboard = flag(p, "on").unwrap_or(!s.typing_keyboard);
         Ok(json!({"on": s.typing_keyboard}))
     }),
+    cmd("options.keyboardOctave", "Typing keyboard octave", "", "", "octave? (-5–3, octaves from C5), delta? (octaves to move it by)", keyboard_octave),
+    cmd(
+        "options.keyboardChord",
+        "Play chords from the keyboards",
+        "",
+        "",
+        "kind (off, or a chord of note.chord: major|minor|dim|aug|sus2|sus4|maj7|min7|dom7|power|octave)",
+        keyboard_chord,
+    ),
+    cmd("options.keyboardOctaveDown", "Typing keyboard octave down", "", "OpenBracket", "", |s, _| keyboard_octave(s, &json!({"delta": -1}))),
+    cmd("options.keyboardOctaveUp", "Typing keyboard octave up", "", "CloseBracket", "", |s, _| keyboard_octave(s, &json!({"delta": 1}))),
     cmd("transport.swing", "Set swing", "", "", "amount (0–1)", |s, p| {
         s.edit().swing = (need(p, "amount")? as f32).clamp(0.0, 1.0);
         Ok(json!({"amount": s.project.swing}))
@@ -1050,6 +1061,35 @@ fn mixer_effect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 // ---- view ----
+
+/// Moves the typing keyboard (and the touch controller's keys) to an octave, or by some octaves,
+/// within [`crate::KEYBOARD_OCTAVES`]. Says the octave and the key its lowest key plays.
+fn keyboard_octave(s: &mut Session, p: &Value) -> Result<Value> {
+    let (low, high) = (i64::from(*crate::KEYBOARD_OCTAVES.start()), i64::from(*crate::KEYBOARD_OCTAVES.end()));
+    let to = match (p.get("octave").and_then(Value::as_i64), p.get("delta").and_then(Value::as_i64)) {
+        (Some(octave), _) => octave,
+        (None, Some(delta)) => i64::from(s.keyboard_octave).saturating_add(delta),
+        (None, None) => return Err(Error::BadParam("'octave' (-5–3) or 'delta' (octaves to move by) is required".into())),
+    };
+    s.keyboard_octave = to.clamp(low, high) as i8;
+    Ok(json!({"octave": s.keyboard_octave, "root": s.keyboard_root()}))
+}
+
+/// Sets the chord a key of the keyboards plays from itself, or none ("off"): one note a key.
+fn keyboard_chord(s: &mut Session, p: &Value) -> Result<Value> {
+    let kind = text(p, "kind").ok_or_else(|| Error::BadParam("'kind' (off, or a chord kind) is required".into()))?;
+    s.keyboard_chord = match kind {
+        "off" | "" => None,
+        kind => Some(
+            crate::pianoroll::CHORDS
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map(|(k, _)| *k)
+                .ok_or_else(|| Error::BadParam(format!("unknown chord kind '{kind}'")))?,
+        ),
+    };
+    Ok(json!({"kind": s.keyboard_chord.unwrap_or("off")}))
+}
 
 pub(crate) fn toggle(s: &mut Session, p: &Value, pick: fn(&mut View) -> &mut bool) -> Result<Value> {
     let open = pick(&mut s.view);

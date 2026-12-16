@@ -10,8 +10,8 @@ recording was checked against a scripted clock; what needs a device was not.
 ## Playing
 
 - **Typing keyboard** (**Options ▸ Typing keyboard to piano**, <kbd>Ctrl</kbd>+<kbd>T</kbd>): the
-  computer keyboard plays the channel selected in the rack. The bottom row is one octave from C5
-  (<kbd>Z</kbd> <kbd>S</kbd> <kbd>X</kbd> <kbd>D</kbd> <kbd>C</kbd> <kbd>V</kbd> <kbd>G</kbd>
+  computer keyboard plays the channel selected in the rack. The bottom row is one octave, from C5
+  unless you move it (<kbd>Z</kbd> <kbd>S</kbd> <kbd>X</kbd> <kbd>D</kbd> <kbd>C</kbd> <kbd>V</kbd> <kbd>G</kbd>
   <kbd>B</kbd> <kbd>H</kbd> <kbd>N</kbd> <kbd>J</kbd> <kbd>M</kbd>), the top row the next
   (<kbd>Q</kbd> <kbd>2</kbd> <kbd>W</kbd> <kbd>3</kbd> <kbd>E</kbd> <kbd>R</kbd> <kbd>5</kbd>
   <kbd>T</kbd> <kbd>6</kbd> <kbd>Y</kbd> <kbd>7</kbd> <kbd>U</kbd> <kbd>I</kbd>). These are
@@ -19,9 +19,23 @@ recording was checked against a scripted clock; what needs a device was not.
   keyboard C5 is the bottom-left key printed <kbd>Y</kbd>, and A6 is the top-row key printed
   <kbd>Z</kbd>. A key the piano plays is the piano's even when your layout prints a shortcut's
   letter on it. Keys with <kbd>Ctrl</kbd>, <kbd>Shift</kbd> or <kbd>Alt</kbd> held stay
-  shortcuts, and typing in a text field plays nothing.
-- **Touch controller** (**View ▸ Touch controller**): sixteen pads and a two-octave keyboard to
-  click. On the keys, lower on the key is harder.
+  shortcuts, and typing in a text field plays nothing. <kbd>[</kbd> and <kbd>]</kbd>
+  (`options.keyboardOctaveDown` / `Up`) move both rows an octave down or up, from C0 to C8; a key
+  held while the octave moves ends the note it started.
+- **Touch controller** (**View ▸ Touch controller**, or its key on the toolbar): sixteen pads and a
+  keyboard to click. On the keys, lower on the key is harder. The keys span two octaves and a C from
+  the typing keyboard's octave and are lettered with the key that plays each while the typing
+  keyboard is on; the pads stay from C5. The strip over them moves the octave (− and +), steps
+  through the channel the keys play (◀ and ▶, the channel selected in the rack), and has play,
+  record, the metronome and the typing keyboard's switch, so you can pick a channel and record
+  without leaving the window.
+- **Chords from one key**: **Maj** and **Min** on the Touch controller's strip (or any kind from the
+  list beside them: dim, aug, sus2, sus4, maj7, min7, dom7, power, octave) make every key play that
+  chord built on itself: the typing keyboard, the Touch controller's keys and MIDI keyboards alike
+  (`options.keyboardChord`). Click the lit button again, or pick *Notes* in the list, for single
+  notes. The pads keep playing their own note. A chord ends with the key that struck it, and is
+  recorded, or written by step edit, as the notes it sounds; in step edit one **Undo** takes it
+  back whole.
 
   ![The Touch controller: a four by four grid of pads beside a two-octave piano keyboard](images/touch-controller.png)
 
