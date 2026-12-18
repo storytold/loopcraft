@@ -27,6 +27,7 @@ mod clipcursor;
 pub mod clips;
 mod commands;
 pub mod composer;
+pub mod control_token;
 pub mod controllers;
 pub mod demo;
 pub mod gridkeys;

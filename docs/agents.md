@@ -326,12 +326,30 @@ scripts are `menu.scripts.run.<name>` and the folder `menu.scripts.folder`.
 `loopcraft --control <port>` listens on localhost. One JSON object per line:
 
 ```json
-{"id": 1, "method": "ui.click", "params": {"id": "rack.0.step4"}}
+{"id": 1, "method": "ui.click", "params": {"id": "rack.0.step4"}, "token": "…"}
 ```
 
 answers `{"id": 1, "ok": true, "result": …}`. The methods are documented at the top of
 [`crates/ui-egui/src/control.rs`](../crates/ui-egui/src/control.rs). `loopcraft-cli control <port>
 <method> [params]` sends one request.
+
+The channel can do anything you can, so it answers only requests that carry its `token`. As it
+starts listening, the app writes a new random one to `control/<port>.token` in LoopCraft's per-user
+data folder (`~/.local/share/loopcraft` on Linux, `~/Library/Application Support/LoopCraft` on
+macOS, `%LOCALAPPDATA%\LoopCraft` on Windows), which only you can read. `loopcraft-cli control` and
+`mcp --bridge` read it from there. The file is written whole before the port takes a connection,
+so a client that reaches the port reads the token of the app on it. A request without the token, a
+line that is not JSON (a blank one included) and one longer than 16 MiB get an error, and the
+connection ends there. At most eight connections at a time may be waiting for their first request
+with the token, and each has ten seconds in all to send it; one past the eighth is closed at once.
+A request with the token and no `method` (`{"id": 0, "token": "…"}`) only opens the connection and
+is answered with `null`; `loopcraft-cli` sends one as it connects, so `mcp --bridge` can wait as long
+as it likes before its first tool call. While it
+listens, the app holds the port in `control/<port>.lock` beside the token, so of two copies started
+with the same port only the one that listens writes its token. If the port is already taken, by
+another LoopCraft or anything else, or the token can't be written, the channel stays closed, the
+token of an app already on the port is left as it is, and LoopCraft says why in a message box as it
+opens.
 
 Requests are answered in the app's frames. Some systems draw no frames for a window nobody can see
 (minimised or hidden, or the screen off or locked: a Wayland compositor stops asking for them), and

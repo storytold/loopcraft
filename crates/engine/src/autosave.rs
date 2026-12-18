@@ -38,16 +38,19 @@ pub fn set_data_dir(dir: PathBuf) {
 /// per-user data folder.
 /// LoopCraft's per-user data folder.
 pub(crate) fn data_dir() -> Option<PathBuf> {
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     DATA_DIR
         .with(|data| data.clone())
         // A test never touches the real user folder, nor another test's.
         .or_else(scope::folder)
-        .or_else(|| var("LOCALAPPDATA").map(|d| d.join("LoopCraft")))
-        .or_else(|| var("XDG_DATA_HOME").map(|d| d.join("loopcraft")))
-        .or_else(|| {
-            var("HOME").map(|h| if cfg!(target_os = "macos") { h.join("Library/Application Support/LoopCraft") } else { h.join(".local/share/loopcraft") })
-        })
+        .or_else(user_dir)
+}
+
+/// The platform's per-user data folder for LoopCraft, whatever folder the app was given.
+pub(crate) fn user_dir() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("LOCALAPPDATA").map(|d| d.join("LoopCraft")).or_else(|| var("XDG_DATA_HOME").map(|d| d.join("loopcraft"))).or_else(|| {
+        var("HOME").map(|h| if cfg!(target_os = "macos") { h.join("Library/Application Support/LoopCraft") } else { h.join(".local/share/loopcraft") })
+    })
 }
 
 fn path() -> Option<PathBuf> {

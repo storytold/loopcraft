@@ -27,22 +27,27 @@ impl Backend for Headless {
 }
 
 /// A connection to a running app's control channel. Wire format, one JSON object per line:
-/// `{"id": 1, "method": "…", "params": {…}}` → `{"id": 1, "ok": true, "result": …}`.
+/// `{"id": 1, "method": "…", "params": {…}, "token": "…"}` → `{"id": 1, "ok": true, "result": …}`.
+/// Each request also carries the token the app keeps for the port
+/// ([`loopcraft_engine::control_token`]). The connection opens with the token alone, so the app
+/// knows it for the user's at once and keeps it open however long the first request takes.
 pub struct Bridge {
     stream: BufReader<TcpStream>,
+    token: String,
     next_id: u64,
 }
 
 impl Bridge {
     pub fn connect(port: u16) -> std::io::Result<Self> {
-        Ok(Bridge { stream: BufReader::new(TcpStream::connect(("127.0.0.1", port))?), next_id: 0 })
+        let stream = BufReader::new(TcpStream::connect(("127.0.0.1", port))?);
+        let mut bridge = Bridge { stream, token: loopcraft_engine::control_token::read(port)?, next_id: 0 };
+        let hello = json!({"id": 0, "token": bridge.token});
+        bridge.exchange(&hello).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        Ok(bridge)
     }
-}
 
-impl Backend for Bridge {
-    fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
-        self.next_id += 1;
-        let request = json!({"id": self.next_id, "method": method, "params": params});
+    /// Sends `request` and reads its answer.
+    fn exchange(&mut self, request: &Value) -> Result<Value, String> {
         let io = |e: std::io::Error| format!("lost the connection to the app: {e}");
         writeln!(self.stream.get_mut(), "{request}").map_err(io)?;
         let mut line = String::new();
@@ -51,6 +56,14 @@ impl Backend for Bridge {
         }
         let reply: Value = serde_json::from_str(&line).map_err(|e| format!("bad reply from the app: {e}"))?;
         if reply["ok"] == true { Ok(reply["result"].clone()) } else { Err(reply["error"].as_str().unwrap_or("the app reported an error").to_string()) }
+    }
+}
+
+impl Backend for Bridge {
+    fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        self.next_id += 1;
+        let request = json!({"id": self.next_id, "method": method, "params": params, "token": self.token});
+        self.exchange(&request)
     }
 }
 

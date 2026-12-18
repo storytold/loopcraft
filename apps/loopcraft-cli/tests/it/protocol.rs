@@ -59,11 +59,21 @@ fn control_prints_the_reply_or_fails_with_the_apps_message() {
         (r#"{"id":1,"ok":false,"error":"no such method"}"#, 1, "", "error: no such method\n"),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port().to_string();
+        let port = listener.local_addr().unwrap().port();
+        loopcraft_engine::scope::isolate();
+        loopcraft_engine::control_token::write(port, "the app's token").unwrap();
+        let port = port.to_string();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap());
+            // The bridge first sends the token alone, as the app's channel lets it.
+            let mut hello = String::new();
+            lines.read_line(&mut hello).unwrap();
+            let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
+            assert!(hello["token"] == "the app's token" && hello.get("method").is_none(), "{hello}");
+            writeln!(&stream, r#"{{"id":0,"ok":true,"result":null}}"#).unwrap();
             let mut request = String::new();
-            BufReader::new(stream.try_clone().unwrap()).read_line(&mut request).unwrap();
+            lines.read_line(&mut request).unwrap();
             let request: serde_json::Value = serde_json::from_str(&request).unwrap();
             writeln!(&stream, "{reply}").unwrap();
             request
@@ -72,6 +82,7 @@ fn control_prints_the_reply_or_fails_with_the_apps_message() {
         assert_eq!((got.code, got.out.as_str(), got.err.as_str()), (code, out, err));
         let request = server.join().unwrap();
         assert_eq!((request["method"].as_str(), request["params"]["deep"].as_bool()), (Some("engine.inspect"), Some(true)));
+        assert_eq!(request["token"], "the app's token");
     }
 }
 
@@ -90,4 +101,20 @@ fn control_and_mcp_arguments_are_checked_first() {
         assert_eq!((got.code, got.out.as_str()), (2, ""), "{args:?}: {}", got.err);
         assert!(got.err.starts_with("error: "), "{args:?}: {}", got.err);
     }
+}
+
+#[test]
+fn control_without_the_apps_token_sends_nothing_and_says_where_it_looked() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // What reaches the app: the connection, and then no line.
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        BufReader::new(stream).read_line(&mut String::new()).unwrap()
+    });
+    loopcraft_engine::scope::isolate();
+    let got = invoke(["control", port.to_string().as_str(), "engine.inspect"]);
+    assert_eq!((got.code, got.out.as_str()), (1, ""));
+    assert!(got.err.contains("control token") && got.err.contains(&format!("{port}.token")), "{}", got.err);
+    assert_eq!(app.join().unwrap(), 0);
 }

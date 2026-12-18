@@ -161,7 +161,7 @@ works it four ways that share one command set:
   runs whole or not at all, as one undo step. **Tools ▸ Scripts ▸ Record macro** writes one from what
   you do ([manual](docs/manual/scripts.md)).
 - **Control channel.** `loopcraft --control 9878` accepts JSON requests on localhost, including
-  synthetic mouse and keyboard input.
+  synthetic mouse and keyboard input, from clients that send the token it keeps for your account.
 
 A test in the repository has an MCP client write a four-bar beat with a bassline, arrange it, check its
 own work and export it, using nothing but MCP. The details are in [`docs/agents.md`](docs/agents.md).
