@@ -605,7 +605,8 @@ fn switch_key(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, id: &str, rect
 /// A key of the tool strip with a caption, lit while `on`.
 fn caption_key(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, id: &str, rect: Rect, caption: &str, on: bool, hint: &str) -> Response {
     let resp = widgets::strip_button(app, ui, p, id, rect, None, on, hint);
-    p.text(rect.center(), Align2::CENTER_CENTER, caption, font(11.0), if on { t::TEXT_DARK() } else { t::TEXT() });
+    let shown = crate::i18n::display(caption);
+    p.text(rect.center(), Align2::CENTER_CENTER, shown.as_ref(), font(11.0), if on { t::TEXT_DARK() } else { t::TEXT() });
     resp
 }
 
@@ -625,7 +626,8 @@ fn tool_submenu(app: &mut LoopcraftApp, ui: &Ui, id: &str, label: &str, entry: &
 /// The menu entry that opens the dialog of the tool `id`; `keys` names its shortcut, if it has one.
 fn dialog_item(app: &mut LoopcraftApp, ui: &mut Ui, id: &str, keys: &str) -> Option<Pick> {
     let tool = pianotools::tool(id)?;
-    menu_item(app, ui, &format!("dialog.{id}"), &format!("{}…{keys}", tool.label)).then_some(Pick::Dialog(tool.id))
+    let label = format!("{}…{keys}", crate::i18n::t(tool.label));
+    menu_item(app, ui, &format!("dialog.{id}"), &label).then_some(Pick::Dialog(tool.id))
 }
 
 /// The note tools: what a right-click on empty space and the strip's Tools key open. The quick
@@ -639,9 +641,9 @@ fn tool_items(app: &mut LoopcraftApp, ui: &mut Ui, grid: u32, scale: Option<(u8,
     let can_export = app.picker.is_some();
     let has_range = app.session.view.piano.range.is_some();
     for (id, label, command, params) in [
-        ("insertSpace", "Insert space", "pianoRoll.insertSpace", json!({})),
-        ("sliceAndInsertSpace", "Slice and insert space", "pianoRoll.insertSpace", json!({"slice": true})),
-        ("deleteSpace", "Delete space", "pianoRoll.deleteSpace", json!({})),
+        ("insertSpace", crate::i18n::tl!("Insert space"), "pianoRoll.insertSpace", json!({})),
+        ("sliceAndInsertSpace", crate::i18n::tl!("Slice and insert space"), "pianoRoll.insertSpace", json!({"slice": true})),
+        ("deleteSpace", crate::i18n::tl!("Delete space"), "pianoRoll.deleteSpace", json!({})),
     ] {
         if widgets::menu_item(app, ui, "piano.menu", id, label, has_range) {
             pick = Some(Pick::Time(command, params));
@@ -649,46 +651,55 @@ fn tool_items(app: &mut LoopcraftApp, ui: &mut Ui, grid: u32, scale: Option<(u8,
     }
     ui.separator();
     if can_export {
-        if menu_item(app, ui, "exportMidi", "Export score as MIDI…") {
+        if menu_item(app, ui, "exportMidi", crate::i18n::tl!("Export score as MIDI…")) {
             pick = Some(Pick::ExportMidi);
         }
         ui.separator();
     }
     let on_grid = json!({"grid": grid});
     for (id, label, command, params) in [
-        ("quantize", "Quantize (Ctrl+Q)", "note.quantize", on_grid.clone()),
-        ("legato", "Legato (Ctrl+L)", "note.legato", json!({})),
-        ("chop", "Chop (Ctrl+U)", "note.chop", on_grid),
-        ("glue", "Glue", "note.glue", json!({})),
+        ("quantize", crate::i18n::tl!("Quantize (Ctrl+Q)"), "note.quantize", on_grid.clone()),
+        ("legato", crate::i18n::tl!("Legato (Ctrl+L)"), "note.legato", json!({})),
+        ("chop", crate::i18n::tl!("Chop (Ctrl+U)"), "note.chop", on_grid),
+        ("glue", crate::i18n::tl!("Glue"), "note.glue", json!({})),
     ] {
         if menu_item(app, ui, id, label) {
             pick = Some(Pick::Run(command, params));
         }
     }
-    let entry = widgets::sub_menu(ui, "Chord", |ui| {
+    let chord_label = crate::i18n::t("Chord").to_string();
+    let entry = widgets::sub_menu(ui, &chord_label, |ui| {
         for (kind, _) in CHORDS {
-            if menu_item(app, ui, &format!("chord.{kind}"), &title(kind)) {
+            if menu_item(app, ui, &format!("chord.{kind}"), crate::i18n::t(&title(kind))) {
                 pick = Some(Pick::Run("note.chord", json!({"kind": kind})));
             }
         }
     });
-    tool_submenu(app, ui, "piano.menu.chord", "Chord", &entry);
-    let entry = widgets::sub_menu(ui, "Flip", |ui| {
-        for (axis, label) in [("time", "In time"), ("pitch", "In pitch")] {
+    tool_submenu(app, ui, "piano.menu.chord", &chord_label, &entry);
+    let flip_label = crate::i18n::t("Flip").to_string();
+    let entry = widgets::sub_menu(ui, &flip_label, |ui| {
+        for (axis, label) in [("time", crate::i18n::tl!("In time")), ("pitch", crate::i18n::tl!("In pitch"))] {
             if menu_item(app, ui, &format!("flip.{axis}"), label) {
                 pick = Some(Pick::Run("note.flip", json!({"axis": axis})));
             }
         }
     });
-    tool_submenu(app, ui, "piano.menu.flip", "Flip", &entry);
+    tool_submenu(app, ui, "piano.menu.flip", &flip_label, &entry);
     match scale {
         Some((root, kind)) => {
-            let label = format!("Limit to {} {}", NOTE_NAMES.get(usize::from(root)).copied().unwrap_or_default(), title(kind).to_lowercase());
+            let root_name = NOTE_NAMES.get(usize::from(root)).copied().unwrap_or_default();
+            let scale_title = title(kind);
+            let scale_name = crate::i18n::t(&scale_title);
+            let label = crate::i18n::fmt("Limit to {root} {scale}", &[("root", root_name), ("scale", scale_name)]);
             if menu_item(app, ui, "scale", &label) {
                 pick = Some(Pick::Run("note.limit", json!({"key": root, "scale": kind})));
             }
         }
-        None => drop(ui.add_enabled_ui(false, |ui| widgets::menu_row(ui, widgets::MenuRow::new("Limit to scale (pick a scale above)"), Sense::hover()))),
+        None => {
+            drop(ui.add_enabled_ui(false, |ui| {
+                widgets::menu_row(ui, widgets::MenuRow::new(crate::i18n::tl!("Limit to scale (pick a scale above)")), Sense::hover())
+            }))
+        }
     }
     ui.separator();
     for (id, keys) in [
@@ -708,33 +719,36 @@ fn tool_items(app: &mut LoopcraftApp, ui: &mut Ui, grid: u32, scale: Option<(u8,
         pick = dialog_item(app, ui, id, keys).or(pick);
     }
     ui.separator();
-    for (id, label, command) in
-        [("mute", "Mute or unmute", "note.mute"), ("slide", "Slide on or off", "note.slide"), ("porta", "Portamento on or off", "note.porta")]
-    {
+    for (id, label, command) in [
+        ("mute", crate::i18n::tl!("Mute or unmute"), "note.mute"),
+        ("slide", crate::i18n::tl!("Slide on or off"), "note.slide"),
+        ("porta", crate::i18n::tl!("Portamento on or off"), "note.porta"),
+    ] {
         if menu_item(app, ui, id, label) {
             pick = Some(Pick::Run(command, json!({})));
         }
     }
-    let entry = widgets::sub_menu(ui, "Transpose", |ui| {
+    let transpose_label = crate::i18n::t("Transpose").to_string();
+    let entry = widgets::sub_menu(ui, &transpose_label, |ui| {
         for (.., semitones, id, label) in TRANSPOSE {
-            if menu_item(app, ui, &format!("transpose.{id}"), label) {
+            if menu_item(app, ui, &format!("transpose.{id}"), crate::i18n::t(label)) {
                 pick = Some(Pick::Run("note.transpose", json!({"semitones": semitones})));
             }
         }
         pick = dialog_item(app, ui, "transpose", "").or(pick.take());
     });
-    tool_submenu(app, ui, "piano.menu.transpose", "Transpose", &entry);
+    tool_submenu(app, ui, "piano.menu.transpose", &transpose_label, &entry);
     for id in ["length", "fine"] {
         pick = dialog_item(app, ui, id, "").or(pick);
     }
-    if menu_item(app, ui, "props", "Properties… (Alt+click a note)") {
+    if menu_item(app, ui, "props", crate::i18n::tl!("Properties… (Alt+click a note)")) {
         pick = Some(Pick::Props);
     }
     ui.separator();
     for (id, label, picked) in [
-        ("selectAll", "Select all (Ctrl+A)", Pick::SelectAll),
-        ("selectStacked", "Select stacked duplicates", Pick::Stacked),
-        ("invertSelection", "Invert selection (Ctrl+I)", Pick::Invert),
+        ("selectAll", crate::i18n::tl!("Select all (Ctrl+A)"), Pick::SelectAll),
+        ("selectStacked", crate::i18n::tl!("Select stacked duplicates"), Pick::Stacked),
+        ("invertSelection", crate::i18n::tl!("Invert selection (Ctrl+I)"), Pick::Invert),
     ] {
         if menu_item(app, ui, id, label) {
             pick = Some(picked);
@@ -846,7 +860,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let p = ui.painter().with_clip_rect(whole);
     p.rect_filled(rect, 0.0, t::WINDOW());
     let Some(ch) = project.channels.get(channel) else {
-        p.text(rect.center(), Align2::CENTER_CENTER, "Add a channel to edit its notes", font(12.0), t::TEXT_DIM());
+        p.text(rect.center(), Align2::CENTER_CENTER, crate::i18n::display(crate::i18n::tl!("Add a channel to edit its notes")), font(12.0), t::TEXT_DIM());
         return;
     };
     let no_notes = Vec::new();
@@ -938,18 +952,18 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     };
     for (tool, name, hint) in TOOLS {
         let (r, active) = (cell(24.0), set.tool == tool);
-        if widgets::strip_button(app, ui, &p, &format!("piano.tool.{name}"), r, Some(widgets::tool_icon(tool)), active, hint).clicked() {
+        if widgets::strip_button(app, ui, &p, &format!("piano.tool.{name}"), r, Some(widgets::tool_icon(tool)), active, crate::i18n::t(hint)).clicked() {
             app.session.view.piano.tool = tool;
         }
     }
     // The kind of note drawn: one of the two, or plain notes with both off.
-    let hint = "Slide: the notes drawn and painted glide the notes sounding under them to their pitch, and start no sound";
-    if switch_key(app, ui, &p, "piano.slide", cell(36.0), "Slide", set.slide, hint).clicked() {
+    let hint = crate::i18n::tl!("Slide: the notes drawn and painted glide the notes sounding under them to their pitch, and start no sound");
+    if switch_key(app, ui, &p, "piano.slide", cell(36.0), crate::i18n::tl!("Slide"), set.slide, hint).clicked() {
         let piano = &mut app.session.view.piano;
         (piano.slide, piano.porta) = (!set.slide, false);
     }
-    let hint = "Portamento: the notes drawn and painted glide in from the note played before them, over the channel's Porta time";
-    if switch_key(app, ui, &p, "piano.porta", cell(36.0), "Porta", set.porta, hint).clicked() {
+    let hint = crate::i18n::tl!("Portamento: the notes drawn and painted glide in from the note played before them, over the channel's Porta time");
+    if switch_key(app, ui, &p, "piano.porta", cell(36.0), crate::i18n::tl!("Porta"), set.porta, hint).clicked() {
         let piano = &mut app.session.view.piano;
         (piano.porta, piano.slide) = (!set.porta, false);
     }
@@ -957,7 +971,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     crate::snap_picker(app, ui, "piano.snap", cell(84.0), set.snap);
     cell(8.0);
     let names: Vec<&str> = project.channels.iter().map(|c| c.name.as_str()).collect();
-    let hint = "The channel being edited: pick another to edit its notes without leaving the piano roll";
+    let hint = crate::i18n::tl!("The channel being edited: pick another to edit its notes without leaving the piano roll");
     if let Some(other) = widgets::dropdown(app, ui, "piano.channel", cell(112.0), &ch.name, &names, Some(channel), hint) {
         app.exec("channel.select", json!({"channel": other}));
     }
@@ -968,19 +982,25 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             "piano.scale.root",
             30.0,
             NOTE_NAMES.get(usize::from(root)).copied().unwrap_or_default().to_string(),
-            "Scale root: click for the next, right-click for the one before",
+            crate::i18n::tl!("Scale root: click for the next, right-click for the one before"),
         ),
         (
             "piano.scale.kind",
             112.0,
-            highlighted.map_or("Scale: Off".to_string(), |(name, _)| title(name)),
-            "Scale highlight: click for the next scale, right-click for the one before. Its notes light up on the keys and rows",
+            highlighted.map_or_else(|| crate::i18n::t("Scale: Off").to_string(), |(name, _)| crate::i18n::t(&title(name)).to_string()),
+            crate::i18n::tl!("Scale highlight: click for the next scale, right-click for the one before. Its notes light up on the keys and rows"),
         ),
     ];
     let scale_keys = captions.map(|(id, w, caption, hint)| {
         let r = cell(w);
         let resp = widgets::strip_button(app, ui, &p, id, r, None, false, hint);
-        p.with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, caption, font(11.0), if highlighted.is_some() { t::ACCENT() } else { t::TEXT() });
+        p.with_clip_rect(r).text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            crate::i18n::display(&caption),
+            font(11.0),
+            if highlighted.is_some() { t::ACCENT() } else { t::TEXT() },
+        );
         resp
     });
     if let Some(next) = cycled(&scale_keys[0], usize::from(root), NOTE_NAMES.len()) {
@@ -991,56 +1011,78 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     if let Some(next) = cycled(&scale_keys[1], at, SCALES.len() + 1) {
         app.session.view.piano.scale = next.checked_sub(1).and_then(|at| SCALES.get(at)).map_or_else(String::new, |scale| scale.0.to_string());
     }
-    let hint = "Scale snap: notes drawn and moved land on the highlighted scale";
-    if caption_key(app, ui, &p, "piano.scale.snap", cell(38.0), "Snap", set.snap_to_scale, hint).clicked() {
+    let hint = crate::i18n::tl!("Scale snap: notes drawn and moved land on the highlighted scale");
+    if caption_key(app, ui, &p, "piano.scale.snap", cell(38.0), crate::i18n::tl!("Snap"), set.snap_to_scale, hint).clicked() {
         app.session.view.piano.snap_to_scale = !set.snap_to_scale;
     }
     cell(8.0);
     let ghosts_on = set.ghosts;
-    if caption_key(app, ui, &p, "piano.ghosts", cell(54.0), "Ghosts", ghosts_on, "Ghost notes: show the pattern's other channels faintly behind the grid")
-        .clicked()
+    if caption_key(
+        app,
+        ui,
+        &p,
+        "piano.ghosts",
+        cell(54.0),
+        crate::i18n::tl!("Ghosts"),
+        ghosts_on,
+        crate::i18n::tl!("Ghost notes: show the pattern's other channels faintly behind the grid"),
+    )
+    .clicked()
     {
         app.session.view.piano.ghosts = !ghosts_on;
     }
     let r = cell(22.0);
-    let hint = "Ghost lock: ghost notes cannot be grabbed. Unlocked, a click on one edits its channel";
+    let hint = crate::i18n::tl!("Ghost lock: ghost notes cannot be grabbed. Unlocked, a click on one edits its channel");
     if widgets::strip_button(app, ui, &p, "piano.ghosts.lock", r, None, set.ghost_lock, hint).clicked() {
         app.session.view.piano.ghost_lock = !set.ghost_lock;
     }
     widgets::padlock(&p, Rect::from_center_size(r.center(), vec2(10.0, 10.0)), if set.ghost_lock { t::TEXT_DARK() } else { t::TEXT() });
     cell(8.0);
     let stamps: Vec<&str> = [""].into_iter().chain(CHORDS.iter().map(|c| c.0)).chain([STAMP_RUN]).collect();
-    let stamp_name = |kind: &str| match kind {
-        "" => "Off".to_string(),
-        STAMP_RUN => "Scale run".to_string(),
-        chord => title(chord),
+    let stamp_name = |kind: &str| -> String {
+        match kind {
+            "" => crate::i18n::t("Off").to_string(),
+            STAMP_RUN => crate::i18n::t("Scale run").to_string(),
+            chord => crate::i18n::t(&title(chord)).to_string(),
+        }
     };
     let labels: Vec<String> = stamps.iter().map(|kind| stamp_name(kind)).collect();
     let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let shown = format!("Stamp: {}", stamp_name(&set.stamp));
-    let hint = "Stamp: the draw tool lays down this chord, or a run up the highlighted scale, from the key you click";
+    let shown = crate::i18n::fmt("Stamp: {stamp}", &[("stamp", &stamp_name(&set.stamp))]);
+    let hint = crate::i18n::tl!("Stamp: the draw tool lays down this chord, or a run up the highlighted scale, from the key you click");
     let stamp = widgets::dropdown(app, ui, "piano.stamp", cell(124.0), &shown, &labels, stamps.iter().position(|kind| *kind == set.stamp), hint);
     if let Some(kind) = stamp.and_then(|n| stamps.get(n)) {
         app.session.view.piano.stamp = kind.to_string();
     }
     cell(8.0);
     // The view: what the pattern, or the notes the tools act on, take up; the key rows; the shading.
-    let resp = caption_key(app, ui, &p, "piano.view", cell(42.0), "View", false, "View: zoom to the pattern or the selection, key height, velocity shading");
+    let resp = caption_key(
+        app,
+        ui,
+        &p,
+        "piano.view",
+        cell(42.0),
+        crate::i18n::tl!("View"),
+        false,
+        crate::i18n::tl!("View: zoom to the pattern or the selection, key height, velocity shading"),
+    );
     let (mut zoom, mut taller, mut shade, mut whole) = (None, None, false, false);
     egui::Popup::menu(&resp).show(|ui| {
         let mut item = |ui: &mut Ui, id: &str, label: &str| widgets::menu_item(app, ui, "piano.view", id, label, true);
-        for (id, label, fit) in [("fit", "Zoom to pattern", true), ("selection", "Zoom to selection", false)] {
+        for (id, label, fit) in [("fit", crate::i18n::tl!("Zoom to pattern"), true), ("selection", crate::i18n::tl!("Zoom to selection"), false)] {
             if item(ui, id, label) {
                 zoom = Some(fit);
             }
         }
-        for (id, label, by) in [("taller", "Taller keys (Ctrl+Alt+scroll)", KEY_ZOOM), ("shorter", "Shorter keys", 1.0 / KEY_ZOOM)] {
+        for (id, label, by) in
+            [("taller", crate::i18n::tl!("Taller keys (Ctrl+Alt+scroll)"), KEY_ZOOM), ("shorter", crate::i18n::tl!("Shorter keys"), 1.0 / KEY_ZOOM)]
+        {
             if item(ui, id, label) {
                 taller = Some(by);
             }
         }
-        shade = item(ui, "shade", if set.velocity_shade { "Velocity shading: on" } else { "Velocity shading: off" });
-        whole = set.range.is_some() && item(ui, "clearRange", "Clear the time selection");
+        shade = item(ui, "shade", if set.velocity_shade { crate::i18n::tl!("Velocity shading: on") } else { crate::i18n::tl!("Velocity shading: off") });
+        whole = set.range.is_some() && item(ui, "clearRange", crate::i18n::tl!("Clear the time selection"));
     });
     if let Some(fit) = zoom {
         // The selection is the notes the tools act on: its span in time, and in keys.
@@ -1069,8 +1111,16 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     if whole {
         piano.range = None;
     }
-    let resp =
-        caption_key(app, ui, &p, "piano.tools", cell(46.0), "Tools", false, "Note tools: they act on the selection, else the time selection, else every note");
+    let resp = caption_key(
+        app,
+        ui,
+        &p,
+        "piano.tools",
+        cell(46.0),
+        crate::i18n::tl!("Tools"),
+        false,
+        crate::i18n::tl!("Note tools: they act on the selection, else the time selection, else every note"),
+    );
     // The editors under the strip make room for its rows from the next frame on.
     if std::mem::replace(&mut app.piano.strip_rows, row + 1) != row + 1 {
         ui.ctx().request_repaint();
@@ -1230,7 +1280,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         // A note of a kit goes by its pad's name, to the eye and to a screen reader.
         let name = || crate::pads::key_pad(&ch.plugin, n.key).unwrap_or_else(|| key_name(n.key));
         focus::item(app, ui, egui::Id::unique(("piano.note", i)), nr.intersect(grid), || {
-            let porta = if n.porta { ", portamento" } else { "" };
+            let porta = if n.porta { format!(", {}", crate::i18n::tl!("portamento")) } else { String::new() };
             (format!("{}, {}{porta}", name(), focus::place(n.start, n.len, project.bar_ticks())), chosen.contains(&i))
         });
         if resize_group.contains(&i) {
@@ -1282,8 +1332,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
 
     // The ruler: a click places the step cursor (where step edit writes the next played note), a
     // drag selects a stretch of time.
-    let hint =
-        "Ruler: click to place the step-edit cursor, drag to select a stretch of time for the note tools and Select all. The flag marks the pattern's end";
+    let hint = crate::i18n::tl!(
+        "Ruler: click to place the step-edit cursor, drag to select a stretch of time for the note tools and Select all. The flag marks the pattern's end"
+    );
     let ruler_resp = widgets::hit(app, ui, "piano.ruler", ruler, Sense::click_and_drag(), hint);
     let origin = ui.input(|i| i.pointer.press_origin());
     if let Some(pos) = ruler_resp.interact_pointer_pos() {
@@ -1307,8 +1358,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let selection: Vec<Note> = indexes.iter().filter_map(|&j| notes.get(j).cloned()).collect();
     let handle_end = app.piano.stretching.as_ref().and_then(|s| phrase_end(&s.held)).or_else(|| phrase_end(&selection));
     if let Some(end) = handle_end.filter(|end| app.piano.stretching.is_some() || ruler.x_range().contains(x_of(*end as f32))) {
-        let hint = "Stretch handle: drag to stretch or squeeze the selected notes, their places and lengths alike, from the first one's start. Alt ignores \
-                    snap; Left and Right move the end a grid step, with Ctrl a bar";
+        let hint = crate::i18n::tl!(
+            "Stretch handle: drag to stretch or squeeze the selected notes, their places and lengths alike, from the first one's start. Alt ignores snap; Left and Right move the end a grid step, with Ctrl a bar"
+        );
         let at = Rect::from_center_size(pos2(x_of(end as f32), ruler.center().y), vec2(12.0, RULER_H));
         let handle = widgets::hit(app, ui, "piano.stretch", at, Sense::drag(), hint);
         let beat = project.beat_ticks();
@@ -1316,7 +1368,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             node.set_role(egui::accesskit::Role::Slider);
             node.set_numeric_value(f64::from(end));
             node.set_numeric_value_step(f64::from(tool_grid));
-            node.set_value(format!("Selection ends at {}", focus::beat_place(end, beat, bar)));
+            node.set_value(crate::i18n::fmt("Selection ends at {place}", &[("place", &focus::beat_place(end, beat, bar))]));
             node.add_action(egui::accesskit::Action::Increment);
             node.add_action(egui::accesskit::Action::Decrement);
         });
@@ -1380,7 +1432,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     }
 
     // Keyboard: press to audition.
-    let key_resp = widgets::hit(app, ui, "piano.keys", keys, Sense::drag(), "Keyboard: press to hear a note");
+    let key_resp = widgets::hit(app, ui, "piano.keys", keys, Sense::drag(), crate::i18n::tl!("Keyboard: press to hear a note"));
     let held_key = key_resp.interact_pointer_pos().filter(|_| key_resp.is_pointer_button_down_on()).map(|pos| ((channel, key_of(pos.y)), None));
 
     // Grid: what the pointer does depends on the tool; Ctrl+drag always selects.
@@ -1391,10 +1443,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         "piano.grid",
         grid,
         Sense::click_and_drag(),
-        &format!(
-            "{hint}. Double-click or Alt+click a note for its properties, right-click it to delete it, right-click empty space for the note tools. Ctrl+drag selects, \
-             Shift+click adds to the selection, Alt ignores snap. Ctrl+Up/Down moves the selection an octave, Shift+Up/Down a semitone, Shift+Left/Right a grid \
-             step, Ctrl+Left/Right a bar"
+        &crate::i18n::fmt(
+            "{hint}. Double-click or Alt+click a note for its properties, right-click it to delete it, right-click empty space for the note tools. Ctrl+drag selects, Shift+click adds to the selection, Alt ignores snap. Ctrl+Up/Down moves the selection an octave, Shift+Up/Down a semitone, Shift+Left/Right a grid step, Ctrl+Left/Right a bar",
+            &[("hint", crate::i18n::t(hint))],
         ),
     );
     // A MIDI file or a pattern dragged out of the browser lands in the pattern shown, for this
@@ -1411,8 +1462,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     }
     // The grid is a drawing: a screen reader is told what is on it, and of each note in sight as an item of a list.
     widgets::access(app, ui, resp.id, |node| {
-        let pattern = pat.map_or("no pattern", |pat| pat.name.as_str());
-        node.set_label(format!("Piano roll, {} notes of {} in {pattern}, {} selected", notes.len(), ch.name, app.piano.selected.len()));
+        let pattern = pat.map_or_else(|| crate::i18n::t("no pattern"), |pat| pat.name.as_str());
+        node.set_label(crate::i18n::fmt(
+            "Piano roll, {notes} notes of {channel} in {pattern}, {selected} selected",
+            &[("notes", &notes.len().to_string()), ("channel", &ch.name), ("pattern", pattern), ("selected", &app.piano.selected.len().to_string())],
+        ));
     });
     // The keyboard's cursor, while the grid has the keyboard: kept in sight, ringed in the focus
     // colour, and told to a screen reader as where it stands ("C5, bar 2 beat 3"), after what the
@@ -1944,14 +1998,22 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // Lane: its corner key picks what it edits and opens the level tools; drag near a note's stem to set that.
     let (label, name) = kind.names();
     let corner = Rect::from_min_size(pos2(rect.left() + 4.0, lane.top() + 4.0), vec2(KEYS_W - 8.0, 18.0));
-    let resp =
-        widgets::strip_button(app, ui, &p, "piano.lane.kind", corner, None, false, "What the lane's stems edit, and the tools that shape it: an LFO, scaling");
-    p.text(corner.center(), Align2::CENTER_CENTER, label, font(10.5), t::TEXT());
+    let resp = widgets::strip_button(
+        app,
+        ui,
+        &p,
+        "piano.lane.kind",
+        corner,
+        None,
+        false,
+        crate::i18n::tl!("What the lane's stems edit, and the tools that shape it: an LFO, scaling"),
+    );
+    p.text(corner.center(), Align2::CENTER_CENTER, crate::i18n::display(crate::i18n::tl!(label)), font(10.5), t::TEXT());
     let mut shown = None;
     egui::Popup::menu(&resp).show(|ui| {
         for l in Lane::ALL {
             let (label, name) = l.names();
-            if menu_item(app, ui, &format!("lane.{name}"), label) {
+            if menu_item(app, ui, &format!("lane.{name}"), crate::i18n::tl!(label)) {
                 shown = Some(l);
             }
         }
@@ -1967,7 +2029,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         "piano.lane",
         lane,
         Sense::click_and_drag(),
-        &format!("{label}: drag a note's handle up or down, Shift+drag across notes to give them all one value"),
+        &crate::i18n::fmt(
+            "{label}: drag a note's handle up or down, Shift+drag across notes to give them all one value",
+            &[("label", crate::i18n::tl!(label))],
+        ),
     );
     // The lane's value at height `y`. Near the centre line, pan and pitch settle on it.
     let frac_at = |y: f32| {

@@ -667,7 +667,8 @@ impl Focus {
         });
         let Some(key) = key else { return };
         let all = self.entries_last.clone();
-        let bars: Vec<Entry> = all.iter().copied().filter(|entry| entry.kind == Menu::Bar).collect();
+        let mut bars: Vec<Entry> = all.iter().copied().filter(|entry| entry.kind == Menu::Bar).collect();
+        bars.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
         // The entries of the menu the keyboard is in, the entry that opened it if it is a submenu,
         // and the menu of the bar that is open.
         let mut level: Vec<Entry> = if on.kind == Menu::Bar {
@@ -695,6 +696,9 @@ impl Focus {
             ctx.input_mut(|i| i.events.push(Event::AccessKitActionRequest(request)));
         };
         let mut used = true;
+        let rtl = crate::i18n::is_rtl();
+        let enter_sub = if rtl { Key::ArrowLeft } else { Key::ArrowRight };
+        let exit_sub = if rtl { Key::ArrowRight } else { Key::ArrowLeft };
         match (on.kind, key) {
             (Menu::Bar, Key::ArrowLeft | Key::ArrowRight) => {
                 let to = step(&bars, at, if key == Key::ArrowLeft { -1 } else { 1 });
@@ -710,31 +714,31 @@ impl Focus {
             (_, Key::ArrowUp) => focus(step(&level, at, -1)),
             (_, Key::Home) => focus(level.first().copied()),
             (_, Key::End) => focus(level.last().copied()),
-            (Menu::Sub, Key::ArrowRight | Key::Enter | Key::Space) => {
+            (Menu::Sub, k) if k == enter_sub || matches!(k, Key::Enter | Key::Space) => {
                 let inside = SubMenu::id_from_widget_id(on.id);
                 match all.iter().copied().filter(|entry| entry.layer.id == inside && entry.enabled).min_by(|a, b| a.at.y.total_cmp(&b.at.y)) {
                     // Open already (the pointer is on it): the keyboard goes in.
-                    Some(first) if key == Key::ArrowRight => focus(Some(first)),
+                    Some(first) if k == enter_sub => focus(Some(first)),
                     _ => {
                         // (Enter and Space press it themselves.)
-                        if key == Key::ArrowRight {
+                        if k == enter_sub {
                             press(on);
                         }
                         self.enter_menu = 3;
-                        used = key == Key::ArrowRight;
+                        used = k == enter_sub;
                     }
                 }
             }
             // (An arrow with nowhere to go stays in the menu: it is not egui's to go wandering with.)
-            (_, Key::ArrowRight) => step(&bars, open, 1).into_iter().for_each(|next| self.open_bar(ctx, next)),
             // The submenu closes, and the keyboard is back on its entry. (Not by pressing the entry:
             // egui takes a press of the entry the keyboard is on for going into the submenu.)
-            (_, Key::ArrowLeft | Key::Escape) if parent.is_some() => {
+            (_, k) if (k == exit_sub || k == Key::Escape) && parent.is_some() => {
                 focus(parent);
                 if let Some(parent) = parent {
                     egui::containers::menu::MenuState::from_id(ctx, parent.layer.id, |state| state.open_item = None);
                 }
             }
+            (_, Key::ArrowRight) => step(&bars, open, 1).into_iter().for_each(|next| self.open_bar(ctx, next)),
             (_, Key::ArrowLeft) => step(&bars, open, -1).into_iter().for_each(|before| self.open_bar(ctx, before)),
             // A letter goes to the next entry that begins with it, and is no shortcut and no note
             // while the keyboard is in a menu.
@@ -1006,29 +1010,31 @@ pub fn bounds(rect: Rect) -> accesskit::Rect {
 pub fn beat_place(tick: u32, beat: u32, bar: u32) -> String {
     let (bar, beat) = (bar.max(1), beat.max(1));
     let (within, step) = (tick % bar, loopcraft_project::STEP);
-    let said = format!("bar {} beat {}", tick / bar + 1, within / beat + 1);
+    let said = crate::i18n::fmt("bar {bar} beat {beat}", &[("bar", &(tick / bar + 1).to_string()), ("beat", &(within / beat + 1).to_string())]);
     match within % beat {
         0 => said,
-        rest if rest % step == 0 => format!("{said} step {}", rest / step + 1),
-        rest => format!("{said} and {rest} ticks"),
+        rest if rest % step == 0 => crate::i18n::fmt("{said} step {step}", &[("said", &said), ("step", &(rest / step + 1).to_string())]),
+        rest => crate::i18n::fmt("{said} and {ticks} ticks", &[("said", &said), ("ticks", &rest.to_string())]),
     }
 }
 
 /// Where `tick` is and how long `len` ticks are, in the words of the grid: `bar 2 step 5, 2 steps`.
 pub fn place(tick: u32, len: u32, bar: u32) -> String {
     let (bar, step) = (bar.max(1), loopcraft_project::STEP);
-    format!("bar {} step {}, {}", tick / bar + 1, tick % bar / step + 1, length(len, bar))
+    crate::i18n::fmt(
+        "bar {bar} step {step}, {long}",
+        &[("bar", &(tick / bar + 1).to_string()), ("step", &(tick % bar / step + 1).to_string()), ("long", &length(len, bar))],
+    )
 }
 
 /// How long `len` ticks are, in the words of the grid: `2 bars`, `3 steps`, `5 ticks`.
 pub fn length(len: u32, bar: u32) -> String {
     let (bar, step) = (bar.max(1), loopcraft_project::STEP);
-    let (count, unit) = match len {
-        len if len % bar == 0 => (len / bar, "bar"),
-        len if len % step == 0 => (len / step, "step"),
-        len => (len, "tick"),
-    };
-    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+    match len {
+        len if len % bar == 0 => crate::i18n::trn(u64::from(len / bar), "{n} bar", "{n} bars"),
+        len if len % step == 0 => crate::i18n::trn(u64::from(len / step), "{n} step", "{n} steps"),
+        len => crate::i18n::trn(u64::from(len), "{n} tick", "{n} ticks"),
+    }
 }
 
 #[cfg(test)]

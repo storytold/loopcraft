@@ -62,13 +62,19 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, place
     let p = ui.painter().with_clip_rect(lane.union(head));
     p.rect_filled(lane, 0.0, widgets::tint(t::RULER(), -0.12));
     p.rect_filled(head, 0.0, t::INSET());
-    p.text(head.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, "Markers", font(12.0), t::TEXT_DIM());
+    let rtl = crate::i18n::is_rtl();
+    let head_label = crate::i18n::display(crate::i18n::tl!("Markers"));
+    if rtl {
+        p.text(head.right_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER, head_label.as_ref(), font(12.0), t::TEXT_DIM());
+    } else {
+        p.text(head.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, head_label.as_ref(), font(12.0), t::TEXT_DIM());
+    }
     p.line_segment([head.left_bottom(), lane.right_bottom()], line(t::BORDER()));
     let down = ui.painter().with_clip_rect(Rect::from_min_max(lane.min, pos2(lane.right(), foot)));
-    let hint = "Time marker: click to jump, drag to move (Alt: off the grid), double-click to rename, right-click for more";
+    let hint = crate::i18n::tl!("Time marker: click to jump, drag to move (Alt: off the grid), double-click to rename, right-click for more");
     for (i, marker) in marks.iter().filter_map(|i| Some((*i, project.markers.get(*i)?))) {
         let x = place.x_of(marker.tick as f32);
-        let wide = p.layout_no_wrap(marker.name.clone(), font(12.0), Color32::WHITE).size().x + 2.0 * PAD;
+        let wide = p.layout_no_wrap(crate::i18n::display(&marker.name).into_owned(), font(12.0), Color32::WHITE).size().x + 2.0 * PAD;
         let shape = tab(lane, x, wide);
         let bounds = Rect::from_min_max(pos2(x, lane.top()), pos2(x + wide + SLANT * lane.height(), lane.bottom()));
         if bounds.right() < lane.left() || x > lane.right() {
@@ -78,12 +84,18 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, place
         let (kind, lit) = (color(marker.kind), widgets::hover(&p, &resp));
         p.add(Shape::convex_polygon(shape, widgets::mix(t::RULER(), kind, 0.22 + 0.18 * lit), Stroke::new(1.0, kind.gamma_multiply(0.6))));
         down.line_segment([pos2(x, lane.top()), pos2(x, foot)], Stroke::new(1.0, kind.gamma_multiply(0.45)));
-        p.with_clip_rect(bounds.intersect(lane)).text(pos2(x + PAD, lane.center().y + 0.5), Align2::LEFT_CENTER, &marker.name, font(12.0), kind);
+        p.with_clip_rect(bounds.intersect(lane)).text(
+            pos2(x + PAD, lane.center().y + 0.5),
+            Align2::LEFT_CENTER,
+            crate::i18n::display(&marker.name).as_ref(),
+            font(12.0),
+            kind,
+        );
         if resp.drag_started_by(egui::PointerButton::Primary) {
             app.playlist.markers.drag = Some(i);
         }
         if resp.double_clicked() {
-            let title = if marker.kind == MarkerKind::Signature { "Time signature" } else { "Rename marker" };
+            let title = if marker.kind == MarkerKind::Signature { crate::i18n::tl!("Time signature") } else { crate::i18n::tl!("Rename marker") };
             app.ask(title, &marker.name, "marker.set", json!({"marker": i}));
         } else if resp.clicked() {
             app.exec("transport.seek", json!({"tick": marker.tick}));
@@ -111,13 +123,14 @@ fn menu(app: &mut LoopcraftApp, resp: &egui::Response, project: &Project, i: usi
     const MENU: &str = "playlist.marker.menu";
     resp.context_menu(|ui| {
         for (kind, label) in MarkerKind::ACTIONS {
+            let label = crate::i18n::t(label);
             let id = json!(kind).as_str().unwrap_or_default().to_string();
             if kind == MarkerKind::Jump {
                 let entry = widgets::sub_menu(ui, label, |ui| {
                     let jumps = |to: u32| marker.kind == MarkerKind::Jump && marker.to == to;
                     let targets = project.markers.iter().enumerate().filter(|(j, m)| *j != i && m.kind != MarkerKind::Signature);
-                    for (item, name, to) in
-                        std::iter::once(("start".to_string(), "The start of the song", 0)).chain(targets.map(|(j, m)| (j.to_string(), m.name.as_str(), m.tick)))
+                    for (item, name, to) in std::iter::once(("start".to_string(), crate::i18n::tl!("The start of the song"), 0))
+                        .chain(targets.map(|(j, m)| (j.to_string(), m.name.as_str(), m.tick)))
                     {
                         let row = widgets::MenuRow::new(name).mark(widgets::Mark::Radio(jumps(to)));
                         if widgets::menu_entry(app, ui, &format!("{MENU}.jump"), &item, name, row, true) {
@@ -133,18 +146,20 @@ fn menu(app: &mut LoopcraftApp, resp: &egui::Response, project: &Project, i: usi
                 app.exec("marker.set", json!({"marker": i, "kind": kind}));
             }
         }
-        let entry = widgets::sub_menu(ui, "Quantise jumps", |ui| {
+        let quantize_label = crate::i18n::tl!("Quantise jumps");
+        let entry = widgets::sub_menu(ui, quantize_label, |ui| {
             for line in Quantize::ALL {
                 let value = json!(line);
-                let row = widgets::MenuRow::new(line.label()).mark(widgets::Mark::Radio(project.jumps == line));
-                if widgets::menu_entry(app, ui, &format!("{MENU}.quantize"), value.as_str().unwrap_or_default(), line.label(), row, true) {
+                let line_label = crate::i18n::t(line.label());
+                let row = widgets::MenuRow::new(line_label).mark(widgets::Mark::Radio(project.jumps == line));
+                if widgets::menu_entry(app, ui, &format!("{MENU}.quantize"), value.as_str().unwrap_or_default(), line_label, row, true) {
                     app.exec("playlist.quantizeJumps", json!({"value": value}));
                 }
             }
         });
-        widgets::submenu(app, ui, &format!("{MENU}.quantize"), "Quantise jumps", &entry);
+        widgets::submenu(app, ui, &format!("{MENU}.quantize"), quantize_label, &entry);
         ui.separator();
-        if widgets::menu_item(app, ui, "playlist.marker.menu", "delete", "Delete", true) {
+        if widgets::menu_item(app, ui, "playlist.marker.menu", "delete", crate::i18n::tl!("Delete"), true) {
             app.exec("marker.remove", json!({"marker": i}));
         }
     });

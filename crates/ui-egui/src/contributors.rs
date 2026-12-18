@@ -17,7 +17,7 @@ static SNAPSHOT: LazyLock<Result<Snapshot, serde_json::Error>> =
 
 pub(crate) fn show(app: &mut crate::LoopcraftApp, ui: &mut egui::Ui) {
     let Ok(snapshot) = &*SNAPSHOT else {
-        ui.label("Contributor credits unavailable");
+        crate::i18n::label(ui, crate::i18n::tl!("Contributor credits unavailable"));
         return;
     };
     egui::ScrollArea::vertical().max_height(ui.spacing().interact_size.y * 8.0).show(ui, |ui| {

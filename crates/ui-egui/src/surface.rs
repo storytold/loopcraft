@@ -6,7 +6,7 @@
 
 use egui::accesskit::Role;
 use egui::{Align2, Rect, Sense, Ui, pos2, vec2};
-use loopcraft_engine::surface::{kind_name, level, linked_name, steps};
+use loopcraft_engine::surface::{level, linked_name, steps};
 use loopcraft_project::{ControlKind, SurfaceControl};
 use serde_json::json;
 
@@ -27,7 +27,7 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
         return;
     }
     let at = workspace.min + vec2(120.0, 90.0);
-    app.session.view.control_creator = widgets::window(app, ctx, egui::Id::unique("surface"), "Control creator", at, workspace, frame, body);
+    app.session.view.control_creator = widgets::window(app, ctx, egui::Id::unique("surface"), crate::i18n::tl!("Control creator"), at, workspace, frame, body);
 }
 
 fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
@@ -43,22 +43,34 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
     let (strip, grid) = area.split_top_bottom_at_y(area.top() + LINE);
 
     // The strip: a button for each kind of control.
-    let mut x = strip.left();
+    let rtl = crate::i18n::is_rtl();
+    let mut x = if rtl { strip.right() } else { strip.left() };
     for (kind, id, caption, hint) in [
-        ("knob", "surface.addKnob", "Add knob", "Add a knob to the surface: it sweeps the parameter it is linked to"),
-        ("slider", "surface.addSlider", "Add slider", "Add a slider to the surface: it sweeps the parameter it is linked to"),
-        ("button", "surface.addButton", "Add button", "Add a button to the surface: it switches the parameter it is linked to off and on"),
+        ("knob", "surface.addKnob", crate::i18n::tl!("Add knob"), crate::i18n::tl!("Add a knob to the surface: it sweeps the parameter it is linked to")),
+        (
+            "slider",
+            "surface.addSlider",
+            crate::i18n::tl!("Add slider"),
+            crate::i18n::tl!("Add a slider to the surface: it sweeps the parameter it is linked to"),
+        ),
+        (
+            "button",
+            "surface.addButton",
+            crate::i18n::tl!("Add button"),
+            crate::i18n::tl!("Add a button to the surface: it switches the parameter it is linked to off and on"),
+        ),
     ] {
-        let button = Rect::from_min_size(pos2(x, strip.top()), vec2(84.0, LINE));
+        let button =
+            if rtl { Rect::from_min_size(pos2(x - 84.0, strip.top()), vec2(84.0, LINE)) } else { Rect::from_min_size(pos2(x, strip.top()), vec2(84.0, LINE)) };
         if widgets::text_button(app, ui, id, button, caption, false, hint) {
             app.exec("surface.add", json!({"kind": kind}));
         }
-        x = button.right() + 6.0;
+        x = if rtl { button.left() - 6.0 } else { button.right() + 6.0 };
     }
 
     let grid = grid.with_min_y(grid.top() + 8.0);
     if controls.is_empty() {
-        let line = "Add a control, then right-click it to link it to the last parameter you tweaked";
+        let line = crate::i18n::tl!("Add a control, then right-click it to link it to the last parameter you tweaked");
         widgets::label(ui.painter(), Rect::from_min_size(grid.min, vec2(grid.width(), LINE)), line, 12.0, t::TEXT_DIM());
         return;
     }
@@ -76,8 +88,8 @@ fn cell_ui(app: &mut LoopcraftApp, ui: &mut Ui, n: usize, control: &SurfaceContr
     let linked = linked_name(&app.session, control);
     let at = level(&app.session, control);
     let hint = match &linked {
-        Some(target) => format!("{}: moves {target}. Right-click to link, rename or remove", control.name),
-        None => format!("{}: linked to nothing. Tweak a parameter, then right-click this and link it", control.name),
+        Some(target) => crate::i18n::fmt("{name}: moves {target}. Right-click to link, rename or remove", &[("name", &control.name), ("target", target)]),
+        None => crate::i18n::fmt("{name}: linked to nothing. Tweak a parameter, then right-click this and link it", &[("name", &control.name)]),
     };
     let resp = match control.kind {
         ControlKind::Knob => {
@@ -112,7 +124,14 @@ fn cell_ui(app: &mut LoopcraftApp, ui: &mut Ui, n: usize, control: &SurfaceContr
             let on = at >= 0.5;
             let resp = widgets::hit(app, ui, &id, rect, Sense::click(), &hint);
             widgets::button_face(ui.painter(), rect, &resp, t::RACK_BUTTON(), on);
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, if on { "On" } else { "Off" }, font(12.0), if on { t::TEXT_DARK() } else { t::TEXT() });
+            let state_label = if on { crate::i18n::tl!("On") } else { crate::i18n::tl!("Off") };
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                crate::i18n::display(state_label).as_ref(),
+                font(12.0),
+                if on { t::TEXT_DARK() } else { t::TEXT() },
+            );
             widgets::access(app, ui, resp.id, |node| {
                 node.set_role(Role::Switch);
                 node.set_toggled(on.into());
@@ -126,9 +145,9 @@ fn cell_ui(app: &mut LoopcraftApp, ui: &mut Ui, n: usize, control: &SurfaceContr
 
     let (name, target) = text.split_top_bottom_at_fraction(0.5);
     let p = ui.painter();
-    p.with_clip_rect(name).text(name.center(), Align2::CENTER_CENTER, &control.name, font(12.0), t::TEXT());
-    let (moves, color) = linked.map_or(("Not linked".to_string(), t::TEXT_DIM()), |target| (target, t::ACCENT()));
-    p.with_clip_rect(target).text(target.center(), Align2::CENTER_CENTER, moves, font(10.0), color);
+    p.with_clip_rect(name).text(name.center(), Align2::CENTER_CENTER, crate::i18n::display(&control.name).as_ref(), font(12.0), t::TEXT());
+    let (moves, color) = linked.map_or((crate::i18n::tl!("Not linked").to_string(), t::TEXT_DIM()), |target| (target, t::ACCENT()));
+    p.with_clip_rect(target).text(target.center(), Align2::CENTER_CENTER, crate::i18n::display(&moves).as_ref(), font(10.0), color);
 
     if let Some(resp) = resp {
         if matches!(control.kind, ControlKind::Knob | ControlKind::Slider) {
@@ -189,28 +208,33 @@ fn menu(app: &mut LoopcraftApp, resp: &egui::Response, n: usize, control: &Surfa
     let mut picked: Option<(&str, serde_json::Value)> = None;
     let mut rename = false;
     resp.context_menu(|ui| {
-        let link = tweaked.as_ref().map_or_else(|| "Link to last tweaked parameter".to_string(), |label| format!("Link to {label}"));
+        let link = tweaked
+            .as_ref()
+            .map_or_else(|| crate::i18n::tl!("Link to last tweaked parameter").to_string(), |label| crate::i18n::fmt("Link to {label}", &[("label", label)]));
         if widgets::menu_item(app, ui, &menu, "link", &link, tweaked.is_some()) {
             picked = Some(("surface.link", json!({"control": n})));
         }
-        if widgets::menu_item(app, ui, &menu, "unlink", "Unlink", control.target.is_some()) {
+        if widgets::menu_item(app, ui, &menu, "unlink", crate::i18n::tl!("Unlink"), control.target.is_some()) {
             picked = Some(("surface.unlink", json!({"control": n})));
         }
         ui.separator();
-        rename = widgets::menu_item(app, ui, &menu, "rename", "Rename…", true);
-        for (kind, item) in [("knob", ControlKind::Knob), ("slider", ControlKind::Slider), ("button", ControlKind::Button)] {
-            let label = format!("Make it a {}", kind_name(item).to_lowercase());
-            if widgets::menu_item(app, ui, &menu, kind, &label, control.kind != item) {
+        rename = widgets::menu_item(app, ui, &menu, "rename", crate::i18n::tl!("Rename…"), true);
+        for (kind, item, label) in [
+            ("knob", ControlKind::Knob, crate::i18n::tl!("Make it a knob")),
+            ("slider", ControlKind::Slider, crate::i18n::tl!("Make it a slider")),
+            ("button", ControlKind::Button, crate::i18n::tl!("Make it a button")),
+        ] {
+            if widgets::menu_item(app, ui, &menu, kind, label, control.kind != item) {
                 picked = Some(("surface.set", json!({"control": n, "kind": kind})));
             }
         }
         ui.separator();
-        if widgets::menu_item(app, ui, &menu, "remove", "Remove", true) {
+        if widgets::menu_item(app, ui, &menu, "remove", crate::i18n::tl!("Remove"), true) {
             picked = Some(("surface.remove", json!({"control": n})));
         }
     });
     if rename {
-        app.ask("Rename control", &control.name, "surface.set", json!({"control": n}));
+        app.ask(crate::i18n::tl!("Rename control"), &control.name, "surface.set", json!({"control": n}));
     }
     if let Some((command, params)) = picked {
         app.exec(command, params);

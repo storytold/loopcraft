@@ -32,7 +32,9 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
     let split = dialog.options.split;
     let mut done = false;
     let at = workspace.center() - SIZE / 2.0;
-    let open = widgets::window(app, ctx, window_id(), "Import MIDI file", at, workspace, frame, |app, ui| done = body(app, ui, &mut dialog));
+    let open = widgets::window(app, ctx, window_id(), crate::i18n::tl!("Import MIDI file"), at, workspace, frame, |app, ui| {
+        done = body(app, ui, &mut dialog);
+    });
     if !open || done {
         return;
     }
@@ -64,10 +66,10 @@ pub(crate) fn report(out: &serde_json::Value) -> Option<String> {
     let warnings: Vec<&str> = out["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).collect();
     let mut said = Vec::new();
     if !dropped.is_empty() {
-        said.push(format!("left out {}", dropped.join(", ")));
+        said.push(crate::i18n::fmt("left out {items}", &[("items", &dropped.join(", "))]));
     }
     said.extend(warnings.iter().map(|w| w.to_string()));
-    (!said.is_empty()).then(|| format!("MIDI import: {}", said.join("; ")))
+    (!said.is_empty()).then(|| crate::i18n::fmt("MIDI import: {details}", &[("details", &said.join("; "))]))
 }
 
 /// Paints the dialog and applies what is clicked to its options. Returns whether the dialog is
@@ -90,49 +92,81 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, dialog: &mut Dialog) -> bool {
     let when = |applies: bool| if applies { ui } else { &off };
     let (o, parts) = (&mut dialog.options, &dialog.parts);
 
-    let modes = [(Mode::NewProject, "new", "New project"), (Mode::AppendChannels, "append", "Add to project"), (Mode::IntoPattern, "pattern", "Into pattern")];
-    let hint = "A project of its own, channels and clips added to this one, or notes for the selected channel in the selected pattern";
-    rows.pick(app, ui, "mode", "Import as", &mut o.mode, &modes, hint);
+    let modes = [
+        (Mode::NewProject, "new", crate::i18n::tl!("New project")),
+        (Mode::AppendChannels, "append", crate::i18n::tl!("Add to project")),
+        (Mode::IntoPattern, "pattern", crate::i18n::tl!("Into pattern")),
+    ];
+    let hint = crate::i18n::tl!("A project of its own, channels and clips added to this one, or notes for the selected channel in the selected pattern");
+    rows.pick(app, ui, "mode", crate::i18n::tl!("Import as"), &mut o.mode, &modes, hint);
     let arranged = o.mode != Mode::IntoPattern;
 
     let splits = [
-        (None, "auto", "Auto"),
-        (Some(Split::ByTrack), "track", "By track"),
-        (Some(Split::ByChannel), "channel", "By channel"),
-        (Some(Split::Single), "single", "Merged"),
+        (None, "auto", crate::i18n::tl!("Auto")),
+        (Some(Split::ByTrack), "track", crate::i18n::tl!("By track")),
+        (Some(Split::ByChannel), "channel", crate::i18n::tl!("By channel")),
+        (Some(Split::Single), "single", crate::i18n::tl!("Merged")),
     ];
-    let hint = "What becomes a channel: each track of the file, each MIDI channel, or all of it. Auto goes by track, and by channel for a file of one track";
-    rows.pick(app, ui, "split", "Channels", &mut o.split, &splits, hint);
+    let hint = crate::i18n::tl!(
+        "What becomes a channel: each track of the file, each MIDI channel, or all of it. Auto goes by track, and by channel for a file of one track"
+    );
+    rows.pick(app, ui, "split", crate::i18n::tl!("Channels"), &mut o.split, &splits, hint);
 
     // (A count of bars that is none of these, set by a command, lights none of them.)
     let mut cut = (o.patterns, if o.patterns == Patterns::PerBars { o.bars } else { 0 });
     let cuts = [
-        ((Patterns::One, 0), "one", "One"),
-        ((Patterns::PerBars, 4), "4", "4 bars"),
-        ((Patterns::PerBars, 8), "8", "8 bars"),
-        ((Patterns::PerBars, 16), "16", "16 bars"),
-        ((Patterns::ByMarkers, 0), "markers", "Markers"),
+        ((Patterns::One, 0), "one", crate::i18n::tl!("One")),
+        ((Patterns::PerBars, 4), "4", crate::i18n::tl!("4 bars")),
+        ((Patterns::PerBars, 8), "8", crate::i18n::tl!("8 bars")),
+        ((Patterns::PerBars, 16), "16", crate::i18n::tl!("16 bars")),
+        ((Patterns::ByMarkers, 0), "markers", crate::i18n::tl!("Markers")),
     ];
-    let hint = "One pattern for the whole file, one every so many bars (stretches that repeat share a pattern), or one from each marker to the next";
-    rows.pick(app, when(arranged), "patterns", "Patterns", &mut cut, &cuts, hint);
+    let hint =
+        crate::i18n::tl!("One pattern for the whole file, one every so many bars (stretches that repeat share a pattern), or one from each marker to the next");
+    rows.pick(app, when(arranged), "patterns", crate::i18n::tl!("Patterns"), &mut cut, &cuts, hint);
     (o.patterns, o.bars) = (cut.0, if cut.1 == 0 { o.bars } else { cut.1 });
 
     let mut tempo = arranged && o.tempo.unwrap_or(true);
-    rows.toggle(app, when(arranged), "tempo", "Tempo", &mut tempo, "Take the file's tempo, and its tempo changes as a tempo automation clip");
+    rows.toggle(
+        app,
+        when(arranged),
+        "tempo",
+        crate::i18n::tl!("Tempo"),
+        &mut tempo,
+        crate::i18n::tl!("Take the file's tempo, and its tempo changes as a tempo automation clip"),
+    );
     if arranged {
         o.tempo = Some(tempo);
     }
 
-    let grids = [(0, "off", "Off"), (6, "64", "1/64"), (12, "32", "1/32"), (24, "16", "1/16"), (48, "8", "1/8")];
-    rows.pick(app, ui, "quantize", "Quantize", &mut o.quantize, &grids, "Moves the start of every note to the nearest line of this grid");
+    let grids = [
+        (0, "off", crate::i18n::tl!("Off")),
+        (6, "64", crate::i18n::tl!("1/64")),
+        (12, "32", crate::i18n::tl!("1/32")),
+        (24, "16", crate::i18n::tl!("1/16")),
+        (48, "8", crate::i18n::tl!("1/8")),
+    ];
+    rows.pick(
+        app,
+        ui,
+        "quantize",
+        crate::i18n::tl!("Quantize"),
+        &mut o.quantize,
+        &grids,
+        crate::i18n::tl!("Moves the start of every note to the nearest line of this grid"),
+    );
 
     // Into a pattern: the whole file, or one part of it. One button that goes round them.
     let choosing = !arranged && parts.len() > 1;
-    let at = rows.next(when(choosing), "Take");
+    let at = rows.next(when(choosing), crate::i18n::tl!("Take"));
     let caption = match o.part.filter(|_| choosing).and_then(|part| Some((part, parts.get(part)?))) {
-        Some((part, name)) => format!("{name} ({} of {})", part + 1, parts.len()),
+        Some((part, name)) => {
+            let p = (part + 1).to_string();
+            let total = parts.len().to_string();
+            crate::i18n::fmt("{name} ({part} of {total})", &[("name", name), ("part", &p), ("total", &total)])
+        }
         None if parts.len() == 1 => parts.first().cloned().unwrap_or_default(),
-        None => format!("All {} parts", parts.len()),
+        None => crate::i18n::fmt("All {count} parts", &[("count", &parts.len().to_string())]),
     };
     if widgets::text_button(
         app,
@@ -141,7 +175,7 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, dialog: &mut Dialog) -> bool {
         at,
         &caption,
         false,
-        "Click for the next: every part of the file merged, or one track or channel of it",
+        crate::i18n::tl!("Click for the next: every part of the file merged, or one track or channel of it"),
     ) {
         o.part = match o.part {
             None => Some(0),
@@ -150,12 +184,14 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, dialog: &mut Dialog) -> bool {
     }
 
     // Into a pattern: the MIDI channels of the file whose notes are taken, each one a light.
-    let row = rows.next(when(!arranged), "MIDI channels");
+    let row = rows.next(when(!arranged), crate::i18n::tl!("MIDI channels"));
     let pitch = (row.width() + 2.0) / 16.0;
+    let rtl = crate::i18n::is_rtl();
     for ch in 1..=16u8 {
-        let at = Rect::from_min_size(row.min + vec2(pitch * f32::from(ch - 1), 0.0), vec2(pitch - 2.0, row.height()));
+        let slot = if rtl { 16 - ch } else { ch - 1 };
+        let at = Rect::from_min_size(row.min + vec2(pitch * f32::from(slot), 0.0), vec2(pitch - 2.0, row.height()));
         let on = o.channels.contains(&ch);
-        let hint = "Click to take or leave out the notes on this MIDI channel of the file, whichever track they are on";
+        let hint = crate::i18n::tl!("Click to take or leave out the notes on this MIDI channel of the file, whichever track they are on");
         let id = format!("midiImport.channels.{ch}");
         if widgets::text_button(app, when(!arranged), &id, at, &ch.to_string(), on, hint) {
             match o.channels.binary_search(&ch) {
@@ -165,15 +201,36 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, dialog: &mut Dialog) -> bool {
         }
         // Assistive technology hears what the number is for, and whether it is on or off.
         widgets::access(app, when(!arranged), egui::Id::unique(&id), |node| {
-            node.set_label(format!("MIDI channel {ch}"));
+            node.set_label(crate::i18n::fmt("MIDI channel {ch}", &[("ch", &ch.to_string())]));
             node.set_toggled(on.into());
         });
     }
 
     let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 24.0), inner.max);
-    let (cancel, go) = Rect::from_min_max(pos2(foot.right() - 196.0, foot.top()), foot.max).split_left_right_at_fraction(0.5);
-    let cancelled = widgets::text_button(app, ui, "midiImport.cancel", cancel.shrink2(vec2(2.0, 0.0)), "Cancel", false, "Close without importing");
-    let clicked = widgets::text_button(app, ui, "midiImport.go", go.shrink2(vec2(2.0, 0.0)), "Import", true, "Import the file as set above");
+    let (cancel, go) = if crate::i18n::is_rtl() {
+        let (go, cancel) = Rect::from_min_max(foot.min, pos2(foot.left() + 196.0, foot.bottom())).split_left_right_at_fraction(0.5);
+        (cancel, go)
+    } else {
+        Rect::from_min_max(pos2(foot.right() - 196.0, foot.top()), foot.max).split_left_right_at_fraction(0.5)
+    };
+    let cancelled = widgets::text_button(
+        app,
+        ui,
+        "midiImport.cancel",
+        cancel.shrink2(vec2(2.0, 0.0)),
+        crate::i18n::tl!("Cancel"),
+        false,
+        crate::i18n::tl!("Close without importing"),
+    );
+    let clicked = widgets::text_button(
+        app,
+        ui,
+        "midiImport.go",
+        go.shrink2(vec2(2.0, 0.0)),
+        crate::i18n::tl!("Import"),
+        true,
+        crate::i18n::tl!("Import the file as set above"),
+    );
     // Enter is the Import button.
     let go = clicked || app.entered(ui.ctx(), window_id());
     cancelled || (go && import(app, dialog))

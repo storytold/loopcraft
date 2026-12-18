@@ -4,6 +4,8 @@
 //! well ([`sunken`]) a fill with an outline a little darker, and only what is on is lit, in the
 //! accent, lighter towards the top ([`lit`]).
 
+use std::borrow::Cow;
+
 use egui::accesskit::{Node, Role};
 use egui::{Align2, Color32, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use loopcraft_project::Rgb;
@@ -122,7 +124,14 @@ pub fn window(
     let (whole, around) = ctx.data(|d| d.get_temp::<(egui::Vec2, egui::Vec2)>(sized)).unwrap_or_default();
     let room = (workspace.size() - around).max(egui::Vec2::splat(MIN_HIT));
     let scrolls = whole.x > workspace.width() || whole.y > workspace.height();
-    let mut window = egui::Window::new(title).id(id).open(&mut open).default_pos(at).constrain_to(workspace).collapsible(false).resizable(false).frame(frame);
+    let mut window = egui::Window::new(crate::i18n::display(title).as_ref())
+        .id(id)
+        .open(&mut open)
+        .default_pos(at)
+        .constrain_to(workspace)
+        .collapsible(false)
+        .resizable(false)
+        .frame(frame);
     if scrolls {
         // (A window keeps the size its body once had: it is told to give it up.)
         window = window.max_size(workspace.size());
@@ -217,8 +226,107 @@ pub fn submenu(app: &mut LoopcraftApp, ui: &Ui, id: &str, label: &str, entry: &R
 /// clicked); register it with [`submenu`].
 pub fn sub_menu(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) -> Response {
     let entry = menu_row(ui, MenuRow::new(label).sub(), Sense::click());
-    egui::containers::menu::SubMenu::new().show(ui, &entry, content);
+    if crate::i18n::is_rtl() {
+        show_rtl_submenu(ui, &entry, content);
+    } else {
+        egui::containers::menu::SubMenu::new().show(ui, &entry, content);
+    }
     entry
+}
+
+fn show_rtl_submenu(ui: &Ui, button_response: &Response, content: impl FnOnce(&mut Ui)) {
+    use egui::containers::menu::{MenuConfig, MenuState, SubMenu};
+    let frame = egui::Frame::menu(ui.style());
+    let id = SubMenu::id_from_widget_id(button_response.id);
+    let (open_item, menu_id) = MenuState::from_ui(ui, |state, stack| (state.open_item, stack.unique_id));
+    let parent_config = MenuConfig::find(ui);
+    let mut menu_config = MenuConfig::new();
+    menu_config.close_behavior = parent_config.close_behavior;
+    menu_config.style = parent_config.style;
+    let Some(menu_root_response) = ui.ctx().read_response(menu_id) else {
+        return;
+    };
+    let hover_pos = ui.ctx().pointer_hover_pos();
+    let menu_rect = menu_root_response.rect - frame.total_margin();
+    let is_hovering_menu = hover_pos.is_some_and(|pos| ui.ctx().layer_id_at(pos) == Some(menu_root_response.layer_id) && menu_rect.contains(pos));
+
+    let is_any_open = open_item.is_some();
+    let mut is_open = open_item == Some(id);
+    let was_open = is_open;
+    let mut set_open = None;
+    let button_rect = button_response.rect.expand2(ui.style().spacing.item_spacing / 2.0);
+    let is_hovered = hover_pos.is_some_and(|pos| button_rect.contains(pos));
+
+    let clicked = button_response.clicked();
+    let clicked_by_pointer = button_response.clicked_by(egui::PointerButton::Primary);
+    if ui.is_enabled() && is_open && clicked && !clicked_by_pointer {
+        set_open = Some(false);
+        is_open = false;
+    }
+    if ui.is_enabled() && ((!was_open && clicked) || (is_hovered && !is_any_open)) {
+        set_open = Some(true);
+        is_open = true;
+        MenuState::from_id(ui.ctx(), menu_id, |state| {
+            state.open_item = None;
+        });
+    }
+
+    let gap = frame.total_margin().sum().x / 2.0 + 2.0;
+    let mut response = button_response.clone();
+    response.interact_rect = response.interact_rect.expand2(vec2(0.0, frame.total_margin().sum().y / 2.0));
+
+    let popup_response = egui::Popup::from_response(&response)
+        .id(id)
+        .open(is_open)
+        .align(egui::RectAlign::LEFT_START)
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .gap(gap)
+        .style(menu_config.style.clone())
+        .frame(frame)
+        .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+        .info(egui::UiStackInfo::new(egui::UiKind::Menu).with_tag_value(MenuConfig::MENU_CONFIG_TAG, menu_config.clone()))
+        .show(|ui| {
+            if button_response.clicked() || button_response.is_pointer_button_down_on() {
+                ui.ctx().move_to_top(ui.layer_id());
+            }
+            content(ui);
+        });
+
+    if let Some(popup_response) = &popup_response {
+        let is_deepest_submenu = MenuState::is_deepest_open_sub_menu(ui.ctx(), id);
+        let clicked_outside = is_deepest_submenu && popup_response.response.clicked_elsewhere() && menu_root_response.clicked_elsewhere();
+        let clicked_inside = is_deepest_submenu
+            && !button_response.clicked()
+            && response.ctx.input(|i| i.pointer.any_click())
+            && hover_pos.is_some_and(|pos| popup_response.response.interact_rect.contains(pos));
+        let click_close = match menu_config.close_behavior {
+            egui::PopupCloseBehavior::CloseOnClick => clicked_outside || clicked_inside,
+            egui::PopupCloseBehavior::CloseOnClickOutside => clicked_outside,
+            egui::PopupCloseBehavior::IgnoreClicks => false,
+        };
+        if click_close {
+            set_open = Some(false);
+            ui.close();
+        }
+        let is_moving_towards_rect = ui.input(|i| i.pointer.is_moving_towards_rect(&popup_response.response.rect));
+        if is_moving_towards_rect {
+            ui.request_repaint();
+        }
+        if is_open && !is_hovered && !popup_response.response.contains_pointer() && !is_moving_towards_rect && is_hovering_menu {
+            set_open = Some(false);
+        }
+        if popup_response.response.should_close() {
+            ui.close();
+        }
+        if ui.will_parent_close() {
+            ui.data_mut(|data| data.remove_by_type::<MenuState>());
+        }
+    }
+    if let Some(set_open) = set_open {
+        MenuState::from_id(ui.ctx(), menu_id, |state| {
+            state.open_item = set_open.then_some(id);
+        });
+    }
 }
 
 /// What a menu row shows before its label: nothing, a tick (when on) or a radio dot.
@@ -237,11 +345,12 @@ pub struct MenuRow<'a> {
     pub mark: Mark,
     /// It opens a submenu: an arrow at its right end.
     pub sub: bool,
+    pub a11y_label: Option<Cow<'a, str>>,
 }
 
 impl<'a> MenuRow<'a> {
     pub fn new(label: impl Into<egui::WidgetText>) -> Self {
-        MenuRow { label: label.into(), shortcut: "", mark: Mark::None, sub: false }
+        MenuRow { label: label.into(), shortcut: "", mark: Mark::None, sub: false, a11y_label: None }
     }
 
     pub fn shortcut(self, shortcut: &'a str) -> Self {
@@ -254,6 +363,10 @@ impl<'a> MenuRow<'a> {
 
     pub fn sub(self) -> Self {
         MenuRow { sub: true, ..self }
+    }
+
+    pub fn a11y_label(self, label: impl Into<Cow<'a, str>>) -> Self {
+        MenuRow { a11y_label: Some(label.into()), ..self }
     }
 }
 
@@ -272,7 +385,34 @@ pub const MENU_ARROW_X: f32 = 11.0;
 /// it; and under the pointer (or the keyboard, or with its submenu open) a rounded bar inset from
 /// the sides. Dimmed in a disabled `ui`. As wide as it needs, or as the menu when that is wider.
 pub fn menu_row(ui: &mut Ui, row: MenuRow<'_>, sense: Sense) -> Response {
-    let label = row.label.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, font(t::BODY));
+    let rtl = crate::i18n::is_rtl();
+    let logical_text = row.label.text().to_string();
+    let label = if !rtl {
+        row.label.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, font(t::BODY))
+    } else {
+        match row.label {
+            // LayoutJob/Galley callers (such as recent_menu) already style sections and apply i18n::display.
+            egui::WidgetText::LayoutJob(_) | egui::WidgetText::Galley(_) => {
+                row.label.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, font(t::BODY))
+            }
+            egui::WidgetText::RichText(_) => {
+                let mut job = std::sync::Arc::unwrap_or_clone(row.label.into_layout_job(
+                    ui.style(),
+                    egui::FontSelection::FontId(font(t::BODY)),
+                    ui.layout().vertical_align(),
+                ));
+                if job.sections.len() == 1 {
+                    let shown = crate::i18n::display(&job.text).into_owned();
+                    job.sections[0].byte_range = egui::text::ByteIndex(0)..egui::text::ByteIndex(shown.len());
+                    job.text = shown;
+                }
+                ui.painter().layout_job(job)
+            }
+            egui::WidgetText::Text(text) => {
+                egui::WidgetText::from(crate::i18n::display(&text).into_owned()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, font(t::BODY))
+            }
+        }
+    };
     let shortcut = (!row.shortcut.is_empty()).then(|| {
         let mut job = egui::text::LayoutJob::default();
         job.append(row.shortcut, 0.0, egui::TextFormat { font_id: font(t::BODY), color: t::TEXT_DIM(), italics: true, ..Default::default() });
@@ -281,11 +421,11 @@ pub fn menu_row(ui: &mut Ui, row: MenuRow<'_>, sense: Sense) -> Response {
     let pad = if row.sub { MENU_SHORTCUT_PAD.0 } else { MENU_SHORTCUT_PAD.1 };
     let wide = MENU_LABEL_X + label.size().x + MENU_LABEL_CLIP + shortcut.as_ref().map_or(0.0, |s| s.size().x + pad);
     let (rect, resp) = ui.allocate_at_least(vec2(wide, MENU_ROW_H), sense);
+    let a11y_text = row.a11y_label.as_deref().unwrap_or(&logical_text);
     let enabled = ui.is_enabled();
-    let text = label.text().to_string();
     resp.widget_info(|| match row.mark {
-        Mark::Tick(on) | Mark::Radio(on) => egui::WidgetInfo::selected(egui::Role::Button, enabled, on, &text),
-        Mark::None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, &text),
+        Mark::Tick(on) | Mark::Radio(on) => egui::WidgetInfo::selected(egui::Role::Button, enabled, on, a11y_text),
+        Mark::None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, a11y_text),
     });
     if !ui.is_rect_visible(rect) {
         return resp;
@@ -298,11 +438,19 @@ pub fn menu_row(ui: &mut Ui, row: MenuRow<'_>, sense: Sense) -> Response {
     }
     let ink = if enabled { t::TEXT() } else { t::TEXT_DIM().gamma_multiply(0.6) };
     let y = rect.center().y;
-    p.with_clip_rect(rect.with_max_x(rect.right() - MENU_LABEL_CLIP)).galley(pos2(rect.left() + MENU_LABEL_X, y - label.size().y / 2.0), label, ink);
-    if let Some(shortcut) = shortcut {
-        p.galley(pos2(rect.right() - pad - shortcut.size().x, y - shortcut.size().y / 2.0), shortcut, ink);
+    if rtl {
+        let clip = rect.with_min_x(rect.left() + MENU_LABEL_CLIP);
+        p.with_clip_rect(clip).galley(pos2(rect.right() - MENU_LABEL_X - label.size().x, y - label.size().y / 2.0), label, ink);
+        if let Some(shortcut) = shortcut {
+            p.galley(pos2(rect.left() + pad, y - shortcut.size().y / 2.0), shortcut, ink);
+        }
+    } else {
+        p.with_clip_rect(rect.with_max_x(rect.right() - MENU_LABEL_CLIP)).galley(pos2(rect.left() + MENU_LABEL_X, y - label.size().y / 2.0), label, ink);
+        if let Some(shortcut) = shortcut {
+            p.galley(pos2(rect.right() - pad - shortcut.size().x, y - shortcut.size().y / 2.0), shortcut, ink);
+        }
     }
-    let mark = pos2(rect.left() + MENU_MARK_X, y);
+    let mark = pos2(if rtl { rect.right() - MENU_MARK_X } else { rect.left() + MENU_MARK_X }, y);
     match row.mark {
         Mark::Tick(true) => {
             p.add(Shape::line(vec![mark + vec2(-3.0, 0.0), mark + vec2(-1.0, 2.5), mark + vec2(3.0, -2.5)], Stroke::new(1.5, ink)));
@@ -316,8 +464,13 @@ pub fn menu_row(ui: &mut Ui, row: MenuRow<'_>, sense: Sense) -> Response {
         Mark::Tick(false) | Mark::None => {}
     }
     if row.sub {
-        let tip = pos2(rect.right() - MENU_ARROW_X + 1.75, y);
-        p.add(Shape::line(vec![tip + vec2(-3.5, -3.5), tip, tip + vec2(-3.5, 3.5)], Stroke::new(1.2, ink)));
+        if rtl {
+            let tip = pos2(rect.left() + MENU_ARROW_X - 1.75, y);
+            p.add(Shape::line(vec![tip + vec2(3.5, -3.5), tip, tip + vec2(3.5, 3.5)], Stroke::new(1.2, ink)));
+        } else {
+            let tip = pos2(rect.right() - MENU_ARROW_X + 1.75, y);
+            p.add(Shape::line(vec![tip + vec2(-3.5, -3.5), tip, tip + vec2(-3.5, 3.5)], Stroke::new(1.2, ink)));
+        }
     }
     resp
 }
@@ -325,7 +478,12 @@ pub fn menu_row(ui: &mut Ui, row: MenuRow<'_>, sense: Sense) -> Response {
 /// A section's header in a menu: 12 px lettering, dim, lined up with the labels.
 pub fn menu_header(ui: &mut Ui, text: &str) {
     let (rect, _) = ui.allocate_at_least(vec2(MENU_LABEL_X + 60.0, 18.0), Sense::hover());
-    ui.painter().text(rect.left_center() + vec2(MENU_LABEL_X, 1.0), Align2::LEFT_CENTER, text, font(12.0), t::TEXT_DIM());
+    let shown = crate::i18n::display(text);
+    if crate::i18n::is_rtl() {
+        ui.painter().text(rect.right_center() - vec2(MENU_LABEL_X, -1.0), Align2::RIGHT_CENTER, shown.as_ref(), font(12.0), t::TEXT_DIM());
+    } else {
+        ui.painter().text(rect.left_center() + vec2(MENU_LABEL_X, 1.0), Align2::LEFT_CENTER, shown.as_ref(), font(12.0), t::TEXT_DIM());
+    }
 }
 
 /// The installed instruments on offer (favourites first, hidden ones left out), under a header,
@@ -339,7 +497,7 @@ pub fn installed_instruments(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str) ->
         return None;
     }
     ui.separator();
-    menu_header(ui, "Installed");
+    menu_header(ui, crate::i18n::tl!("Installed"));
     let mut picked = None;
     for (n, f) in offered {
         if menu_item(app, ui, menu, &format!("installed.{n}"), &f.name, true) {
@@ -395,7 +553,7 @@ pub const SWATCHES: [Rgb; 12] = [
 /// with a dot on the `current` one. Returns the one picked, as the `#rrggbb` the commands take.
 pub fn color_menu(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, current: Rgb, hint: &str) -> Option<String> {
     let mut picked = None;
-    let entry = sub_menu(ui, "Color…", |ui| {
+    let entry = sub_menu(ui, crate::i18n::t("Color…"), |ui| {
         let (grid, _) = ui.allocate_exact_size(vec2(6.0 * 24.0 - 4.0, 2.0 * 24.0 - 4.0), Sense::hover());
         for (k, rgb) in SWATCHES.iter().enumerate() {
             let r = Rect::from_min_size(grid.min + vec2((k % 6) as f32, (k / 6) as f32) * 24.0, vec2(20.0, 20.0));
@@ -412,7 +570,7 @@ pub fn color_menu(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, current: Rgb,
             }
         }
     });
-    submenu(app, ui, &format!("{menu}.color"), "Color", &entry);
+    submenu(app, ui, &format!("{menu}.color"), crate::i18n::t("Color"), &entry);
     picked
 }
 
@@ -1358,7 +1516,8 @@ pub fn text_button(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, captio
     button_face(p, rect, &resp, t::BUTTON(), active);
     access(app, ui, resp.id, |node| node.set_label(caption));
     let down = vec2(0.0, if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 });
-    p.text(rect.center() + down, Align2::CENTER_CENTER, caption, font(12.0), if active { t::TEXT_DARK() } else { t::TEXT() });
+    let shown = crate::i18n::display(caption);
+    p.text(rect.center() + down, Align2::CENTER_CENTER, shown.as_ref(), font(12.0), if active { t::TEXT_DARK() } else { t::TEXT() });
     resp.clicked()
 }
 
@@ -1381,8 +1540,13 @@ pub fn dropdown(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, shown: &s
     let near = hover(p, &resp);
     sunken(p, rect, 3.0, t::INSET());
     let size = (rect.height() * 0.62).clamp(12.0, 17.0);
-    label(p, Rect::from_min_max(rect.min + vec2(6.0, 0.0), rect.max - vec2(16.0, 0.0)), shown, size, mix(t::TEXT(), t::KNOB_MARK(), near));
-    caret(p, rect.right_center() - vec2(10.0, 0.0), mix(t::TEXT_DIM(), t::ACCENT(), near));
+    if crate::i18n::is_rtl() {
+        label(p, Rect::from_min_max(rect.min + vec2(16.0, 0.0), rect.max - vec2(6.0, 0.0)), shown, size, mix(t::TEXT(), t::KNOB_MARK(), near));
+        caret(p, rect.left_center() + vec2(10.0, 0.0), mix(t::TEXT_DIM(), t::ACCENT(), near));
+    } else {
+        label(p, Rect::from_min_max(rect.min + vec2(6.0, 0.0), rect.max - vec2(16.0, 0.0)), shown, size, mix(t::TEXT(), t::KNOB_MARK(), near));
+        caret(p, rect.right_center() - vec2(10.0, 0.0), mix(t::TEXT_DIM(), t::ACCENT(), near));
+    }
     let mut picked = None;
     egui::Popup::menu(&resp).show(|ui| {
         for (n, name) in options.iter().enumerate() {
@@ -1464,12 +1628,31 @@ pub fn list(app: &mut LoopcraftApp, ui: &mut Ui, id: &str, area: Rect, count: us
 pub fn lcd(p: &egui::Painter, rect: Rect, text: &str, size: f32, color: Color32, align: Align2) {
     sunken(p, rect, 3.0, t::INSET_DARK());
     let inner = rect.shrink2(vec2(6.0, 0.0));
-    p.with_clip_rect(rect).text(align.pos_in_rect(&inner), align, text, t::display(size), color);
+    let align = if crate::i18n::is_rtl() {
+        match align {
+            Align2::LEFT_TOP => Align2::RIGHT_TOP,
+            Align2::LEFT_CENTER => Align2::RIGHT_CENTER,
+            Align2::LEFT_BOTTOM => Align2::RIGHT_BOTTOM,
+            Align2::RIGHT_TOP => Align2::LEFT_TOP,
+            Align2::RIGHT_CENTER => Align2::LEFT_CENTER,
+            Align2::RIGHT_BOTTOM => Align2::LEFT_BOTTOM,
+            other => other,
+        }
+    } else {
+        align
+    };
+    let shown = crate::i18n::display(text);
+    p.with_clip_rect(rect).text(align.pos_in_rect(&inner), align, shown.as_ref(), t::display(size), color);
 }
 
-/// Text clipped to `rect`, left-aligned and vertically centred.
+/// Text clipped to `rect`, aligned to the reading start and vertically centred.
 pub fn label(p: &egui::Painter, rect: Rect, text: &str, size: f32, color: Color32) {
-    p.with_clip_rect(rect).text(rect.left_center(), Align2::LEFT_CENTER, text, font(size), color);
+    let shown = crate::i18n::display(text);
+    if crate::i18n::is_rtl() {
+        p.with_clip_rect(rect).text(rect.right_center(), Align2::RIGHT_CENTER, shown.as_ref(), font(size), color);
+    } else {
+        p.with_clip_rect(rect).text(rect.left_center(), Align2::LEFT_CENTER, shown.as_ref(), font(size), color);
+    }
 }
 
 /// How far up a meter `db` reads: -48 dB..+6 dB over the height, so 0 dB sits at 0.89.
