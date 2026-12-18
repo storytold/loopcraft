@@ -36,6 +36,19 @@ fn file_of(result: &Value) -> Option<&str> {
     result["path"].as_str().or_else(|| result["files"][0].as_str())
 }
 
+/// What the notice of a job that ended well says under its heading: what it warns of (a bounce
+/// that left a file as it was, the installed plugins an export could not play), else the folder
+/// of what it wrote.
+fn told(result: &Value) -> String {
+    let warnings = result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let warned: Vec<&str> = result["warning"].as_str().into_iter().chain(warnings).collect();
+    if !warned.is_empty() {
+        return warned.join("; ");
+    }
+    let folder = file_of(result).and_then(|file| std::path::Path::new(file).parent()).map(|folder| folder.to_string_lossy().into_owned());
+    folder.unwrap_or_default()
+}
+
 pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
     app.session.poll_jobs();
     let now = app.now;
@@ -121,11 +134,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect)
             let id = format!("jobs.done.{}", ended.id);
             // (the heading and its colour, what is told under it, the file to show)
             let (title, color, detail, file) = match &ended.result {
-                Ok(result) => {
-                    let folder = file_of(result).and_then(|file| std::path::Path::new(file).parent()).map(|folder| folder.to_string_lossy().into_owned());
-                    let detail = result["warning"].as_str().map(str::to_string).or(folder).unwrap_or_default();
-                    (format!("{}: done", ended.label), t::TEXT(), detail, file_of(result))
-                }
+                Ok(result) => (format!("{}: done", ended.label), t::TEXT(), told(result), file_of(result)),
                 Err(why) => (format!("{} failed", ended.label), t::RECORD(), why.clone(), None),
             };
             // The web build has no file manager to show anything in.
@@ -155,4 +164,20 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect)
         }
         app.jobs.notices.retain(|(ended, _)| Some(ended.id) != dismissed);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::told;
+
+    #[test]
+    fn an_export_that_left_out_installed_plugins_says_so_in_its_notice() {
+        let missed = ["channel \"Lead\": Synth (VST3) is not loaded", "mixer track \"Drums\", slot 2: Verb (CLAP) is not loaded"];
+        let said = told(&json!({"path": "/songs/song.wav", "warnings": missed}));
+        assert!(missed.iter().all(|w| said.contains(w)), "{said}");
+        // Nothing to warn of: the folder, as before.
+        assert_eq!(told(&json!({"path": "/songs/song.wav", "warnings": []})), "/songs");
+    }
 }

@@ -41,6 +41,7 @@ mod wavetable;
 
 use fx::FxChain;
 pub use hosted::Hosts;
+use hosted::Place;
 use hosted::{Note, Touch};
 pub use impulse::{IMPULSE_RATES, Impulses, impulse_rate_problem, unplayable_impulse};
 pub use monitor::{MonitorRing, RING_FRAMES};
@@ -626,6 +627,9 @@ pub struct Renderer {
     pitch: f32,
     /// The loaded copies of the project's installed plugins ([`hosted`]).
     hosts: Arc<Hosts>,
+    /// An offline render's account of the installed plugins that did not load where it would have
+    /// heard them ([`Renderer::account_unloaded`]); `None` while playing live, which keeps none.
+    unloaded: Option<Unloaded>,
     /// The notes of hosted instruments, from when they are started to when they end.
     pending: Vec<Pending>,
     /// Block scratch of the hosted instruments: one channel's notes and its sound.
@@ -832,6 +836,7 @@ impl Renderer {
             note_lane: 0,
             pitch: project.master_ratio(),
             hosts: Arc::new(Hosts::build(&project, sample_rate, &Hosts::default())),
+            unloaded: None,
             pending: Vec::with_capacity(MAX_VOICES),
             notes: Vec::with_capacity(MAX_VOICES),
             hosted_out: [Vec::new(), Vec::new()],
@@ -2351,6 +2356,14 @@ impl Renderer {
             let starts = |n: &Note| n.touch == Touch::Key && n.vel > 0.0;
             self.notes.sort_unstable_by(|a, b| a.at.cmp(&b.at).then(starts(a).cmp(&starts(b))));
             let shared = ch.plugin.hosted.as_deref().and_then(|h| self.hosts.get(h.uid));
+            // One that did not load is handed notes it cannot play: an offline render notes it
+            // ([`Renderer::account_unloaded`]).
+            if shared.is_none()
+                && self.notes.iter().any(starts)
+                && let Some(unloaded) = self.unloaded.as_mut()
+            {
+                unloaded.starved.push(index);
+            }
             let played = match shared.map(|shared| shared.try_lock()) {
                 Some(Ok(mut plugin)) => {
                     // (Only for the plugin they were meant for: not to one the channel named before
@@ -2409,6 +2422,35 @@ impl Renderer {
         });
         // shortcut: a touch for a copy the interface holds this block is dropped, not kept for the next.
         self.touches.clear();
+    }
+
+    /// Notes, in an offline render, each installed plugin that did not load where this block would
+    /// have heard it: an instrument handed notes ([`Renderer::play_hosted`]), or an effect switched
+    /// on as automation has it this block, on a mixer track whose sound reaches the output
+    /// ([`reach`]). Each place is noted once, with the uid of the plugin it plays.
+    fn account_unloaded(&mut self, project: &Project, channels: &[Channel], mixer: &[Insert]) {
+        let Some(unloaded) = self.unloaded.as_mut() else { return };
+        let (hosts, inserts) = (&*self.hosts, project.mixer.len().max(1));
+        let failed = |plugin: &loopcraft_project::Plugin| plugin.hosted.as_deref().map(|h| h.uid).filter(|uid| hosts.failure(*uid).is_some());
+        let starved = unloaded.starved.drain(..).filter_map(|ch| {
+            let channel = channels.get(ch)?;
+            Some((Place::Channel(ch), if channel.insert < inserts { channel.insert } else { 0 }, failed(&channel.plugin)?))
+        });
+        let effects = mixer.iter().enumerate().flat_map(|(insert, track)| {
+            let on = track.effects.iter().enumerate().filter(|(_, slot)| slot.enabled && slot.plugin.kind == PluginKind::HostedEffect);
+            on.filter_map(move |(slot, s)| Some((Place::Effect { insert, slot }, insert, failed(&s.plugin)?)))
+        });
+        let places = &unloaded.places;
+        let found: Vec<_> = starved.chain(effects).filter(|(place, ..)| !places.iter().any(|(p, _)| p == place)).collect();
+        if found.is_empty() {
+            return;
+        }
+        reach(project, mixer, self.output_insert, &mut unloaded.heard);
+        for (place, insert, uid) in found {
+            if unloaded.heard.get(insert) == Some(&true) && !unloaded.places.iter().any(|(p, _)| *p == place) {
+                unloaded.places.push((place, uid));
+            }
+        }
     }
 
     /// Keeps in mind each legato note of `self.handoffs[heard..upto]` whose voice has played its
@@ -2756,6 +2798,7 @@ impl Renderer {
             bend[0] = bend[1];
         }
         self.play_hosted(channels, frames, inserts, tempo);
+        self.account_unloaded(project, channels, mixer);
         // What is played straight into a track waits for what reaches it late over the sends.
         for (hold, buf) in self.pdc.direct.iter_mut().zip(self.mix.bufs.iter_mut()) {
             hold.delay(buf);
@@ -2792,10 +2835,7 @@ impl Renderer {
         };
         // An insert renders after everything that sends to it (a topological order).
         // (Each with its place among the track's sends, which names its delay.)
-        let sends = |i: usize| {
-            let listed = mixer.get(i).into_iter().flat_map(|ins| ins.sends.iter().enumerate());
-            listed.filter(move |(_, s)| s.to != i && s.to > 0 && s.to < inserts && s.level > 0.0)
-        };
+        let sends = |i: usize| routes(mixer, i, inserts);
         let Scratch { bufs, keys, order, waiting, .. } = &mut self.mix;
         waiting.clear();
         waiting.resize(inserts, 0);
@@ -2899,6 +2939,60 @@ impl Renderer {
         self.scope.extend(l.iter().zip(r.iter()).step_by((frames / SCOPE).max(1)).take(SCOPE).map(|(a, b)| (a + b) * 0.5));
         write_output(l, r);
         unstaged
+    }
+}
+
+/// What an offline render keeps of the installed plugins that did not load where it would have
+/// heard them ([`Renderer::account_unloaded`]).
+#[derive(Default)]
+struct Unloaded {
+    /// Each place, in the order it was first missed, with the uid of the plugin it plays.
+    places: Vec<(Place, u64)>,
+    /// Block scratch: the channels whose instrument did not load and was handed notes.
+    starved: Vec<usize>,
+    /// Block scratch: which mixer tracks reach the output ([`reach`]).
+    heard: Vec<bool>,
+}
+
+/// The sends of mixer track `i` that carry its sound on, by their places among its sends, as a
+/// block mixes them ([`Renderer::block`]): to another track of the `inserts`, not the master, at a
+/// level above nothing. A sidechain send among them reaches its track's key.
+fn routes(mixer: &[Insert], i: usize, inserts: usize) -> impl Iterator<Item = (usize, &loopcraft_project::Send)> {
+    let listed = mixer.get(i).into_iter().flat_map(|ins| ins.sends.iter().enumerate());
+    listed.filter(move |(_, s)| s.to != i && s.to > 0 && s.to < inserts && s.level > 0.0)
+}
+
+/// Which mixer tracks reach what a block puts out (track `output`, or the master), into `heard`:
+/// the output when it is heard, and each track heard by its mute and solo that goes to the master
+/// or [`routes`] to a track that reaches it. As [`Renderer::block`] mixes them, with the levels
+/// automation gives `mixer` this block.
+fn reach(project: &Project, mixer: &[Insert], output: Option<usize>, heard: &mut Vec<bool>) {
+    let inserts = project.mixer.len().max(1);
+    let target = output.unwrap_or(0);
+    heard.clear();
+    heard.resize(inserts, false);
+    if let Some(out) = heard.get_mut(target) {
+        *out = project.insert_audible(target);
+    }
+    // Each pass finds the tracks one more send away: there are no more passes than tracks.
+    for _ in 0..inserts {
+        let mut more = false;
+        for i in 1..inserts {
+            if heard.get(i) != Some(&false) || !project.insert_audible(i) {
+                continue;
+            }
+            let on = |to: usize| heard.get(to) == Some(&true);
+            let to_master = mixer.get(i).is_some_and(|ins| ins.to_master) && on(0);
+            if to_master || routes(mixer, i, inserts).any(|(_, s)| on(s.to)) {
+                if let Some(h) = heard.get_mut(i) {
+                    *h = true;
+                }
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
     }
 }
 

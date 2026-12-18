@@ -954,6 +954,132 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// An installed instrument or effect under `name` that no build of the tests loads.
+    fn installed(name: &str, uid: u64, instrument: bool) -> Plugin {
+        let hosted = loopcraft_project::Hosted {
+            format: loopcraft_project::Format::Vst3,
+            path: "x.vst3".into(),
+            id: name.into(),
+            name: name.into(),
+            uid,
+            ..Default::default()
+        };
+        Plugin::of_hosted(hosted, instrument)
+    }
+
+    /// Adds the channel "Lead", played by an installed instrument that does not load. With
+    /// `notes`, it plays every note any channel of the demo plays, so it sounds in the loop.
+    fn lead(s: &mut Session, notes: bool) -> usize {
+        let project = s.edit();
+        let ch = project.add_channel(Channel { name: "Lead".into(), plugin: installed("Surge XT", 901, true), ..Channel::default() }).unwrap();
+        let id = project.channels[ch].id;
+        for pattern in project.patterns.iter_mut().filter(|_| notes) {
+            let all: Vec<_> = pattern.notes.values().flatten().cloned().collect();
+            pattern.notes.insert(id, all);
+        }
+        ch
+    }
+
+    /// Adds the installed effect `name` (which does not load) to mixer track 1: its slot.
+    fn reverb(s: &mut Session, uid: u64, enabled: bool) -> usize {
+        let effects = &mut s.edit().mixer[1].effects;
+        effects.push(loopcraft_project::EffectSlot { plugin: installed("Big Verb", uid, false), enabled, ..Default::default() });
+        effects.len() - 1
+    }
+
+    /// The loop of the demo, cut at its end: what the warnings of these tests are of.
+    fn loop_export(s: &mut Session, path: &Path, extra: Value) -> Vec<String> {
+        let out = export(s, "file.export", path, &[json!({"mode": "loop", "sample_rate": 8000, "tail_mode": "cut"}), extra]);
+        out["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect()
+    }
+
+    /// The reason a plugin did not load ends the warning, whatever loader the tests have set.
+    fn says_why(warning: &str) -> bool {
+        warning.ends_with(" installed plugins)") || warning.ends_with("no plugin Surge XT)") || warning.ends_with("no plugin Big Verb)")
+    }
+
+    #[test]
+    fn an_export_names_the_installed_plugins_that_did_not_load() {
+        let (mut s, dir) = demo();
+        let ch = lead(&mut s, true);
+        let slot = reverb(&mut s, 902, true);
+        // Whole mix, and stems of every channel: each plugin is named once, with its place and what it costs.
+        for (name, extra) in [("mix.wav", json!({})), ("stems", json!({"split": "channels"}))] {
+            let warnings = loop_export(&mut s, &dir.join(name), extra);
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(
+                warnings[0].contains("Lead") && warnings[0].contains("Surge XT") && warnings[0].contains("silent") && says_why(&warnings[0]),
+                "{warnings:?}"
+            );
+            assert!(
+                warnings[1].contains(&s.project.mixer[1].name)
+                    && warnings[1].contains("Big Verb")
+                    && warnings[1].contains("passes through")
+                    && says_why(&warnings[1]),
+                "{warnings:?}"
+            );
+        }
+        // A muted channel is not heard, so its plugin is not worth a warning.
+        run(&mut s, "channel.set", json!({"channel": ch, "muted": true}));
+        assert_eq!(loop_export(&mut s, &dir.join("muted.wav"), json!({})).len(), 1);
+        // Nor is an effect that is switched off.
+        run(&mut s, "mixer.effect", json!({"insert": 1, "slot": slot, "enabled": false}));
+        assert!(loop_export(&mut s, &dir.join("off.wav"), json!({})).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_instrument_that_is_not_heard_in_the_export_is_not_blamed() {
+        let (mut s, dir) = demo();
+        // No notes in the loop: the instrument would have played nothing.
+        lead(&mut s, false);
+        assert!(loop_export(&mut s, &dir.join("quiet.wav"), json!({})).is_empty());
+        // Notes in the loop, routed through a muted mixer track: nothing of it reaches the file.
+        let (mut s, _) = demo();
+        let ch = lead(&mut s, true);
+        let track = s.project.mixer.len() - 1;
+        s.edit().channels[ch].insert = track;
+        run(&mut s, "mixer.set", json!({"insert": track, "muted": true}));
+        assert!(loop_export(&mut s, &dir.join("muted.wav"), json!({})).is_empty());
+        // The same track unmuted: now it would have been heard.
+        run(&mut s, "mixer.set", json!({"insert": track, "muted": false}));
+        assert_eq!(loop_export(&mut s, &dir.join("heard.wav"), json!({})).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_effect_is_blamed_as_automation_switches_it_in_the_export() {
+        let (mut s, dir) = demo();
+        let bar = s.project.bar_ticks();
+        // A curve on an effect's switch, on a playlist track of its own, from `start` for three bars.
+        let switch = |s: &mut Session, slot: usize, on: f32, start: u32| {
+            run(s, "automation.add", json!({"target": {"type": "effect-enabled", "insert": 1, "slot": slot}, "points": [[0, on]]}));
+            let (automation, track) = (s.project.automation.len() - 1, s.project.tracks.len() - 1);
+            run(s, "playlist.addClip", json!({"automation": automation, "track": track, "start": start, "len": bar * 3}));
+        };
+        // Saved off, switched on for the second half of the loop: it is missed there.
+        let slot = reverb(&mut s, 902, false);
+        switch(&mut s, slot, 1.0, bar + bar / 2);
+        let warnings = loop_export(&mut s, &dir.join("on.wav"), json!({}));
+        assert!(warnings.len() == 1 && warnings[0].contains("Big Verb"), "{warnings:?}");
+        // Saved on, switched off all through the loop: it was never wanted.
+        let (mut s, _) = demo();
+        let slot = reverb(&mut s, 902, true);
+        switch(&mut s, slot, 0.0, 0);
+        assert!(loop_export(&mut s, &dir.join("off.wav"), json!({})).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_copies_of_one_installed_effect_are_each_named() {
+        let (mut s, dir) = demo();
+        reverb(&mut s, 902, true);
+        reverb(&mut s, 903, true);
+        let warnings = loop_export(&mut s, &dir.join("two.wav"), json!({}));
+        assert!(warnings.len() == 2 && warnings[0] != warnings[1] && warnings.iter().all(|w| w.contains("Big Verb")), "{warnings:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn depths_round_trip_and_normalise_hits_its_peak() {
         let (mut s, dir) = demo();

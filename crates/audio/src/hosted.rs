@@ -272,6 +272,14 @@ impl Identity {
     }
 }
 
+/// Where a project plays an installed plugin, by places in the project: the instrument of a
+/// channel, or an effect slot of a mixer track. Two copies of one plugin are two places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Place {
+    Channel(usize),
+    Effect { insert: usize, slot: usize },
+}
+
 /// The loaded copies of a project's hosted plugins, by [`Entry::uid`], and why those that did not
 /// load did not.
 #[derive(Clone, Default)]
