@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, no_history, num, path_of};
 use crate::jobs::{self, Part, RenderJob, Source};
+use crate::unpack::Unpack;
 use crate::{Error, Result, Session};
 
 /// The parameters of every export command: `path` and the fields of [`RenderOptions`].
@@ -508,25 +509,31 @@ fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let mut project: Project = serde_json::from_slice(&json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
     drop(json);
     let stem = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("package");
-    let folder = Path::new(path).with_file_name(format!("{stem}_unpacked"));
+    let mut unpack: Option<Unpack> = None;
     let mut unpacked = 0;
     let names: Vec<String> = archive.names().iter().filter(|name| name.starts_with(SAMPLES)).cloned().collect();
-    for name in names {
+    let written = names.iter().try_for_each(|name| -> Result<()> {
         // Only unpack samples the project uses.
-        let target = folder.join(&name);
-        let mut users = samplers(&mut project).filter(|sample| **sample == name).peekable();
+        let mut users = samplers(&mut project).filter(|sample| **sample == *name).peekable();
         if users.peek().is_none() {
-            continue;
+            return Ok(());
         }
-        let data = archive.read(&name).map_err(|e| io(&e))?.unwrap_or_default();
-        target
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&target, data))
-            .map_err(|e| io(&format_args!("cannot unpack {name}: {e}")))?;
+        let data = archive.read(name).map_err(|e| io(&e))?.unwrap_or_default();
+        let into = match &mut unpack {
+            Some(into) => into,
+            None => unpack.insert(Unpack::new(Path::new(path), stem).map_err(|e| io(&format_args!("cannot make a folder to unpack into: {e}")))?),
+        };
+        let target = into.write(name, &data).map_err(|e| io(&format_args!("cannot unpack {name}: {e}")))?;
         users.for_each(|sample| *sample = target.to_string_lossy().into_owned());
         unpacked += 1;
+        Ok(())
+    });
+    if let Err(e) = written {
+        // Take back what this open made, so a failed open leaves nothing behind.
+        let left = unpack.map(Unpack::take_back).unwrap_or_default();
+        return Err(if left.is_empty() { e } else { Error::Io(format!("{e}; and not all it unpacked could be taken back: {}", left.join("; "))) });
     }
+    let folder = unpack.as_ref().map_or_else(|| Path::new(path).with_file_name(format!("{stem}_unpacked")), |into| into.folder().to_path_buf());
     drop(archive);
     drop(bytes);
     // Save asks for a place: the package itself is not a project file to overwrite.
@@ -752,6 +759,107 @@ mod tests {
             assert_eq!(std::fs::read(folder.join("first.wav")).unwrap(), b"previous unpack");
             assert!(!folder.join("last.wav").exists());
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A package at `path` whose project plays each of `samples`, with its bytes.
+    fn package_of(path: &Path, samples: &[(&str, &[u8])]) {
+        let mut project = Project::default();
+        for (name, _) in samples {
+            project.add_channel(Channel { plugin: Plugin { sample: (*name).into(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() }).unwrap();
+        }
+        let json = serde_json::to_vec(&project).unwrap();
+        let entries: Vec<(&str, &[u8])> = std::iter::once((PROJECT_ENTRY, json.as_slice())).chain(samples.iter().copied()).collect();
+        std::fs::write(path, zip::write(&entries).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_open_unpacks_into_a_new_folder_and_leaves_what_was_there() {
+        let dir = temp("unpack-fresh");
+        let path = dir.join("song.zip");
+        let (a, b) = (encode_wav(&tone(220.0), WavFormat::Pcm16), encode_wav(&tone(330.0), WavFormat::Pcm16));
+        package_of(&path, &[("samples/a.wav", a.as_slice()), ("samples/b.wav", b.as_slice())]);
+        // A folder by that name, with a file the user keeps where a.wav would go and, on Unix, a
+        // link to a file outside it where b.wav would go.
+        let samples = dir.join("song_unpacked/samples");
+        std::fs::create_dir_all(&samples).unwrap();
+        std::fs::write(samples.join("a.wav"), b"the user's own").unwrap();
+        let outside = dir.join("outside.wav");
+        std::fs::write(&outside, b"outside").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, samples.join("b.wav")).unwrap();
+        let open = || run(&mut Session::default(), "file.openZip", json!({"path": path}));
+        for n in [2, 3] {
+            let opened = open();
+            let folder = dir.join(format!("song_unpacked_{n}"));
+            assert!(opened["folder"] == folder.to_str().unwrap() && opened["samples"] == 2, "{opened}");
+            assert_eq!((std::fs::read(folder.join("samples/a.wav")).unwrap(), std::fs::read(folder.join("samples/b.wav")).unwrap()), (a.clone(), b.clone()));
+        }
+        assert_eq!(std::fs::read(samples.join("a.wav")).unwrap(), b"the user's own");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        // A link in the folder's place is a name taken too: nothing is written through it.
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, dir.join("song_unpacked_4")).unwrap();
+            assert_eq!(open()["folder"], dir.join("song_unpacked_5").to_str().unwrap());
+            assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_open_that_fails_after_writing_a_sample_takes_back_what_it_unpacked() {
+        let dir = temp("unpack-partial");
+        let path = dir.join("song.zip");
+        // A valid package whose second sample can't be written: no file system takes a name that long.
+        let long = format!("samples/{}.wav", "x".repeat(300));
+        package_of(&path, &[("samples/a.wav", &b"first"[..]), (long.as_str(), &b"second"[..])]);
+        let mut s = Session::default();
+        run(&mut s, "channel.step", json!({"step": 3}));
+        let before = s.project.clone();
+        let error = s.execute("file.openZip", &json!({"path": path})).unwrap_err().to_string();
+        assert!(error.contains(&format!("cannot unpack {long}")) && !error.contains("taken back"), "{error}");
+        assert!(*s.project == *before);
+        // The first sample and the folder it went into are gone again.
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["song.zip"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A sample whose whole path the system could not open again is not unpacked: the open fails,
+    /// takes back what it made and keeps the open project.
+    #[cfg(unix)]
+    #[test]
+    fn a_sample_too_deep_to_load_again_fails_the_open_and_keeps_the_project() {
+        let dir = temp("unpack-deep");
+        let path = dir.join("song.zip");
+        let deep = format!("samples/{}x.wav", format!("{}/", "d".repeat(200)).repeat(25));
+        package_of(&path, &[("samples/a.wav", &b"first"[..]), (deep.as_str(), &b"deep"[..])]);
+        let mut s = Session::default();
+        run(&mut s, "channel.step", json!({"step": 3}));
+        let before = s.project.clone();
+        let error = s.execute("file.openZip", &json!({"path": path})).unwrap_err().to_string();
+        assert!(error.contains("longer than"), "{error}");
+        assert!(*s.project == *before);
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["song.zip"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn samples_whose_names_differ_only_by_case_each_open_with_their_own_bytes() {
+        let dir = temp("unpack-case");
+        let path = dir.join("song.zip");
+        package_of(&path, &[("samples/Kick.wav", &b"upper"[..]), ("samples/kick.wav", &b"lower"[..])]);
+        let mut s = Session::default();
+        let opened = run(&mut s, "file.openZip", json!({"path": path}));
+        assert_eq!(opened["samples"], 2, "{opened}");
+        let paths: Vec<String> = s.project.channels.iter().map(|c| c.plugin.sample.clone()).filter(|p| !p.is_empty()).collect();
+        // Two names a case-insensitive file system tells apart, each with the bytes packaged under its name.
+        assert_ne!(paths[0].to_lowercase(), paths[1].to_lowercase());
+        assert_eq!(paths.iter().map(|p| std::fs::read(p).unwrap()).collect::<Vec<_>>(), [b"upper".to_vec(), b"lower".to_vec()]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
