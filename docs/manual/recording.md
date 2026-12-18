@@ -49,13 +49,15 @@ recording was checked against a scripted clock; what needs a device was not.
 
 ## Step entry
 
-1. Put the transport in pattern mode (<kbd>L</kbd>) and arm **Record**
-   (<kbd>Shift</kbd>+<kbd>R</kbd>).
+1. Put the transport in pattern mode (<kbd>L</kbd>) and leave it stopped. **Record** need not be
+   armed.
 2. Switch on **Options ▸ Step edit** (<kbd>Ctrl</kbd>+<kbd>E</kbd>).
 3. Play a note: it is written at the step cursor, one snap step long, and the cursor moves on.
-   <kbd>.</kbd> (full stop) enters a rest.
+   <kbd>.</kbd> (full stop) enters a rest; pressed while a note is held, it lengthens that note by
+   a step instead. <kbd>/</kbd> steps back, to fill a skipped step or play over one: a note played
+   there replaces what started at the cursor.
 
-A click on the piano roll's ruler places the cursor. Nothing has to be playing.
+A click on the piano roll's ruler places the cursor.
 
 ## Recording notes
 

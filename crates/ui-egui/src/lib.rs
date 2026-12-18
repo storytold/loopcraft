@@ -1308,7 +1308,7 @@ impl LoopcraftApp {
             params["clips"] = json!(self.playlist.selected);
         }
         // These go by the snap setting, which is kept here.
-        if matches!(id, "record.rest" | "tools.dumpScoreLog") {
+        if matches!(id, "record.rest" | "record.back" | "tools.dumpScoreLog") {
             params["grid"] = json!(self.snap_grid(STEP, self.session.project.bar_ticks()));
         }
         let result = self.exec(id, params);
@@ -1613,10 +1613,35 @@ impl LoopcraftApp {
         }
     }
 
-    fn shortcuts(&mut self, ctx: &egui::Context) {
+    /// Whether `shortcut`, bound to `target`, is the app's to run now rather than a key the piano,
+    /// a panel, a text field or a focused control keeps.
+    fn fires(&self, ctx: &egui::Context, shortcut: &egui::KeyboardShortcut, target: &Bound, piano: &[egui::Key]) -> bool {
+        if !shortcut.modifiers.any() && piano.contains(&shortcut.logical_key) {
+            return false;
+        }
+        // Over the playlist, cut, copy, paste and duplicate are the playlist's; over the audio editor, its own.
+        if let Bound::Command(id) = target
+            && (self.playlist.claims(ctx, id) || audioedit::claims(ctx, id))
+        {
+            return false;
+        }
         // A text field keeps every key but the ones with Ctrl; a focused control keeps the bare
         // keys, which press and adjust it (the rule is `focus`'s).
         let (typing, focused) = (ctx.text_edit_focused(), ctx.egui_wants_keyboard_input());
+        // (A canvas has nothing for Space to press: there it plays, as it does with nothing focused.)
+        let own = focused && !focus::passes(shortcut) && !(self.focus.on_canvas() && shortcut.logical_key == egui::Key::Space);
+        // In a text field Ctrl/Cmd+C, X and V are the field's (a browser sends their keys too).
+        let field_s = typing && prefs::clipboard(&control::format_shortcut(shortcut.modifiers, shortcut.logical_key));
+        !if typing { !shortcut.modifiers.command || field_s } else { own }
+    }
+
+    /// The step-edit keys, which go in the order they come with the notes typed (see
+    /// [`Self::typing_keyboard`]).
+    fn steps_in_order(&self, target: &Bound) -> bool {
+        self.session.record.step_edit && matches!(target, Bound::Command("record.rest" | "record.back"))
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
         let revision = prefs::revision();
         if self.bound.0 != Some(revision) {
             // Each grid dispatches its own shortcuts while it has the keyboard.
@@ -1632,23 +1657,18 @@ impl LoopcraftApp {
         let piano = self.piano_keys(ctx);
         // Lent out while the commands run: they borrow the whole app.
         let bound = std::mem::take(&mut self.bound.1);
+        // The step keys run later, in order with the notes ([`Self::typing_keyboard`]); what is
+        // bound less specifically leaves their keys to them as it would if they ran here.
+        let mut reserved = Vec::new();
         for (shortcut, target) in &bound {
-            let shortcut = *shortcut;
-            if !shortcut.modifiers.any() && piano.contains(&shortcut.logical_key) {
+            if !self.fires(ctx, shortcut, target, &piano) {
                 continue;
             }
-            // Over the playlist, cut, copy, paste and duplicate are the playlist's; over the audio editor, its own.
-            if let Bound::Command(id) = target
-                && (self.playlist.claims(ctx, id) || audioedit::claims(ctx, id))
-            {
+            if self.steps_in_order(target) {
+                reserved.push(*shortcut);
                 continue;
             }
-            // (A canvas has nothing for Space to press: there it plays, as it does with nothing focused.)
-            let own = focused && !focus::passes(&shortcut) && !(self.focus.on_canvas() && shortcut.logical_key == egui::Key::Space);
-            // In a text field Ctrl/Cmd+C, X and V are the field's (a browser sends their keys too).
-            let field_s = typing && prefs::clipboard(&control::format_shortcut(shortcut.modifiers, shortcut.logical_key));
-            let kept = if typing { !shortcut.modifiers.command || field_s } else { own };
-            if kept || !ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
+            if !ctx.input_mut(|i| consume_unreserved(i, shortcut, &reserved)) {
                 continue;
             }
             match target {
@@ -1938,34 +1958,64 @@ impl LoopcraftApp {
     /// takes the computer keyboard whole.
     fn keyboards(&mut self, ctx: &egui::Context) {
         self.forget_said();
+        // shortcut: MIDI and the computer keyboard come with no common clock, so within a frame the
+        // MIDI notes go first (a key struck with a rest lengthens, one let go ends before it); time
+        // both sources' events at arrival if step entry needs them interleaved exactly.
+        self.midi_input();
         if !settings::capture(self, ctx) {
             self.shortcuts(ctx);
-            focus::keys(self, ctx);
+            // Before the focus keys (F6, F10, Alt+letter): a step key bound to one of those is the step's.
             self.typing_keyboard(ctx);
+            focus::keys(self, ctx);
         }
-        self.midi_input();
     }
 
     /// The computer keyboard as a two-octave piano for the selected channel: Z S X D C… from C5,
     /// Q 2 W 3 E… from C6 (see [`Self::play`]). The keys are where those are on a US keyboard,
     /// whatever the system's layout prints on them, so QWERTZ and AZERTY play the same shape.
+    /// In step edit the rest and step-back keys run here too, in the order they come with the
+    /// notes: a key let go before a rest ends its note first, a key struck before one is lengthened.
     fn typing_keyboard(&mut self, ctx: &egui::Context) {
-        if !self.session.typing_keyboard || ctx.text_edit_focused() {
-            return;
+        enum Typed {
+            Note(u8, bool),
+            Step(&'static str),
         }
-        let events: Vec<(u8, bool)> = ctx.input(|i| {
+        let piano = self.session.typing_keyboard && !ctx.text_edit_focused();
+        let keys = self.piano_keys(ctx);
+        let steps: Vec<(egui::KeyboardShortcut, &'static str)> = self
+            .bound
+            .1
+            .iter()
+            .filter_map(|(shortcut, target)| match target {
+                Bound::Command(id) if self.steps_in_order(target) && self.fires(ctx, shortcut, target, &keys) => Some((*shortcut, *id)),
+                _ => None,
+            })
+            .collect();
+        let events: Vec<Typed> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers } if !modifiers.any() => {
-                        Some((typing_note(*key, *physical_key)?, *pressed))
+                    egui::Event::Key { key, physical_key, pressed, repeat, modifiers } => {
+                        // As `consume_shortcut` matches a shortcut.
+                        match steps.iter().find(|(s, _)| *pressed && *key == s.logical_key && modifiers.matches_logically(s.modifiers)) {
+                            Some((_, id)) => Some(Typed::Step(*id)),
+                            // A key let go with a modifier down still ends its note (a held key is let go after Shift+F8).
+                            None if piano && !repeat && (!*pressed || !modifiers.any()) => Some(Typed::Note(typing_note(*key, *physical_key)?, *pressed)),
+                            None => None,
+                        }
                     }
                     _ => None,
                 })
                 .collect()
         });
-        for (offset, pressed) in events {
-            self.play(loopcraft_project::ROOT_KEY + offset, pressed, None);
+        for (shortcut, _) in &steps {
+            ctx.input_mut(|i| i.consume_shortcut(shortcut));
+        }
+        for event in events {
+            match event {
+                Typed::Note(offset, pressed) => self.play(loopcraft_project::ROOT_KEY + offset, pressed, None),
+                Typed::Step(id) => self.invoke(id),
+            }
         }
     }
 
@@ -2563,7 +2613,7 @@ impl LoopcraftApp {
         if row.group(&p, "modes") {
             for (id, glyph, label) in [
                 ("options.typingKeyboard", Icon::Keyboard, "Typing keyboard to piano"),
-                ("options.stepEdit", Icon::StepEdit, "Step edit: notes played while recording is armed go in at the cursor, which steps on"),
+                ("options.stepEdit", Icon::StepEdit, "Step edit: notes played while the song is stopped go in at the cursor, which steps on"),
             ] {
                 let lit = on(self, id);
                 if widgets::icon_button(self, ui, id, row.key(), glyph, lit, t::KNOB_MARK(), &widgets::shortcut_hint(label, id)).clicked() {
@@ -3318,6 +3368,20 @@ pub(crate) fn follow(scroll: &mut f32, tick: f32, page: f32, bar: u32, smooth: b
 /// gives it, `physical` its place on a US keyboard (none for a key sent by name, from the control
 /// channel or a test: its name is its place). `None` for a key that plays nothing, and for a
 /// keypad digit that moves the cursor with Num Lock off (it has a digit's place).
+/// `consume_shortcut`, leaving alone the key presses a `reserved` shortcut matches.
+fn consume_unreserved(i: &mut egui::InputState, shortcut: &egui::KeyboardShortcut, reserved: &[egui::KeyboardShortcut]) -> bool {
+    let matching = |r: &egui::KeyboardShortcut, key: egui::Key, modifiers: egui::Modifiers| key == r.logical_key && modifiers.matches_logically(r.modifiers);
+    if !reserved.iter().any(|r| r.logical_key == shortcut.logical_key) {
+        return i.consume_shortcut(shortcut);
+    }
+    let before = i.events.len();
+    i.events.retain(|e| {
+        !matches!(e, egui::Event::Key { key, modifiers, pressed: true, .. }
+            if matching(shortcut, *key, *modifiers) && !reserved.iter().any(|r| matching(r, *key, *modifiers)))
+    });
+    i.events.len() < before
+}
+
 fn typing_note(key: egui::Key, physical: Option<egui::Key>) -> Option<u8> {
     use egui::Key as K;
     let moves = [K::ArrowDown, K::ArrowLeft, K::ArrowRight, K::ArrowUp, K::Home, K::End, K::PageUp, K::PageDown, K::Insert, K::Delete];
@@ -3678,11 +3742,6 @@ mod tests {
         let (mut app, _) = app("step-edit");
         app.exec("options.stepEdit", json!({}));
         app.session.view.snap = Snap::Beat;
-        app.play(60, true, None);
-        app.play(60, false, None);
-        assert!(notes(&app).is_empty(), "only with Record armed");
-
-        app.exec("transport.record", json!({}));
         advance(&mut app, 0);
         for (key, on) in [(60, true), (64, true), (60, false), (64, false), (67, true), (67, false)] {
             app.play(key, on, Some(0.5));
@@ -3694,6 +3753,102 @@ mod tests {
         app.play(72, true, None);
         app.play(72, false, None);
         assert_eq!(notes(&app).last(), Some(&(3 * BEAT, 72, BEAT)));
+        // The step-back key goes by the same grid.
+        app.invoke("record.back");
+        assert_eq!(app.session.live.step, 3 * BEAT);
+    }
+
+    #[test]
+    fn step_keys_and_typed_notes_go_in_the_order_they_come_in_one_frame() {
+        use egui::Key as K;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_| LoopcraftApp::new(Session::default()));
+        h.state_mut().exec("options.stepEdit", json!({"on": true}));
+        h.state_mut().session.view.snap = Snap::Beat;
+        h.run_steps(3);
+        let grid = BEAT;
+        let frame = |h: &mut egui_kittest::Harness<'_, LoopcraftApp>, keys: &[(K, bool)]| {
+            for &(key, pressed) in keys {
+                h.event(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+            }
+            h.run_steps(1);
+        };
+        // Struck, then a rest: the note is two steps long.
+        frame(&mut h, &[(K::Z, true), (K::Period, true), (K::Period, false)]);
+        frame(&mut h, &[(K::Z, false)]);
+        assert_eq!((notes(h.state()), h.state().session.live.step), (vec![(0, 60, 2 * grid)], 2 * grid));
+        // Let go, then a rest: the note is one step, and the rest comes after it.
+        frame(&mut h, &[(K::X, true), (K::X, false), (K::Period, true), (K::Period, false)]);
+        assert_eq!((notes(h.state()), h.state().session.live.step), (vec![(0, 60, 2 * grid), (2 * grid, 62, grid)], 4 * grid));
+        // Back, then struck: the step gone back to is filled.
+        frame(&mut h, &[(K::Slash, true), (K::C, true), (K::C, false), (K::Slash, false)]);
+        assert_eq!((notes(h.state()).last(), h.state().session.live.step), (Some(&(3 * grid, 64, grid)), 4 * grid));
+
+        // Rebound with a modifier, the step key still wins over the bare key's command (F8, the
+        // plugin picker) and over the focus keys (Shift+F6 goes to the previous panel).
+        let shifted = |h: &mut egui_kittest::Harness<'_, LoopcraftApp>, key: K| {
+            let shift = egui::Modifiers::SHIFT;
+            h.event(egui::Event::ModifiersChanged(shift));
+            h.event(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: shift });
+            h.event(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: shift });
+            h.run_steps(1);
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+            h.run_steps(3);
+        };
+        h.state_mut().exec("options.shortcut", json!({"command": "record.back", "shortcut": "Shift+F8"}));
+        h.run_steps(1);
+        shifted(&mut h, K::F8);
+        let (step, picker) = (h.state().session.live.step, h.state().session.view.tools.picker);
+        h.state_mut().exec("options.shortcut", json!({"command": "record.back", "shortcut": "Shift+F6"}));
+        h.run_steps(1);
+        shifted(&mut h, K::F6);
+        let (stepped, focused) = (h.state().session.live.step, h.ctx.memory(|m| m.focused()));
+        // Left to the focus keys again, Shift+F6 moves the focus and not the cursor.
+        h.state_mut().exec("options.shortcut", json!({"command": "record.back"}));
+        h.run_steps(1);
+        shifted(&mut h, K::F6);
+        let (after, moved) = (h.state().session.live.step, h.ctx.memory(|m| m.focused()));
+        assert_eq!((step, picker, stepped, focused), (3 * grid, None, 2 * grid, None));
+        assert!(after == 2 * grid && moved.is_some(), "{moved:?}");
+    }
+
+    #[test]
+    fn step_entry_ends_a_key_let_go_with_a_modifier_and_takes_midi_notes_before_step_keys() {
+        use egui::{Event, Key as K, Modifiers as M};
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let input = Queued(queued.clone());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_eframe(move |_| LoopcraftApp::new(Session::default()).with_midi_input(Box::new(input)));
+        h.state_mut().exec("options.stepEdit", json!({"on": true}));
+        h.state_mut().session.view.snap = Snap::Beat;
+        h.state_mut().exec("options.shortcut", json!({"command": "record.rest", "shortcut": "Shift+F8"}));
+        h.run_steps(3);
+        let key = |key, pressed, modifiers| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
+        // Z held, Shift+F8 lengthens it, and Z let go before Shift ends it.
+        h.event(key(K::Z, true, M::NONE));
+        h.run_steps(1);
+        h.event(Event::ModifiersChanged(M::SHIFT));
+        h.event(key(K::F8, true, M::SHIFT));
+        h.event(key(K::F8, false, M::SHIFT));
+        h.run_steps(1);
+        h.event(key(K::Z, false, M::SHIFT));
+        h.run_steps(1);
+        h.event(Event::ModifiersChanged(M::NONE));
+        h.run_steps(1);
+        let typed = (notes(h.state()), h.state().session.live.step, h.state().held.is_empty());
+        h.state_mut().exec("options.shortcut", json!({"command": "record.rest"}));
+        assert_eq!(typed, (vec![(0, 60, 2 * BEAT)], 2 * BEAT, true));
+
+        // A MIDI key struck in the frame of a rest is lengthened by it; let go in the frame of one, it ends first.
+        queued.borrow_mut().push(vec![0x90, 62, 100]);
+        h.event(key(K::Period, true, M::NONE));
+        h.event(key(K::Period, false, M::NONE));
+        h.run_steps(1);
+        queued.borrow_mut().push(vec![0x80, 62, 0]);
+        h.event(key(K::Period, true, M::NONE));
+        h.event(key(K::Period, false, M::NONE));
+        h.run_steps(1);
+        assert_eq!((notes(h.state()), h.state().session.live.step), (vec![(0, 60, 2 * BEAT), (2 * BEAT, 62, 2 * BEAT)], 5 * BEAT));
     }
 
     #[test]

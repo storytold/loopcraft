@@ -16,7 +16,7 @@ use loopcraft_project::{ClipSource, MAX_TICK, Note, Project, ROOT_KEY, STEP, Tic
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, flag, free_track, index, no_history, notes_mut, num, pattern_mut, tick};
+use crate::commands::{Command, cmd, flag, free_track, index, missing, no_history, notes_mut, num, pattern_mut, tick};
 use crate::recording::core;
 use crate::steps::is_step;
 use crate::{Error, Result, Session};
@@ -67,9 +67,13 @@ pub const COMMANDS: &[Command] = &[
         "key? (60), on? (true; false lets it go), channel?, vel? (0–1), seconds? (the clock, for the score log), grid? (step-edit note length in ticks)",
         key,
     ),
-    cmd("record.rest", "Step edit: rest", "", "Period", "grid? (ticks; a step when omitted)", |s, p| {
-        if s.live.armed && s.record.step_edit {
-            s.live.advance(step_grid(p));
+    cmd("record.rest", "Step edit: rest", "", "Period", "grid? (ticks; a step when omitted)", rest),
+    cmd("record.back", "Step edit: step back", "", "Slash", "grid? (ticks; a step when omitted)", |s, p| {
+        let back = s.live.step.saturating_sub(step_grid(p));
+        // Only a step that goes back marks the cell for correction: at the start it stays as it is.
+        if s.record.step_edit && s.live.held == 0 && back < s.live.step {
+            s.live.step = back;
+            s.live.revisit = s.project.channels.get(s.channel).map(|c| (s.pattern, c.id));
         }
         Ok(json!({"step": s.live.step}))
     }),
@@ -98,7 +102,7 @@ pub struct RecordOptions {
     /// A note recorded into the playing pattern is written as a step of the channel rack: on the
     /// step nearest where its key went down, a step long however long it was held.
     pub record_steps: bool,
-    /// With Record armed and the song stopped, played notes are written at the step cursor.
+    /// With the song stopped, played notes are written at the step cursor (Record need not be armed).
     pub step_edit: bool,
     /// The playlist and the piano roll follow the playhead.
     pub auto_scroll: bool,
@@ -153,13 +157,30 @@ pub struct Live {
     /// The keys that are down.
     held: u32,
     sounding_channels: BTreeMap<u32, Arc<u32>>,
-    /// The grid of the chord written at the step cursor: the cursor moves on when its keys are up.
-    stepped: Option<Tick>,
+    /// The chord written at the step cursor: a rest while its keys are down lengthens it, and the
+    /// cursor moves on by its length when they are up.
+    stepped: Option<Chord>,
+    /// The pattern and channel id the cursor was stepped back in: the next chord played there
+    /// replaces what starts at the cursor.
+    revisit: Option<(usize, u32)>,
     pass: Option<Pass>,
     /// The pass of automation recording in progress.
     pub(crate) automation: crate::autoedit::Take,
     /// The score log, oldest first.
     log: VecDeque<Played>,
+}
+
+/// Where the chord at the step cursor was written, and how long it is.
+struct Chord {
+    /// Its pattern, followed as the patterns move.
+    pattern: usize,
+    /// The id of its channel.
+    channel: u32,
+    /// Where its notes are in that channel's notes of the pattern.
+    notes: Vec<usize>,
+    len: Tick,
+    /// The project revision its last write left: any other edit since may have moved its notes.
+    revision: u64,
 }
 
 /// One trip of a recording take through the pattern.
@@ -315,6 +336,8 @@ impl Live {
 
     pub(crate) fn retain_channels(&mut self, ids: &[u32]) {
         self.sounding_channels.retain(|id, _| ids.contains(id));
+        self.stepped = self.stepped.take().filter(|chord| ids.contains(&chord.channel));
+        self.revisit = self.revisit.filter(|(_, id)| ids.contains(id));
         if let Some(pass) = &mut self.pass {
             pass.channel = pass.channel.filter(|id| ids.contains(id));
             pass.played.retain(|id| ids.contains(id));
@@ -324,8 +347,8 @@ impl Live {
 
     pub fn release_key(&mut self) {
         self.held = self.held.saturating_sub(1);
-        if let Some(grid) = self.stepped.take_if(|_| self.held == 0) {
-            self.advance(grid);
+        if let Some(chord) = self.stepped.take_if(|_| self.held == 0) {
+            self.advance(chord.len);
         }
     }
 
@@ -335,6 +358,9 @@ impl Live {
     }
 
     pub(crate) fn follow_patterns(&mut self, now: &impl Fn(usize) -> Option<usize>) {
+        // A step-edit chord whose pattern is gone (or that an undo took back) is let go.
+        self.stepped = self.stepped.take().and_then(|chord| Some(Chord { pattern: now(chord.pattern)?, ..chord }));
+        self.revisit = self.revisit.and_then(|(pattern, id)| Some((now(pattern)?, id)));
         if let Some(pass) = &mut self.pass {
             pass.pattern = pass.pattern.and_then(now);
             if pass.pattern.is_none() {
@@ -346,6 +372,7 @@ impl Live {
 
     fn advance(&mut self, grid: Tick) {
         self.step = self.step.saturating_add(grid).min(MAX_TICK);
+        self.revisit = None;
     }
 
     fn log(&mut self, note: Played, on: bool) {
@@ -391,13 +418,53 @@ fn step_edit(s: &mut Session, p: &Value) -> Result<Value> {
         Some(at) => s.live.step = at,
         None => drop(option(s, p, |o| &mut o.step_edit)?),
     }
-    (s.live.held, s.live.stepped) = (0, None);
+    (s.live.held, s.live.stepped, s.live.revisit) = (0, None, None);
     Ok(json!({"on": s.record.step_edit, "step": s.live.step}))
 }
 
+/// The revision `Session::run` leaves the edit this command made since `before` at: the same
+/// one when the project is as it was (it then puts `before` back).
+fn committed(s: &Session, before: &Arc<Project>) -> u64 {
+    let unchanged = Arc::ptr_eq(before, &s.project) || (**before == *s.project && loopcraft_project::same_effects(before, &s.project));
+    s.revision + u64::from(!unchanged)
+}
+
+/// Step edit: a rest moves the cursor on, or with keys down lengthens the chord they wrote.
+fn rest(s: &mut Session, p: &Value) -> Result<Value> {
+    if s.record.step_edit {
+        let (grid, step) = (step_grid(p), s.live.step);
+        match s.live.stepped.take().filter(|_| s.live.held > 0) {
+            Some(chord) => {
+                if chord.revision == s.revision {
+                    // Up to the last tick, never shorter than it was written.
+                    let len = chord.len.saturating_add(grid).min(MAX_TICK.saturating_sub(step)).max(chord.len);
+                    let before = s.project.clone();
+                    if len > chord.len
+                        && let Some(notes) = s.edit().patterns.get_mut(chord.pattern).and_then(|p| p.notes.get_mut(&chord.channel))
+                    {
+                        for &i in &chord.notes {
+                            if let Some(n) = notes.get_mut(i) {
+                                n.len = len;
+                            }
+                        }
+                    }
+                    s.live.stepped = Some(Chord { len, revision: committed(s, &before), ..chord });
+                } else {
+                    // Its notes were edited meanwhile: the chord ends as it is, and the rest follows it.
+                    s.live.advance(chord.len);
+                    s.live.advance(grid);
+                }
+            }
+            None => s.live.advance(grid),
+        }
+    }
+    Ok(json!({"step": s.live.step}))
+}
+
 /// A key of the typing keyboard or of a MIDI keyboard going down or coming up: it sounds, the
-/// score log remembers it, it starts a song that waits for input, and with Record armed (step
-/// edit, the song stopped) it is written at the step cursor. Keys held together share a step.
+/// score log remembers it, it starts a song that waits for input, and in step edit with the song
+/// stopped it is written at the step cursor (replacing what starts there when the cursor was
+/// stepped back to it). Keys held together share a step.
 fn key(s: &mut Session, p: &Value) -> Result<Value> {
     let on = flag(p, "on").unwrap_or(true);
     core(s, if on { "channel.noteOn" } else { "channel.noteOff" }, p)?;
@@ -420,10 +487,28 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
             r.go();
             r.playing
         });
-        if s.live.armed && s.record.step_edit && !playing {
-            let grid = step_grid(p);
-            core(s, "note.add", &json!({"channel": channel, "start": s.live.step, "key": key, "len": grid, "vel": p.get("vel")}))?;
-            s.live.stepped = Some(grid);
+        if s.record.step_edit && !playing {
+            let (step, before) = (s.live.step, s.project.clone());
+            let id = s.project.channels.get(channel).ok_or_else(|| missing("channel", channel))?.id;
+            // A later key of a chord joins it where it was written: in the pattern and on the
+            // channel it plays on, while nothing else was edited.
+            let joined = s.live.stepped.take().filter(|chord| chord.revision == s.revision && (chord.pattern, chord.channel) == (s.pattern, id));
+            let mut chord = match joined {
+                Some(chord) => chord,
+                None => {
+                    let chord = Chord { pattern: s.pattern, channel: id, notes: Vec::new(), len: step_grid(p), revision: 0 };
+                    // Only where the cursor was stepped back: not in another pattern or channel selected since.
+                    if s.live.revisit.take() == Some((chord.pattern, id)) {
+                        notes_mut(s, &json!({"pattern": chord.pattern, "channel": channel}))?.retain(|n| n.start != step);
+                    }
+                    chord
+                }
+            };
+            let note = json!({"pattern": chord.pattern, "channel": channel, "start": step, "key": key, "len": chord.len, "vel": p.get("vel")});
+            let added = core(s, "note.add", &note)?;
+            chord.notes.extend(added["index"].as_u64().map(|i| i as usize));
+            chord.revision = committed(s, &before);
+            s.live.stepped = Some(chord);
         }
     }
     Ok(json!({"step": s.live.step}))
@@ -1342,15 +1427,172 @@ mod tests {
         key(&mut s, 72, false);
         assert_eq!(notes(&s).last(), Some(&(384, 72, 48)));
 
-        // Not while the song plays, and not with Record off.
+        // Not while the song plays.
         run(&mut s, "transport.play", json!({}));
         key(&mut s, 74, true);
         key(&mut s, 74, false);
         run(&mut s, "transport.stop", json!({}));
-        run(&mut s, "transport.record", json!({"on": false}));
+        assert_eq!((notes(&s).len(), s.live.step), (4, 432));
+        assert_eq!(run(&mut s, "record.rest", json!({}))["step"], 432 + STEP);
+    }
+
+    #[test]
+    fn step_edit_with_record_off_steps_back_to_fill_and_lengthens_a_held_note() {
+        let mut s = Session::default();
+        let key = |s: &mut Session, key: u8, on: bool| run(s, "record.key", json!({"key": key, "on": on, "grid": 48}))["step"].clone();
+        let step = |s: &mut Session, id: &str| run(s, id, json!({"grid": 48}))["step"].clone();
+        run(&mut s, "options.stepEdit", json!({"on": true}));
+        assert!(!s.live.armed);
+
+        // A note, a skipped cell, back to fill it.
+        key(&mut s, 60, true);
+        assert_eq!(key(&mut s, 60, false), 48);
+        assert_eq!(step(&mut s, "record.rest"), 96);
+        assert_eq!(step(&mut s, "record.back"), 48);
+        key(&mut s, 62, true);
+        assert_eq!(key(&mut s, 62, false), 96);
+
+        // Held across one more step: two steps long, and the cursor right after it.
+        key(&mut s, 64, true);
+        assert_eq!(step(&mut s, "record.rest"), 96, "the cursor waits for the key");
+        assert_eq!(step(&mut s, "record.back"), 96, "and does not step back under it");
+        assert_eq!(key(&mut s, 64, false), 192);
+        assert_eq!(notes(&s), [(0, 60, 48), (48, 62, 48), (96, 64, 96)]);
+
+        // Back over a step replaces what it held; a chord's later keys keep its length; back stops at 0.
+        for _ in 0..4 {
+            step(&mut s, "record.back");
+        }
+        key(&mut s, 65, true);
+        step(&mut s, "record.rest");
+        key(&mut s, 69, true);
+        key(&mut s, 65, false);
+        assert_eq!(key(&mut s, 69, false), 96);
+        assert_eq!(notes(&s), [(0, 65, 96), (0, 69, 96), (48, 62, 48), (96, 64, 96)]);
+        assert_eq!(run(&mut s, "record.back", json!({"grid": 480}))["step"], 0);
+
+        // Off, the keys only sound and the steps stay put.
+        run(&mut s, "options.stepEdit", json!({"on": false}));
+        key(&mut s, 72, true);
+        key(&mut s, 72, false);
+        assert_eq!((notes(&s).len(), step(&mut s, "record.rest"), step(&mut s, "record.back")), (4, json!(0), json!(0)));
+    }
+
+    #[test]
+    fn step_edit_replaces_only_a_step_it_went_back_to_and_lengthens_a_chord_where_it_was_written() {
+        let mut s = Session::default();
+        let key = |s: &mut Session, key: u8, on: bool| run(s, "record.key", json!({"key": key, "on": on, "grid": 48}))["step"].clone();
+        let step = |s: &mut Session, id: &str| run(s, id, json!({"grid": 48}))["step"].clone();
+        run(&mut s, "note.add", json!({"start": 0, "key": 50}));
+        run(&mut s, "note.add", json!({"start": 48, "key": 52}));
+        run(&mut s, "options.stepEdit", json!({"on": true}));
+
+        // Entered forward, a note joins what starts at the cursor.
+        key(&mut s, 60, true);
+        key(&mut s, 60, false);
+        assert_eq!(notes(&s), [(0, 50, 24), (0, 60, 48), (48, 52, 24)]);
+        // Stepped back to, the step is replaced; the step after it is joined again.
+        step(&mut s, "record.back");
+        key(&mut s, 62, true);
+        key(&mut s, 62, false);
+        key(&mut s, 64, true);
+        assert_eq!(key(&mut s, 64, false), 96);
+        assert_eq!(notes(&s), [(0, 62, 48), (48, 52, 24), (48, 64, 48)]);
+
+        // Held while another pattern is selected, a rest lengthens only the notes the chord
+        // wrote, in its own pattern: not a note that was at the cursor already.
+        run(&mut s, "pattern.add", json!({}));
+        run(&mut s, "note.add", json!({"start": 96, "key": 40}));
+        run(&mut s, "pattern.select", json!({"pattern": 0}));
+        run(&mut s, "note.add", json!({"start": 96, "key": 30}));
+        key(&mut s, 67, true);
+        run(&mut s, "pattern.select", json!({"pattern": 1}));
+        step(&mut s, "record.rest");
+        assert_eq!(key(&mut s, 67, false), 192);
+        assert_eq!(notes(&s), [(96, 40, 24)]);
+        run(&mut s, "pattern.select", json!({"pattern": 0}));
+        assert_eq!(notes(&s)[3..], [(96, 30, 24), (96, 67, 96)]);
+
+        // Any other edit while it is held ends the chord as it is, and the rest moves on past it:
+        // a note put where the held one was deleted from is not lengthened.
+        key(&mut s, 72, true);
+        run(&mut s, "note.add", json!({"start": 192, "key": 31, "len": 48}));
+        let held = notes_of(&s, &json!({})).len() - 2;
+        run(&mut s, "note.remove", json!({"index": held}));
+        assert_eq!(step(&mut s, "record.rest"), 288);
+        assert_eq!(key(&mut s, 72, false), 288);
+        assert_eq!(notes(&s).last(), Some(&(192, 31, 48)));
+        // So does moving its pattern; the pattern now in its place is untouched.
+        key(&mut s, 74, true);
+        run(&mut s, "pattern.moveDown", json!({"pattern": 0}));
+        assert_eq!(step(&mut s, "record.rest"), 384);
+        assert_eq!(key(&mut s, 74, false), 384);
+        assert_eq!(notes(&s).last(), Some(&(288, 74, 48)));
+        run(&mut s, "pattern.select", json!({"pattern": 0}));
+        assert_eq!(notes(&s), [(96, 40, 24)]);
+
+        // Stepped back in one pattern, a note played in another joins what is there; stepped
+        // back in that one, it replaces.
+        run(&mut s, "pattern.select", json!({"pattern": 1}));
+        step(&mut s, "record.back");
+        run(&mut s, "pattern.select", json!({"pattern": 0}));
+        run(&mut s, "note.add", json!({"start": 336, "key": 41}));
         key(&mut s, 76, true);
-        key(&mut s, 76, false);
-        assert_eq!((notes(&s).len(), run(&mut s, "record.rest", json!({}))["step"].clone()), (4, json!(432)));
+        assert_eq!(key(&mut s, 76, false), 384);
+        assert_eq!(notes(&s), [(96, 40, 24), (336, 41, 24), (336, 76, 48)]);
+        step(&mut s, "record.back");
+        key(&mut s, 77, true);
+        assert_eq!(key(&mut s, 77, false), 384);
+        assert_eq!(notes(&s), [(96, 40, 24), (336, 77, 48)]);
+
+        // Corrected to the very note it was, it still lengthens while held.
+        key(&mut s, 78, true);
+        key(&mut s, 78, false);
+        step(&mut s, "record.back");
+        key(&mut s, 78, true);
+        assert_eq!(step(&mut s, "record.rest"), 384);
+        assert_eq!(key(&mut s, 78, false), 480);
+        assert_eq!(notes(&s)[2..], [(384, 78, 96)]);
+
+        // A key struck on another channel selected meanwhile is written there, not into the held chord.
+        let other = run(&mut s, "channel.add", json!({}))["channel"].as_u64().unwrap_or(0) as usize;
+        run(&mut s, "channel.select", json!({"channel": 0}));
+        key(&mut s, 79, true);
+        run(&mut s, "channel.select", json!({"channel": other}));
+        key(&mut s, 80, true);
+        key(&mut s, 79, false);
+        assert_eq!(key(&mut s, 80, false), 528);
+        assert_eq!(notes(&s), [(480, 80, 48)]);
+        run(&mut s, "channel.select", json!({"channel": 0}));
+        assert_eq!(notes(&s).last(), Some(&(480, 79, 48)));
+
+        // At the last tick a held note keeps the length it was written with.
+        let near = MAX_TICK - 10;
+        run(&mut s, "options.stepEdit", json!({"at": near}));
+        key(&mut s, 70, true);
+        assert_eq!(step(&mut s, "record.rest"), near);
+        assert_eq!(key(&mut s, 70, false), MAX_TICK);
+        assert_eq!(notes(&s).last(), Some(&(near, 70, 48)));
+    }
+
+    #[test]
+    fn a_step_back_that_cannot_go_back_marks_nothing_for_correction() {
+        let mut s = Session::default();
+        let key = |s: &mut Session, key: u8, on: bool| run(s, "record.key", json!({"key": key, "on": on, "grid": 48}))["step"].clone();
+        let step = |s: &mut Session, id: &str| run(s, id, json!({"grid": 48}))["step"].clone();
+        run(&mut s, "note.add", json!({"start": 0, "key": 50}));
+        run(&mut s, "options.stepEdit", json!({"on": true}));
+        // At the start a step back stays put, and a note played there joins what is there.
+        assert_eq!(step(&mut s, "record.back"), 0);
+        key(&mut s, 60, true);
+        assert_eq!(key(&mut s, 60, false), 48);
+        assert_eq!(notes(&s), [(0, 50, 24), (0, 60, 48)]);
+        // Gone back to it, the step is corrected, a further step back that stays put notwithstanding.
+        assert_eq!(step(&mut s, "record.back"), 0);
+        assert_eq!(step(&mut s, "record.back"), 0);
+        key(&mut s, 62, true);
+        key(&mut s, 62, false);
+        assert_eq!(notes(&s), [(0, 62, 48)]);
     }
 
     #[test]

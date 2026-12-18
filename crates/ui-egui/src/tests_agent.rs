@@ -522,12 +522,11 @@ fn step_entry_writes_typed_notes_at_the_cursor_while_the_song_stands() {
         rig.click("snap");
     }
     assert_eq!(rig.app().session.view.snap, loopcraft_engine::views::Snap::Beat);
-    rig.key("Z");
-    assert!(notes(&rig).is_empty(), "only with Record armed");
-    rig.run("transport.record", json!({}));
-    for key in ["Z", "C", "B"] {
+    // Record stays off; a skipped step is filled by stepping back.
+    for key in ["Z", "Period", "Slash", "C", "B"] {
         rig.key(key);
     }
+    assert!(!rig.app().session.live.armed);
     assert_eq!(notes(&rig), [(0, 60, 96), (96, 64, 96), (192, 67, 96)]);
     assert_eq!((rig.app().session.live.step, transport(&rig).0), (288, false));
 }
