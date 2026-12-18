@@ -293,6 +293,10 @@ The installers aren't code-signed yet, so Windows asks before the first launch.
 | Package | `loopcraft-<ver>-freebsd-x86_64.pkg` | `loopcraft-<ver>-freebsd-aarch64.pkg` | FreeBSD 15 |
 | Tarball | `loopcraft-<ver>-freebsd-x86_64.tar.gz` | `loopcraft-<ver>-freebsd-aarch64.tar.gz` | A `/usr/local`-style tree |
 
+LoopCraft plays audio through a running PulseAudio server. If your desktop session does not start one,
+run `pulseaudio --start` before launching LoopCraft. File dialogs use the desktop's file-chooser portal
+when one is running and fall back to Zenity otherwise.
+
 ### Web (WebAssembly)
 
 | Build | File | Notes |
