@@ -2,6 +2,7 @@
 
 use super::tests_more::{plugin_with, rms, sine, through};
 use super::*;
+use loopcraft_dsp::gain_to_db;
 use loopcraft_project::{Channel, EffectSlot, Note, Plugin, PluginKind, STEP, Send, envelope_controller as ev, maximizer as mx, peak_controller as pk};
 
 const RATE: u32 = 44100;
@@ -179,6 +180,125 @@ fn distortion(x: &[f32], hz: f32) -> f32 {
     let (sin, cos) = (2.0 * sin / x.len() as f64, 2.0 * cos / x.len() as f64);
     let rest: Vec<f32> = x.iter().enumerate().map(|(i, s)| (f64::from(*s) - sin * wave(i).0 - cos * wave(i).1) as f32).collect();
     rms(&rest) / (sin.hypot(cos) as f32 * std::f32::consts::FRAC_1_SQRT_2)
+}
+
+/// A full-scale tone at two fifths of the rate, set so that no sample falls near a crest: the
+/// samples top out half a dB under its amplitude, 1, which is its true peak.
+fn crests_between(frames: usize) -> Vec<f32> {
+    let phase = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI / 10.0;
+    (0..frames).map(|i| (std::f32::consts::TAU * 0.4 * (i % 5) as f32 + phase).sin()).collect()
+}
+
+#[test]
+fn true_peak_reads_the_crests_a_bright_tone_hides_between_its_samples() {
+    let tone = crests_between(4410);
+    // Read once the interpolator holds nothing but the tone: it rings for its first samples.
+    let mut between = meter::TruePeak::default();
+    for s in &tone[..64] {
+        between.push(*s);
+    }
+    let read = tone[64..].iter().fold(0.0f32, |top, s| top.max(between.push(*s)));
+    let sampled = peak(&tone);
+    assert!(sampled < 0.96, "the samples miss the crests: {sampled}");
+    assert!(read > sampled * 1.03 && read < 1.05, "{read} for samples up to {sampled}");
+}
+
+#[test]
+fn a_maximizer_holds_a_bright_tone_under_its_ceiling_wherever_its_samples_fall() {
+    let tone = crests_between(88200);
+    for ceiling in [-0.3, -1.0, -6.0] {
+        for ms in [0.0, 5.0] {
+            let out = through(plugin_with(PluginKind::Maximizer, &[(mx::GAIN, 6.0), (mx::CEILING, ceiling), (mx::LOOKAHEAD, ms)]), &tone);
+            // Settled, the gain holds still and out comes the tone, whose crest is its RMS times
+            // the square root of two, measured without any interpolator.
+            let crest = rms(&out[44100..]) * std::f32::consts::SQRT_2;
+            assert!(crest <= db_to_gain(ceiling) * 1.003, "{ceiling} dB, {ms} ms: a crest at {} dB", gain_to_db(crest));
+            assert!(crest > db_to_gain(ceiling) * 0.9, "and it gets near the ceiling: {} dB", gain_to_db(crest));
+        }
+    }
+}
+
+/// A full-scale cosine of `hz` at `sr`, `phase` into its cycle at the first sample.
+fn cosine(sr: f32, hz: f32, phase: f64, frames: usize) -> Vec<f32> {
+    (0..frames).map(|i| (std::f64::consts::TAU * f64::from(hz) * i as f64 / f64::from(sr) + phase).cos() as f32).collect()
+}
+
+/// The tones whose samples fall the same few ways every period, the worst case for reading what
+/// is between them: at `a / b` of the rate, `b` up to twelve, from a sixth of the rate to 20 kHz.
+fn tones_near_half_the_rate(sr: f32) -> impl Iterator<Item = (usize, usize)> {
+    let gcd = |mut a: usize, mut b: usize| {
+        while b > 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    (2..=12usize).flat_map(|b| (1..b).map(move |a| (a, b))).filter(move |&(a, b)| gcd(a, b) == 1 && a * 6 >= b && sr * a as f32 / b as f32 <= 20000.0)
+}
+
+/// `input` on both sides through a Maximizer set as `set` at `sr`; the left side.
+fn maximized(sr: f32, set: &[(usize, f32)], input: &[f32]) -> Vec<f32> {
+    let (plugin, mut maximizer, key) = (plugin_with(PluginKind::Maximizer, set), meter::Maximizer::new(sr), [Vec::new(), Vec::new()]);
+    let ctx = more::Ctx { key: &key, sr, tempo: 120.0, song: more::Song::default(), mix: 1.0 };
+    let (mut l, mut r) = (input.to_vec(), input.to_vec());
+    for (l, r) in l.chunks_mut(500).zip(r.chunks_mut(500)) {
+        maximizer.process(&plugin, l, r, &ctx);
+    }
+    l
+}
+
+#[test]
+fn a_maximizer_that_looks_ahead_holds_a_tone_near_half_the_rate_under_its_ceiling_whatever_its_phase() {
+    let ceiling = db_to_gain(-1.0);
+    // Settled, whole periods of the tone, pushed 6 dB into the ceiling: its crest is its RMS times
+    // the square root of two, measured without any interpolator.
+    let crest = |sr: f32, (a, b): (usize, usize), phase: f64| {
+        let out = maximized(sr, &[(mx::GAIN, 6.0), (mx::CEILING, -1.0), (mx::LOOKAHEAD, 5.0)], &cosine(sr, sr * a as f32 / b as f32, phase, 7200));
+        rms(&out[2400..2400 + 4800 / b * b]) * std::f32::consts::SQRT_2
+    };
+    // 16 kHz at 48 kHz, starting π/6 into its cycle: its samples reach 0.866 of its crest, and
+    // Annex 2 reads it at 0.967.
+    let sixteen = crest(48000.0, (1, 3), std::f64::consts::FRAC_PI_6);
+    assert!(sixteen <= ceiling * 1.003 && sixteen > ceiling * 0.9, "a crest at {} dB", gain_to_db(sixteen));
+    // Wherever the samples fall: two hundredths of a dB over at most up to 5/12 of the rate (20 kHz
+    // at 48 kHz), five up to 20 kHz at 44.1 kHz.
+    for sr in [44100.0, 48000.0] {
+        for (a, b) in tones_near_half_the_rate(sr) {
+            let over = db_to_gain(if a * 12 > b * 5 { 0.05 } else { 0.02 });
+            for turn in 0..12 {
+                let at = crest(sr, (a, b), std::f64::consts::PI * f64::from(turn) / 12.0);
+                assert!(at <= ceiling * over && at > ceiling * 0.9, "{a}/{b} of {sr} Hz, {turn}/24 of a turn in: a crest at {} dB", gain_to_db(at));
+            }
+        }
+    }
+}
+
+/// The true peak the Loudness Meter reads of `input` on both sides at `sr`, in dB, with a tenth
+/// of a second of silence after it, so that its last reading has heard all of it.
+fn metered(sr: f32, input: &[f32]) -> f32 {
+    let (mut meter, key) = (meter::Loudness::new(sr), [Vec::new(), Vec::new()]);
+    let ctx = more::Ctx { key: &key, sr, tempo: 120.0, song: more::Song::default(), mix: 1.0 };
+    for block in [input, &vec![0.0; sr as usize / 10 + 64]].concat().chunks(500) {
+        meter.process(block, block, &ctx);
+    }
+    meter.readings()[3]
+}
+
+#[test]
+fn the_loudness_meter_never_reads_a_true_peak_under_the_samples() {
+    // 19.2 kHz at 48 kHz brought up over a second, its samples on its crests at full scale. No
+    // phase of Annex 2 falls on a sample, and the four between them read it a quarter of a dB low.
+    let ramped: Vec<f32> = cosine(48000.0, 19200.0, 0.0, 96000).iter().enumerate().map(|(i, s)| s * (i as f32 / 48000.0).min(1.0)).collect();
+    let (read, sampled) = (metered(48000.0, &ramped), gain_to_db(peak(&ramped)));
+    assert!(read >= sampled, "{read} dBTP for samples at {sampled} dB");
+    for sr in [44100.0, 48000.0] {
+        for (a, b) in tones_near_half_the_rate(sr) {
+            for turn in 0..12 {
+                let tone = cosine(sr, sr * a as f32 / b as f32, std::f64::consts::PI * f64::from(turn) / 12.0, 9600);
+                let (read, sampled) = (metered(sr, &tone), gain_to_db(peak(&tone)));
+                assert!(read >= sampled, "{a}/{b} of {sr} Hz, {turn}/24 of a turn in: {read} dBTP for samples at {sampled} dB");
+            }
+        }
+    }
 }
 
 #[test]
