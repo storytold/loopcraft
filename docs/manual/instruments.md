@@ -130,7 +130,8 @@ formant, a stretch of the harmonic series and an envelope on the brightness.
 
 Plays a preset of a SoundFont 2 (`.sf2`) file. Click the bar under the presets to load one; the
 **Preset** knob picks the preset inside it, and **Envelope** chooses between the file's envelope and
-your own. [Parameters](_generated/instruments.md#soundfont-player).
+your own. A font with more than 256 presets (GeneralUser GS keeps its drum kits past the 274th) goes
+on with **Preset page**: each page moves the knob 256 presets on. [Parameters](_generated/instruments.md#soundfont-player).
 
 ## Slicer
 
