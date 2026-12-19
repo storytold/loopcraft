@@ -822,6 +822,12 @@ pub struct Instance {
 
 /// The most parameters read of one plugin.
 const MOST_PARAMS: i32 = 1 << 16;
+/// The most audio buses read of one plugin each way: a drum machine may have one per pad.
+const MOST_BUSES: i32 = 64;
+/// The most audio channels handed to one plugin each way, all its buses together, so that what a
+/// plugin claims cannot make a copy take more memory than that. Past them its last buses are left
+/// out: they are off, and VST3 lets a host leave out buses that are off at the end.
+const MOST_CHANNELS: usize = 256;
 
 // SAFETY: VST3 has a copy called from the main thread and the audio thread; which call is made on
 // which is kept to here (main thread through `main_thread`, audio through `Vst3`).
@@ -1012,7 +1018,7 @@ impl Instance {
         let buses = |kind: i32, direction: i32| {
             // SAFETY: the component's own answers, into plain structs.
             unsafe {
-                let count = component.getBusCount(kind, direction).clamp(0, 16);
+                let count = component.getBusCount(kind, direction).clamp(0, MOST_BUSES);
                 (0..count)
                     .map(|i| {
                         let mut info: BusInfo = std::mem::zeroed();
@@ -1261,6 +1267,31 @@ impl Drop for Instance {
     }
 }
 
+/// The channels of each of `buses` handed over: every bus, up to [`MOST_CHANNELS`] all told.
+fn handed(buses: &[i32]) -> Vec<usize> {
+    let mut total = 0;
+    buses
+        .iter()
+        .map(|n| (*n).max(0) as usize)
+        .take_while(|n| {
+            total += n;
+            total <= MOST_CHANNELS
+        })
+        .collect()
+}
+
+/// Lays out `buses` with `channels` each, in order, as the next channels of `ptrs`.
+fn lay(buses: &mut Vec<AudioBusBuffers>, ptrs: &mut [*mut f32], channels: &[usize]) {
+    buses.clear();
+    let mut at = 0;
+    for count in channels {
+        let count = (*count).min(ptrs.len().saturating_sub(at));
+        let first = ptrs.get_mut(at..).filter(|_| count > 0).map_or(ptr::null_mut(), <[_]>::as_mut_ptr);
+        buses.push(AudioBusBuffers { numChannels: count as i32, silenceFlags: 0, __field0: AudioBusBuffers__type0 { channelBuffers32: first } });
+        at += count;
+    }
+}
+
 /// A copy of a VST3 plugin as the render plays it.
 pub struct Vst3 {
     instance: Option<Arc<Instance>>,
@@ -1281,8 +1312,18 @@ pub struct Vst3 {
     /// The sound handed to an effect, and room for output channels past the render's two.
     input: Vec<Vec<f32>>,
     extra: Vec<Vec<f32>>,
+    /// The channels of the buses not played: silence for an input, room for an output to write
+    /// what is not heard. VST3 has every bus handed over, played or not.
+    idle_in: Vec<Vec<f32>>,
+    idle_out: Vec<Vec<f32>>,
+    /// The channels of each bus handed over ([`handed`]).
+    in_layout: Vec<usize>,
+    out_layout: Vec<usize>,
+    /// Every channel of every bus, bus by bus, and the buses as a block hands them over.
     in_ptrs: Vec<*mut f32>,
     out_ptrs: Vec<*mut f32>,
+    in_buses: Vec<AudioBusBuffers>,
+    out_buses: Vec<AudioBusBuffers>,
 }
 
 // SAFETY: the pointers it holds point into its own buffers, used only by the one thread that holds it.
@@ -1304,6 +1345,7 @@ impl Vst3 {
     fn new(instance: Instance, instrument: bool, rate: f32, max_block: usize) -> Vst3 {
         let ins = instance.ins.first().copied().unwrap_or(0).max(0) as usize;
         let outs = instance.outs.first().copied().unwrap_or(0).max(0) as usize;
+        let (in_layout, out_layout) = (handed(&instance.ins), handed(&instance.outs));
         let handle = NEXT.fetch_add(1, Ordering::Relaxed);
         let last = instance.values.clone();
         let instance = Arc::new(instance);
@@ -1322,8 +1364,14 @@ impl Vst3 {
             last,
             input: room(ins),
             extra: room(outs.saturating_sub(2)),
-            in_ptrs: Vec::with_capacity(ins),
-            out_ptrs: Vec::with_capacity(outs.max(2)),
+            idle_in: room(in_layout.iter().skip(1).sum()),
+            idle_out: room(out_layout.iter().skip(1).sum()),
+            in_ptrs: Vec::with_capacity(in_layout.iter().sum()),
+            out_ptrs: Vec::with_capacity(out_layout.iter().sum::<usize>().max(2)),
+            in_buses: Vec::with_capacity(in_layout.len()),
+            out_buses: Vec::with_capacity(out_layout.len()),
+            in_layout,
+            out_layout,
         }
     }
 }
@@ -1370,7 +1418,9 @@ impl Played for Vst3 {
             self.pending.clear();
             return;
         };
-        let frames = l.len().min(r.len()).min(self.input.first().map_or(usize::MAX, Vec::len)).min(self.extra.first().map_or(usize::MAX, Vec::len));
+        let frames = [&self.input, &self.extra, &self.idle_in, &self.idle_out]
+            .into_iter()
+            .fold(l.len().min(r.len()), |frames, room| frames.min(room.first().map_or(usize::MAX, Vec::len)));
         if frames == 0 {
             self.pending.clear();
             return;
@@ -1455,28 +1505,25 @@ impl Played for Vst3 {
         }
         self.in_ptrs.clear();
         self.in_ptrs.extend(self.input.iter_mut().map(|side| side.as_mut_ptr()));
+        // The buses not played: silence in (a plugin may have written to it), room to write out.
+        for side in &mut self.idle_in {
+            side[..frames].fill(0.0);
+        }
+        self.in_ptrs.extend(self.idle_in.iter_mut().map(|side| side.as_mut_ptr()));
         let declared = instance.outs.first().copied().unwrap_or(0).max(0) as usize;
         self.out_ptrs.clear();
-        self.out_ptrs.push(l.as_mut_ptr());
+        if declared > 0 {
+            self.out_ptrs.push(l.as_mut_ptr());
+        }
         if declared > 1 {
             self.out_ptrs.push(r.as_mut_ptr());
         }
         self.out_ptrs.extend(self.extra.iter_mut().map(|side| side.as_mut_ptr()));
-        let bus = |ptrs: &mut Vec<*mut f32>, channels: usize| AudioBusBuffers {
-            numChannels: channels as i32,
-            silenceFlags: 0,
-            __field0: AudioBusBuffers__type0 { channelBuffers32: if channels == 0 { ptr::null_mut() } else { ptrs.as_mut_ptr() } },
-        };
-        // Every bus there is gets its buffers; those not played have none.
-        let mut inputs: [AudioBusBuffers; 16] = [bus(&mut Vec::new(), 0); 16];
-        let mut outputs: [AudioBusBuffers; 16] = [bus(&mut Vec::new(), 0); 16];
-        if let Some(first) = inputs.first_mut().filter(|_| ins > 0) {
-            *first = bus(&mut self.in_ptrs, ins);
-        }
-        if let Some(first) = outputs.first_mut().filter(|_| declared > 0) {
-            let channels = declared.min(self.out_ptrs.len());
-            *first = bus(&mut self.out_ptrs, channels);
-        }
+        self.out_ptrs.extend(self.idle_out.iter_mut().map(|side| side.as_mut_ptr()));
+        // Every bus it has is handed over with the channels it is arranged for, as VST3 asks: a
+        // plugin may play nothing until it is.
+        lay(&mut self.in_buses, &mut self.in_ptrs, &self.in_layout);
+        lay(&mut self.out_buses, &mut self.out_ptrs, &self.out_layout);
         let (events, changes, reported) =
             (self.events.as_com_ref::<IEventList>(), self.changes.as_com_ref::<IParameterChanges>(), self.reported.as_com_ref::<IParameterChanges>());
         let mut context = context_of(transport, self.rate);
@@ -1485,10 +1532,10 @@ impl Played for Vst3 {
             processMode: ProcessModes_::kRealtime as i32,
             symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
             numSamples: frames as i32,
-            numInputs: (instance.ins.len().min(16)) as i32,
-            numOutputs: (instance.outs.len().min(16)) as i32,
-            inputs: inputs.as_mut_ptr(),
-            outputs: outputs.as_mut_ptr(),
+            numInputs: self.in_buses.len() as i32,
+            numOutputs: self.out_buses.len() as i32,
+            inputs: self.in_buses.as_mut_ptr(),
+            outputs: self.out_buses.as_mut_ptr(),
             inputParameterChanges: changes.map_or(ptr::null_mut(), |c| c.as_ptr()),
             outputParameterChanges: reported.map_or(ptr::null_mut(), |c| c.as_ptr()),
             inputEvents: events.map_or(ptr::null_mut(), |e| e.as_ptr()),

@@ -35,6 +35,11 @@ const CONTROLLER: TUID = [7; 16];
 /// listed: it is made by its id.
 const BROKEN_PARAMS: TUID = [11; 16];
 const CRASHING_CONTROLLER: TUID = [12; 16];
+/// An instrument with an output for each of sixteen pads and one more, and an effect with a
+/// sidechain input: each plays nothing in a block that does not hand over every bus it has, or
+/// whose sidechain is not silent. Not listed: made by their ids.
+const KIT: TUID = [13; 16];
+const SIDECHAINED: TUID = [14; 16];
 
 thread_local! {
     /// The process context the last block played on this thread was handed, `None` for none.
@@ -51,6 +56,9 @@ struct Stand {
     noted: bool,
     /// The controller class it names, when not the synth's.
     controller: Option<TUID>,
+    /// Its audio input and output buses, the first of each the one played; past those, it writes
+    /// over its inputs, as a plugin may.
+    buses: (i32, i32),
 }
 
 impl Stand {
@@ -59,7 +67,7 @@ impl Stand {
     }
 
     fn naming(instrument: bool, noted: bool, controller: Option<TUID>) -> Stand {
-        Stand { instrument, held: Default::default(), gain: Cell::new(0.5), noted, controller }
+        Stand { instrument, held: Default::default(), gain: Cell::new(0.5), noted, controller, buses: (i32::from(!instrument), 1) }
     }
 }
 
@@ -110,9 +118,9 @@ impl IComponentTrait for Stand {
         // alike everywhere, with no cast that one platform needs and the other finds redundant.
         let is = |media: MediaTypes, direction: BusDirections| i64::from(kind) == i64::from(media) && i64::from(dir) == i64::from(direction);
         if is(MediaTypes_::kAudio, BusDirections_::kOutput) {
-            1
+            self.buses.1
         } else if is(MediaTypes_::kAudio, BusDirections_::kInput) {
-            i32::from(!self.instrument)
+            self.buses.0
         } else if is(MediaTypes_::kEvent, BusDirections_::kInput) {
             i32::from(self.instrument)
         } else {
@@ -179,6 +187,25 @@ impl IAudioProcessorTrait for Stand {
             let data = &*data;
             TOLD.with(|told| told.set(data.processContext.as_ref().copied()));
             let frames = data.numSamples as usize;
+            // Every bus it has, each with its two channels to read or write.
+            let whole = |list: *mut AudioBusBuffers, count: int32, wanted: i32| {
+                count == wanted
+                    && (0..count as usize).all(|b| {
+                        let bus = &*list.add(b);
+                        bus.numChannels == 2 && !bus.__field0.channelBuffers32.is_null() && (0..2).all(|c| !(*bus.__field0.channelBuffers32.add(c)).is_null())
+                    })
+            };
+            let (ins, outs) = self.buses;
+            let extra = || (usize::from(!self.instrument)..ins as usize).flat_map(|b| (0..2).map(move |c| (b, c)));
+            let side = |b: usize, c: usize| std::slice::from_raw_parts_mut(*(*data.inputs.add(b)).__field0.channelBuffers32.add(c), frames);
+            if ins + outs > 2 {
+                if !(whole(data.inputs, data.numInputs, ins) && whole(data.outputs, data.numOutputs, outs))
+                    || extra().any(|(b, c)| side(b, c).iter().any(|x| *x != 0.0))
+                {
+                    return kResultFalse;
+                }
+                extra().for_each(|(b, c)| side(b, c).fill(1.0));
+            }
             let out: &AudioBusBuffers = &*data.outputs;
             let (l, r) = (*out.__field0.channelBuffers32, *out.__field0.channelBuffers32.add(1));
             if !self.instrument {
@@ -527,9 +554,17 @@ impl IPluginFactoryTrait for Factory {
             w if w == SYNTH.map(byte) => (true, Some(CONTROLLER)),
             w if w == HALF.map(byte) => (false, None),
             w if w == BROKEN_PARAMS.map(byte) => (false, Some(CRASHING_CONTROLLER)),
+            w if w == KIT.map(byte) => (true, None),
+            w if w == SIDECHAINED.map(byte) => (false, None),
             _ => return kInvalidArgument,
         };
-        let stand = ComWrapper::new(Stand::naming(instrument, false, controller));
+        let mut stand = Stand::naming(instrument, false, controller);
+        match wanted {
+            w if w == KIT.map(byte) => stand.buses = (0, 17),
+            w if w == SIDECHAINED.map(byte) => stand.buses = (2, 1),
+            _ => {}
+        }
+        let stand = ComWrapper::new(stand);
         let made: Option<*mut c_void> = if iid == IComponent::IID {
             stand.to_com_ptr::<IComponent>().map(|p| p.into_raw().cast())
         } else if iid == IPluginBase::IID {
@@ -612,6 +647,23 @@ fn an_effect_works_on_what_it_is_handed_and_says_how_late_it_is() {
         assert!(l.iter().all(|x| (*x - 0.4).abs() < 1e-6) && r.iter().all(|x| (*x + 0.2).abs() < 1e-6));
     }
     assert_eq!(half.latency(), LATE as usize);
+}
+
+#[test]
+fn a_plugin_with_more_buses_than_are_played_is_handed_every_one() {
+    let _module = module();
+    // Seventeen outputs, more than the host once read.
+    let mut kit = copy(&KIT, &[]);
+    let (mut l, mut r) = (vec![0.0f32; 32], vec![0.0f32; 32]);
+    kit.process(&[Note { at: 0, key: 60, vel: 1.0, touch: Touch::Key }], &Transport::default(), &mut l, &mut r);
+    assert!(l.iter().chain(&r).all(|x| *x > 0.0), "the kit played its note");
+    // A sidechain nobody feeds: silence each block, though the effect wrote over it in the last.
+    let mut ducked = copy(&SIDECHAINED, &[]);
+    for block in 0..2 {
+        let (mut l, mut r) = (vec![0.8f32; 32], vec![-0.4f32; 32]);
+        ducked.process(&[], &Transport::default(), &mut l, &mut r);
+        assert!(l.iter().zip(&r).all(|(a, b)| a.abs() < 0.8 && b.abs() < 0.4), "the effect worked on its input in block {block}");
+    }
 }
 
 #[test]
