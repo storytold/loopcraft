@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use loopcraft_project::PluginKind;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,7 @@ pub const COMMANDS: &[Command] = &[
         Ok(Value::Null)
     }),
     cmd("tools.browserFind", "Browser find", "Tools/Browser find", "Ctrl+F", "query?", find),
+    cmd("file.relink", "Relink missing file", "", "", "from (the saved path), to (replacement file) or page (zero-based candidate page)", relink),
 ];
 
 /// Entries returned for one folder; a bigger folder is cut off there and says so.
@@ -214,6 +216,34 @@ fn find(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// Points everything that plays the file at `from` to the file at `to`: the choice among the files
+/// of a missing file's name that the browser's folders hold.
+fn relink(s: &mut Session, p: &Value) -> Result<Value> {
+    let from = text(p, "from").filter(|f| !f.is_empty()).ok_or_else(|| Error::BadParam("'from' (the path the project plays) is required".into()))?;
+    if p.get("page").is_some() {
+        if p.get("to").is_some() {
+            return Err(Error::BadParam("choose either 'page' or 'to'".into()));
+        }
+        let page = index(p, "page", 0)?;
+        let file = s.missing_files.get(from).ok_or_else(|| Error::NotFound(format!("no pending replacements for {from}")))?;
+        return Ok(json!({"page": page, "pages": file.pages(), "matches": file.page(page)}));
+    }
+    let to = text(p, "to")
+        .filter(|t| t.len() <= loopcraft_project::MAX_PATH)
+        .ok_or_else(|| Error::BadParam("'to' (the path of the file to play instead) is required".into()))?;
+    if !Path::new(to).is_file() {
+        return Err(Error::NotFound(format!("file {to}")));
+    }
+    let impulse = s.project.plugins().any(|p| p.kind == PluginKind::Convolution && p.files().any(|f| f == from));
+    s.relink(from, to)?;
+    let mut warnings = s.load_samples();
+    if impulse {
+        let rate = s.with_renderer(|r| r.sample_rate()) as u32;
+        warnings.extend(s.impulse_warning(to, rate));
+    }
+    Ok(json!({"warnings": warnings}))
+}
+
 /// A part of the plugin database the browser can be asked to open on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -242,10 +272,9 @@ pub fn kind_of(path: &Path) -> &'static str {
 
 /// One entry of a folder: whether it is a folder itself, its name, full path and kind. Hidden
 /// entries and files LoopCraft can do nothing with stay out of the way.
-fn usable(entry: &std::fs::DirEntry) -> Option<(bool, String, String, &'static str)> {
+fn usable(entry: &std::fs::DirEntry, dir: bool) -> Option<(bool, String, String, &'static str)> {
     let name = entry.file_name().to_string_lossy().into_owned();
     let full = entry.path();
-    let dir = full.is_dir();
     let kind = if dir { "folder" } else { kind_of(&full) };
     (!name.starts_with('.') && kind != "other").then(|| (dir, name, full.to_string_lossy().into_owned(), kind))
 }
@@ -256,34 +285,96 @@ fn describe((_, name, path, kind): (bool, String, String, &'static str)) -> Valu
 
 fn list(_: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
-    let mut entries: Vec<_> = std::fs::read_dir(path).map_err(|e| Error::Io(format!("{path}: {e}")))?.flatten().filter_map(|e| usable(&e)).collect();
+    let mut entries: Vec<_> =
+        std::fs::read_dir(path).map_err(|e| Error::Io(format!("{path}: {e}")))?.flatten().filter_map(|e| usable(&e, e.path().is_dir())).collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
     let truncated = entries.len() > MAX_ENTRIES;
     entries.truncate(MAX_ENTRIES);
     Ok(json!({"entries": entries.into_iter().map(describe).collect::<Vec<_>>(), "truncated": truncated}))
 }
 
-/// Up to `limit` files under the added folders whose name contains `query` (lower case), nearest
-/// the top first, and whether the walk stopped before it had seen everything.
-fn find_files(query: &str, limit: usize) -> (Vec<Value>, bool) {
+#[derive(Default)]
+struct Walk {
+    files: Vec<Value>,
+    truncated: bool,
+    limited: bool,
+    unavailable: bool,
+}
+
+/// Where the files a project plays at `paths` may have gone, now they are not there: for each,
+/// the files of its name (any case) under the added folders, nearest the top first, each once.
+/// The folders are walked once for them all. A notice explains why the list may be incomplete.
+pub(crate) fn moved(paths: &[&str]) -> (BTreeMap<String, Arc<Vec<String>>>, Option<&'static str>) {
+    // (A project saved on another system may use either separator.)
+    let name = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
+    let names: std::collections::HashSet<String> = paths.iter().map(|p| name(p)).collect();
+    let mut seen = std::collections::HashSet::new();
+    // Recovery keeps every match within the folder walk's entry budget.
+    let found = walk(|file| names.contains(&file.to_lowercase()), MAX_WALK);
+    let mut notice = if found.limited || found.truncated {
+        Some("Browser search incomplete: folder scan limit reached")
+    } else if found.unavailable {
+        Some("Browser search incomplete: some folders or files could not be read")
+    } else {
+        None
+    };
+    let mut by_name = BTreeMap::<String, Arc<Vec<String>>>::new();
+    for file in found.files {
+        let Some(path) = file["path"].as_str() else { continue };
+        if path.len() > loopcraft_project::MAX_PATH {
+            notice.get_or_insert("Browser search incomplete: some paths are too long");
+        } else {
+            let name = name(path);
+            if seen.insert((name.clone(), std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path)))) {
+                Arc::make_mut(by_name.entry(name).or_default()).push(path.to_string());
+            }
+        }
+    }
+    let mut matches = BTreeMap::new();
+    for path in paths {
+        matches.entry(path.to_string()).or_insert_with(|| by_name.get(&name(path)).cloned().unwrap_or_default());
+    }
+    (matches, notice)
+}
+
+fn walk(hit: impl Fn(&str) -> bool, limit: usize) -> Walk {
     let mut queue: VecDeque<(PathBuf, usize)> = folders().into_iter().map(|f| (PathBuf::from(f), 0)).collect();
-    let (mut found, mut budget) = (Vec::new(), MAX_WALK);
+    let mut result = Walk::default();
+    let mut budget = MAX_WALK;
     while let Some((dir, depth)) = queue.pop_front() {
-        // A folder that cannot be read (gone, or not ours to read) has nothing to offer.
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            if budget == 0 || found.len() >= limit {
-                return (found, true);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            result.unavailable = true;
+            continue;
+        };
+        for entry in entries {
+            if budget == 0 {
+                result.limited = true;
+                return result;
             }
             budget -= 1;
-            match usable(&entry) {
+            let Ok(entry) = entry else {
+                result.unavailable = true;
+                continue;
+            };
+            let Ok(metadata) = entry.path().metadata() else {
+                result.unavailable = true;
+                continue;
+            };
+            match usable(&entry, metadata.is_dir()) {
                 Some((true, ..)) if depth < MAX_DEPTH => queue.push_back((entry.path(), depth + 1)),
-                Some(file) if !file.0 && file.1.to_lowercase().contains(query) => found.push(describe(file)),
+                Some((true, ..)) => result.limited = true,
+                Some(file) if !file.0 && hit(&file.1) => {
+                    if result.files.len() == limit {
+                        result.truncated = true;
+                        return result;
+                    }
+                    result.files.push(describe(file));
+                }
                 _ => {}
             }
         }
     }
-    (found, false)
+    result
 }
 
 /// Everything the browser shows whose name contains the query, whatever the case: patterns,
@@ -307,11 +398,11 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
             )
             .chain(presets::FACTORY.iter().filter(|pr| hit(pr.name)).map(|pr| named(pr.name, "preset", "plugin", json!(pr.kind.id()))))
             .collect();
-    let (files, cut) = find_files(&query, limit.saturating_sub(matches.len()));
-    let truncated = cut || matches.len() > limit;
-    matches.extend(files);
+    let files = walk(hit, limit.saturating_sub(matches.len()));
+    let truncated = files.truncated || matches.len() > limit;
+    matches.extend(files.files);
     matches.truncate(limit);
-    Ok(json!({"matches": matches, "truncated": truncated}))
+    Ok(json!({"matches": matches, "truncated": truncated, "unavailable": files.unavailable, "limited": files.limited}))
 }
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
@@ -406,6 +497,7 @@ mod tests {
         let names: Vec<_> = found["matches"].as_array().unwrap().iter().filter(|m| m["kind"] == "audio").map(|m| m["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["Zebra 808.wav", "soft ZEBRA.WAV"], "any case, any depth, nearest first, only files LoopCraft can use");
         assert_eq!(found["truncated"], false);
+        assert_eq!(found["unavailable"], false);
         assert!(found["matches"].as_array().unwrap().iter().any(|m| m["path"] == wav.as_str()));
         let one = s.execute("browser.search", &json!({"query": "zebra", "limit": 1})).unwrap();
         assert!(one["matches"].as_array().unwrap().len() == 1 && one["truncated"] == true);
@@ -435,9 +527,203 @@ mod tests {
         ] {
             assert!(s.execute(id, &bad).is_err(), "{id} {bad}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let offline = s.execute("browser.search", &json!({"query": "offline-sample-pack"})).unwrap();
+        assert_eq!(offline["matches"], json!([]));
+        assert_eq!(offline["unavailable"], true);
+        assert_eq!(offline["truncated"], false);
         s.execute("browser.removeFolder", &json!({"path": path})).unwrap();
         assert!(!s.can_undo(), "searching and starring are not edits");
+    }
+
+    #[test]
+    fn a_moved_sample_is_found_in_the_browser_folders() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-library-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["old", "Samples/Kicks", "Other/A", "Other/B"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let tone = loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![(0..800).map(|i| (i as f32 * 0.3).sin() * 0.5).collect()] };
+        let wav = loopcraft_audiofile::encode_wav(&tone, loopcraft_audiofile::WavFormat::Pcm16);
+        // (Joined part by part, as a walk of the folders spells them.)
+        let at = |path: &str| path.split('/').fold(dir.clone(), |d, part| d.join(part)).to_string_lossy().into_owned();
+        let (old, moved) = (at("old/Kick.wav"), at("Samples/Kicks/kick.WAV"));
+        std::fs::write(&old, &wav).unwrap();
+        // The two samplers added last.
+        let samples = |s: &Session| s.project.channels.iter().rev().take(2).map(|c| c.plugin.sample.clone()).collect::<Vec<_>>();
+        let warnings = |out: Value| out["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+        // Two samplers share one file, and the project is saved and closed.
+        let mut s = Session::default();
+        s.execute("file.new", &json!({})).unwrap();
+        for _ in 0..2 {
+            s.execute("channel.add", &json!({"kind": "sampler", "sample": old})).unwrap();
+        }
+        let project = s.execute("file.save", &json!({"path": at("song")})).unwrap()["path"].as_str().unwrap().to_string();
+        assert_eq!(samples(&s), [old.clone(), old.clone()]);
+
+        // Gone, and found nowhere: it is reported, as before, and the project is left as it was.
+        s.execute("file.new", &json!({})).unwrap();
+        std::fs::rename(&old, &moved).unwrap();
+        let mut fresh = Session::default();
+        let said = warnings(fresh.execute("file.open", &json!({"path": project})).unwrap());
+        assert!(said.len() == 1 && said[0].starts_with(&format!("{old}: ")), "{said:?}");
+        assert!(samples(&fresh) == [old.clone(), old.clone()] && !fresh.dirty);
+
+        // Moved into an added folder (deeper down, another case): both play it, unasked.
+        std::fs::write(at("Other/notes.txt"), b"x").unwrap();
+        for folder in ["Samples", "Samples/Kicks"] {
+            s.execute("browser.addFolder", &json!({"path": at(folder)})).unwrap();
+        }
+        fresh.execute("channel.add", &json!({"kind": "triple-osc", "at": 0})).unwrap();
+        assert_eq!(samples(&fresh), [old.clone(), old.clone()], "adding a synth leaves missing sample paths alone");
+        fresh.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(samples(&fresh), [old.clone(), old.clone()]);
+        fresh.execute("file.open", &json!({"path": project})).unwrap();
+        assert_eq!(samples(&fresh), [moved.clone(), moved.clone()]);
+        assert!(s.sample(&old).is_some());
+        assert_eq!(warnings(s.execute("file.open", &json!({"path": project})).unwrap()), Vec::<String>::new(), "one file, though two folders reach it");
+        assert_eq!(samples(&s), [moved.clone(), moved.clone()]);
+        assert!(s.sample(&moved).is_some() && s.dirty, "it plays, and the project wants saving");
+        s.execute("file.save", &json!({})).unwrap();
+        // Saved, it opens straight from there, the folders no help any more.
+        s.execute("browser.removeFolder", &json!({"path": at("Samples")})).unwrap();
+        s.execute("browser.removeFolder", &json!({"path": at("Samples/Kicks")})).unwrap();
+        let mut s = Session::default();
+        assert_eq!(warnings(s.execute("file.open", &json!({"path": project})).unwrap()), Vec::<String>::new());
+        assert!(samples(&s) == [moved.clone(), moved.clone()] && !s.dirty);
+
+        // Two different files of its name: they are offered, and nothing is changed until one is chosen.
+        std::fs::rename(&moved, &old).unwrap();
+        s.execute("file.relink", &json!({"from": moved, "to": old})).unwrap();
+        s.execute("file.save", &json!({})).unwrap();
+        std::fs::remove_file(&old).unwrap();
+        let (a, b) = (at("Other/A/kick.wav"), at("Other/B/KICK.wav"));
+        std::fs::write(&a, &wav).unwrap();
+        s.execute("browser.addFolder", &json!({"path": at("Other")})).unwrap();
+        // One visible match cannot establish uniqueness if a subtree was skipped.
+        let deep = (0..=MAX_DEPTH).fold(dir.join("Other"), |d, _| d.join("d"));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("kick.wav"), &wav).unwrap();
+        let opened = s.execute("file.open", &json!({"path": project})).unwrap();
+        assert_eq!(opened["matches"][&old], 1);
+        assert_eq!(s.execute("file.relink", &json!({"from": old, "page": 0})).unwrap()["matches"], json!([a]));
+        assert!(warnings(opened)[0].contains("incomplete"));
+        assert!(samples(&s) == [old.clone(), old.clone()] && !s.dirty);
+        std::fs::remove_dir_all(dir.join("Other/d")).unwrap();
+
+        std::fs::write(&a, b"broken").unwrap();
+        let said = warnings(s.execute("file.open", &json!({"path": project})).unwrap());
+        assert!(said.len() == 1 && said[0].contains(&a), "{said:?}");
+        assert!(samples(&s) == [old.clone(), old.clone()] && !s.dirty);
+        std::fs::write(&b, &wav).unwrap();
+        let said = warnings(s.execute("file.open", &json!({"path": project})).unwrap());
+        assert!(said.len() == 1 && said[0].starts_with(&format!("{old}: ")) && said[0].contains("file.relink"), "{said:?}");
+        let page = s.execute("file.relink", &json!({"from": old, "page": 0})).unwrap();
+        let choices = page["matches"].as_array().unwrap();
+        assert!(choices.contains(&json!(a)) && choices.contains(&json!(b)));
+        assert!(samples(&s) == [old.clone(), old.clone()] && !s.dirty);
+        let error = s.execute("file.relink", &json!({"from": old, "to": a})).unwrap_err();
+        assert!(error.to_string().contains(&a));
+        assert!(samples(&s) == [old.clone(), old.clone()] && !s.dirty);
+        let out = s.execute("file.relink", &json!({"from": old, "to": b})).unwrap();
+        assert_eq!(warnings(out), Vec::<String>::new());
+        assert!(samples(&s) == [b.clone(), b.clone()] && s.sample(&b).is_some() && s.dirty);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(samples(&s), [old.clone(), old.clone()], "a choice is undone as one step");
+
+        for bad in [json!({"to": b}), json!({"from": old}), json!({"from": old, "to": at("Other/C/kick.wav")}), json!({"from": at("nothing.wav"), "to": b})] {
+            assert!(s.execute("file.relink", &bad).is_err(), "{bad}");
+        }
+        s.execute("browser.removeFolder", &json!({"path": at("Other")})).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_paths_share_candidate_storage_and_page_the_last_match() {
+        use loopcraft_project::{Channel, Plugin, Project};
+
+        let dir = std::env::temp_dir().join(format!("loopcraft-recovery-pages-{}", std::process::id()));
+        let audio = loopcraft_dsp::AudioBuffer { sample_rate: 48000, channels: vec![vec![0.0; 128]] };
+        let wav = loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm16);
+        let packs = dir.join("packs");
+        for i in 0..65 {
+            let pack = packs.join(i.to_string());
+            std::fs::create_dir_all(&pack).unwrap();
+            std::fs::write(pack.join("kick.wav"), &wav).unwrap();
+        }
+        let mut project = Project::default();
+        for i in 0..100 {
+            let mut plugin = Plugin::new(PluginKind::Sampler);
+            plugin.sample = dir.join("gone").join(i.to_string()).join("kick.wav").to_str().unwrap().to_owned();
+            project.add_channel(Channel { plugin, ..Channel::default() }).unwrap();
+        }
+        let from = project.channels.last().unwrap().plugin.sample.clone();
+        let mut s = Session::new(project);
+        let saved = s.execute("file.save", &json!({"path": dir.join("test")})).unwrap();
+        s.execute("browser.addFolder", &json!({"path": packs})).unwrap();
+        let opened = s.execute("file.open", &json!({"path": saved["path"]})).unwrap();
+        let counts = opened["matches"].as_object().unwrap();
+        assert_eq!(counts.len(), 100);
+        assert!(counts.values().all(|n| n == &json!(65)));
+        assert!(opened["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).all(|w| !w.contains(packs.to_str().unwrap())));
+        let candidates = &s.missing_files[&from].candidates;
+        assert!(s.missing_files.values().all(|file| Arc::ptr_eq(candidates, &file.candidates)));
+        let first = s.execute("file.relink", &json!({"from": from, "page": 0})).unwrap();
+        let pages = first["pages"].as_u64().unwrap();
+        assert!(pages > 1 && first["matches"].as_array().unwrap().len() < 65);
+        let last = s.execute("file.relink", &json!({"from": from, "page": pages - 1})).unwrap();
+        let to = last["matches"].as_array().unwrap().last().unwrap();
+        assert!(s.execute("file.relink", &json!({"from": from, "page": -1})).is_err());
+        assert!(s.execute("file.relink", &json!({"from": from, "page": 0, "to": to})).is_err());
+        assert_eq!(s.execute("file.relink", &json!({"from": from, "page": pages})).unwrap()["matches"], json!([]));
+        s.execute("file.relink", &json!({"from": from, "to": to})).unwrap();
+        assert_eq!(s.project.channels.last().unwrap().plugin.sample, to.as_str().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn choosing_a_silent_impulse_reports_the_reverb_fallback() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-relinked-impulse-{}", std::process::id()));
+        let from = dir.join("old").join("hall.wav");
+        let mut s = Session::default();
+        s.execute("mixer.addEffect", &json!({"insert": 1, "kind": "convolution"})).unwrap();
+        s.execute("mixer.effect", &json!({"insert": 1, "slot": 0, "sample": from})).unwrap();
+        for (pack, value) in [("silent", 0.0), ("echo", 0.5)] {
+            let folder = dir.join(pack);
+            std::fs::create_dir_all(&folder).unwrap();
+            let impulse = loopcraft_dsp::AudioBuffer { sample_rate: 48000, channels: vec![vec![value; 128]] };
+            std::fs::write(folder.join("hall.wav"), loopcraft_audiofile::encode_wav(&impulse, loopcraft_audiofile::WavFormat::Pcm16)).unwrap();
+        }
+        let saved = s.execute("file.save", &json!({"path": dir.join("project")})).unwrap();
+        s.execute("browser.addFolder", &json!({"path": dir})).unwrap();
+        let opened = s.execute("file.open", &json!({"path": saved["path"]})).unwrap();
+        assert_eq!(opened["matches"][from.to_str().unwrap()], 2);
+        let to = dir.join("silent").join("hall.wav");
+        let result = s.execute("file.relink", &json!({"from": from, "to": to})).unwrap();
+        let warnings = result["warnings"].as_array().unwrap();
+        assert!(warnings.iter().filter_map(Value::as_str).any(|w| w.contains(to.to_str().unwrap()) && w.contains("synthesised space")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn differently_named_symlinks_are_candidates_for_each_name() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-recovery-alias-{}", std::process::id()));
+        let pack = dir.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let (kick, drum) = (pack.join("kick.wav"), pack.join("drum.wav"));
+        std::fs::write(&kick, b"sample").unwrap();
+        std::os::unix::fs::symlink(&kick, &drum).unwrap();
+        let mut s = Session::default();
+        for root in [&dir, &pack] {
+            s.execute("browser.addFolder", &json!({"path": root})).unwrap();
+        }
+        let (found, notice) = moved(&["old/kick.wav", "old/drum.wav"]);
+        assert!(notice.is_none());
+        assert_eq!(found["old/kick.wav"].as_slice(), [kick.to_str().unwrap()]);
+        assert_eq!(found["old/drum.wav"].as_slice(), [drum.to_str().unwrap()]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

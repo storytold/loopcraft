@@ -468,7 +468,8 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     let project: Project = serde_json::from_slice(&bytes).map_err(|e| Error::Io(format!("{path} is not a LoopCraft project: {e}")))?;
     let warnings = s.replace_project(project, Some(path.to_string()));
     prefs::remember(s, path);
-    Ok(json!({"warnings": warnings}))
+    let matches: serde_json::Map<_, _> = s.missing_files.iter().map(|(from, file)| (from.clone(), json!(file.candidates.len()))).collect();
+    Ok(json!({"warnings": warnings, "matches": matches}))
 }
 
 /// Never falls back to the open project's own file, as [`file_save`] does without a path.

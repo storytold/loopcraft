@@ -4,6 +4,7 @@
 //! [`Session::execute`]. Nothing here depends on a UI toolkit.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
@@ -322,6 +323,26 @@ fn prune(project: &mut Arc<Project>) {
 const UNDO_LIMIT: usize = 200;
 pub const DEFAULT_SAMPLE_RATE: f32 = 48000.0;
 
+/// Pending recovery for one saved path. Paths with the same basename share their candidates.
+pub struct MissingFile {
+    candidates: Arc<Vec<String>>,
+    pub search_notice: Option<&'static str>,
+    pub error: Option<String>,
+    pub current_page: usize,
+}
+
+impl MissingFile {
+    const PAGE_SIZE: usize = 16;
+
+    pub fn pages(&self) -> usize {
+        self.candidates.len().div_ceil(Self::PAGE_SIZE)
+    }
+
+    pub fn page(&self, page: usize) -> &[String] {
+        self.candidates.chunks(Self::PAGE_SIZE).nth(page).unwrap_or_default()
+    }
+}
+
 pub struct Session {
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
@@ -335,6 +356,8 @@ pub struct Session {
     /// Shared with the audio callback.
     pub renderer: Arc<Mutex<Renderer>>,
     bank: Arc<SampleBank>,
+    /// Missing paths in the opened project and the Browser files available to choose from.
+    pub missing_files: BTreeMap<String, MissingFile>,
     /// The stretched sampler audio waiting to be made for the renderer.
     restretch: Arc<Mutex<stretch::Restretch>>,
     /// Selected pattern, channel and mixer insert.
@@ -417,6 +440,7 @@ impl Session {
             redo: Vec::new(),
             track_edits: 0,
             bank,
+            missing_files: BTreeMap::new(),
             restretch: Arc::default(),
             pattern: 0,
             channel: 0,
@@ -542,34 +566,103 @@ impl Session {
         if self.song_mode { loopcraft_audio::song_secs(&self.project, tick) } else { tick * loopcraft_audio::ticks_to_secs(&self.project, 1) }
     }
 
-    /// Decodes every file a plugin plays (audio, a SoundFont for its player, a convolution
-    /// reverb's impulse response) that isn't in the bank yet. Missing or unreadable files stay
-    /// silent (a reverb plays its synthesised space) and are reported, never fatal.
+    /// Search the Browser folders on project open. Report unresolved paths once, along with any choices.
+    fn recover_files(&mut self) -> BTreeMap<String, String> {
+        let gone: Vec<&str> = self
+            .project
+            .plugins()
+            .flat_map(Plugin::files)
+            .filter(|path| !self.bank.contains_key(*path) && !self.bank.fonts.contains_key(*path) && !std::path::Path::new(path).exists())
+            .map(String::as_str)
+            .collect();
+        let mut warnings = BTreeMap::new();
+        if gone.is_empty() {
+            return warnings;
+        }
+        let (moved, search_notice) = library::moved(&gone);
+        for (path, candidates) in moved {
+            let mut error = None;
+            let warning = match candidates.as_slice() {
+                [to] if search_notice.is_none() => match self.relink(&path, to) {
+                    Ok(()) => continue,
+                    Err(e) => {
+                        let message = e.to_string();
+                        error = Some(message.clone());
+                        message
+                    }
+                },
+                [] => match search_notice {
+                    Some(reason) => format!("{path}: missing; {reason}"),
+                    None => continue,
+                },
+                files => {
+                    let reason = search_notice.unwrap_or("multiple matches");
+                    format!("{path}: missing; {reason}, use file.relink to choose among {} candidates", files.len())
+                }
+            };
+            if !candidates.is_empty() {
+                self.missing_files.insert(path.clone(), MissingFile { candidates, search_notice, error, current_page: 0 });
+            }
+            warnings.insert(path, warning);
+        }
+        warnings
+    }
+
+    /// Decode the files at their current paths, without changing the project.
     pub(crate) fn load_samples(&mut self) -> Vec<String> {
+        self.load_files(BTreeMap::new())
+    }
+
+    fn load_files(&mut self, reported: BTreeMap<String, String>) -> Vec<String> {
         let (mut problems, mut tried) = (Vec::new(), std::collections::BTreeSet::new());
         let project = self.project.clone();
         for (plugin, path) in project.plugins().flat_map(|plugin| plugin.files().map(move |path| (plugin, path))) {
             let font = plugin.kind == PluginKind::SoundFont;
-            // (A file that several pads or channels play is read, and reported, once.)
-            if if font { self.bank.fonts.contains_key(path) } else { self.bank.contains_key(path) } || !tried.insert((path, font)) {
+            if reported.contains_key(path) {
                 continue;
             }
-            let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-            let loaded = crate::read_file(path).map_err(|e| e.to_string()).and_then(|bytes| {
-                if font {
-                    loopcraft_audiofile::parse_sf2(&bytes).map(|parsed| self.add_soundfont(path, parsed))
-                } else {
-                    // The markers a WAV file holds are where a Slicer in Markers mode cuts it.
-                    let markers = loopcraft_audiofile::wav_markers(&bytes);
-                    loopcraft_audiofile::decode(bytes, ext.as_deref()).map(|buf| self.add_marked_sample(path, buf, markers))
-                }
-                .map_err(|e| e.to_string())
-            });
-            if let Err(e) = loaded {
-                problems.push(format!("{path}: {e}"));
+            let held = if font { self.bank.fonts.contains_key(path) } else { self.bank.contains_key(path) };
+            if !held
+                && tried.insert((path, font))
+                && let Err(e) = self.decode_file(path, font)
+            {
+                problems.push(e.to_string());
             }
         }
+        problems.extend(reported.into_values());
         problems
+    }
+
+    fn decode_file(&mut self, path: &str, font: bool) -> Result<()> {
+        let failed = |e: String| Error::Io(format!("{path}: {e}"));
+        let bytes = crate::read_file(path).map_err(|e| failed(e.to_string()))?;
+        if font {
+            let parsed = loopcraft_audiofile::parse_sf2(&bytes).map_err(|e| failed(e.to_string()))?;
+            self.add_soundfont(path, parsed);
+        } else {
+            let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+            let markers = loopcraft_audiofile::wav_markers(&bytes);
+            let buf = loopcraft_audiofile::decode(bytes, ext.as_deref()).map_err(|e| failed(e.to_string()))?;
+            self.add_marked_sample(path, buf, markers);
+        }
+        Ok(())
+    }
+
+    /// Decode the replacement for every kind of consumer before changing their shared path.
+    pub(crate) fn relink(&mut self, from: &str, to: &str) -> Result<()> {
+        let kinds: std::collections::BTreeSet<_> =
+            self.project.plugins().filter(|p| p.files().any(|f| f == from)).map(|p| p.kind == PluginKind::SoundFont).collect();
+        if kinds.is_empty() {
+            return Err(Error::NotFound(format!("nothing in the project plays {from}")));
+        }
+        for font in kinds {
+            self.decode_file(to, font)?;
+        }
+        for file in self.edit().plugins_mut().flat_map(Plugin::files_mut).filter(|f| *f == from) {
+            *file = to.to_string();
+        }
+        self.missing_files.remove(from);
+        Ok(())
     }
 
     /// [`Session::load_samples`], and then a warning for each impulse response of `plugins` (the
@@ -577,21 +670,26 @@ impl Session {
     /// played, or not at the output's rate, whether its file was read now or was in the bank
     /// already. A file is reported once.
     pub(crate) fn load_impulses(&mut self, plugins: &[Plugin]) -> Vec<String> {
-        let mut problems = self.load_samples();
+        self.load_project_files(plugins, BTreeMap::new())
+    }
+
+    fn load_project_files(&mut self, plugins: &[Plugin], reported: BTreeMap<String, String>) -> Vec<String> {
+        let mut problems = self.load_files(reported);
         let rate = self.with_renderer(|r| r.sample_rate()) as u32;
         for path in plugins.iter().filter(|p| p.kind == PluginKind::Convolution).flat_map(Plugin::files) {
             let told = format!("{path}: ");
-            let why = self.bank.get(path).and_then(|audio| {
-                loopcraft_audio::unplayable_impulse(audio)
-                    .or_else(|| loopcraft_audio::impulse_rate_problem(audio.sample_rate, rate).map(|why| format!("{why}; the synthesised space plays")))
-            });
-            if let Some(why) = why
-                && !problems.iter().any(|p| p.starts_with(&told))
-            {
-                problems.push(format!("{told}{why}"));
+            if !problems.iter().any(|p| p.starts_with(&told)) {
+                problems.extend(self.impulse_warning(path, rate));
             }
         }
         problems
+    }
+
+    fn impulse_warning(&self, path: &str, rate: u32) -> Option<String> {
+        let audio = self.bank.get(path)?;
+        let why = loopcraft_audio::unplayable_impulse(audio)
+            .or_else(|| loopcraft_audio::impulse_rate_problem(audio.sample_rate, rate).map(|why| format!("{why}; the synthesised space plays")))?;
+        Some(format!("{path}: {why}"))
     }
 
     /// Registers decoded audio under `name` (the web app and tests have no file system).
@@ -701,6 +799,18 @@ impl Session {
         prune(&mut self.project);
         self.undo.clear();
         self.redo.clear();
+        // A cached decode from the previous project must not hide a missing file on disk.
+        if path.is_some() {
+            for file in self.project.plugins().flat_map(Plugin::files) {
+                if (self.bank.contains_key(file) || self.bank.fonts.contains_key(file)) && !std::path::Path::new(file).is_file() {
+                    let bank = Arc::make_mut(&mut self.bank);
+                    bank.remove(file);
+                    bank.fonts.remove(file);
+                    bank.markers.remove(file);
+                    bank.onsets.remove(file);
+                }
+            }
+        }
         self.path = path;
         self.dirty = false;
         self.controllers.forget();
@@ -714,8 +824,13 @@ impl Session {
         self.live.follow_patterns(&|_| None);
         autoedit::forget(self);
         // Its reverbs' impulse responses are checked whether they are read now or were in the bank.
-        let reverbs: Vec<Plugin> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();
-        warnings.extend(self.load_impulses(&reverbs));
+        let opened = self.project.clone();
+        self.missing_files.clear();
+        let reported = if self.path.is_some() { self.recover_files() } else { BTreeMap::new() };
+        let reverbs: Vec<_> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();
+        warnings.extend(self.load_project_files(&reverbs, reported));
+        // Samples found in the browser's folders changed where the project points: saving keeps that.
+        self.dirty = !Arc::ptr_eq(&opened, &self.project);
         warnings
     }
 
