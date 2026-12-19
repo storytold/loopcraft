@@ -1168,6 +1168,37 @@ impl State {
 pub struct Dialog {
     pub tool: String,
     pub params: serde_json::Map<String, Value>,
+    /// The notes the dialog was opened on, for Properties: its Apply acts on them, whatever is
+    /// selected or shown by then, and the dialog closes once any of them changes or is gone. `None`
+    /// for the tools, which act on what the piano roll's tools act on when applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<Target>,
+}
+
+/// Some of one channel's notes in one pattern, by place, as they were when picked.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Target {
+    /// The channel, by id: the same channel however the rack is reordered.
+    pub channel: u32,
+    pub pattern: usize,
+    /// Each note's index in the channel's notes, and the note.
+    pub notes: Vec<(usize, Note)>,
+}
+
+impl Target {
+    /// The channel's place in the rack while each note is still in its place as it was; `None`
+    /// once any has changed or gone (or its channel or pattern has).
+    pub fn live(&self, project: &loopcraft_project::Project) -> Option<usize> {
+        let place = project.channels.iter().position(|c| c.id == self.channel)?;
+        let notes = project.patterns.get(self.pattern)?.notes.get(&self.channel);
+        self.notes.iter().all(|(i, n)| notes.and_then(|notes| notes.get(*i)) == Some(n)).then_some(place)
+    }
+
+    /// The notes' indexes, as a note command takes them.
+    pub fn indexes(&self) -> Vec<usize> {
+        self.notes.iter().map(|(i, _)| *i).collect()
+    }
 }
 
 #[cfg(test)]
@@ -1187,6 +1218,34 @@ mod tests {
                 assert!(params(id).contains(&format!("{name}?")), "{id} does not name {name}");
             }
         }
+    }
+
+    #[test]
+    fn a_target_is_live_while_its_notes_keep_their_places_and_follows_its_channel_in_the_rack() {
+        let s = session(&[(0, 96, 60), (192, 96, 64)]);
+        let id = s.project.channels[0].id;
+        let on = Target { channel: id, pattern: 0, notes: vec![(1, s.project.patterns[0].notes[&id][1].clone())] };
+        assert_eq!((on.live(&s.project), on.indexes()), (Some(0), vec![1]));
+        // A note added after it, and its channel moved down the rack: still its note, where the
+        // channel is now.
+        let moved = || {
+            let mut s = session(&[(0, 96, 60), (192, 96, 64)]);
+            run(&mut s, "note.add", json!({"start": 384, "key": 67}));
+            run(&mut s, "channel.moveDown", json!({"channel": 0}));
+            s
+        };
+        assert_eq!(on.live(&moved().project), Some(1));
+        // Its note changed, or gone from its place (the note before it deleted), or its channel gone.
+        for (id, p) in [
+            ("note.props", json!({"channel": 1, "indexes": [1], "velocity": 0.5})),
+            ("note.remove", json!({"channel": 1, "index": 0})),
+            ("channel.remove", json!({"channel": 1})),
+        ] {
+            let mut changed = moved();
+            run(&mut changed, id, p);
+            assert_eq!(on.live(&changed.project), None, "after {id}");
+        }
+        assert_eq!(Target { pattern: 9, ..on }.live(&s.project), None, "a pattern that is not there");
     }
 
     /// A session whose selected channel holds `notes` as (start, len, key).

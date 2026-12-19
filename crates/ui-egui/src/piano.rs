@@ -765,9 +765,11 @@ fn tool_items(app: &mut LoopcraftApp, ui: &mut Ui, grid: u32, scale: Option<(u8,
     pick
 }
 
-/// Opens the properties of the selection: one note's own values to set, or the amounts to change
-/// several notes (every note, when none is selected) by.
-fn open_props(app: &mut LoopcraftApp, notes: &[Note]) {
+/// Opens the properties of the selection of `notes`, the notes of the channel (by id) `channel`
+/// in `pattern`: one note's own values to set, or the amounts to change several notes (those in
+/// the time selection, else every note, when none is selected) by. The dialog keeps to those notes
+/// ([`Dialog::on`](loopcraft_engine::pianoroll::Dialog::on)).
+fn open_props(app: &mut LoopcraftApp, channel: u32, pattern: usize, notes: &[Note]) {
     let one = match *app.piano.selected {
         [i] => notes.get(i),
         _ => None,
@@ -778,6 +780,15 @@ fn open_props(app: &mut LoopcraftApp, notes: &[Note]) {
             pianotools::open(app, PROPS, &own);
         }
         None => pianotools::open(app, PROPS_MANY, &Value::Null),
+    }
+    let indexes = match (&*app.piano.selected, app.session.view.piano.range) {
+        ([], Some(range)) => in_range(notes, range),
+        ([], None) => (0..notes.len()).collect(),
+        (chosen, _) => chosen.to_vec(),
+    };
+    let on = loopcraft_engine::pianoroll::Target { channel, pattern, notes: indexes.into_iter().filter_map(|i| Some((i, notes.get(i)?.clone()))).collect() };
+    if let Some(dialog) = &mut app.session.view.piano.dialog {
+        dialog.on = Some(on);
     }
 }
 
@@ -828,6 +839,22 @@ impl LoopcraftApp {
             self.piano.selected.extend(indexes_of(&result));
         }
         // Run from the tools' dialog as well as from the roll: the selection is in line either way.
+        self.piano.held.keep(&self.session.project);
+        true
+    }
+
+    /// Runs a Properties dialog's command on the notes `on` it was opened on, in their channel and
+    /// pattern, whatever is selected or shown now. Returns whether the command went through: never
+    /// once any of those notes has changed or gone (their places may hold other notes by then).
+    pub(crate) fn target_tool(&mut self, on: &loopcraft_engine::pianoroll::Target, command: &str, mut params: serde_json::Map<String, Value>) -> bool {
+        let Some(channel) = on.live(&self.session.project) else { return false };
+        params.extend([("channel".to_string(), json!(channel)), ("pattern".to_string(), json!(on.pattern)), ("indexes".to_string(), json!(on.indexes()))]);
+        let Some(result) = self.exec(command, Value::Object(params)) else { return false };
+        // A command that removed notes renumbered the rest: in its channel, the selection is not
+        // known any more.
+        if result["removed"].as_u64().unwrap_or(0) > 0 && channel == self.session.channel && on.pattern == self.session.pattern {
+            self.piano.selected.clear();
+        }
         self.piano.held.keep(&self.session.project);
         true
     }
@@ -2206,7 +2233,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         // The notes as this frame left them: a resize let go in it has changed their lengths.
         Some(Pick::Props(None)) => {
             let live = channel_notes(&app.session.project, pattern, ch.id).cloned().unwrap_or_default();
-            open_props(app, &live);
+            open_props(app, ch.id, pattern, &live);
         }
         // A click that asked about notes has them, in its channel, for the dialog to act on,
         // whatever a click after it in the frame did: a Draw click clears the selection, a click on
@@ -2223,7 +2250,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     app.exec("channel.select", json!({"channel": place}));
                 }
                 app.piano.select(kept, &app.session.project);
-                open_props(app, &live);
+                open_props(app, asked.channel, asked.pattern, &live);
                 // A press made after the click in its frame and still held is given up, as Escape
                 // gives up a resize: dragged on, it would move the selection Properties acts on.
                 if down {
@@ -2741,6 +2768,147 @@ mod tests {
         h.state_mut().exec("note.add", json!({"start": 960, "key": 72}));
         h.run_steps(1);
         assert!(notes(&h).len() == 3 && h.state().piano.selected.is_empty());
+    }
+
+    /// Feeds `events` one a frame, as slow hands make them, or as one batch of input, which
+    /// [`LoopcraftApp::pace_input`] hands over a click a frame; then lets the frames after run.
+    fn feed(h: &mut Harness<'_, LoopcraftApp>, events: Vec<egui::Event>, batched: bool) {
+        if batched {
+            batch_with(h, events, |_| {});
+            return;
+        }
+        for event in events {
+            h.event(event);
+            h.run_steps(1);
+        }
+        h.run_steps(2);
+    }
+
+    /// An Alt+click at `at`: pressed and let go with Alt held.
+    fn alt_click(at: Pos2) -> Vec<egui::Event> {
+        let alt = Modifiers::ALT;
+        vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::ModifiersChanged(alt),
+            button(at, true, alt),
+            button(at, false, alt),
+            egui::Event::ModifiersChanged(Modifiers::NONE),
+        ]
+    }
+
+    /// A press at the first point of `path`, moved through the rest and let go at its end.
+    fn drag_events(path: &[Pos2]) -> Vec<egui::Event> {
+        let (Some(&from), Some(&to)) = (path.first(), path.last()) else { return Vec::new() };
+        let moves = path.iter().skip(1).map(|&at| egui::Event::PointerMoved(at));
+        [egui::Event::PointerMoved(from), button(from, true, Modifiers::NONE)].into_iter().chain(moves).chain([button(to, false, Modifiers::NONE)]).collect()
+    }
+
+    #[test]
+    fn properties_applies_to_its_note_after_another_note_is_resized() {
+        for batched in [false, true] {
+            let mut h = harness();
+            h.state_mut().exec("note.add", json!({"start": 0, "key": 60, "len": 96}));
+            h.state_mut().exec("note.add", json!({"start": 192, "key": 64, "len": 96}));
+            h.run_steps(2);
+            // Alt+click the first note for its properties, then drag the second note's end across
+            // grid lines, which selects that note.
+            let mut events = alt_click(cell(&h, 40.0, 60));
+            events.extend(drag_events(&[cell(&h, 285.0, 64), cell(&h, 360.0, 64), cell(&h, 430.0, 64)]));
+            feed(&mut h, events, batched);
+            let resized = notes(&h);
+            assert_eq!((resized[0], resized[1].0), ((0, 96, 60), 192), "the second note is resized (batched: {batched}): {resized:?}");
+            assert!(resized[1].1 > 96 && h.state().piano.selected == [1], "and selected (batched: {batched}): {resized:?}");
+            assert_eq!(props_dialog(&h), Some((PROPS.to_string(), Some(96))), "the first note's properties stay open (batched: {batched})");
+            apply_velocity(&mut h, 0.25);
+            assert_eq!(notes(&h), resized, "no note moves or changes length (batched: {batched})");
+            let vels = vels_of(&h, 0);
+            assert!(vels[0] == 0.25 && vels[1] != 0.25, "Apply edits the Alt-clicked note alone (batched: {batched}): {vels:?}");
+        }
+    }
+
+    #[test]
+    fn properties_applies_to_its_note_on_its_channel_after_another_channel_is_selected() {
+        // Another channel selected from the rack (as its command), or by a click on one of its
+        // ghost notes: by hand, or in the batch of input the Alt+click came in.
+        for (ghost, batched) in [(false, false), (true, false), (true, true)] {
+            let mut h = harness();
+            h.state_mut().exec("note.add", json!({"start": 0, "key": 60, "len": 96}));
+            for (start, key) in [(192, 64), (384, 67)] {
+                h.state_mut().exec("note.add", json!({"channel": 2, "start": start, "key": key, "len": 48}));
+            }
+            h.run_steps(2);
+            let mut events = alt_click(cell(&h, 40.0, 60));
+            if ghost {
+                click(&mut h, "piano.ghosts.lock");
+                let at = cell(&h, 210.0, 64);
+                events.extend([egui::Event::PointerMoved(at), button(at, true, Modifiers::NONE), button(at, false, Modifiers::NONE)]);
+            }
+            feed(&mut h, events, batched);
+            if !ghost {
+                h.state_mut().exec("channel.select", json!({"channel": 2}));
+                h.run_steps(2);
+            }
+            let case = format!("ghost: {ghost}, batched: {batched}");
+            assert_eq!(h.state().session.channel, 2, "the other channel is selected ({case})");
+            assert_eq!(props_dialog(&h), Some((PROPS.to_string(), Some(96))), "the first note's properties stay open ({case})");
+            let theirs = notes(&h);
+            apply_velocity(&mut h, 0.25);
+            assert_eq!(notes(&h), theirs, "the other channel's notes keep their places ({case})");
+            assert!(vels_of(&h, 2).iter().all(|&v| v != 0.25), "and their velocities ({case})");
+            assert_eq!(vels_of(&h, 0), [0.25], "Apply edits the Alt-clicked note, on its channel ({case})");
+        }
+    }
+
+    #[test]
+    fn properties_closes_once_its_note_is_resized_or_deleted() {
+        let key = |pressed| egui::Event::Key { key: Key::Delete, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        for (delete, batched) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut h = harness();
+            h.state_mut().exec("note.add", json!({"start": 0, "key": 60, "len": 96}));
+            h.state_mut().exec("note.add", json!({"start": 192, "key": 64, "len": 96}));
+            h.run_steps(2);
+            // Alt+click the first note, then drag its own end across grid lines, or press Delete
+            // (which takes the selection the Alt+click made) with the pointer on the grid.
+            let mut events = alt_click(cell(&h, 40.0, 60));
+            if delete {
+                events.extend([egui::Event::PointerMoved(cell(&h, 20.0, 82)), key(true), key(false)]);
+            } else {
+                events.extend(drag_events(&[cell(&h, 93.0, 60), cell(&h, 120.0, 60), cell(&h, 141.0, 60)]));
+            }
+            feed(&mut h, events, batched);
+            let case = format!("delete: {delete}, batched: {batched}");
+            let left = notes(&h);
+            if delete {
+                assert_eq!(left, [(192, 96, 64)], "the Alt-clicked note is deleted ({case})");
+            } else {
+                assert!(left[0].1 > 96 && left[1] == (192, 96, 64), "the Alt-clicked note is resized ({case}): {left:?}");
+            }
+            assert_eq!(props_dialog(&h), None, "Properties closes: its Apply would write the old values onto other notes ({case})");
+            assert!(h.state().status.contains("closed"), "and says why ({case}): {}", h.state().status);
+            assert_eq!(notes(&h), left, "nothing else changes ({case})");
+        }
+    }
+
+    #[test]
+    fn properties_of_several_notes_applies_to_those_after_the_selection_changes() {
+        let mut h = harness();
+        for start in [0, 96, 192] {
+            h.state_mut().exec("note.add", json!({"start": start, "key": 60, "len": 48}));
+        }
+        h.run_steps(2);
+        h.state_mut().piano.selected = vec![0, 1];
+        h.run_steps(1);
+        click(&mut h, "piano.tools");
+        click_tool(&mut h, "Properties… (Alt+click a note)");
+        assert_eq!(props_dialog(&h).map(|d| d.0).as_deref(), Some(PROPS_MANY), "the selection's properties");
+        assert_eq!(h.state().piano.selected, [0, 1], "opened on the two notes");
+        // Another note selected while the dialog is open; then a change by a step, applied.
+        h.state_mut().piano.selected = vec![2];
+        h.run_steps(1);
+        click(&mut h, "piano.dialog.start.more");
+        click(&mut h, "piano.dialog.go");
+        assert_eq!(h.state().session.view.piano.dialog, None, "applied: {}", h.state().status);
+        assert_eq!(notes(&h).iter().map(|n| n.0).collect::<Vec<_>>(), [6, 102, 192], "the notes it was opened on move, the one selected since stays");
     }
 
     /// A drag with `button` from `from` to `to` in `steps` movements, a frame for each.
@@ -4759,11 +4927,14 @@ mod tests {
         session.project.patterns[0].notes.get(&id).into_iter().flatten().map(|n| n.vel).collect()
     }
 
-    /// Applies the open Properties dialog with the velocity set to `vel`, as its Apply button does.
+    /// Applies the open Properties dialog with the velocity set to `vel`, by its Apply button.
     fn apply_velocity(h: &mut Harness<'_, LoopcraftApp>, vel: f32) {
-        let mut params = h.state().session.view.piano.dialog.as_ref().map(|d| d.params.clone()).unwrap_or_default();
-        params.insert("velocity".to_string(), json!(vel));
-        assert!(h.state_mut().note_tool("note.props", Value::Object(params)), "{}", h.state().status);
+        if let Some(dialog) = &mut h.state_mut().session.view.piano.dialog {
+            dialog.params.insert("velocity".to_string(), json!(vel));
+        }
+        h.run_steps(1);
+        click(h, "piano.dialog.go");
+        assert!(h.state().session.view.piano.dialog.is_none(), "applied: {}", h.state().status);
     }
 
     #[test]
