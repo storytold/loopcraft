@@ -18,7 +18,7 @@ use loopcraft_project::{CLIP_GAIN_DB, Channel, ClipSource, FadeCurve, Project, S
 use serde_json::{Value, json};
 
 use crate::theme::{self as t, font, line};
-use crate::widgets::{self, Icon};
+use crate::widgets::{self, Icon, MiddleDrag};
 use crate::{LoopcraftApp, autocurve, focus, markerlane, overview, rack, tempolane};
 
 /// The pattern picker's width, and the least it gives way to in a narrow playlist.
@@ -1893,7 +1893,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let (name, param) = if out { ("fadeOut", "fade_out") } else { ("fadeIn", "fade_in") };
         let hint = "Fade: drag along the clip to set how long it takes; Alt+drag up bends it to equal power, down to an S, back level to a straight line";
         let resp = widgets::hit(app, ui, &format!("playlist.clip{i}.{name}"), handle, Sense::drag(), hint);
-        if resp.hovered() || resp.dragged() {
+        if resp.hovered() || resp.dragged_by(PointerButton::Primary) {
             ui.ctx().set_cursor_icon(if alt { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
         }
         let Some(i) = now_at(i) else { continue };
@@ -1919,21 +1919,18 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             continue;
         }
         let Some(i) = now_at(i) else { continue };
-        let Some(gain) = project.clips.get(i).map(|c| c.audio.gain).filter(|_| resp.hovered() || resp.dragged() || resp.double_clicked()) else { continue };
+        let held = resp.dragged_by(PointerButton::Primary);
+        let Some(gain) = project.clips.get(i).map(|c| c.audio.gain).filter(|_| resp.hovered() || held || resp.double_clicked()) else { continue };
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         // The level it is at, over the handle.
         let said = g.layout_no_wrap(format!("{gain:+.1} dB"), font(9.5), t::TEXT());
         let plate = Align2::CENTER_BOTTOM.anchor_size(handle.center_top() - vec2(0.0, 4.0), said.size());
         g.rect_filled(plate.expand(2.0), 2.0, t::INSET());
         g.galley(plate.min, said, t::TEXT());
-        if resp.drag_started() {
+        if resp.drag_started_by(PointerButton::Primary) {
             app.playlist.gain_grab = gain;
         }
-        let dragged = resp
-            .interact_pointer_pos()
-            .filter(|_| resp.dragged_by(PointerButton::Primary))
-            .zip(ui.input(|i| i.pointer.press_origin()))
-            .map(|(at, from)| at.y - from.y);
+        let dragged = resp.interact_pointer_pos().filter(|_| held).zip(ui.input(|i| i.pointer.press_origin())).map(|(at, from)| at.y - from.y);
         let to = match dragged {
             _ if resp.double_clicked() => 0.0,
             Some(dy) => ((app.playlist.gain_grab - dy * GAIN_PER_PX) * 10.0).round() / 10.0,
@@ -2190,6 +2187,32 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
         view.scroll = (view.scroll - delta.x / ppt).max(0.0);
         view.scroll_y = (view.scroll_y - delta.y).clamp(0.0, max_scroll_y);
+    }
+    // The middle button pans the view; with Ctrl it makes the track it pressed on taller or shorter,
+    // with Alt it zooms time (up zooms in). Only a press on the grid itself starts it.
+    if let Some(MiddleDrag { delta, origin, started, key, modifiers, .. }) = widgets::middle_drag(ui, "playlist.grid", grid) {
+        let grabbed = egui::Id::unique("playlist.middle.track");
+        if started {
+            // The track and its height where the press landed, and how far it was dragged with Ctrl held.
+            let track = track_of(origin.y);
+            let start = project.tracks.get(track).map(|tr| (track, tr.height, 0.0_f32));
+            ui.ctx().data_mut(|d| d.insert_temp(grabbed, start));
+        }
+        if modifiers.command {
+            if let Some((track, from, dragged)) = ui.ctx().data(|d| d.get_temp::<Option<(usize, f32, f32)>>(grabbed)).flatten() {
+                // Only movement made while Ctrl is held resizes; what already panned the view does not.
+                let dragged = dragged + delta.y;
+                ui.ctx().data_mut(|d| d.insert_temp(grabbed, Some((track, from, dragged))));
+                let params = json!({"track": track, "height": from * widgets::drag_zoom(dragged), "drag": format!("trackHeight.middle#{key}")});
+                app.exec("playlist.trackHeight", params);
+            }
+        } else if modifiers.alt {
+            app.playlist.px_per_tick = (app.playlist.px_per_tick * widgets::drag_zoom(delta.y)).clamp(ZOOM.0, ZOOM.1);
+        } else {
+            let view = &mut app.playlist;
+            view.scroll = (view.scroll - delta.x / ppt).max(0.0);
+            view.scroll_y = (view.scroll_y - delta.y).clamp(0.0, max_scroll_y);
+        }
     }
     // The overview of the song (and some bars after it) across the top, the scroll bar down the tracks.
     let page = grid.width() / ppt;
@@ -2562,6 +2585,119 @@ mod tests {
         (view.selected, view.scroll, view.px_per_tick) = (Vec::new(), 384.0, width / 768.0);
         rig.send("ui.key", json!({"key": "Enter", "ctrl": true}));
         assert_eq!(state(&rig), (Some((384, 1152)), Some((96, 336)), vec![], width / 768.0, undo), "no undo step");
+    }
+
+    #[test]
+    fn middle_button_drag_pans_and_zooms() {
+        let mut session = Session::default();
+        session.view.browser = false;
+        // Tracks tall enough that the lanes run past the bottom of the grid.
+        session.execute("playlist.trackHeight", &json!({"height": 280})).unwrap();
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        let grid = rig.rect("playlist.grid");
+        let from = grid.left_top() + vec2(300.0, 100.0);
+        let drag = |rig: &mut crate::rig::Rig, by: egui::Vec2, modifiers: Modifiers| {
+            let button = |pressed, pos| egui::Event::PointerButton { pos, button: PointerButton::Middle, pressed, modifiers };
+            rig.h.event(egui::Event::PointerMoved(from));
+            rig.h.event_modifiers(button(true, from), modifiers);
+            rig.h.run_steps(2);
+            for step in 1..=4 {
+                rig.h.event_modifiers(egui::Event::PointerMoved(from + by * (step as f32 / 4.0)), modifiers);
+                rig.h.run_steps(1);
+            }
+            rig.h.event_modifiers(button(false, from + by), modifiers);
+            rig.h.run_steps(2);
+        };
+        let view = |rig: &crate::rig::Rig| (rig.app().playlist.scroll, rig.app().playlist.scroll_y, rig.app().playlist.px_per_tick);
+        let (scroll, scroll_y, ppt) = view(&rig);
+        drag(&mut rig, vec2(-80.0, -40.0), Modifiers::NONE);
+        let (now, now_y, _) = view(&rig);
+        assert!(now > scroll, "panned along the song");
+        assert!(now_y > scroll_y, "panned down the tracks");
+        // Up zooms in, down zooms out: Alt in time, Ctrl in the height of the track under the pointer.
+        drag(&mut rig, vec2(0.0, -40.0), Modifiers::ALT);
+        assert!(view(&rig).2 > ppt);
+        let height = |rig: &crate::rig::Rig| rig.app().session.project.tracks.iter().map(|t| t.height).collect::<Vec<_>>();
+        let before = height(&rig);
+        drag(&mut rig, vec2(0.0, 40.0), Modifiers::COMMAND);
+        let after = height(&rig);
+        assert!(after.iter().zip(&before).any(|(a, b)| a < b), "a track got shorter");
+    }
+
+    #[test]
+    fn a_middle_drag_keeps_the_track_and_the_grid_it_began_on() {
+        let mut session = Session::default();
+        session.view.browser = false;
+        session.execute("playlist.trackHeight", &json!({"height": 280})).unwrap();
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        let grid = rig.rect("playlist.grid");
+        let heights = |rig: &crate::rig::Rig| rig.app().session.project.tracks.iter().map(|t| t.height).collect::<Vec<_>>();
+        let ctrl = Modifiers::COMMAND;
+        let drag = |rig: &mut crate::rig::Rig, from: egui::Pos2, by: egui::Vec2, modifiers: Modifiers| {
+            let button = |pressed, pos| egui::Event::PointerButton { pos, button: PointerButton::Middle, pressed, modifiers };
+            rig.h.event(egui::Event::PointerMoved(from));
+            rig.h.event_modifiers(button(true, from), modifiers);
+            rig.h.run_steps(2);
+            for step in 1..=4 {
+                rig.h.event_modifiers(egui::Event::PointerMoved(from + by * (step as f32 / 4.0)), modifiers);
+                rig.h.run_steps(1);
+            }
+            rig.h.event_modifiers(button(false, from + by), modifiers);
+            rig.h.run_steps(2);
+        };
+        // Near the bottom of the first track: it shrinks, and the track under the press stays the first.
+        let before = heights(&rig);
+        drag(&mut rig, grid.left_top() + vec2(300.0, before[0] - 10.0), vec2(0.0, 60.0), ctrl);
+        let after = heights(&rig);
+        assert!(after[0] < before[0], "the track it began on got shorter");
+        assert_eq!(after[1..], before[1..], "no other track changed");
+        // A press above the grid starts nothing, even when the pointer comes down onto it.
+        let (scroll, scroll_y) = (rig.app().playlist.scroll, rig.app().playlist.scroll_y);
+        drag(&mut rig, grid.left_top() - vec2(-300.0, 20.0), vec2(0.0, 80.0), Modifiers::NONE);
+        assert_eq!((rig.app().playlist.scroll, rig.app().playlist.scroll_y), (scroll, scroll_y), "a press outside the grid pans nothing");
+    }
+
+    #[test]
+    fn a_middle_drag_counts_only_the_movement_between_press_and_release() {
+        let mut session = Session::default();
+        session.view.browser = false;
+        session.execute("playlist.trackHeight", &json!({"height": 280})).unwrap();
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        let grid = rig.rect("playlist.grid");
+        let from = grid.left_top() + vec2(300.0, 100.0);
+        let button = |pressed, pos, modifiers| egui::Event::PointerButton { pos, button: PointerButton::Middle, pressed, modifiers };
+        let heights = |rig: &crate::rig::Rig| rig.app().session.project.tracks.iter().map(|t| t.height).collect::<Vec<_>>();
+        // Moving up and left and pressing in one frame pans nothing. (The harness gives each queued
+        // event a frame of its own, so events that share one go straight into its input.)
+        rig.h.event(egui::Event::PointerMoved(from + vec2(60.0, 40.0)));
+        rig.h.run_steps(1);
+        let view = (rig.app().playlist.scroll, rig.app().playlist.scroll_y);
+        rig.h.input_mut().events.extend([egui::Event::PointerMoved(from), button(true, from, Modifiers::NONE)]);
+        rig.h.run_steps(1);
+        assert_eq!((rig.app().playlist.scroll, rig.app().playlist.scroll_y), view, "the move before the press is not part of the drag");
+        // Press, move and release arriving in one frame still pan by the move.
+        rig.h.event(button(false, from, Modifiers::NONE));
+        rig.h.run_steps(2);
+        let scroll = rig.app().playlist.scroll;
+        let to = from - vec2(80.0, 0.0);
+        rig.h.input_mut().events.extend([button(true, from, Modifiers::NONE), egui::Event::PointerMoved(to), button(false, to, Modifiers::NONE)]);
+        rig.h.run_steps(2);
+        assert!(rig.app().playlist.scroll > scroll, "a press, move and release in one frame still pans");
+        // Ctrl pressed part way through a drag resizes by what moved after it, not by what panned before.
+        let before = heights(&rig);
+        rig.h.event(button(true, from, Modifiers::NONE));
+        rig.h.run_steps(2);
+        rig.h.event_modifiers(egui::Event::PointerMoved(from + vec2(0.0, 40.0)), Modifiers::NONE);
+        rig.h.run_steps(1);
+        rig.h.event_modifiers(egui::Event::PointerMoved(from + vec2(0.0, 40.0)), Modifiers::COMMAND);
+        rig.h.run_steps(2);
+        assert_eq!(heights(&rig), before, "no resize for movement made before Ctrl");
+        rig.h.event_modifiers(egui::Event::PointerMoved(from + vec2(0.0, 50.0)), Modifiers::COMMAND);
+        rig.h.run_steps(1);
+        let shrunk = before[0] * widgets::drag_zoom(10.0);
+        assert!((heights(&rig)[0] - shrunk).abs() <= 1.0, "resized by the ten points moved with Ctrl held");
+        rig.h.event_modifiers(button(false, from + vec2(0.0, 50.0), Modifiers::COMMAND), Modifiers::COMMAND);
+        rig.h.run_steps(2);
     }
 
     #[test]

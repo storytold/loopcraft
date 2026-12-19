@@ -1412,6 +1412,77 @@ pub fn dropdown(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, shown: &s
     picked
 }
 
+/// One frame of a middle-button drag that began over an area.
+pub(crate) struct MiddleDrag {
+    /// How far the pointer moved this frame (the frame of the release included).
+    pub delta: egui::Vec2,
+    /// Where the button went down.
+    pub origin: Pos2,
+    /// True in the frame the button went down.
+    pub started: bool,
+    /// Names this drag among the others, for an undo step of its own.
+    pub key: u64,
+    pub modifiers: egui::Modifiers,
+}
+
+/// The middle-button drag that began over `area` (named `id`), until the button is let go, wherever
+/// the pointer goes meanwhile. A press elsewhere, or under another window, starts nothing. A drag
+/// pans; with Ctrl it zooms vertically, with Alt horizontally. Only movement between the press and
+/// the release counts, even when they arrive in the same frame.
+pub(crate) fn middle_drag(ui: &Ui, id: &str, area: Rect) -> Option<MiddleDrag> {
+    use egui::{Event, PointerButton};
+    let held = egui::Id::unique(("middle_drag", id));
+    let (events, modifiers, time, down) = ui.input(|i| (i.events.clone(), i.modifiers, i.time, i.pointer.middle_down()));
+    // Where the button went down, where the pointer was last seen, and when the button went down.
+    let mut state = ui.ctx().data(|d| d.get_temp::<(Pos2, Pos2, f64)>(held));
+    let (mut delta, mut started, mut ended) = (egui::Vec2::ZERO, false, false);
+    for event in events {
+        match event {
+            Event::PointerMoved(to) => {
+                if let Some((_, last, _)) = state.as_mut() {
+                    delta += to - *last;
+                    *last = to;
+                }
+            }
+            Event::PointerButton { pos, button: PointerButton::Middle, pressed: true, .. } => {
+                started = area.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
+                state = started.then_some((pos, pos, time));
+                delta = egui::Vec2::ZERO;
+            }
+            Event::PointerButton { pos, button: PointerButton::Middle, pressed: false, .. } => {
+                if let Some((_, last, _)) = state.as_mut() {
+                    delta += pos - *last;
+                    *last = pos;
+                    ended = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    // A release this area missed (it was not shown then) ended the drag before this frame.
+    if !down && !ended {
+        state = None;
+    }
+    let Some((origin, last, begun)) = state else {
+        ui.ctx().data_mut(|d| d.remove_temp::<(Pos2, Pos2, f64)>(held));
+        return None;
+    };
+    ui.ctx().data_mut(|d| {
+        if ended {
+            d.remove_temp::<(Pos2, Pos2, f64)>(held);
+        } else {
+            d.insert_temp(held, (origin, last, begun));
+        }
+    });
+    Some(MiddleDrag { delta, origin, started, key: begun.to_bits(), modifiers })
+}
+
+/// The factor a middle-button drag of `dy` points zooms by: up (negative) zooms in, down out.
+pub(crate) fn drag_zoom(dy: f32) -> f32 {
+    (-dy * 0.01).exp()
+}
+
 /// A thin scroll bar in `rail` (lying down when it is wider than tall): the thumb is the `page` on
 /// screen, `at` into the `total`. Returns where dragging the thumb or clicking the rail puts `at`.
 pub fn scrollbar(app: &mut LoopcraftApp, ui: &Ui, p: &egui::Painter, id: &str, rail: Rect, at: f32, page: f32, total: f32, hint: &str) -> Option<f32> {
