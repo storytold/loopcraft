@@ -578,6 +578,8 @@ pub(crate) enum DragPayload {
     /// A file on disk: its path and kind.
     File(String, String),
     Plugin(PluginKind),
+    /// A preset of a plugin kind, by name.
+    Preset(PluginKind, String),
     Pattern(usize),
     /// An automation clip of the project, by its index.
     Automation(usize),
