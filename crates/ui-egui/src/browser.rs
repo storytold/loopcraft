@@ -59,11 +59,17 @@ const PROCESS: &str = "Process…";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Glyph {
-    Folder { open: bool },
+    Folder {
+        open: bool,
+    },
     Pattern,
     Automation,
     Channel,
     Generator,
+    /// A SoundFont: an instrument that opens to its presets.
+    Font {
+        open: bool,
+    },
     Effect,
     Audio,
     Add,
@@ -107,6 +113,17 @@ fn glyph(p: &egui::Painter, kind: Glyph, c: Pos2, color: Color32) {
                 p.line_segment([c + vec2(x, -1.5), c + vec2(x, 2.0)], Stroke::new(1.0, color));
             }
         }
+        Glyph::Font { open } => {
+            // The instrument, and a small arrow that points down while its presets show.
+            glyph(p, Glyph::Generator, c - vec2(1.5, 0.0), color);
+            let at = c + vec2(5.5, 4.0);
+            let arrow = if open {
+                [at + vec2(-2.5, -1.5), at + vec2(2.5, -1.5), at + vec2(0.0, 1.5)]
+            } else {
+                [at + vec2(-1.5, -2.5), at + vec2(-1.5, 2.5), at + vec2(1.5, 0.0)]
+            };
+            p.add(egui::Shape::convex_polygon(arrow.to_vec(), color, Stroke::NONE));
+        }
         Glyph::Audio => {
             for (i, h) in [3.0, 8.0, 5.0, 10.0, 4.0].into_iter().enumerate() {
                 let x = c.x - 5.0 + i as f32 * 2.5;
@@ -137,7 +154,43 @@ type Entry = (String, String, String);
 /// The entries in a `browser.list` or `browser.search` reply that are on disk.
 fn entries(list: &Value) -> Vec<Entry> {
     let field = |e: &Value, key: &str| Some(e[key].as_str()?.to_string());
-    list.as_array().into_iter().flatten().filter_map(|e| Some((field(e, "name")?, field(e, "path")?, field(e, "kind")?))).collect()
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["kind"] != PRESET)
+        .filter_map(|e| Some((field(e, "name")?, field(e, "path")?, field(e, "kind")?)))
+        .collect()
+}
+
+/// What a search calls a preset found inside a SoundFont.
+const PRESET: &str = "soundfont-preset";
+
+/// A SoundFont's preset: its place in the file (as the player counts them) and its name.
+type FontPreset = (usize, String);
+
+/// The presets a search found inside SoundFonts: name, the file's path and the preset's place.
+fn presets_found(list: &Value) -> Vec<(String, String, usize)> {
+    let found = |e: &Value| Some((e["name"].as_str()?.to_string(), e["path"].as_str()?.to_string(), usize::try_from(e["preset"].as_u64()?).ok()?));
+    list.as_array().into_iter().flatten().filter(|e| e["kind"] == PRESET).filter_map(found).collect()
+}
+
+/// What a SoundFont's preset is starred and tagged by, wherever its row is.
+const PRESET_KEY: &str = "browser.preset.";
+
+/// The row of a SoundFont's preset.
+fn preset_row(path: &str, (index, name): (usize, &str)) -> Kind {
+    Kind::Preset { path: path.to_string(), index, name: name.to_string(), key: format!("{PRESET_KEY}{path}#{index}") }
+}
+
+/// The presets of the SoundFont at `path` as the engine lists them; none when it cannot be read.
+/// With `reload`, the players that play it read it again too.
+fn font_presets(app: &mut LoopcraftApp, path: &str, reload: bool) -> Option<Vec<FontPreset>> {
+    let reply = app.exec("browser.soundfont", json!({"path": path, "reload": reload}))?;
+    if let Some(problems) = reply["problems"].as_array().filter(|problems| !problems.is_empty()) {
+        app.status = problems.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
+    }
+    let presets = reply["presets"].as_array().into_iter().flatten();
+    Some(presets.filter_map(|p| Some((usize::try_from(p["index"].as_u64()?).ok()?, p["name"].as_str()?.to_string()))).collect())
 }
 
 /// The folders on disk that are open, by path, with what was listed in each. `changed` counts the
@@ -145,6 +198,8 @@ fn entries(list: &Value) -> Vec<Entry> {
 #[derive(Default)]
 pub(crate) struct Listing {
     dirs: HashMap<String, Vec<Entry>>,
+    /// The SoundFonts that are open, by path, with their presets.
+    fonts: HashMap<String, Vec<FontPreset>>,
     changed: u64,
 }
 
@@ -152,6 +207,11 @@ impl Listing {
     fn edit(&mut self) -> &mut HashMap<String, Vec<Entry>> {
         self.changed += 1;
         &mut self.dirs
+    }
+
+    fn edit_fonts(&mut self) -> &mut HashMap<String, Vec<FontPreset>> {
+        self.changed += 1;
+        &mut self.fonts
     }
 }
 
@@ -196,6 +256,8 @@ struct Found {
     query: String,
     roots: Vec<String>,
     files: Vec<Entry>,
+    /// The presets found inside SoundFonts: name, the file's path and the preset's place in it.
+    presets: Vec<(String, String, usize)>,
     truncated: bool,
 }
 
@@ -235,6 +297,14 @@ enum Kind {
     },
     /// A file on disk: its path and kind.
     File(String, String),
+    /// A SoundFont's preset: the file, the preset's place in it (as the player counts them), its
+    /// name, and what it is starred and tagged by.
+    Preset {
+        path: String,
+        index: usize,
+        name: String,
+        key: String,
+    },
     /// Runs a command; `menu` is what its right-click menu calls that (no menu when empty).
     Run {
         command: &'static str,
@@ -303,13 +373,18 @@ impl Star<'_> {
 impl Node {
     /// What the user's tags are kept by: a file's path, any other row's id.
     fn key(&self) -> &str {
-        if let Kind::File(path, _) = &self.kind { path } else { &self.id }
+        match &self.kind {
+            Kind::File(path, _) => path,
+            Kind::Preset { key, .. } => key,
+            _ => &self.id,
+        }
     }
 
     /// How the row is starred, for a row that can be.
     fn star(&self) -> Option<Star<'_>> {
         match &self.kind {
             Kind::File(path, _) => Some(Star::Library("path", path)),
+            Kind::Preset { key, .. } => Some(Star::Library("item", key)),
             Kind::Run { command: "channel.add" | "mixer.addEffect" | "preset.apply", .. } => Some(Star::Library("item", &self.id)),
             Kind::Run { command: "automation.edit", params, .. } => params["automation"].as_u64().map(|i| Star::Clip(i as usize)),
             _ => None,
@@ -318,7 +393,7 @@ impl Node {
 
     /// Whether the row is a thing the user can tag: a file, a pattern, an automation clip, a channel, a plugin or a preset (no step of the history).
     fn taggable(&self) -> bool {
-        matches!(&self.kind, Kind::File(..)) || matches!(&self.kind, Kind::Run { command, .. } if *command != "edit.step")
+        matches!(&self.kind, Kind::File(..) | Kind::Preset { .. }) || matches!(&self.kind, Kind::Run { command, .. } if *command != "edit.step")
     }
 
     /// What the hint bar says of the row. (A file says where it is instead, or what it holds.)
@@ -328,6 +403,7 @@ impl Node {
             Kind::Dir { root: true, .. } => "One of your folders: click to open or close it, right-click to rescan it, process its audio files or remove it",
             Kind::Dir { .. } => "Folder: click to open or close it, right-click to rescan it or process its audio files",
             Kind::File(path, _) => path,
+            Kind::Preset { .. } => "SoundFont preset: click to add a channel that plays it",
             Kind::Run { command, .. } => match *command {
                 "pattern.select" => "Pattern: click to select it, or drag it onto the playlist",
                 "automation.edit" => "Automation clip: click to edit its curve, or drag it onto the playlist",
@@ -484,6 +560,8 @@ struct Tree {
     /// The user's tags by [`Node::key`], and the ones the tree is narrowed to (none: no narrowing).
     tags: BTreeMap<String, Vec<String>>,
     filter: Vec<String>,
+    /// The SoundFonts that are open, with their presets: each shows them under its row.
+    fonts: HashMap<String, Vec<FontPreset>>,
 }
 
 impl Tree {
@@ -520,15 +598,38 @@ impl Tree {
             "audio" => (Glyph::Audio, t::TREE_FILES()),
             "midi" => (Glyph::Pattern, t::TREE_PATTERNS()),
             // An instrument on disk: the instruments' glyph in the files' colour.
-            "soundfont" => (Glyph::Generator, t::TREE_FILES()),
+            "soundfont" => (Glyph::Font { open: self.fonts.contains_key(path) }, t::TREE_FILES()),
             _ => (Glyph::Generator, t::TREE_PROJECT()),
         };
+        let before = self.nodes.len();
         self.leaf(format!("browser.{list}.{path}"), depth, glyph, name, tint, false, Kind::File(path.to_string(), kind.to_string()));
+        // An open SoundFont shows its presets under it, wherever its row is. A search keeps the
+        // ones it names, or all of them when it found the font by its own name.
+        if self.nodes.len() > before
+            && let Some(presets) = self.fonts.get(path)
+        {
+            let all = self.query.is_empty() || name.to_lowercase().contains(&self.query);
+            for (index, preset) in presets.clone() {
+                let text = format!("{:03} {preset}", index + 1);
+                if all || text.to_lowercase().contains(&self.query) {
+                    let node = Node {
+                        id: format!("browser.{list}.{path}#{index}"),
+                        depth: depth + 1,
+                        glyph: Glyph::Generator,
+                        text,
+                        tint: t::TREE_PLUGINS(),
+                        current: false,
+                        kind: preset_row(path, (index, &preset)),
+                    };
+                    self.nodes.push(node);
+                }
+            }
+        }
     }
 
     /// Adds a folder on disk and, when it is open, what was listed in it.
-    fn directory(&mut self, listing: &std::collections::HashMap<String, Vec<Entry>>, path: &str, name: &str, depth: usize, root: bool) {
-        let listed = listing.get(path);
+    fn directory(&mut self, listing: &Listing, path: &str, name: &str, depth: usize, root: bool) {
+        let listed = listing.dirs.get(path);
         self.fixed(
             format!("browser.dir.{path}"),
             depth,
@@ -565,13 +666,38 @@ impl Tree {
 /// The Favourites tab: the files starred, then the instruments, effects, presets and automation clips, in the
 /// order they were starred, each as the other tabs show it.
 fn starred(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Vec<String>) -> Vec<Node> {
-    let mut tree = Tree { nodes: Vec::new(), query: st.query.trim().to_lowercase(), closed: Vec::new(), tags: library::tags(), filter: st.filter.clone() };
+    let mut tree = Tree {
+        nodes: Vec::new(),
+        query: st.query.trim().to_lowercase(),
+        closed: Vec::new(),
+        tags: library::tags(),
+        filter: st.filter.clone(),
+        fonts: app.browser_listing.fonts.clone(),
+    };
     for path in favorites {
         tree.file("favorite", 0, file_name(path), path, library::kind_of(Path::new(path)));
     }
     // Everything there is, every section open, as the place to find the rest in.
     let mut everything = build(app, st, &[], roots, 0, Vec::new());
     for item in library::favorite_items() {
+        // A preset is found in its file, whether or not the file is open anywhere.
+        if let Some((path, index)) = item.strip_prefix(PRESET_KEY).and_then(|rest| rest.rsplit_once('#')) {
+            let index = index.parse::<usize>().ok();
+            let name = index.and_then(|index| font_presets(app, path, false)?.into_iter().find(|(at, _)| *at == index));
+            if let Some((index, name)) = name {
+                let text = format!("{name} · {}", file_name(path));
+                tree.leaf(
+                    format!("browser.starred.preset.{path}#{index}"),
+                    0,
+                    Glyph::Generator,
+                    &text,
+                    t::TREE_PLUGINS(),
+                    false,
+                    preset_row(path, (index, &name)),
+                );
+            }
+            continue;
+        }
         if let Some(at) = everything.iter().position(|node| node.id == item && matches!(node.star(), Some(Star::Library(..)))) {
             tree.nodes.push(Node { depth: 0, ..everything.swap_remove(at) });
         }
@@ -636,7 +762,14 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
         return starred(app, st, favorites, roots);
     }
     let project = app.session.project.clone();
-    let mut tree = Tree { nodes: Vec::new(), query: st.query.trim().to_lowercase(), closed, tags: library::tags(), filter: st.filter.clone() };
+    let mut tree = Tree {
+        nodes: Vec::new(),
+        query: st.query.trim().to_lowercase(),
+        closed,
+        tags: library::tags(),
+        filter: st.filter.clone(),
+        fonts: app.browser_listing.fonts.clone(),
+    };
     let searching = !tree.query.is_empty();
     let filtering = !tree.filter.is_empty();
     let run = |command, params| Kind::Run { command, params, menu: "" };
@@ -742,12 +875,26 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
         if searching {
             if st.found.as_ref().is_none_or(|f| f.query != tree.query || f.roots != roots) {
                 let reply = app.exec("browser.search", json!({"query": tree.query, "limit": MAX_FOUND})).unwrap_or_default();
-                let (files, truncated) = (entries(&reply["matches"]), reply["truncated"] == true);
-                st.found = Some(Found { query: tree.query.clone(), roots, files, truncated });
+                let (files, presets, truncated) = (entries(&reply["matches"]), presets_found(&reply["matches"]), reply["truncated"] == true);
+                st.found = Some(Found { query: tree.query.clone(), roots, files, presets, truncated });
             }
             let found = st.found.as_ref();
             for (name, path, kind) in found.into_iter().flat_map(|f| &f.files) {
                 tree.file("found", 1, name, path, kind);
+            }
+            // Instruments inside SoundFonts, by name, each with the file it is in.
+            for (name, path, index) in found.into_iter().flat_map(|f| &f.presets) {
+                let text = format!("{name} · {}", file_name(path));
+                let node = Node {
+                    id: format!("browser.found.preset.{path}#{index}"),
+                    depth: 1,
+                    glyph: Glyph::Generator,
+                    text,
+                    tint: t::TREE_PLUGINS(),
+                    current: false,
+                    kind: preset_row(path, (*index, name)),
+                };
+                tree.nodes.push(node);
             }
             if found.is_some_and(|f| f.truncated) {
                 tree.fixed("browser.found.more".into(), 1, Glyph::None, "More in your folders: narrow the search", t::TEXT_DIM(), Kind::Note);
@@ -760,7 +907,7 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
             }
         } else {
             for root in &roots {
-                tree.directory(&app.browser_listing.dirs, root, file_name(root), 1, true);
+                tree.directory(&app.browser_listing, root, file_name(root), 1, true);
             }
             tree.fixed("browser.addFolder".into(), 1, Glyph::Add, "Add a folder…", t::TEXT_DIM(), Kind::AddFolder);
         }
@@ -791,6 +938,10 @@ fn row(app: &mut LoopcraftApp, ui: &mut Ui, node: &Node, cursor: bool, star: boo
         told.set_role(egui::accesskit::Role::TreeItem);
         told.set_label(node.text.as_str());
         told.set_selected(node.current);
+        // A folder or a SoundFont says whether it is open.
+        if let Glyph::Folder { open } | Glyph::Font { open } = node.glyph {
+            told.set_expanded(open);
+        }
     });
     if let Some(payload) = payload.filter(|_| resp.drag_started_by(egui::PointerButton::Primary)) {
         app.start_drag(payload, &node.text);
@@ -846,6 +997,7 @@ fn menu(app: &mut LoopcraftApp, resp: &egui::Response, node: &Node, favorite: bo
             // The web build has no file manager to show anything in.
             [own, star, if cfg!(target_arch = "wasm32") { &[] } else { &[REVEAL] }].concat()
         }
+        Kind::Preset { .. } => [&["Add as new channel"][..], star].concat(),
         // (The web build has no folders to write processed files into.)
         Kind::Dir { root, .. } => {
             [&["Rescan"][..], if cfg!(target_arch = "wasm32") { &[] } else { &[PROCESS] }, if *root { &["Remove folder"] } else { &[] }].concat()
@@ -939,6 +1091,23 @@ fn file(app: &mut LoopcraftApp, st: &mut State, path: &str, kind: &str, act: Act
             app.exec("browser.stopPreview", json!({}));
             app.open_file(path, kind);
         }
+        // A SoundFont opens to list its presets, and closes again.
+        Act::Click | Act::Expand | Act::Collapse if kind == "soundfont" => {
+            let open = app.browser_listing.fonts.contains_key(path);
+            let wanted = match act {
+                Act::Expand => true,
+                Act::Collapse => false,
+                _ => !open,
+            };
+            // One that cannot be read stays closed (the engine said why), and a click tries again.
+            if wanted && !open {
+                if let Some(presets) = font_presets(app, path, false) {
+                    app.browser_listing.edit_fonts().insert(path.to_string(), presets);
+                }
+            } else if !wanted && open {
+                app.browser_listing.edit_fonts().remove(path);
+            }
+        }
         Act::Menu("Load into selected channel") => {
             app.exec("channel.sample", json!({"path": path}));
         }
@@ -968,6 +1137,9 @@ fn apply(app: &mut LoopcraftApp, st: &mut State, node: &Node, act: Act) {
     }
     match (&node.kind, act) {
         (Kind::File(path, kind), _) => file(app, st, path, kind, act),
+        (Kind::Preset { path, index, name, .. }, Act::Click | Act::Open | Act::Menu("Add as new channel")) => {
+            app.exec("channel.add", json!({"kind": PluginKind::SoundFont.id(), "sample": path, "name": name, "preset": index}));
+        }
         (Kind::Run { command, params, .. }, Act::Click | Act::Open | Act::Menu(_)) => {
             app.exec(command, params.clone());
         }
@@ -981,6 +1153,22 @@ fn apply(app: &mut LoopcraftApp, st: &mut State, node: &Node, act: Act) {
             let open: Vec<String> = app.browser_listing.dirs.keys().filter(|dir| under(dir, path)).cloned().collect();
             for dir in open {
                 list(app, &dir);
+            }
+            // The open SoundFonts in it are read again, for the list and for the players that
+            // play them: one replaced keeps no stale preset, and plays what it now lists.
+            // So are the fonts the players play from it, open in the tree or not (one added from
+            // a search, say).
+            let playing: Vec<String> =
+                app.session.bank().fonts.keys().filter(|font| under(font, path) && !app.browser_listing.fonts.contains_key(*font)).cloned().collect();
+            for font in playing {
+                font_presets(app, &font, true);
+            }
+            let fonts: Vec<String> = app.browser_listing.fonts.keys().filter(|font| under(font, path)).cloned().collect();
+            for font in fonts {
+                match font_presets(app, &font, true) {
+                    Some(presets) => app.browser_listing.edit_fonts().insert(font, presets),
+                    None => app.browser_listing.edit_fonts().remove(&font),
+                };
             }
             st.found = None;
         }
@@ -1572,6 +1760,94 @@ mod tests {
         assert_eq!((project.channels.len(), project.mixer[2].effects.len()), (9, 1));
         drag(&mut h, "browser.plugin.pluck", "rack.0.name", vec2(0.0, -14.0));
         assert_eq!((names(&h).len(), names(&h)[0].as_str()), (10, "Pluck"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A SoundFont of preset headers only: the presets `(name, bank, program)` and a sample chunk to skip.
+    fn font(presets: &[(&str, u16, u16)]) -> Vec<u8> {
+        let chunk = |id: &[u8; 4], body: &[u8]| [&id[..], &(body.len() as u32).to_le_bytes(), body].concat();
+        let mut phdr = Vec::new();
+        for (name, bank, program) in presets.iter().chain([&("EOP", 0, 0)]) {
+            let mut record = [0u8; 38];
+            record[..name.len()].copy_from_slice(name.as_bytes());
+            record[20..22].copy_from_slice(&program.to_le_bytes());
+            record[22..24].copy_from_slice(&bank.to_le_bytes());
+            phdr.extend_from_slice(&record);
+        }
+        let list = |form: &[u8; 4], body: &[u8]| chunk(b"LIST", &[&form[..], body].concat());
+        chunk(b"RIFF", &[&b"sfbk"[..], &list(b"sdta", &chunk(b"smpl", &[0; 100])), &list(b"pdta", &chunk(b"phdr", &phdr))].concat())
+    }
+
+    #[test]
+    fn a_soundfont_opens_to_its_presets_in_every_list_and_a_preset_adds_a_channel_on_it() {
+        crate::rig::scratch_data();
+        let dir = std::env::temp_dir().join(format!("loopcraft-browser-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("General.sf2");
+        std::fs::write(&path, font(&[("Grand Piano", 0, 0), ("Marimba", 0, 12), ("Standard Kit", 128, 0)])).unwrap();
+        let broken = dir.join("Broken.sf2");
+        std::fs::write(&broken, b"RIFF\x04\0\0\0sfbk").unwrap();
+        let (dir_s, path_s) = (dir.to_str().unwrap().to_string(), path.to_str().unwrap().to_string());
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.run("browser.addFolder", json!({"path": dir_s}));
+        rig.click("browser.tab.files");
+        rig.click(&format!("browser.dir.{dir_s}"));
+        rig.click(&format!("browser.file.{path_s}"));
+        assert!(rig.has(&format!("browser.file.{path_s}#1")) && rig.has(&format!("browser.file.{path_s}#2")));
+        // One that cannot be read stays closed, to be tried again.
+        let broken_s = broken.to_str().unwrap().to_string();
+        rig.click(&format!("browser.file.{broken_s}"));
+        assert!(!rig.app().browser_listing.fonts.contains_key(&broken_s));
+
+        // A click on a preset adds a player channel on it.
+        let channels = rig.app().session.project.channels.len();
+        rig.click(&format!("browser.file.{path_s}#1"));
+        let project = rig.app().session.project.clone();
+        let channel = project.channels.last().unwrap();
+        assert_eq!(project.channels.len(), channels + 1);
+        assert_eq!((channel.name.as_str(), channel.plugin.get(loopcraft_project::soundfont::PRESET)), ("Marimba", 1.0));
+
+        // Starred, it stays in the Favourites tab, the font open or not.
+        let row = format!("browser.file.{path_s}#1");
+        rig.send("ui.click", json!({"id": row, "button": "secondary"}));
+        rig.click(&format!("{row}.menu.addToFavourites"));
+        rig.click(&format!("browser.file.{path_s}"));
+        assert!(!rig.has(&row), "closed again");
+        rig.click("browser.tab.favorites");
+        assert!(rig.has(&format!("browser.starred.preset.{path_s}#1")));
+
+        // A search finds presets by name, and an open font in the results shows its own.
+        rig.click("browser.tab.files");
+        rig.run("tools.browserFind", json!({"query": "kit"}));
+        rig.frames(3);
+        assert!(rig.has(&format!("browser.found.preset.{path_s}#2")) && !rig.has(&format!("browser.found.preset.{path_s}#0")));
+        rig.key("Escape");
+        // Found by its own name, the font opens to all of its presets.
+        rig.click("browser.tab.files");
+        rig.run("tools.browserFind", json!({"query": "general"}));
+        rig.frames(3);
+        rig.click(&format!("browser.found.{path_s}"));
+        assert!(rig.has(&format!("browser.found.{path_s}#0")) && rig.has(&format!("browser.found.{path_s}#1")));
+        rig.click(&format!("browser.found.{path_s}"));
+        rig.key("Escape");
+
+        // Rescan reads again a font a player plays, open in the tree or not (this one's samples
+        // do not read, so its player keeps what it had, and the status says so).
+        rig.h.state_mut().session.add_soundfont(&path_s, loopcraft_dsp::SoundFont { name: "Before".into(), ..Default::default() });
+        rig.click("browser.tab.files");
+        rig.send("ui.click", json!({"id": format!("browser.dir.{dir_s}"), "button": "secondary"}));
+        rig.click(&format!("browser.dir.{dir_s}.menu.rescan"));
+        assert!(rig.app().status.contains("keep the font they had"), "{}", rig.app().status);
+        assert_eq!(rig.app().session.soundfont(&path_s).map(|font| font.name.as_str()), Some("Before"));
+
+        // Rescanned after the file changed, the open font lists what it holds now.
+        rig.click("browser.tab.files");
+        rig.click(&format!("browser.file.{path_s}"));
+        std::fs::write(&path, font(&[("Organ", 0, 16)])).unwrap();
+        rig.send("ui.click", json!({"id": format!("browser.dir.{dir_s}"), "button": "secondary"}));
+        rig.click(&format!("browser.dir.{dir_s}.menu.rescan"));
+        rig.frames(3);
+        assert!(rig.has(&format!("browser.file.{path_s}#0")) && !rig.has(&format!("browser.file.{path_s}#1")));
         let _ = std::fs::remove_dir_all(dir);
     }
 

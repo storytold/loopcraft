@@ -138,7 +138,14 @@ pub const CORE: &[Command] = &[
         Ok(json!({"cents": s.project.master_pitch}))
     }),
     cmd("transport.mode", "Pattern / song mode", "", "L", "mode? (song|pattern; toggles when omitted)", transport_mode),
-    cmd("channel.add", "Add channel", "", "", "kind? (plugin id), name?, sample? (path), at? (the row it takes; the end when omitted)", channel_add),
+    cmd(
+        "channel.add",
+        "Add channel",
+        "",
+        "",
+        "kind? (plugin id), name?, sample? (path), preset? (a SoundFont player's preset, by its place in the file), at? (the row it takes; the end when omitted)",
+        channel_add,
+    ),
     cmd("channel.remove", "Delete channel", "", "", MANY, |s, p| each(s, p, true, channel_remove)),
     cmd("channel.clone", "Clone channel", "", "", MANY, |s, p| each(s, p, true, channel_clone)),
     cmd("channel.move", "Move channel", "", "", "channel?, to", channel_move),
@@ -578,6 +585,17 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
     let mut plugin = Plugin::new(kind);
     if let Some(sample) = text(p, "sample") {
         plugin.sample = sample.to_string();
+    }
+    // A SoundFont player can start on one of the file's presets (by its place, ordered by bank
+    // and program), as the browser lists them.
+    if kind == PluginKind::SoundFont
+        && let Some(given) = p.get("preset")
+    {
+        let last = loopcraft_project::soundfont::PRESETS - 1;
+        let preset = given.as_u64().and_then(|preset| usize::try_from(preset).ok()).filter(|preset| *preset <= last);
+        if !preset.is_some_and(|preset| loopcraft_project::soundfont::set_preset(&mut plugin, preset)) {
+            return Err(Error::BadParam(format!("'preset' must be a whole number from 0 to {last}, not {given}")));
+        }
     }
     let name = text(p, "name").unwrap_or(kind.label()).chars().take(64).collect();
     let group = shown_group(s);

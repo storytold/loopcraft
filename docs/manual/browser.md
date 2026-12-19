@@ -41,6 +41,13 @@ folders and removes them. The browser shows audio files, SoundFonts and MIDI fil
   **Add to favourites** and **Show in file manager**.
 - Right-click a folder to **Rescan** it, or to **Process…** its audio files: trim, mix to mono,
   convert or normalise every one into another folder ([audio editor](audio-editor.md#processing-a-folder)).
+  A rescan also reads again the SoundFonts in it that are open or that a channel plays, so a font
+  replaced on disk plays what it now lists; if the new file cannot be read, its players keep the
+  font they had and the status bar says why.
+- Click a **SoundFont** (`.sf2`) to open it to its presets, numbered as the SoundFont Player counts
+  them, and click again to close it; its arrow points down while it is open. Click a preset, or
+  right-click it ▸ **Add as new channel**, to add a SoundFont Player on that preset. Presets can be
+  starred like files. Double-click the font to add it on its first preset.
 
 Favourites are listed in their own folder at the top of the tab, and in the FAVOURITES tab with
 the instruments, effects, presets and automation clips you starred (from a row's right-click menu, or the star at
@@ -63,6 +70,9 @@ the folder key in the footer shows it in your file manager.
 
 Click the search field (or the search key beside it) or press <kbd>Ctrl</kbd>+<kbd>F</kbd> and type. The tree narrows to what
 matches in the project, the plugins and your folders. <kbd>Esc</kbd> or the cross clears the search.
+The search looks inside the SoundFonts of your folders too: a preset whose name matches is listed
+as *name · file*, and clicking it adds a channel on it. A SoundFont found by its own file name opens
+to all of its presets.
 
 ![The browser narrowed to the two files whose names contain "loop"](images/browser-search.png)
 

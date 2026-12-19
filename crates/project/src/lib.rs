@@ -1197,6 +1197,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_soundfont_player_reaches_the_presets_of_the_big_general_midi_fonts() {
+        // GeneralUser GS keeps its drum kits at the 275th preset and on.
+        let mut plugin = Plugin::new(PluginKind::SoundFont);
+        assert!(soundfont::set_preset(&mut plugin, 274));
+        assert_eq!((plugin.get(soundfont::PAGE), plugin.get(soundfont::PRESET), soundfont::preset(&plugin)), (1.0, 18.0, 274));
+        assert!(!soundfont::set_preset(&mut plugin, soundfont::PRESETS), "past the last page");
+        assert_eq!(soundfont::preset(&plugin), 274);
+        // A player saved before the page knob, and a curve or controller over its preset knob,
+        // play what they did: the page is 0 and the knob keeps its range.
+        let old: Plugin = serde_json::from_str(r#"{"kind":"sound-font","params":[200.0,0.0,0.01,0.1,1.0,0.2]}"#).unwrap();
+        assert_eq!((soundfont::preset(&old), old.kind.params()[soundfont::PRESET].max), (200, 255.0));
+    }
+
+    #[test]
     fn default_project_round_trips_through_json() {
         let p = Project::default();
         let json = serde_json::to_string(&p).unwrap();

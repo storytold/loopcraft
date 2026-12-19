@@ -947,6 +947,16 @@ fn a_soundfont_plays_the_file_on_the_presets_of_its_programs() {
     // The font plays percussion by its own keys: none is moved, none dropped.
     assert_eq!(notes_of(&s, 0, 2).iter().map(|n| n.2).collect::<Vec<_>>(), [36, 42, 38, 82]);
     assert!(s.soundfont("gm.sf2").is_some(), "a new project keeps the font it plays");
+    // A big font: drums past the 256th preset play on the next page; past the last page, it says so.
+    for (melodic, drums, dropped) in [(274, Some(274), json!(null)), (2050, None, json!(1))] {
+        let mut presets: Vec<Preset> = (0..melodic).map(|i| preset(i / 128, i % 128)).collect();
+        presets.push(preset(128, 0));
+        s.add_soundfont("big.sf2", SoundFont { name: "Big".into(), presets, ..SoundFont::default() });
+        let out = run(&mut s, "file.importMidi", json!({"path": path, "mode": "newProject", "soundfont": "big.sf2"}));
+        let kit = &s.project.channels[2].plugin;
+        assert_eq!(drums.map(|_| soundfont::preset(kit)), drums.map(|_| melodic as usize), "the kit on its page");
+        assert_eq!(out["dropped"]["presets past the last a SoundFont player reaches (it plays the first)"], dropped);
+    }
     let missing = s.execute("file.importMidi", &json!({"path": path, "soundfont": dir.join("none.sf2").to_str().unwrap()}));
     assert!(matches!(missing, Err(Error::Io(why)) if why.contains("none.sf2")));
     std::fs::remove_dir_all(&dir).unwrap();

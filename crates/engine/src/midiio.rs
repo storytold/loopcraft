@@ -1112,7 +1112,9 @@ fn channel_for(part: &Part, font: Option<(&str, &SoundFont)>, r: &mut Report) ->
             r.lost("programs the SoundFont has no preset for", usize::from(exact.is_none()));
             let mut plugin = Plugin::new(PluginKind::SoundFont);
             plugin.sample = path.to_string();
-            plugin.set(soundfont::PRESET, preset.unwrap_or(0) as f32);
+            // A font of more presets than a player reaches: what lies past them is said, not swapped.
+            let reached = soundfont::set_preset(&mut plugin, preset.unwrap_or(0));
+            r.lost("presets past the last a SoundFont player reaches (it plays the first)", usize::from(!reached));
             plugin
         }
         None => Plugin::new(if drums { PluginKind::DrumMachine } else { instrument(program) }),

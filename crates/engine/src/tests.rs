@@ -668,7 +668,7 @@ fn history_is_labelled_and_can_be_walked() {
 
 /// The SoundFont writer of `loopcraft-audiofile`'s tests, to load a real file through a session.
 #[path = "../../audiofile/src/sf2_fixture.rs"]
-mod sf2_fixture;
+pub(crate) mod sf2_fixture;
 
 #[test]
 fn a_soundfont_file_loads_and_plays_its_zones_in_tune() {

@@ -176,6 +176,7 @@ Plugin id `sound-font`.
 | Decay | `decay` | 0 to 4 |  | 0.3 |
 | Sustain | `sustain` | 0 to 1 |  | 0.7 |
 | Release | `release` | 0 to 4 |  | 0.2 |
+| Preset page | `page` | 1–256, 257–512, 513–768, 769–1024, 1025–1280, 1281–1536, 1537–1792, 1793–2048 |  | 1–256 |
 
 ## Slicer
 

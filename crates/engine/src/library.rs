@@ -20,6 +20,14 @@ pub const COMMANDS: &[Command] = &[
     cmd("browser.list", "List a folder", "", "", "path", list),
     cmd("browser.search", "Search the browser", "", "", "query, limit? (200)", search),
     cmd(
+        "browser.soundfont",
+        "List a SoundFont's presets",
+        "",
+        "",
+        "path (an .sf2 file), reload? (also reads it again for the players that play it, as after the file changed)",
+        soundfont,
+    ),
+    cmd(
         "browser.favorite",
         "Favourite a browser item",
         "",
@@ -263,6 +271,148 @@ fn list(_: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"entries": entries.into_iter().map(describe).collect::<Vec<_>>(), "truncated": truncated}))
 }
 
+/// A preset of a SoundFont as the browser lists it: its place in the file (ordered by bank,
+/// then program, as the SoundFont player counts them), name, bank and program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontPreset {
+    pub index: usize,
+    pub name: String,
+    pub bank: u16,
+    pub program: u16,
+}
+
+/// The most of a preset list read from a file: 38 bytes a preset, so far more presets than any
+/// font has.
+const MAX_PDTA: u64 = 4 * 1024 * 1024;
+/// The bytes of one preset header (`phdr`): its name, program, bank and where its zones start.
+const PHDR: usize = 38;
+
+/// The presets of the SoundFont at `path`, read from its headers only: the samples (most of the
+/// file) are skipped, so listing a big General MIDI font is quick. Kept by path, size and date,
+/// so a search reads each file once until it changes.
+pub fn presets_of(path: &Path) -> Option<std::sync::Arc<Vec<FontPreset>>> {
+    // Only a plain file: a pipe or a device could keep the read waiting for ever.
+    let meta = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
+    let stamp = (meta.len(), meta.modified().ok());
+    if let Some(known) = FONTS.with(|fonts| fonts.get(path).filter(|(at, _)| *at == stamp).map(|(_, presets)| std::sync::Arc::clone(presets))) {
+        return Some(known);
+    }
+    let presets = std::sync::Arc::new(read_presets(path, meta.len())?);
+    FONTS.with(|fonts| fonts.insert(path.to_path_buf(), (stamp, std::sync::Arc::clone(&presets))));
+    Some(presets)
+}
+
+type Stamp = (u64, Option<std::time::SystemTime>);
+static FONTS: Scoped<BTreeMap<PathBuf, (Stamp, std::sync::Arc<Vec<FontPreset>>)>> = Scoped::new();
+
+/// Walks a SoundFont's chunks to the `pdta` list, and in it to the preset headers, and reads
+/// those alone. Every chunk has to lie within the one around it and within the file (`len`
+/// bytes): `None` for what is no SoundFont, or one cut short.
+fn read_presets(path: &Path, len: u64) -> Option<Vec<FontPreset>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    // The id, size and (for a RIFF or LIST) type of the chunk at `at`.
+    // The id and size of the chunk at `at`, and (only for a list, whose header is 12 bytes) its
+    // type: read only once the header is known to lie within `end`.
+    let mut chunk = |at: u64, end: u64, list: bool| -> Option<([u8; 4], u64, [u8; 4])> {
+        let mut head = [0u8; 12];
+        let head = &mut head[..if list { 12 } else { 8 }];
+        if at + head.len() as u64 > end {
+            return None;
+        }
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(head).ok()?;
+        let word = |at: usize| [head[at], head[at + 1], head[at + 2], head[at + 3]];
+        let form = if list { word(8) } else { [0; 4] };
+        Some((word(0), u64::from(u32::from_le_bytes(word(4))), form))
+    };
+    let (riff, size, form) = chunk(0, len, true)?;
+    let end = 8 + size;
+    if &riff != b"RIFF" || &form != b"sfbk" || end > len {
+        return None;
+    }
+    // Each chunk of a list from `at` to `end`: where it starts, its id, size and type.
+    let mut at = 12u64;
+    let pdta = loop {
+        let (id, size, form) = chunk(at, end, true)?;
+        if at + 8 + size > end {
+            return None;
+        }
+        if &id == b"LIST" && &form == b"pdta" {
+            break (at + 12, at + 8 + size);
+        }
+        at += 8 + size + (size & 1);
+    };
+    let mut at = pdta.0;
+    while at + 8 <= pdta.1 {
+        let (id, size, _) = chunk(at, pdta.1, false)?;
+        if at + 8 + size > pdta.1 {
+            return None;
+        }
+        if &id == b"phdr" {
+            // Past the cap the list's end would go unread: no list rather than part of one.
+            if size > MAX_PDTA {
+                return None;
+            }
+            // Whole records only, the last of them the list's end.
+            if size % PHDR as u64 != 0 || size < PHDR as u64 {
+                return None;
+            }
+            let mut body = vec![0u8; usize::try_from(size).ok()?];
+            file.seek(SeekFrom::Start(at + 8)).ok()?;
+            file.read_exact(&mut body).ok()?;
+            return Some(preset_headers(&body));
+        }
+        at += 8 + size + (size & 1);
+    }
+    None
+}
+
+/// The presets in a `phdr` chunk (its last record only ends the list), ordered by bank, then
+/// program, the order the SoundFont player numbers them in.
+fn preset_headers(phdr: &[u8]) -> Vec<FontPreset> {
+    let records: Vec<&[u8]> = phdr.as_chunks::<PHDR>().0.iter().map(|record| record.as_slice()).collect();
+    let word = |record: &[u8], at: usize| record.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+    let mut presets: Vec<FontPreset> = records
+        .iter()
+        .take(records.len().saturating_sub(1))
+        .map(|record| {
+            let raw = record.get(..20).unwrap_or_default();
+            let name = raw.split(|b| *b == 0).next().unwrap_or_default();
+            let name = String::from_utf8_lossy(name).trim().to_string();
+            FontPreset { index: 0, name, bank: word(record, 22), program: word(record, 20) }
+        })
+        .collect();
+    presets.sort_by_key(|p| (p.bank, p.program));
+    // Only those a player can be set to.
+    presets.truncate(loopcraft_project::soundfont::PRESETS);
+    for (index, preset) in presets.iter_mut().enumerate() {
+        preset.index = index;
+    }
+    presets
+}
+
+fn soundfont(s: &mut Session, p: &Value) -> Result<Value> {
+    let path = path_of(p)?;
+    // Read again, the players that play the font play what the file holds now, as the list shows.
+    // A file that no longer reads leaves the players on what they had, and says why; once it is
+    // mended, the next reload takes it.
+    let mut problems = Vec::new();
+    if p.get("reload").and_then(Value::as_bool) == Some(true) {
+        FONTS.with(|fonts| fonts.remove(Path::new(path)));
+        if s.soundfont(path).is_some() {
+            let parsed = crate::read_file(path).map_err(|e| e.to_string()).and_then(|bytes| loopcraft_audiofile::parse_sf2(&bytes).map_err(|e| e.to_string()));
+            match parsed {
+                Ok(font) => s.add_soundfont(path, font),
+                Err(why) => problems.push(format!("{path}: {why} (its players keep the font they had)")),
+            }
+        }
+    }
+    let presets = presets_of(Path::new(path)).ok_or_else(|| Error::Io(format!("{path}: not a SoundFont 2 file, or one cut short")))?;
+    let list: Vec<Value> = presets.iter().map(|p| json!({"index": p.index, "name": p.name, "bank": p.bank, "program": p.program})).collect();
+    Ok(json!({"presets": list, "problems": problems}))
+}
+
 /// Up to `limit` files under the added folders whose name contains `query` (lower case), nearest
 /// the top first, and whether the walk stopped before it had seen everything.
 fn find_files(query: &str, limit: usize) -> (Vec<Value>, bool) {
@@ -278,7 +428,24 @@ fn find_files(query: &str, limit: usize) -> (Vec<Value>, bool) {
             budget -= 1;
             match usable(&entry) {
                 Some((true, ..)) if depth < MAX_DEPTH => queue.push_back((entry.path(), depth + 1)),
-                Some(file) if !file.0 && file.1.to_lowercase().contains(query) => found.push(describe(file)),
+                Some(file) if !file.0 => {
+                    // A SoundFont is searched inside too: its presets by name.
+                    if file.3 == "soundfont" {
+                        let presets = presets_of(Path::new(&file.2)).unwrap_or_default();
+                        for preset in presets.iter().filter(|preset| preset.name.to_lowercase().contains(query)) {
+                            if found.len() >= limit {
+                                return (found, true);
+                            }
+                            found.push(json!({"name": preset.name, "kind": "soundfont-preset", "path": file.2, "preset": preset.index, "font": file.1}));
+                        }
+                    }
+                    if file.1.to_lowercase().contains(query) {
+                        if found.len() >= limit {
+                            return (found, true);
+                        }
+                        found.push(describe(file));
+                    }
+                }
                 _ => {}
             }
         }
