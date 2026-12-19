@@ -351,6 +351,57 @@ const MENUS: [(&str, &str); 8] = [
     ("Help", "menu.help"),
 ];
 
+/// The order of the Options menu's commands: the settings windows first, then the submenus their menu
+/// paths put the switches in (MIDI and input, Recording, Playback and editing), each where its first
+/// command is here. An Options command missing here still shows, after those listed.
+const OPTIONS_ORDER: [&str; 34] = [
+    "options.midi",
+    "options.audio",
+    "options.general",
+    "options.files",
+    "options.theme",
+    "options.nextTheme",
+    "options.plugins",
+    "options.keyboard",
+    "options.log",
+    "options.midiRemote",
+    "options.midiOutput",
+    "options.midiSync",
+    "options.midiClockIn",
+    "options.midiTimecode",
+    "options.multilink",
+    "options.typingKeyboard",
+    "options.metronome",
+    "options.precount",
+    "options.startOnInput",
+    "options.playOnRecord",
+    "options.disarmOnStop",
+    "options.loopRecord",
+    "options.punch",
+    "options.blendNotes",
+    "options.stepEdit",
+    "options.recordSteps",
+    "options.recordAutomation",
+    "options.recordAudio",
+    "options.monitorInput",
+    "options.playCutNotes",
+    "options.rememberStart",
+    "options.autoScroll",
+    "options.smoothScroll",
+    "options.groups",
+];
+
+/// The commands whose menu path starts with the main menu `top`, in the order the menu shows them:
+/// Options in [`OPTIONS_ORDER`], every other menu in the order they are registered.
+fn menu_commands(top: &str) -> Vec<&'static loopcraft_engine::Command> {
+    let mut commands: Vec<&'static loopcraft_engine::Command> =
+        COMMANDS.iter().filter(|c| c.menu.strip_prefix(top).is_some_and(|rest| rest.starts_with('/'))).collect();
+    if top == "Options" {
+        commands.sort_by_key(|c| OPTIONS_ORDER.iter().position(|id| *id == c.id).unwrap_or(OPTIONS_ORDER.len()));
+    }
+    commands
+}
+
 /// The frame round a floating window's panel: its sides, the strip over its title bar that the
 /// window is dragged by too, and its foot.
 const FRAME: egui::Margin = egui::Margin { left: 7, right: 7, top: 5, bottom: 7 };
@@ -2126,7 +2177,8 @@ impl LoopcraftApp {
                 let button = egui::containers::menu::MenuButton::new(egui::RichText::new(top).font(t::font(t::BODY))).config(config);
                 let (bar, _) = button.ui(ui, |ui| {
                     let mut subs: Vec<&str> = Vec::new();
-                    for c in COMMANDS.iter() {
+                    let commands = menu_commands(top);
+                    for &c in &commands {
                         let Some(rest) = c.menu.strip_prefix(top).and_then(|r| r.strip_prefix('/')) else { continue };
                         match rest.split_once('/') {
                             None => {
@@ -2141,7 +2193,7 @@ impl LoopcraftApp {
                             Some((sub, _)) if !subs.contains(&sub) => {
                                 subs.push(sub);
                                 let entry = widgets::sub_menu(ui, sub, |ui| {
-                                    for c in COMMANDS.iter() {
+                                    for &c in &commands {
                                         if let Some(leaf) = c
                                             .menu
                                             .strip_prefix(top)

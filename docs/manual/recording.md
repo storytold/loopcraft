@@ -9,7 +9,7 @@ recording was checked against a scripted clock; what needs a device was not.
 
 ## Playing
 
-- **Typing keyboard** (**Options ▸ Typing keyboard to piano**, <kbd>Ctrl</kbd>+<kbd>T</kbd>): the
+- **Typing keyboard** (**Options ▸ MIDI and input ▸ Typing keyboard to piano**, <kbd>Ctrl</kbd>+<kbd>T</kbd>): the
   computer keyboard plays the channel selected in the rack. The bottom row is one octave from C5
   (<kbd>Z</kbd> <kbd>S</kbd> <kbd>X</kbd> <kbd>D</kbd> <kbd>C</kbd> <kbd>V</kbd> <kbd>G</kbd>
   <kbd>B</kbd> <kbd>H</kbd> <kbd>N</kbd> <kbd>J</kbd> <kbd>M</kbd>), the top row the next
@@ -51,7 +51,7 @@ recording was checked against a scripted clock; what needs a device was not.
 
 1. Put the transport in pattern mode (<kbd>L</kbd>) and arm **Record**
    (<kbd>Shift</kbd>+<kbd>R</kbd>).
-2. Switch on **Options ▸ Step edit** (<kbd>Ctrl</kbd>+<kbd>E</kbd>).
+2. Switch on **Options ▸ Recording ▸ Step edit** (<kbd>Ctrl</kbd>+<kbd>E</kbd>).
 3. Play a note: it is written at the step cursor, one snap step long, and the cursor moves on.
    <kbd>.</kbd> (full stop) enters a rest.
 
@@ -106,7 +106,7 @@ Options that change how a take is made, all in the Options menu:
 ## Recording audio
 
 1. Choose the input under **Options ▸ Audio settings**.
-2. Switch on **Options ▸ Record audio input**, put the transport in song mode, arm **Record** and
+2. Switch on **Options ▸ Recording ▸ Record audio input**, put the transport in song mode, arm **Record** and
    press Play. **Tools ▸ One-click audio recording** does all of that at once.
 3. Stop. The take is saved as a WAV file in a `recordings` folder beside the project (in the user
    data folder for a project never saved) and placed in the playlist where the song was, as an
@@ -125,7 +125,7 @@ take away without writing a file.
   armed. The light follows its track when tracks are inserted, deleted or moved, and goes out when
   the armed track is deleted, or when a step that put tracks elsewhere (a script's included) is
   undone or redone. A script that fails puts the light back where it was, with the tracks.
-- **Punch:** with **Options ▸ Punch in and out** on, only what falls inside the time selection (or,
+- **Punch:** with **Options ▸ Recording ▸ Punch in and out** on, only what falls inside the time selection (or,
   with none, the loop region) is kept, placed at its start. Start the song before it to hear a
   run-up: that part is not kept.
 - **Takes:** with a loop region set and **Loop record** on, every time the song goes round the loop
@@ -168,7 +168,7 @@ is put where the song starts.
 
 ### Monitoring
 
-**Options ▸ Monitor input** (also on the Audio tab) passes the live input to the output through the
+**Options ▸ Recording ▸ Monitor input** (also on the Audio tab) passes the live input to the output through the
 mixer track chosen beside it, so its effects, fader and meter apply. It is off by default and is
 never switched on when LoopCraft starts: a microphone near the speakers feeds back. It adds one
 output buffer of latency to what the devices have, and needs the input and the output at the same
@@ -207,13 +207,13 @@ forgets them.
 
 ## MIDI out and sync
 
-**Options ▸ MIDI settings** also picks an output port. **Options ▸ Enable MIDI output** sends the
-notes there, and **Options ▸ Enable MIDI master sync** sends clock, start, continue, stop and the
-song position whenever you move the playhead. **Options ▸ Send MIDI time code** sends MIDI time
+**Options ▸ MIDI settings** also picks an output port. **Options ▸ MIDI and input ▸ Enable MIDI output** sends the
+notes there, and **Options ▸ MIDI and input ▸ Enable MIDI master sync** sends clock, start, continue, stop and the
+song position whenever you move the playhead. **Options ▸ MIDI and input ▸ Send MIDI time code** sends MIDI time
 code (25 frames a second unless `options.midiTimecode` is given 24 or 30), with a full frame on
 every locate. Both are timed on a thread of their own, so the clock leaves evenly spaced.
 
-**Options ▸ Follow external MIDI clock** lets another device lead: its start, continue, stop and
+**Options ▸ MIDI and input ▸ Follow external MIDI clock** lets another device lead: its start, continue, stop and
 song position move the transport, and its tempo, worked out from its clock, becomes the project's.
 It listens on the MIDI inputs switched on in the settings.
 

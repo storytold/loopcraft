@@ -635,9 +635,13 @@ pub(super) fn hold(rig: &mut Rig, key: &str, beats: f64) {
     rig.send("ui.key", json!({"key": key, "action": "up"}));
 }
 
-/// Picks `item` of the main menu `menu`.
+/// Picks `item` of the main menu `menu`, opening the submenu its menu path puts it in first.
 pub(super) fn menu(rig: &mut Rig, menu: &str, item: &str) {
     rig.click(&format!("menu.{menu}"));
+    let path = loopcraft_engine::COMMANDS.iter().find(|c| c.id == item).map_or("", |c| c.menu);
+    if let Some((sub, _)) = path.split_once('/').and_then(|(_, rest)| rest.split_once('/')) {
+        rig.click(&format!("menu.{menu}.sub.{}", crate::widgets::menu_id(sub)));
+    }
     rig.click(&format!("menu.{item}"));
 }
 
@@ -796,7 +800,7 @@ fn journey_6_the_keyboard_alone() {
     chord(&mut rig, "shift", "R");
     assert!(!rig.app().session.live.armed);
     // The menu bar: F10 puts the keyboard on it, the arrows go along it and into a menu, a letter
-    // goes to an entry, Enter chooses it. Options > Step edit, and off again by its key.
+    // goes to an entry, Right into a submenu, Enter chooses it. Options > Recording > Step edit, and off again by its key.
     rig.key("F10");
     assert_eq!(on(&rig), "menu.file");
     for _ in 0..5 {
@@ -804,6 +808,12 @@ fn journey_6_the_keyboard_alone() {
     }
     assert_eq!(on(&rig), "menu.options");
     rig.key("ArrowDown");
+    for _ in 0..4 {
+        if on(&rig) != "menu.options.sub.recording" {
+            rig.key("R");
+        }
+    }
+    rig.key("ArrowRight");
     assert!(rig.has("menu.options.stepEdit") && on(&rig).starts_with("menu.options."), "{}", on(&rig));
     for _ in 0..4 {
         if on(&rig) != "menu.options.stepEdit" {

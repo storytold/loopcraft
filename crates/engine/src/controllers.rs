@@ -40,21 +40,25 @@ pub const COMMANDS: &[Command] = &[
         let target = last_tweaked(s)?;
         automation_add(s, &json!({"target": target, "place": true}))
     }),
-    cmd("options.midiRemote", "Enable MIDI remote control", "Options/Enable MIDI remote control", "", ON, |s, p| switch(s, p, |c| &mut c.switches.midi_remote)),
-    cmd("options.midiOutput", "Enable MIDI output", "Options/Enable MIDI output", "", ON, |s, p| switch(s, p, |c| &mut c.switches.midi_output)),
-    cmd("options.midiSync", "Enable MIDI master sync", "Options/Enable MIDI master sync", "", ON, |s, p| switch(s, p, |c| &mut c.switches.midi_sync)),
-    cmd("options.midiClockIn", "Follow external MIDI clock", "Options/Follow external MIDI clock", "", ON, |s, p| {
+    cmd("options.midiRemote", "Enable MIDI remote control", "Options/MIDI and input/Enable MIDI remote control", "", ON, |s, p| {
+        switch(s, p, |c| &mut c.switches.midi_remote)
+    }),
+    cmd("options.midiOutput", "Enable MIDI output", "Options/MIDI and input/Enable MIDI output", "", ON, |s, p| switch(s, p, |c| &mut c.switches.midi_output)),
+    cmd("options.midiSync", "Enable MIDI master sync", "Options/MIDI and input/Enable MIDI master sync", "", ON, |s, p| {
+        switch(s, p, |c| &mut c.switches.midi_sync)
+    }),
+    cmd("options.midiClockIn", "Follow external MIDI clock", "Options/MIDI and input/Follow external MIDI clock", "", ON, |s, p| {
         switch(s, p, |c| &mut c.switches.midi_clock_in)
     }),
     cmd(
         "options.midiTimecode",
         "Send MIDI time code",
-        "Options/Send MIDI time code",
+        "Options/MIDI and input/Send MIDI time code",
         "",
         "on? (toggles when omitted), fps? (24|25|30 frames a second, non-drop; switches it on)",
         timecode,
     ),
-    cmd("options.multilink", "Multilink to controllers", "Options/Multilink to controllers", "", ON, multilink),
+    cmd("options.multilink", "Multilink to controllers", "Options/MIDI and input/Multilink to controllers", "", ON, multilink),
     cmd("view.remoteControl", "Remote control", "View/Remote control", "", OPEN, |s, p| toggle(s, p, |v| &mut v.remote_control)),
     cmd("view.touchController", "Touch controller", "View/Touch controller", "", OPEN, |s, p| toggle(s, p, |v| &mut v.touch_controller)),
     cmd(

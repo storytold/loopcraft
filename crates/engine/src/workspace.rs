@@ -37,7 +37,7 @@ pub const COMMANDS: &[Command] = &[
         "open? (toggles when omitted) | style? (shade|solid|grid), tone? (desk|panel|well|deep|accent|mint)",
         background,
     ),
-    cmd("options.groups", "Enable groups", "Options/Enable groups", "", "on? (toggles when omitted)", |s, p| {
+    cmd("options.groups", "Enable groups", "Options/Playback and editing/Enable groups", "", "on? (toggles when omitted)", |s, p| {
         let on = flag(p, "on").unwrap_or(!groups_on());
         bounce::sub(s, "options.set", &json!({"groups": on}))?;
         Ok(json!({"on": on}))
