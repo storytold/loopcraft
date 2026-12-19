@@ -154,8 +154,15 @@ pub const CORE: &[Command] = &[
     cmd("channel.sample", "Load sample", "", "", "channel?, path (a Drum Pads kit takes it on its first free pad, as pads.load does)", channel_sample),
     cmd("channel.select", "Select channel", "", "", "channel", channel_select),
     cmd("channel.step", "Toggle step", "", "", "channel?, pattern?, step, on? (toggles when omitted)", channel_step),
-    cmd("channel.noteOn", "Preview note on", "", "", "channel?, key? (60), vel? (0.8)", |s, p| preview(s, p, true)),
-    cmd("channel.noteOff", "Preview note off", "", "", "channel?, key? (60)", |s, p| preview(s, p, false)),
+    cmd(
+        "channel.noteOn",
+        "Preview note on",
+        "",
+        "",
+        "channel?, key? (60), vel? (0.8), hold? (0–255: what channel.noteOff lets it go by; the key when omitted)",
+        |s, p| preview(s, p, true),
+    ),
+    cmd("channel.noteOff", "Preview note off", "", "", "channel?, key? (60), hold? (as channel.noteOn was given)", |s, p| preview(s, p, false)),
     cmd("channel.bend", "Bend the pitch", "", "", "channel?, amount (-1–1: down or up the channel's bend range; 0 is the middle)", |s, p| {
         let (ch, amount) = (index(p, "channel", s.channel)?, num(p, "amount").unwrap_or(0.0) as f32);
         s.with_renderer(|r| r.bend(ch, amount));
@@ -743,7 +750,8 @@ fn preview(s: &mut Session, p: &Value, on: bool) -> Result<Value> {
     let ch = index(p, "channel", s.channel)?;
     let key = num(p, "key").unwrap_or(f64::from(ROOT_KEY)).clamp(0.0, 127.0) as u8;
     let vel = num(p, "vel").unwrap_or(0.8) as f32;
-    s.with_renderer(|r| if on { r.note_on(ch, key, vel) } else { r.note_off(ch, key) });
+    let hold = num(p, "hold").map_or(key, |hold| hold.clamp(0.0, 255.0) as u8);
+    s.with_renderer(|r| if on { r.hold_note(ch, key, vel, hold) } else { r.note_off(ch, hold) });
     Ok(Value::Null)
 }
 

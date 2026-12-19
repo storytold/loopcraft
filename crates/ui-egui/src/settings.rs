@@ -47,6 +47,8 @@ pub(crate) struct State {
     midi: Option<Box<dyn MidiInputHost>>,
     /// The MIDI input ports last handed to the host to open.
     midi_applied: Option<BTreeSet<String>>,
+    /// What the ports had sent when they were last opened again, heard before what came since.
+    midi_pending: Vec<(std::sync::Arc<str>, MidiEvent)>,
     midi_out: Option<Box<dyn MidiOutputHost>>,
     /// The MIDI output port last handed to the host to open.
     midi_out_applied: Option<String>,
@@ -105,6 +107,7 @@ impl State {
             said: None,
             midi: None,
             midi_applied: None,
+            midi_pending: Vec::new(),
             midi_out: None,
             midi_out_applied: None,
             system_host: None,
@@ -163,7 +166,9 @@ impl State {
 
     /// What arrived on the MIDI inputs since the last frame.
     pub fn midi_events(&mut self) -> Vec<(std::sync::Arc<str>, MidiEvent)> {
-        self.midi.as_mut().map(|host| host.poll()).unwrap_or_default()
+        let mut events = std::mem::take(&mut self.midi_pending);
+        events.extend(self.midi.as_mut().map(|host| host.poll()).unwrap_or_default());
+        events
     }
 
     /// Sends one message to the MIDI output port, where there is one.
@@ -477,11 +482,19 @@ fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
     if app.settings.midi_applied.as_ref() != Some(&prefs.midi_inputs)
         && let Some(midi) = app.settings.midi.as_mut()
     {
+        // What the ports sent before they close is heard first; of a port switched off, only the
+        // keys let go, so that what it played ends and nothing new starts.
+        let mut pending = midi.poll();
+        pending.retain(|(port, event)| prefs.midi_inputs.contains(&**port) || matches!(event, MidiEvent::Note(note) if note.vel == 0));
         // A port that is switched on but not connected is no error: it is simply not heard.
         if let Err(e) = midi.open(&prefs.midi_inputs) {
             app.status = format!("MIDI input: {e}");
         }
         app.settings.midi_applied = Some(prefs.midi_inputs.clone());
+        app.settings.midi_pending = pending;
+        app.midi_input();
+        // Every connection was made again: the rack preview lets go of what it held through that.
+        crate::rack::release_all(app);
     }
     if app.settings.midi_out_applied.as_ref() != Some(&prefs.midi_output_port)
         && let Some(midi) = app.settings.midi_out.as_mut()
@@ -907,7 +920,8 @@ fn recording(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) 
 
 /// The MIDI input ports, each with its on/off light. A port that is switched on but not connected
 /// stays listed, so that it can be switched off. Below them, the output port that notes and clock
-/// are sent to (Options ▸ Enable MIDI output and Enable MIDI master sync).
+/// are sent to (Options ▸ Enable MIDI output and Enable MIDI master sync) and the rack preview's
+/// MIDI channel ([`crate::rack::midi`]).
 fn midi(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, current: &Value) {
     let enabled: BTreeSet<&str> = current["midi_inputs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let [_, _, connected, outputs] = listed(&mut app.settings).clone();
@@ -925,7 +939,7 @@ fn midi(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, current: &Value) {
     let about = match (&app.settings.midi, ports.is_empty()) {
         (None, _) => "This version of LoopCraft has no MIDI input.",
         (_, true) => "No MIDI input ports found. Connect a keyboard, then rescan.",
-        _ => "Input ports: the ones switched on play the selected channel",
+        _ => "Input ports: the ones switched on are listened to",
     };
     let (head, velocity) = head.split_left_right_at_x(head.right() - VELOCITY_W);
     widgets::label(ui.painter(), head, about, 12.0, t::TEXT_DIM());
@@ -990,9 +1004,20 @@ fn midi(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, current: &Value) {
         let group = widgets::group(app, ui, egui::Id::unique("settings.midi.curve.group"), editor, || format!("Velocity curve of {port}"));
         velocity_curve(app, &group, editor.with_min_y(editor.top() + 6.0), &port);
     }
-    let (output, at) = foot.with_min_y(foot.bottom() - 24.0).split_left_right_at_fraction(0.5);
+    let (output, rest) = foot.with_min_y(foot.bottom() - 24.0).split_left_right_at_fraction(0.4);
+    let (preview, at) = rest.split_left_right_at_fraction(0.5);
     let hint = "The MIDI output port: notes and clock go there when Options > Enable MIDI output and Enable MIDI master sync are on";
     choice(app, ui, "settings.midi.output", output.shrink2(vec2(3.0, 0.0)), "midi_output_port", current, &devices("No MIDI output", &outputs), hint);
+    let channels: Vec<(String, Value)> =
+        std::iter::once(("Rack preview: off".to_string(), json!(0))).chain((1..=16).map(|c| (format!("Rack preview: ch {c}"), json!(c)))).collect();
+    let hint = "The MIDI channel whose keys play the channel rack's channels in turn, from C4 up, each at the pitch its steps play";
+    choice(app, ui, "settings.midi.rackPreview", preview.shrink2(vec2(3.0, 0.0)), "midi_rack_preview", current, &channels, hint);
+    // Named as it reads, with the channel it is on as its value.
+    let on = current["midi_rack_preview"].as_u64().filter(|c| *c > 0).map_or_else(|| "off".to_string(), |c| format!("ch {c}"));
+    widgets::access(app, ui, egui::Id::unique("settings.midi.rackPreview"), |node| {
+        node.set_label("Rack preview");
+        node.set_value(on);
+    });
     rescan(app, ui, "settings.midi.rescan", at.shrink2(vec2(3.0, 0.0)));
 }
 
@@ -1729,6 +1754,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two ports, "Keys" and "Pads", as a system has them: one can fail to open, and what a port
+    /// sent waits to be taken whether or not it is still open (as the native host's inbox does).
+    #[derive(Clone, Default)]
+    struct Plugged {
+        failing: Rc<RefCell<BTreeSet<String>>>,
+        sent: Rc<RefCell<Vec<(&'static str, [u8; 3])>>>,
+    }
+
+    impl MidiInputHost for Plugged {
+        fn ports(&self) -> Vec<String> {
+            vec!["Keys".into(), "Pads".into()]
+        }
+
+        fn open(&mut self, ports: &BTreeSet<String>) -> Result<(), String> {
+            let failed: Vec<String> = ports.intersection(&self.failing.borrow()).map(|port| format!("{port}: in use")).collect();
+            if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+        }
+
+        fn poll(&mut self) -> Vec<(std::sync::Arc<str>, MidiEvent)> {
+            self.sent.borrow_mut().drain(..).filter_map(|(port, message)| Some((port.into(), MidiEvent::parse(&message)?))).collect()
+        }
+    }
+
+    #[test]
+    fn ports_opened_again_end_what_they_can_no_longer_let_go() {
+        let dir = sandbox("midi-preview");
+        let ctx = egui::Context::default();
+        let mut session = loopcraft_engine::Session::default();
+        session.add_sample("tone", loopcraft_dsp::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480_000]] });
+        session.execute("channel.add", &json!({"kind": "sampler", "sample": "tone"})).unwrap();
+        // The rack preview's key of that sampler, the last row.
+        let key = prefs::RACK_PREVIEW_KEY + (session.project.channels.len() - 1) as u8;
+        let ports = Plugged::default();
+        let mut app = LoopcraftApp::new(session).with_midi_input(Box::new(ports.clone()));
+        // The keyboards play the sampler too.
+        app.session.channel = app.session.project.channels.len() - 1;
+        let queue = |port, message| ports.sent.borrow_mut().push((port, message));
+        let play = |app: &mut LoopcraftApp, port, message| {
+            queue(port, message);
+            app.midi_input();
+        };
+        // How many voices still sound a second on.
+        let settled = |app: &LoopcraftApp| {
+            let mut block = vec![0.0f32; 2 * 4800];
+            app.session.with_renderer(|r| {
+                (0..10).for_each(|_| r.render(&mut block));
+                r.voice_count()
+            })
+        };
+        app.exec("options.set", json!({"midi_inputs": ["Keys", "Pads"], "midi_rack_preview": 10}));
+        sync(&mut app, &ctx);
+        play(&mut app, "Keys", [0x99, key, 100]);
+        play(&mut app, "Pads", [0x99, key, 100]);
+        assert_eq!(settled(&app), 2);
+
+        // Keys was unplugged and another device took its name, its key struck again from before
+        // still on its way: Rescan connects every port anew, so no key-up of a preview key held
+        // through that may come. Every preview note ends, and the late key does not start one.
+        queue("Keys", [0x99, key, 100]);
+        app.settings.rescan();
+        sync(&mut app, &ctx);
+        app.midi_input();
+        assert_eq!((settled(&app), app.previewed.len()), (0, 0));
+        // The same where a port that is there fails to open again.
+        play(&mut app, "Keys", [0x99, key, 100]);
+        assert_eq!(settled(&app), 1);
+        ports.failing.borrow_mut().insert("Keys".into());
+        app.settings.rescan();
+        sync(&mut app, &ctx);
+        assert!(app.status.contains("MIDI input: Keys: in use"), "{}", app.status);
+        assert_eq!(settled(&app), 0);
+        ports.failing.borrow_mut().clear();
+        app.settings.rescan();
+        sync(&mut app, &ctx);
+
+        // A keyboard's notes on a port switched off: the keys it let go before are let go, and a
+        // key it struck is not played. The other port's note sounds on until its own key-up.
+        play(&mut app, "Keys", [0x90, 60, 100]);
+        play(&mut app, "Pads", [0x90, 64, 100]);
+        assert_eq!(settled(&app), 2);
+        queue("Keys", [0x80, 60, 0]);
+        queue("Keys", [0x90, 62, 100]);
+        app.exec("options.set", json!({"midi_inputs": ["Pads"]}));
+        sync(&mut app, &ctx);
+        app.midi_input();
+        assert_eq!((settled(&app), app.held.iter().map(|held| held.0).collect::<Vec<_>>()), (1, vec![64]));
+        play(&mut app, "Pads", [0x80, 64, 0]);
+        assert_eq!((settled(&app), app.held.len()), (0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_keyboard_plays_like_an_instrument_its_pedal_wheel_and_pressure_and_its_curve() {
         let dir = sandbox("midi-play");
@@ -1815,6 +1931,21 @@ mod tests {
         assert_eq!(prefs::velocity_of("Keys").points, [[32, 48], [96, 88]]);
         strike(&mut app, 67, 32, 96.0);
         assert_eq!(notes(&app).last(), Some(&(67, 96, 24, 48.0 / 127.0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_rack_preview_picker_is_told_by_its_name_and_channel() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let dir = sandbox("midi-rack-preview");
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.run("options.midi", json!({}));
+        let told = |rig: &crate::rig::Rig| rig.h.get_by_role_and_label(Role::ComboBox, "Rack preview").value();
+        assert_eq!(told(&rig).as_deref(), Some("off"));
+        rig.run("options.set", json!({"midi_rack_preview": 10}));
+        rig.frames(2);
+        assert_eq!(told(&rig).as_deref(), Some("ch 10"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

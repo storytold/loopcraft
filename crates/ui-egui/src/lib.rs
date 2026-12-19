@@ -698,6 +698,8 @@ pub struct LoopcraftApp {
     /// sounding.
     pedal: Vec<u8>,
     sustained: Vec<u8>,
+    /// Keys held on the rack preview's MIDI channel (see [`rack::midi`]).
+    previewed: Vec<rack::Previewed>,
     /// The channel a MIDI keyboard's pitch wheel bent, while it is off its middle, and the MIDI
     /// channel of that wheel.
     bent: Option<(usize, u8)>,
@@ -805,6 +807,7 @@ impl LoopcraftApp {
             held: Vec::new(),
             pedal: Vec::new(),
             sustained: Vec::new(),
+            previewed: Vec::new(),
             bent: None,
             bound: (None, Vec::new()),
             recorder: None,
@@ -1876,8 +1879,9 @@ impl LoopcraftApp {
 
     /// Notes from the MIDI inputs play and record as the typing keyboard's do, at their own
     /// velocity through their port's curve (Settings ▸ MIDI), whether or not the typing keyboard
-    /// is on. The sustain pedal holds keys let go, the pitch wheel bends the selected channel and
-    /// key pressure goes to its hosted instrument. Controllers move what they are linked to (a
+    /// is on; those on the performance pads' or the rack preview's MIDI channel launch pads or play
+    /// the rack's channels in turn instead. The sustain pedal holds keys let go, the pitch wheel
+    /// bends the selected channel and key pressure goes to its hosted instrument. Controllers move what they are linked to (a
     /// linked wheel or pedal then neither bends nor holds); an external clock moves the transport.
     fn midi_input(&mut self) {
         // The wheel bends the selected channel: one bent before goes back to its middle.
@@ -1891,7 +1895,7 @@ impl LoopcraftApp {
         let mut routing = None;
         for (port, event) in self.settings.midi_events() {
             match event {
-                midi::MidiEvent::Note(note) if perform::midi(self, note) => {}
+                midi::MidiEvent::Note(note) if rack::release(self, &port, note) || perform::midi(self, note) || rack::midi(self, &port, note) => {}
                 midi::MidiEvent::Note(note) => {
                     let vel = prefs::velocity_of(&port).apply(note.vel);
                     if note.vel > 0 {
