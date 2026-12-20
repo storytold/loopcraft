@@ -119,7 +119,7 @@ the export, the random shape included.
 
 ## Recording automation
 
-1. Switch on **Options ▸ Record automation**.
+1. Switch on **Options ▸ Recording ▸ Record automation**.
 2. Arm **Record** and play the song.
 3. Move a fader or knob.
 
@@ -135,9 +135,9 @@ controller. From then on that controller moves the parameter. The hint bar says 
 
 ![The Remote control window listing one link: controller 7 on channel 1 moves the Hats track's volume](images/remote-control.png)
 
-- **Remote control** (also **Options ▸ Enable MIDI remote control**): while off, the links are not
+- **Remote control** (also **Options ▸ MIDI and input ▸ Enable MIDI remote control**): while off, the links are not
   heard.
-- **Multilink** (also **Options ▸ Multilink to controllers**): every control you tweak waits for a
+- **Multilink** (also **Options ▸ MIDI and input ▸ Multilink to controllers**): every control you tweak waits for a
   controller; move one for each, in the same order.
 - The sustain pedal and the pitch wheel link like any knob. Linked, with Remote control on, they
   move their parameter instead of holding or bending the notes; unlinked, they keep playing the

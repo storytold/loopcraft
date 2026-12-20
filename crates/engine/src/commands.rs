@@ -107,18 +107,25 @@ pub const CORE: &[Command] = &[
         s.with_renderer(|r| r.seek(r.pos_ticks()));
         Ok(Value::Null)
     }),
-    cmd("options.metronome", "Metronome", "Options/Metronome", "Ctrl+M", "on? (toggles when omitted)", |s, p| {
+    cmd("options.metronome", "Metronome", "Options/Recording/Metronome", "Ctrl+M", "on? (toggles when omitted)", |s, p| {
         s.metronome = flag(p, "on").unwrap_or(!s.metronome);
         Ok(json!({"on": s.metronome}))
     }),
-    cmd("options.typingKeyboard", "Typing keyboard to piano", "Options/Typing keyboard to piano", "Ctrl+T", "on? (toggles when omitted)", |s, p| {
-        s.typing_keyboard = flag(p, "on").unwrap_or(!s.typing_keyboard);
-        Ok(json!({"on": s.typing_keyboard}))
-    }),
+    cmd(
+        "options.typingKeyboard",
+        "Typing keyboard to piano",
+        "Options/MIDI and input/Typing keyboard to piano",
+        "Ctrl+T",
+        "on? (toggles when omitted)",
+        |s, p| {
+            s.typing_keyboard = flag(p, "on").unwrap_or(!s.typing_keyboard);
+            Ok(json!({"on": s.typing_keyboard}))
+        },
+    ),
     cmd(
         "options.playCutNotes",
         "Play cut-off notes in clips",
-        "Options/Play cut-off notes in clips",
+        "Options/Playback and editing/Play cut-off notes in clips",
         "",
         "on? (toggles when omitted): a pattern clip that starts inside a note plays what is left of it",
         |s, p| {

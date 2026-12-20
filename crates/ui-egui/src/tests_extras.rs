@@ -1,5 +1,5 @@
 //! The playlist's track heights by Alt+wheel, its right-button sweep, marker lane and overview; the browser's
-//! favourites, tags, Back and Collapse all; the shared menu row; and the Stop button's menu.
+//! favourites, tags, Back and Collapse all; the shared menu row and the Options menu's order; and the Stop button's menu.
 
 use egui::{Rect, pos2, vec2};
 use loopcraft_engine::{Session, library};
@@ -926,5 +926,24 @@ fn successive_plays_start_where_the_playlist_ruler_was_clicked() {
             rig.click("transport.stop");
             assert_eq!(pos(&rig), start, "take {take} stops back at the ruler's tick");
         }
+    }
+}
+
+#[test]
+fn the_options_menu_shows_every_options_command_once_keeps_each_submenu_together_and_orders_no_other() {
+    let registered: Vec<&str> = loopcraft_engine::COMMANDS.iter().filter(|c| c.menu.starts_with("Options/")).map(|c| c.id).collect();
+    let shown = crate::menu_commands("Options");
+    // A command added under Options shows even before it is given a place in the order, and none shows twice.
+    for id in &registered {
+        assert_eq!(shown.iter().filter(|c| c.id == *id).count(), 1, "{id}");
+    }
+    assert_eq!(shown.len(), registered.len());
+    // A submenu's commands come together, so the order does not split it.
+    let subs: Vec<&str> = shown.iter().filter_map(|c| c.menu.trim_start_matches("Options/").split_once('/').map(|(sub, _)| sub)).collect();
+    let distinct: std::collections::HashSet<&&str> = subs.iter().collect();
+    assert!(subs.len() > distinct.len() && subs.windows(2).filter(|pair| pair[0] != pair[1]).count() + 1 == distinct.len(), "{subs:?}");
+    // An ordered id that is renamed or moved out of Options would drop to the end unseen.
+    for id in crate::OPTIONS_ORDER {
+        assert!(registered.contains(&id), "{id} is not a command of the Options menu");
     }
 }

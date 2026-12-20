@@ -82,7 +82,7 @@ starters:
 | Drum machine + bass | A Drum Machine and a Bass Line on their own mixer tracks, with one bar of drums and bass to change |
 | Four-track beat | Drums, bass, chords and lead: a channel, a pattern, a playlist track and a mixer track for each, and one bar of drums |
 | Synth sketch | A pad, keys, a lead and a bass to play, with sends to a reverb and a delay bus |
-| Recording session | Playlist and mixer tracks named for vocals, guitar, keys and a room microphone, with a gate and a compressor where they help, a Tuner on the guitar and a reverb to sing to. **Options ▸ Record audio input** is switched on as it opens (see [Recording](recording.md)) |
+| Recording session | Playlist and mixer tracks named for vocals, guitar, keys and a room microphone, with a gate and a compressor where they help, a Tuner on the guitar and a reverb to sing to. **Options ▸ Recording ▸ Record audio input** is switched on as it opens (see [Recording](recording.md)) |
 | Mixing | Eight named and coloured mixer tracks with a Parametric EQ and a Compressor each, sends to a reverb and a delay bus, and a master chain |
 | Empty with master chain | Nothing but a Parametric EQ, a Compressor, a Maximizer and a Loudness Meter on the master |
 

@@ -210,7 +210,12 @@ pub fn list_item(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, item: &str, la
 /// registers it as `id`, and tells the keyboard of it.
 pub fn submenu(app: &mut LoopcraftApp, ui: &Ui, id: &str, label: &str, entry: &Response) {
     app.register_in(ui, id, entry.rect);
-    app.focus.entry(entry, label, focus::Menu::Sub);
+    // In a scroll area it is read, and brought into sight, as an item is ([`menu_item`]).
+    let scrolled = ui.stack().iter().any(|above| above.kind() == Some(egui::UiKind::ScrollArea));
+    app.focus.entry_at(entry, label, focus::Menu::Sub, if scrolled { ui.clip_rect().min } else { entry.rect.min });
+    if entry.gained_focus() {
+        entry.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+    }
     tell_submenu(app, ui, entry);
 }
 
@@ -418,6 +423,16 @@ pub fn menu_scroll<R>(ui: &mut Ui, id: &str, body: impl FnOnce(&mut Ui) -> R) ->
     let above = ui.cursor().top() - ui.min_rect().top();
     let room = (ui.ctx().content_rect().height() - above - 24.0).max(MENU_ROW_H * 3.0);
     egui::ScrollArea::vertical().id_salt((id, "scroll")).max_height(room).show(ui, body).inner
+}
+
+/// [`menu_scroll`] with a solid bar beside the rows rather than over them, for a menu whose rows end
+/// in shortcuts, which a floating bar would cover. (It stays in sight: it is all that says there is more.)
+pub fn menu_scroll_beside<R>(ui: &mut Ui, id: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        menu_scroll(ui, id, body)
+    })
+    .inner
 }
 
 /// A menu label as the item part of its automation id: `Rotate left` → `rotateLeft`.

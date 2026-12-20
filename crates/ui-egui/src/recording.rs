@@ -481,6 +481,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A 1024 × 600 window at 200 %: Options and its Recording submenu are taller than the window,
+    /// and Monitor input, the last of Recording, is still reached and toggled by pointer and by keys,
+    /// as is the last switch of the last submenu.
+    #[test]
+    fn a_window_too_short_for_the_options_menu_still_reaches_monitor_input() {
+        let mut session = Session::default();
+        session.view.browser = false;
+        crate::rig::tiled(&mut session);
+        let input = Input::default();
+        input.0.borrow_mut().heard.sample_rate = RATE;
+        let host = input.clone();
+        let mut rig = Rig::sized(session, 1.0 / 60.0, egui::vec2(512.0, 300.0), 2.0, move |app| app.with_audio_recorder(Box::new(host)));
+        let entry = "menu.options.monitorInput";
+        let in_sight = |rig: &Rig| !rig.app().out_of_sight(entry) && rig.has(entry) && rig.rect(entry).bottom() <= 300.0;
+        let on = |rig: &Rig| rig.app().session.monitor_input;
+        assert!(!on(&rig));
+        // By the pointer: the wheel over Recording brings Monitor input into sight, and a click on it
+        // turns it on, at its right end too, where shortcuts stand: the scroll bar is beside the rows.
+        rig.click("menu.options");
+        rig.click("menu.options.sub.recording");
+        assert!(rig.has(entry) && !in_sight(&rig), "the window is too short to show all of Recording");
+        let over = rig.rect("menu.options.metronome").center();
+        for _ in 0..12 {
+            if in_sight(&rig) {
+                break;
+            }
+            rig.send("ui.scroll", json!({"x": over.x, "y": over.y, "dy": -60.0}));
+            rig.frames(4);
+        }
+        assert!(in_sight(&rig), "the wheel brings {entry} into sight");
+        let row = rig.rect(entry);
+        rig.click_at(egui::pos2(row.right() - 4.0, row.center().y), json!({}));
+        rig.frames(2);
+        assert!(on(&rig), "a click turns it on: {}", rig.app().status);
+        // By keys: Alt+O opens Options, its letter goes to Recording, Right goes in, and Down walks to
+        // Monitor input, which comes into sight; Enter turns it off.
+        rig.send("ui.key", json!({"key": "O", "alt": true}));
+        for _ in 0..6 {
+            if crate::tests_journeys::on(&rig) != "menu.options.sub.recording" {
+                rig.key("R");
+            }
+        }
+        rig.key("ArrowRight");
+        for _ in 0..20 {
+            if crate::tests_journeys::on(&rig) == entry {
+                break;
+            }
+            rig.key("ArrowDown");
+        }
+        assert_eq!(crate::tests_journeys::on(&rig), entry);
+        assert!(in_sight(&rig), "the keys bring {entry} into sight");
+        rig.key("Enter");
+        rig.frames(2);
+        assert!(!on(&rig), "Enter turns it off");
+        // The last submenu, cut off at the foot of Options without scrolling, and its last switch.
+        rig.send("ui.key", json!({"key": "O", "alt": true}));
+        for (letter, want) in [("P", "menu.options.sub.playbackAndEditing"), ("ArrowRight", "menu.options.groups")] {
+            if letter == "ArrowRight" {
+                rig.key(letter);
+            }
+            for _ in 0..12 {
+                if crate::tests_journeys::on(&rig) == want {
+                    break;
+                }
+                rig.key(if letter == "P" { "P" } else { "ArrowDown" });
+            }
+            assert_eq!(crate::tests_journeys::on(&rig), want);
+            assert!(!rig.app().out_of_sight(want) && rig.rect(want).bottom() <= 300.0, "the keys bring {want} into sight");
+        }
+    }
+
     #[test]
     fn monitoring_follows_the_switch_and_the_input_settings_and_the_meter_shows_clipping() {
         let (mut rig, input, dir) = rig("monitor");

@@ -779,6 +779,20 @@ fn by_keys(rig: &mut Rig, bar: &str, entry: &str, letter: &str) {
         rig.key("ArrowRight");
     }
     rig.key("ArrowDown");
+    // An entry of a submenu: the submenu's letter goes to it first, and Right goes in.
+    let path = entry.strip_prefix("menu.").and_then(|id| loopcraft_engine::COMMANDS.iter().find(|c| c.id == id)).map_or("", |c| c.menu);
+    if let Some((sub, _)) = path.split_once('/').and_then(|(_, rest)| rest.split_once('/')) {
+        let title = format!("menu.{bar}.sub.{}", crate::widgets::menu_id(sub));
+        let initial = sub.chars().take(1).collect::<String>();
+        for _ in 0..12 {
+            if on(rig) == title {
+                break;
+            }
+            rig.key(&initial);
+        }
+        assert_eq!(on(rig), title, "the keys reach {title}");
+        rig.key("ArrowRight");
+    }
     for _ in 0..12 {
         if on(rig) == entry {
             break;

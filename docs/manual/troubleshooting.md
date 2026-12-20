@@ -52,7 +52,7 @@ Work down the list.
   port that is switched on but unplugged is shown as "not connected".
 - It plays the channel selected in the rack.
 - Its knobs do nothing until you [link them](automation.md#midi-controller-links), and
-  **Options ▸ Enable MIDI remote control** must be on.
+  **Options ▸ MIDI and input ▸ Enable MIDI remote control** must be on.
 
 ## After a crash
 

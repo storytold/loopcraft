@@ -1497,18 +1497,61 @@ mod tests {
 
         // Alt with a title's letter opens that menu; Enter chooses the entry the keyboard is on.
         press(&mut rig, Modifiers::ALT, Key::O);
-        assert!(rig.has("menu.options.metronome") && at(&rig).starts_with("menu.options."), "{}", at(&rig));
+        assert!(at(&rig).starts_with("menu.options."), "{}", at(&rig));
         for _ in 0..4 {
-            if at(&rig) != "menu.options.metronome" {
-                press(&mut rig, none, Key::M);
+            if at(&rig) != "menu.options.sub.recording" {
+                press(&mut rig, none, Key::R);
             }
         }
+        press(&mut rig, none, Key::ArrowRight);
+        assert_eq!(at(&rig), "menu.options.metronome");
         let was = rig.app().session.metronome;
         press(&mut rig, none, Key::Enter);
         assert!(rig.app().session.metronome != was && !rig.has("menu.options.metronome"));
         // A command bound to Alt and a letter keeps it: Alt+T adds a marker, and does not open Tools.
         press(&mut rig, Modifiers::ALT, Key::T);
         assert!(rig.app().session.project.markers.len() == 1 && !rig.has("menu.tools.riffMachine"));
+    }
+
+    #[test]
+    fn the_keys_walk_the_options_menu_and_every_entry_of_its_submenus_in_order() {
+        let mut rig = rig();
+        let none = Modifiers::NONE;
+        // The menu's own entries in the order shown: a command, or a submenu with its commands in order.
+        let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+        for c in crate::menu_commands("Options") {
+            let id = format!("menu.{}", c.id);
+            match c.menu.trim_start_matches("Options/").split_once('/') {
+                None => entries.push((id, Vec::new())),
+                Some((sub, _)) => {
+                    let title = format!("menu.options.sub.{}", crate::widgets::menu_id(sub));
+                    match entries.last_mut() {
+                        Some((last, inside)) if *last == title => inside.push(id),
+                        _ => entries.push((title, vec![id])),
+                    }
+                }
+            }
+        }
+        assert!(entries.iter().any(|(_, inside)| inside.is_empty()) && entries.iter().filter(|(_, inside)| !inside.is_empty()).count() > 1);
+        press(&mut rig, Modifiers::ALT, Key::O);
+        for (n, (entry, inside)) in entries.iter().enumerate() {
+            if n > 0 {
+                press(&mut rig, none, Key::ArrowDown);
+            }
+            assert_eq!(at(&rig), *entry);
+            if inside.is_empty() {
+                continue;
+            }
+            // Right goes into a submenu, Down meets each of its entries once, Left comes back out.
+            press(&mut rig, none, Key::ArrowRight);
+            let mut walked = vec![at(&rig)];
+            for _ in 1..inside.len() {
+                press(&mut rig, none, Key::ArrowDown);
+                walked.push(at(&rig));
+            }
+            assert_eq!(walked, *inside);
+            press(&mut rig, none, Key::ArrowLeft);
+        }
     }
 
     #[test]

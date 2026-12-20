@@ -72,7 +72,7 @@ With any tool:
   over the playlist or while the playlist's grid has the keyboard.
 
 A pattern clip that starts inside a note (one trimmed or sliced from the left) plays only the notes
-that start inside it. Turn on **Options ▸ Play cut-off notes in clips** and it also plays what is
+that start inside it. Turn on **Options ▸ Playback and editing ▸ Play cut-off notes in clips** and it also plays what is
 left of a note it starts inside, from the clip's start. When playback runs through both pieces
 of a slice, the note rings across the cut. Starting playback or a range export at the cut plays
 the remaining part of the note, and an *As heard* MIDI export of the song writes it as a note from
@@ -91,13 +91,13 @@ Click the small triangle at a clip's top right corner, or <kbd>Alt</kbd>+right-c
 | Make unique | Gives a pattern clip its own copy of the pattern, or an audio clip its own sampler channel. Both samplers use the original WAV, so you can retune one placement independently. Unfreeze a frozen track first. |
 | Replace with full pattern | Choose another pattern. This clip stays in place and plays the replacement from its beginning for its full length. |
 | Replace pattern and keep trim | Choose another pattern. This clip keeps its position, source offset and length. A clip trimmed to its second bar plays the replacement's second bar. |
-| Group, Ungroup | With two or more clips selected: they then move, mute and delete as one while **Options ▸ Enable groups** is on |
+| Group, Ungroup | With two or more clips selected: they then move, mute and delete as one while **Options ▸ Playback and editing ▸ Enable groups** is on |
 | Consolidate selected clips to audio… | Bounces the clip, or the selected clips, in place: see below |
 | Select all of this source | Selects every clip of the same pattern or sound |
 | Select stacked clips | Selects every clip that lies exactly on top of another on its track (same start and length), leaving the lowest of each stack unselected |
 | Select overlapping clips | Selects every clip that overlaps a lower clip on its track, however much, leaving the lowest. Clips that only touch end to start do not overlap |
 
-To remove just the selected layers when clips are grouped, turn off **Options ▸ Enable groups**,
+To remove just the selected layers when clips are grouped, turn off **Options ▸ Playback and editing ▸ Enable groups**,
 press <kbd>Delete</kbd> over the Playlist, then turn groups back on. With groups enabled, Delete
 also removes other clips in the same groups.
 

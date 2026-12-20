@@ -52,7 +52,7 @@ use crate::commands::{CORE, Command, cmd, flag, free_track, index, missing, no_h
 use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
-    cmd("options.recordAudio", "Record audio input", "Options/Record audio input", "", "on? (toggles when omitted)", |s, p| {
+    cmd("options.recordAudio", "Record audio input", "Options/Recording/Record audio input", "", "on? (toggles when omitted)", |s, p| {
         s.record_audio = flag(p, "on").unwrap_or(!s.record_audio);
         Ok(json!({"on": s.record_audio}))
     }),
@@ -64,7 +64,7 @@ pub const COMMANDS: &[Command] = &[
         "path, tick? (0), track? (the first unlocked track that plays (neither it nor its track group muted; a soloed track plays even when its group is muted) with no clips, else the first unlocked one that plays, else the first unlocked one with no clips, else the first unlocked one), muted?, group? (the clip's group), insert? (the mixer track its channel plays into; the one the track is linked to when omitted, its own when null)",
         record_import,
     ),
-    no_history(cmd("options.monitorInput", "Monitor input", "Options/Monitor input", "", "on? (toggles when omitted)", |s, p| {
+    no_history(cmd("options.monitorInput", "Monitor input", "Options/Recording/Monitor input", "", "on? (toggles when omitted)", |s, p| {
         s.monitor_input = flag(p, "on").unwrap_or(!s.monitor_input);
         Ok(json!({"on": s.monitor_input}))
     })),

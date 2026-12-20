@@ -56,7 +56,7 @@ button, and **Remove**s it. Each of these, and each move, is an undo step (a dra
 
 Moving a control counts as tweaking its parameter, so the rest of LoopCraft's linking follows it:
 **Tools ▸ Last tweaked** names it, **Add ▸ Automation for last tweaked parameter** makes a curve for
-it, and with **Options ▸ Multilink to controllers** on, the next hardware knob you move is linked to
+it, and with **Options ▸ MIDI and input ▸ Multilink to controllers** on, the next hardware knob you move is linked to
 it (see [Automation](automation.md)). While automation is being recorded, a control's moves are
 written to the curve.
 
