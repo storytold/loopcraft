@@ -489,7 +489,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         Err(fault) => return Err(failed(s, fault)),
     };
     let (before, selected, undo, redo) = (s.project.clone(), (s.pattern, s.channel, s.insert), s.undo.clone(), s.redo.clone());
-    let (armed, track_edits) = (s.view.arrange.armed, s.track_edits);
+    let (armed, track_edits, mixer_revision) = (s.view.arrange.armed, s.track_edits, s.mixer_revision);
     let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
     if s.scripts.depth == 0 {
         s.scripts.left = MAX_STEPS;
@@ -514,6 +514,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             s.dirty |= dirty || !Arc::ptr_eq(&before, &s.project);
             (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (before, selected, undo, redo, None, path);
             s.view.arrange.armed = armed;
+            s.mixer_revision = mixer_revision;
             s.sync();
             return Err(failed(s, fault));
         }
@@ -526,8 +527,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let changed = !Arc::ptr_eq(&before, &s.project) && (*before != *s.project || s.view.arrange.armed != armed);
         (s.undo, s.last_drag) = (undo, None);
         if changed {
-            // Its undo or redo disarms if it put tracks elsewhere.
-            s.undo.push((before, LABEL, s.track_edits != track_edits));
+            s.undo.push((before, LABEL, s.track_changes(track_edits, mixer_revision)));
             if s.undo.len() > UNDO_LIMIT {
                 s.undo.remove(0);
             }
