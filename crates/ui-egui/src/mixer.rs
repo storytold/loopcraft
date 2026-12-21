@@ -1043,6 +1043,34 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_script_returns_an_unread_overload_to_its_track() {
+        let mut h = harness();
+        let s = &mut h.state_mut().session;
+        s.execute("mixer.set", &json!({"insert": 1, "name": "Lead", "volume": 2.0})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        // A synthetic input overloads the strip after its fader. No snapshot has read it yet.
+        s.with_renderer(|r| {
+            r.set_monitor(Some(1));
+            let ring = r.monitor_ring();
+            for _ in 0..512 {
+                ring.push(0.75, 0.0);
+            }
+            r.render(&mut [0.0; 512]);
+            assert!(r.peaks[1][0] > 1.0);
+        });
+        // The nested script succeeds. Another move must not overwrite the saved levels,
+        // and trying to delete the master rolls everything back.
+        let inner = json!({"text": r#"mixer.moveInsert {"insert": 1, "to": 2}"#});
+        let failed = format!("script.run {inner}\nmixer.moveInsert {{\"insert\": 2, \"to\": 3}}\nmixer.removeInsert {{\"insert\": 0}}");
+        let error = s.execute("script.run", &json!({"text": failed})).unwrap_err();
+        assert!(error.to_string().contains("line 3"), "{error}");
+        h.run_steps(1);
+        assert_eq!(insert_name(&h.state().session, 1), "Lead");
+        assert!(h.state().mixer.held[1] > 1.0);
+        assert_eq!(&h.state().mixer.held[2..=3], &[0.0; 2]);
+    }
+
+    #[test]
     fn a_move_between_blocks_drops_old_peaks_but_keeps_the_first_new_block() {
         let mut h = harness();
         let s = &mut h.state_mut().session;

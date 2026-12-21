@@ -510,6 +510,7 @@ impl Session {
         let (project, bank, mode, metronome) = (self.project.clone(), self.bank.clone(), self.play_mode(), self.metronome);
         let (lead_in, count_bars, recording) = (self.lead_in(), self.record.precount_bars, self.live.armed);
         let start = if self.record.remember_start { self.live.start } else { 0.0 };
+        let mut meter_backup = self.scripts.meter_backup.take();
         let performing = (self.perform.on, f64::from(self.perform.home));
         let monitor = self.monitor_input.then(|| prefs::with(|p| p.monitor_track as usize));
         // Staged again while what it was staged from was swapped out meanwhile (plugins the worker
@@ -522,13 +523,21 @@ impl Session {
             let (loop_range, mut staged) = (self.looped(pos), Some(basis.stage(project.clone())));
             let installed = self.with_renderer(|r| {
                 let staged = staged.take_if(|staged| r.current(staged))?;
-                // Drain the old peaks under the same lock as the swap: the first new block counts.
-                if self.synced_mixer_revision != self.mixer_revision {
-                    r.reset_meter_peaks();
-                }
                 r.metronome = metronome;
                 r.set_half_speed(half_speed);
                 r.set_monitor(monitor);
+                // Drain the old peaks under the same lock as the swap: the first new block counts.
+                if self.synced_mixer_revision != self.mixer_revision {
+                    // A script saves unread peaks as it leaves the original numbering, and
+                    // takes them back on rollback. Intermediate numberings can be discarded.
+                    if let Some((original, levels)) = &mut meter_backup
+                        && (*original == self.synced_mixer_revision || *original == self.mixer_revision)
+                    {
+                        r.swap_meter_peaks(levels);
+                    } else {
+                        r.reset_meter_peaks();
+                    }
+                }
                 if recording != r.recording {
                     r.recording_end = (!recording && r.playing).then(|| r.pos_ticks());
                 }
@@ -548,6 +557,7 @@ impl Session {
             // (The stale staging goes here, off the renderer's lock.)
             drop(staged);
         };
+        self.scripts.meter_backup = meter_backup;
         if !stretched.fits(&project, &bank) || !impulses.fits(&project, &bank) || !hosts.fits(&project, rate) {
             stretch::restretch(&self.restretch, &self.renderer, project, bank);
         }

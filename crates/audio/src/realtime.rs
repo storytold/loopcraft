@@ -622,6 +622,11 @@ impl Renderer {
         self.held.fill([0.0; 2]);
     }
 
+    /// Trade unread levels with a script's rollback buffer under the project swap's lock.
+    pub fn swap_meter_peaks(&mut self, levels: &mut Vec<[f32; 2]>) {
+        std::mem::swap(&mut self.held, levels);
+    }
+
     /// Copies what the interface shows into `into`, which allocates nothing once its meters, its
     /// scope and the spectra it asks for have their size: keep one and pass it every frame.
     pub fn snapshot(&mut self, into: &mut Snapshot) {

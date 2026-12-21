@@ -96,6 +96,9 @@ pub struct Console {
     /// Scripts running now, one inside another, and the lines they may still run between them.
     depth: usize,
     left: usize,
+    /// The outer script's original mixer numbering and space for its unread levels. A nested
+    /// failure always unwinds the whole script, so they share one rollback buffer.
+    pub(crate) meter_backup: Option<(u64, Vec<[f32; 2]>)>,
     /// How many times the history was stepped (undone or redone): a script that did is not one step.
     pub(crate) stepped: usize,
 }
@@ -493,6 +496,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
     if s.scripts.depth == 0 {
         s.scripts.left = MAX_STEPS;
+        // The renderer takes this buffer on the first change of numbering. Make room here,
+        // outside its lock, for any inserts the script adds before the next audio block.
+        let mut levels = Vec::with_capacity(crate::MAX_INSERTS);
+        levels.resize(before.mixer.len(), [0.0; 2]);
+        s.scripts.meter_backup = Some((mixer_revision, levels));
     }
     let mut runner = Runner { vars: if typed { std::mem::take(&mut s.scripts.vars) } else { BTreeMap::new() }, ..Runner::default() };
     s.scripts.depth += 1;
@@ -516,9 +524,15 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             s.view.arrange.armed = armed;
             s.mixer_revision = mixer_revision;
             s.sync();
+            if s.scripts.depth == 0 {
+                s.scripts.meter_backup = None;
+            }
             return Err(failed(s, fault));
         }
     };
+    if s.scripts.depth == 0 {
+        s.scripts.meter_backup = None;
+    }
     // One undo step for all the script did, unless it says otherwise, or it took the project to
     // another file (opened one, saved it under another name): what is undone stays with its file.
     // A script that undid or redid leaves the history as it would be by hand: an undo is no edit.
