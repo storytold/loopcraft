@@ -312,8 +312,8 @@ impl AutomationClip {
     }
 
     /// A placement excludes its end tick. Give a level reached only at the last point
-    /// a step to play. At a shared tick the curve arrives at the first point and leaves
-    /// at the last, even when the stretch leading up to them is a straight line.
+    /// a step to play. At a shared tick compare the arrival with the value that
+    /// actually plays there, which can be the first point after a flip.
     pub fn playback_end(&self) -> Tick {
         let Some(last) = self.points.last() else { return 0 };
         let first = self.points.partition_point(|p| p.tick < last.tick);
@@ -328,7 +328,7 @@ impl AutomationClip {
             }
             _ => first_level,
         };
-        if arrival == last.value { last.tick } else { last.tick.saturating_add(crate::STEP).min(crate::MAX_TICK) }
+        if self.curve_at(f64::from(last.tick)) == Some(arrival) { last.tick } else { last.tick.saturating_add(crate::STEP).min(crate::MAX_TICK) }
     }
 }
 
