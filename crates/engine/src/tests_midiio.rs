@@ -1724,6 +1724,8 @@ fn a_mirrored_hold_changes_tempo_on_the_first_tick_after_the_point() {
     run(&mut s, "playlist.addClip", json!({"automation": 0, "start": 0}));
     let map = tempo_map(&s.project, true);
     assert!(map.iter().any(|t| t.tick == 1 && t.bpm < map[0].bpm));
+    let beat = loopcraft_audio::song_secs(&s.project, f64::from(PPQ));
+    assert!((beat - 60.0 / tempo_at(&s.project, 1.0)).abs() < 1e-6);
 }
 
 #[test]

@@ -279,11 +279,19 @@ impl AutomationClip {
     /// are found by halving (they are sorted by tick), so a dense curve costs little more to read
     /// than a sparse one.
     pub fn curve_at(&self, tick: f64) -> Option<f32> {
-        let (a, b) = match self.points.partition_point(|p| f64::from(p.tick) <= tick) {
-            0 => return self.points.first().map(|p| p.value),
-            after if after == self.points.len() => return self.points.last().map(|p| p.value),
-            after => (self.points.get(after - 1)?, self.points.get(after)?),
-        };
+        let after = self.points.partition_point(|p| f64::from(p.tick) <= tick);
+        let (left, right) = self.points.split_at(after);
+        let Some(a) = left.last() else { return right.first().map(|p| p.value) };
+        // A jump takes its last value at the shared tick. Reversing it puts
+        // that value first, while the stretch after it still leaves from the last.
+        if f64::from(a.tick) == tick
+            && let [.., prev, _] = left
+            && prev.tick == a.tick
+            && prev.mirrored
+        {
+            return left.get(left.partition_point(|p| p.tick < a.tick)).map(|p| p.value);
+        }
+        let Some(b) = right.first() else { return Some(a.value) };
         let span = f64::from(b.tick - a.tick).max(1.0);
         Some(a.value + (b.value - a.value) * a.shape((tick - f64::from(a.tick)) / span))
     }

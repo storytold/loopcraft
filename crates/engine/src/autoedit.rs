@@ -516,7 +516,7 @@ fn flip(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(shape) = shapes.next() {
                     *pt = *shape;
                     pt.tension = -shape.tension;
-                    if shape.mode == CurveMode::Hold || shape.mode.stepped() {
+                    if shape.tick == from.tick || shape.mode == CurveMode::Hold || shape.mode.stepped() {
                         pt.mirrored = !shape.mirrored;
                     }
                 }
@@ -1574,8 +1574,8 @@ mod tests {
     #[test]
     fn horizontal_flip_mirrors_steps_at_and_between_ticks() {
         for mode in ["hold", "stairs", "pulse"] {
-            for tension in [0.0, -0.3, 0.5] {
-                let mut s = tempo(json!([[0, 0.1], [100, 0.9], [200, 0.5]]));
+            for (tension, middle) in [(0.0, 100), (0.0, 150), (-0.3, 100), (0.5, 100)] {
+                let mut s = tempo(json!([[0, 0.1], [100, 0.9], [middle, 0.5], [200, 0.7]]));
                 run(&mut s, "automation.shape", json!({"automation": 0, "index": 0, "mode": mode, "tension": tension, "steps": 4}));
                 let before = s.project.automation[0].clone();
                 let flip = json!({"automation": 0, "axis": "horizontal"});
