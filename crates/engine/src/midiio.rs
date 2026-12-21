@@ -1787,7 +1787,15 @@ fn tempo_map(project: &Project, song: bool) -> Vec<midi::Tempo> {
         let (start, end) = (clip.start, clip.end().min(MAX_TICK));
         ticks.extend([start, end]);
         ticks.extend(clip.automation_tail_start(project).filter(|tick| *tick < end));
-        ticks.extend(auto.points.iter().filter_map(|pt| start.saturating_add(pt.tick).checked_sub(clip.offset)).filter(|tick| (start..end).contains(tick)));
+        for pt in &auto.points {
+            if let Some(tick) = start.saturating_add(pt.tick).checked_sub(clip.offset).filter(|t| (start..end).contains(t)) {
+                ticks.push(tick);
+                // A mirrored Hold or Stairs jumps just after its point.
+                if pt.mirrored && tick + 1 < end {
+                    ticks.push(tick + 1);
+                }
+            }
+        }
         let bends = auto.lfo.on || auto.points.windows(2).any(|w| matches!(w, [a, b] if a.mode != CurveMode::Hold && a.value != b.value));
         if bends {
             let step = TEMPO_GRID.max(end.saturating_sub(start) / MAX_TEMPO_READINGS);

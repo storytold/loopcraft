@@ -1716,6 +1716,17 @@ fn song_notes(p: &Project) -> Vec<Vec<(u32, u32, u8, u8)>> {
 }
 
 #[test]
+fn a_mirrored_hold_changes_tempo_on_the_first_tick_after_the_point() {
+    let mut s = Session::default();
+    run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, 0.1], [100, 0.9]]}));
+    run(&mut s, "automation.shape", json!({"automation": 0, "index": 0, "mode": "hold"}));
+    run(&mut s, "automation.flip", json!({"automation": 0, "axis": "horizontal"}));
+    run(&mut s, "playlist.addClip", json!({"automation": 0, "start": 0}));
+    let map = tempo_map(&s.project, true);
+    assert!(map.iter().any(|t| t.tick == 1 && t.bpm < map[0].bpm));
+}
+
+#[test]
 fn the_demo_songs_come_back_from_a_file_note_for_note_with_their_tempo_map() {
     let dir = folder("round");
     for demo in crate::songs::DEMOS {

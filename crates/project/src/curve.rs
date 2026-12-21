@@ -68,6 +68,9 @@ pub struct AutoPoint {
     /// How many steps a stairs or pulse stretch has; 0 is [`DEFAULT_STEPS`].
     #[serde(default, skip_serializing_if = "is_default")]
     pub steps: u8,
+    /// Read a discontinuous stretch from its other end after a horizontal flip.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub mirrored: bool,
 }
 
 impl AutoPoint {
@@ -107,8 +110,11 @@ impl AutoPoint {
     /// How far the curve has got from this point's level to the next one's (0..1) when `x` (0..1)
     /// of the time between them has passed. It starts at 0 in every mode, and but for the pulse
     /// never falls.
-    pub fn shape(&self, x: f32) -> f32 {
-        let tension = self.bend();
+    pub fn shape(&self, x: f64) -> f32 {
+        // Keep the point itself. Inside the stretch, reflect time before rounding
+        // to f32 so a step boundary lands on the same side as in the original.
+        let mirror = self.mirrored && x > 0.0;
+        let (x, tension) = if mirror { ((1.0 - x) as f32, -self.bend()) } else { (x as f32, self.bend()) };
         // The tension bends time. Without, time is left as it is: a straight line stays one to the bit.
         let bent = if tension > 0.0 {
             x.powf(1.0 + 4.0 * tension)
@@ -118,14 +124,15 @@ impl AutoPoint {
             x
         };
         let steps = f32::from(self.stairs());
-        match self.mode {
+        let level = match self.mode {
             CurveMode::Single => bent,
             CurveMode::Hold => 0.0,
             CurveMode::Smooth => (bent * bent * (3.0 - 2.0 * bent)).min(1.0),
             CurveMode::HalfSine => 0.5 - 0.5 * (std::f32::consts::PI * bent).cos(),
             CurveMode::Stairs => (bent * steps).floor() / steps,
             CurveMode::Pulse => f32::from(u8::from((x * steps).fract() >= 0.5 + 0.45 * tension)),
-        }
+        };
+        if mirror { 1.0 - level } else { level }
     }
 }
 
@@ -278,7 +285,7 @@ impl AutomationClip {
             after => (self.points.get(after - 1)?, self.points.get(after)?),
         };
         let span = f64::from(b.tick - a.tick).max(1.0);
-        Some(a.value + (b.value - a.value) * a.shape(((tick - f64::from(a.tick)) / span) as f32))
+        Some(a.value + (b.value - a.value) * a.shape((tick - f64::from(a.tick)) / span))
     }
 
     /// What the clip sets its target to at `tick`: the drawn curve with the LFO on it. `tempo` is
@@ -305,6 +312,7 @@ impl AutomationClip {
         let (earlier, on_end) = self.points.split_at(first);
         let first_level = on_end.first().map_or(last.value, |p| p.value);
         let arrival = match earlier.last() {
+            Some(p) if p.mirrored => first_level,
             Some(p) if p.mode == CurveMode::Hold => p.value,
             Some(p) if p.mode == CurveMode::Stairs => {
                 let steps = f32::from(p.stairs());
@@ -382,7 +390,7 @@ mod tests {
         for mode in CurveMode::ALL {
             for tension in [-1.0, -0.4, 0.0, 0.3, 1.0, f32::NAN, 9.0] {
                 for steps in [0, 1, 3, 200] {
-                    let a = AutoPoint { tick: 96, value: 0.25, tension, mode, steps };
+                    let a = AutoPoint { tension, mode, steps, ..AutoPoint::at(96, 0.25) };
                     let auto = clip(&[AutoPoint::at(0, 0.9), a, AutoPoint::at(480, 0.75)]);
                     let what = format!("{mode:?} {tension} {steps}");
                     assert_eq!((auto.curve_at(96.0), auto.curve_at(480.0), auto.curve_at(9e9)), (Some(0.25), Some(0.75), Some(0.75)), "{what}");

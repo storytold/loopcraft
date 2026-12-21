@@ -106,6 +106,9 @@ Along the bottom: **Simplify** (drops points a straight line already covers, wit
 the box beside Paste), **Flip vertically**, **Flip horizontally**, **Copy**, **Paste** (after the
 curve's end), **Delete**, **Scale levels** and **LFO…**.
 
+**Flip horizontally** plays the selected stretch backward, including the jumps in Hold,
+Stairs and Pulse. Flip it again to restore the original curve.
+
 ## LFO
 
 **Properties and LFO…** in the clip's menu, or **LFO…** in the editor, adds an oscillation on top of

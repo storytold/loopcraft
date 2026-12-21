@@ -13,7 +13,7 @@ fn clip(track: usize, start: u32, len: u32, source: ClipSource) -> Clip {
 }
 
 fn shaped(mode: CurveMode, tension: f32, from: f32, to: f32) -> Vec<AutoPoint> {
-    vec![AutoPoint { tick: 0, value: from, tension, mode, steps: 3 }, AutoPoint::at(384, to)]
+    vec![AutoPoint { tension, mode, steps: 3, ..AutoPoint::at(0, from) }, AutoPoint::at(384, to)]
 }
 
 /// Two bars of a kick and a bass line through a distortion that sends on to another mixer track,

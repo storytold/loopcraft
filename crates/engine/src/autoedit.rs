@@ -369,7 +369,12 @@ fn shape(s: &mut Session, p: &Value) -> Result<Value> {
     let (tension, mode, steps) = (num(p, "tension"), named::<CurveMode>(p, "mode")?, num(p, "steps"));
     each(points_mut(s, clip)?, &picked, |pt| {
         pt.tension = tension.map_or(pt.tension, |tension| (tension as f32).clamp(-1.0, 1.0));
-        pt.mode = mode.unwrap_or(pt.mode);
+        if let Some(mode) = mode
+            && mode != pt.mode
+        {
+            pt.mode = mode;
+            pt.mirrored = false;
+        }
         pt.steps = steps.map_or(pt.steps, |steps| steps.clamp(1.0, f64::from(MAX_STEPS)) as u8);
     });
     Ok(json!({"points": picked.len()}))
@@ -504,18 +509,19 @@ fn flip(s: &mut Session, p: &Value) -> Result<Value> {
             let span = picked.first().zip(picked.last()).and_then(|(lo, hi)| points.get_mut(*lo..=*hi)).unwrap_or(&mut []);
             let old = span.to_vec();
             let (start, end) = (old.first().map_or(0, |pt| pt.tick), old.last().map_or(0, |pt| pt.tick));
-            for (i, (pt, from)) in span.iter_mut().zip(old.iter().rev()).enumerate() {
+            let mut shapes = old.iter().rev().skip(1);
+            for (pt, from) in span.iter_mut().zip(old.iter().rev()) {
                 // A point shapes the stretch after it: turned around, that is the stretch that ended at it,
                 // bent the other way. The last point's stretch leaves the span and stays as it was.
-                let (shape, turn) =
-                    old.len().checked_sub(i + 2).and_then(|before| old.get(before)).map_or((old.last().unwrap_or(from), 1.0), |shape| (shape, -1.0));
-                *pt = AutoPoint {
-                    tick: start.saturating_add(end.saturating_sub(from.tick)).min(MAX_TICK),
-                    value: from.value,
-                    tension: turn * shape.tension,
-                    mode: shape.mode,
-                    steps: shape.steps,
-                };
+                if let Some(shape) = shapes.next() {
+                    *pt = *shape;
+                    pt.tension = -shape.tension;
+                    if shape.mode == CurveMode::Hold || shape.mode.stepped() {
+                        pt.mirrored = !shape.mirrored;
+                    }
+                }
+                pt.tick = start.saturating_add(end.saturating_sub(from.tick)).min(MAX_TICK);
+                pt.value = from.value;
             }
         }
         other => return Err(Error::BadParam(format!("'axis' is vertical or horizontal, not '{other}'"))),
@@ -800,7 +806,7 @@ mod tests {
         // No editor is open: the clip has to be named.
         assert!(s.execute("automation.shape", &json!({"index": 0, "tension": 0.5})).is_err());
         run(&mut s, "automation.shape", json!({"automation": 0, "index": 0, "tension": 0.5, "mode": "stairs", "steps": 8}));
-        let shaped = AutoPoint { tick: 0, value: 0.0, tension: 0.5, mode: CurveMode::Stairs, steps: 8 };
+        let shaped = AutoPoint { tension: 0.5, mode: CurveMode::Stairs, steps: 8, ..AutoPoint::at(0, 0.0) };
         assert_eq!(s.project.automation[0].points[0], shaped);
         // A moved point keeps its shape; numbers are brought into range.
         run(&mut s, "automation.point", json!({"automation": 0, "index": 0, "tick": 0, "value": 0.25}));
@@ -1562,6 +1568,28 @@ mod tests {
         for tick in (0..=400).step_by(20) {
             let (was, is) = (before.curve_at(f64::from(tick)).unwrap(), after.curve_at(f64::from(400 - tick)).unwrap());
             assert!(close(was, is), "{tick}: {was} {is}");
+        }
+    }
+
+    #[test]
+    fn horizontal_flip_mirrors_steps_at_and_between_ticks() {
+        for mode in ["hold", "stairs", "pulse"] {
+            for tension in [0.0, -0.3, 0.5] {
+                let mut s = tempo(json!([[0, 0.1], [100, 0.9], [200, 0.5]]));
+                run(&mut s, "automation.shape", json!({"automation": 0, "index": 0, "mode": mode, "tension": tension, "steps": 4}));
+                let before = s.project.automation[0].clone();
+                let flip = json!({"automation": 0, "axis": "horizontal"});
+                run(&mut s, "automation.flip", flip.clone());
+                let reopened = reopen(&s);
+                let after = &reopened.project.automation[0];
+                assert_eq!(after.playback_end(), 200);
+                for half in 0..=400 {
+                    let t = f64::from(half) / 2.0;
+                    assert!(close(after.curve_at(t).unwrap(), before.curve_at(200.0 - t).unwrap()), "{mode} {tension} at {t}");
+                }
+                run(&mut s, "automation.flip", flip);
+                assert_eq!(s.project.automation[0], before);
+            }
         }
     }
 

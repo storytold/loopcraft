@@ -188,7 +188,7 @@ pub fn paint(p: &egui::Painter, frame: &Frame, auto: &AutomationClip, span: Rang
     for pair in auto.points.windows(2) {
         let (Some(a), Some(b)) = (pair.first(), pair.get(1)) else { continue };
         let length = f64::from(b.tick.saturating_sub(a.tick)).max(1.0);
-        stretch(f64::from(a.tick), f64::from(b.tick), &|tick| a.value + (b.value - a.value) * a.shape(((tick - f64::from(a.tick)) / length) as f32));
+        stretch(f64::from(a.tick), f64::from(b.tick), &|tick| a.value + (b.value - a.value) * a.shape((tick - f64::from(a.tick)) / length));
     }
     stretch(f64::from(last.tick), to, &|_| last.value);
     p.add(Shape::line(drawn, Stroke::new(1.5, if lfo { ink.gamma_multiply(0.4) } else { ink })));
