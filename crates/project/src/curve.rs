@@ -278,14 +278,16 @@ impl Default for AutomationClip {
 }
 
 impl AutomationClip {
-    /// Interior jumps of reversed stairs and pulses, in clip ticks. Song timing
-    /// and MIDI need the same boundaries even when they fall between grid lines.
-    pub fn mirrored_steps(&self) -> impl Iterator<Item = f64> + '_ {
+    /// Jumps inside reversed stairs and pulses, in song ticks. These are exact
+    /// edges like the points themselves, bounded per stretch by MAX_STEPS.
+    pub fn mirrored_steps(&self, clip: &crate::Clip) -> impl Iterator<Item = f64> + '_ {
+        let (offset, limit) = (clip.offset, clip.offset.saturating_add(clip.len));
+        let (start, end) = (f64::from(clip.start), f64::from(clip.end()));
         self.points
             .windows(2)
-            .filter_map(|pair| {
+            .filter_map(move |pair| {
                 let [a, b] = pair else { return None };
-                (a.mirrored && a.mode.stepped() && b.tick > a.tick).then_some((a, b))
+                (a.tick < limit && b.tick > offset && a.mirrored && a.mode.stepped() && b.tick > a.tick).then_some((a, b))
             })
             .flat_map(|(a, b)| {
                 let pulse = a.mode == CurveMode::Pulse;
@@ -304,6 +306,8 @@ impl AutomationClip {
                     f64::from(a.tick) + at * f64::from(b.tick - a.tick)
                 })
             })
+            .map(move |tick| start + tick - f64::from(offset))
+            .filter(move |tick| (start..end).contains(tick))
     }
 
     /// The drawn curve's value at `tick`; `None` for a clip without points. The points either side

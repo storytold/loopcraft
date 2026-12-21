@@ -1797,8 +1797,7 @@ fn tempo_map(project: &Project, song: bool) -> Vec<midi::Tempo> {
             }
         }
         // A reflected jump on an integer tick can still play its old level there.
-        let jumps = auto.mirrored_steps().map(|t| f64::from(start) + t - f64::from(clip.offset));
-        for at in jumps.filter(|t| f64::from(start) <= *t && *t < f64::from(end)).take(MAX_TEMPO_READINGS as usize) {
+        for at in auto.mirrored_steps(clip) {
             let tick = at.round() as u32;
             ticks.extend([tick, tick + 1].into_iter().filter(|t| *t < end));
         }

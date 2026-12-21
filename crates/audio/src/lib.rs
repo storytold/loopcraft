@@ -3266,8 +3266,7 @@ fn tempo_edges(project: &Project) -> Vec<f64> {
         edges.extend([start, f64::from(clip.end())]);
         edges.extend(clip.automation_tail_start(project).map(f64::from));
         edges.extend(auto.points.iter().map(|pt| start + f64::from(pt.tick) - offset));
-        let end = f64::from(clip.end());
-        edges.extend(auto.mirrored_steps().map(|tick| start + tick - offset).filter(|t| start < *t && *t < end).take(MAX_TEMPO_STEPS));
+        edges.extend(auto.mirrored_steps(clip));
         // A tempo curve that bends between its points (a shape, an LFO) is cut into steps, each close to a straight line.
         if !auto.straight() {
             edges.extend((clip.start..clip.end()).step_by(STEP as usize).take(MAX_TEMPO_STEPS).map(f64::from));

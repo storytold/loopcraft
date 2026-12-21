@@ -1742,6 +1742,21 @@ fn mirrored_tempo_steps_use_the_level_inside_each_span() {
 }
 
 #[test]
+fn mirrored_tempo_jumps_continue_past_the_grid_sampling_limits() {
+    let mut s = Session::default();
+    let level = |bpm: f32| (bpm - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
+    let points: Vec<_> = (0..=260_u32).map(|i| (i * 256, level(if i.is_multiple_of(2) { 60.0 } else { 120.0 }))).collect();
+    run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": points, "place": true}));
+    run(&mut s, "automation.shape", json!({"automation": 0, "mode": "pulse", "steps": 64}));
+    run(&mut s, "automation.flip", json!({"automation": 0, "axis": "horizontal"}));
+    let start = 259 * 256;
+    let secs = |t| loopcraft_audio::song_secs(&s.project, f64::from(t));
+    assert!((secs(start + 8) - secs(start) - 0.0625).abs() < 1e-6);
+    let map = tempo_map(&s.project, true);
+    assert_eq!(map.iter().rev().find(|t| t.tick <= start + 3).unwrap().bpm, 60.0);
+}
+
+#[test]
 fn the_demo_songs_come_back_from_a_file_note_for_note_with_their_tempo_map() {
     let dir = folder("round");
     for demo in crate::songs::DEMOS {
