@@ -278,6 +278,34 @@ impl Default for AutomationClip {
 }
 
 impl AutomationClip {
+    /// Interior jumps of reversed stairs and pulses, in clip ticks. Song timing
+    /// and MIDI need the same boundaries even when they fall between grid lines.
+    pub fn mirrored_steps(&self) -> impl Iterator<Item = f64> + '_ {
+        self.points
+            .windows(2)
+            .filter_map(|pair| {
+                let [a, b] = pair else { return None };
+                (a.mirrored && a.mode.stepped() && b.tick > a.tick).then_some((a, b))
+            })
+            .flat_map(|(a, b)| {
+                let pulse = a.mode == CurveMode::Pulse;
+                let divisions = if pulse { 2 * a.stairs() } else { a.stairs() };
+                let bend = f64::from(a.bend());
+                (1..divisions).map(move |i| {
+                    let x = f64::from(i) / f64::from(divisions);
+                    // A pulse moves only its middle edge. For stairs undo the time bend.
+                    let at = if pulse {
+                        if i.is_multiple_of(2) { x } else { x + 0.45 * bend / f64::from(a.stairs()) }
+                    } else if bend > 0.0 {
+                        x.powf(1.0 / (1.0 + 4.0 * bend))
+                    } else {
+                        1.0 - (1.0 - x).powf(1.0 / (1.0 - 4.0 * bend))
+                    };
+                    f64::from(a.tick) + at * f64::from(b.tick - a.tick)
+                })
+            })
+    }
+
     /// The drawn curve's value at `tick`; `None` for a clip without points. The points either side
     /// are found by halving (they are sorted by tick), so a dense curve costs little more to read
     /// than a sparse one.

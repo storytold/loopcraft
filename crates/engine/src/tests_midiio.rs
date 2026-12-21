@@ -1717,7 +1717,10 @@ fn song_notes(p: &Project) -> Vec<Vec<(u32, u32, u8, u8)>> {
 
 #[test]
 fn mirrored_tempo_steps_use_the_level_inside_each_span() {
-    for (mode, steps, first, second) in [("hold", 1, 60.0, 60.0), ("stairs", 1, 60.0, 60.0), ("pulse", 1, 120.0, 120.0), ("stairs", 4, 105.0, 90.0)] {
+    // Seconds per 24 ticks. With four pulses, each span spends half at 120 and half at 60 BPM.
+    for (mode, steps, first, second) in
+        [("hold", 1, 0.25, 0.25), ("stairs", 1, 0.25, 0.25), ("pulse", 1, 0.125, 0.125), ("stairs", 4, 15.0 / 105.0, 15.0 / 90.0), ("pulse", 4, 0.1875, 0.1875)]
+    {
         let mut s = Session::default();
         let level = |bpm: f32| (bpm - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
         run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, level(60.0)], [96, level(120.0)]]}));
@@ -1725,13 +1728,14 @@ fn mirrored_tempo_steps_use_the_level_inside_each_span() {
         run(&mut s, "automation.flip", json!({"automation": 0, "axis": "horizontal"}));
         run(&mut s, "playlist.addClip", json!({"automation": 0, "start": 0}));
         let map = tempo_map(&s.project, true);
-        if first != 120.0 {
-            assert!(map.iter().any(|t| t.tick == 1 && (t.bpm - first).abs() < 1e-6));
+        for tick in 0..96 {
+            let bpm = map.iter().rev().find(|t| t.tick <= tick).unwrap().bpm;
+            assert!((bpm - tempo_at(&s.project, f64::from(tick))).abs() < 1e-6, "{mode} {steps} at {tick}");
         }
         let secs = |tick| loopcraft_audio::song_secs(&s.project, tick);
-        assert!((secs(24.0) - 15.0 / first).abs() < 1e-6);
-        assert!((secs(48.0) - secs(24.0) - 15.0 / second).abs() < 1e-6);
-        if first == 60.0 {
+        assert!((secs(24.0) - first).abs() < 1e-6);
+        assert!((secs(48.0) - secs(24.0) - second).abs() < 1e-6);
+        if first == 0.25 {
             assert!((secs(f64::from(PPQ)) - 1.0).abs() < 1e-6);
         }
     }
