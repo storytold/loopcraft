@@ -505,14 +505,17 @@ fn flip(s: &mut Session, p: &Value) -> Result<Value> {
     match text(p, "axis").unwrap_or("vertical") {
         "vertical" => each(points, &picked, |pt| pt.value = 1.0 - pt.value.clamp(0.0, 1.0)),
         "horizontal" => {
-            // The stretch from the first picked point to the last is turned around, with every point in it.
-            let span = picked.first().zip(picked.last()).and_then(|(lo, hi)| points.get_mut(*lo..=*hi)).unwrap_or(&mut []);
-            let old = span.to_vec();
-            let (start, end) = (old.first().map_or(0, |pt| pt.tick), old.last().map_or(0, |pt| pt.tick));
+            // Reverse a time interval. All points at either boundary form one jump.
+            let tick = |i: &usize| points.get(*i).map(|pt| pt.tick);
+            let (Some(start), Some(end)) = (picked.first().and_then(tick), picked.last().and_then(tick)) else { return Ok(json!({"points": 0})) };
             // A selection at a single tick has no time to reverse.
             if start == end {
                 return Ok(json!({"points": picked.len()}));
             }
+            let lo = points.partition_point(|pt| pt.tick < start);
+            let hi = points.partition_point(|pt| pt.tick <= end);
+            let span = points.get_mut(lo..hi).unwrap_or(&mut []);
+            let old = span.to_vec();
             let mut shapes = old.iter().rev().skip(1);
             for (pt, from) in span.iter_mut().zip(old.iter().rev()) {
                 // A point shapes the stretch after it: turned around, that is the stretch that ended at it,
@@ -526,6 +529,10 @@ fn flip(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 pt.tick = start.saturating_add(end.saturating_sub(from.tick)).min(MAX_TICK);
                 pt.value = from.value;
+            }
+            // Keep the same time range selected even when a jump moved to the other end.
+            if picked.first() != Some(&lo) || picked.last() != hi.checked_sub(1).as_ref() {
+                select(s, clip, (lo..hi).collect());
             }
         }
         other => return Err(Error::BadParam(format!("'axis' is vertical or horizontal, not '{other}'"))),
@@ -1607,6 +1614,14 @@ mod tests {
             assert_eq!(s.project.automation[0].curve_at(100.0), Some(0.9));
         }
         let before = s.project.automation[0].clone();
+        for (indexes, start) in [([0, 2], 0.0), ([2, 4], 100.0)] {
+            run(&mut s, "automation.flip", json!({"automation": 0, "axis": "horizontal", "indexes": indexes}));
+            for half in 0..=200 {
+                let t = f64::from(half) / 2.0;
+                assert!(close(s.project.automation[0].curve_at(start + t).unwrap(), before.curve_at(start + 100.0 - t).unwrap()));
+            }
+            run(&mut s, "edit.undo", json!({}));
+        }
         run(&mut s, "automation.flip", flip.clone());
         for t in [99.5, 100.0, 100.5] {
             assert!(close(s.project.automation[0].curve_at(t).unwrap(), before.curve_at(200.0 - t).unwrap()));

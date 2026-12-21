@@ -1716,18 +1716,24 @@ fn song_notes(p: &Project) -> Vec<Vec<(u32, u32, u8, u8)>> {
 }
 
 #[test]
-fn a_mirrored_hold_or_single_stair_changes_tempo_on_the_first_tick_after_the_point() {
-    for mode in ["hold", "stairs"] {
+fn mirrored_tempo_steps_use_the_level_inside_each_span() {
+    for (mode, steps, first, second) in [("hold", 1, 60.0, 60.0), ("stairs", 1, 60.0, 60.0), ("pulse", 1, 120.0, 120.0), ("stairs", 4, 105.0, 90.0)] {
         let mut s = Session::default();
         let level = |bpm: f32| (bpm - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
         run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, level(60.0)], [96, level(120.0)]]}));
-        run(&mut s, "automation.shape", json!({"automation": 0, "index": 0, "mode": mode, "steps": 1}));
+        run(&mut s, "automation.shape", json!({"automation": 0, "index": 0, "mode": mode, "steps": steps}));
         run(&mut s, "automation.flip", json!({"automation": 0, "axis": "horizontal"}));
         run(&mut s, "playlist.addClip", json!({"automation": 0, "start": 0}));
         let map = tempo_map(&s.project, true);
-        assert!(map.iter().any(|t| t.tick == 1 && t.bpm < map[0].bpm));
-        assert!((loopcraft_audio::song_secs(&s.project, 24.0) - 0.25).abs() < 1e-6);
-        assert!((loopcraft_audio::song_secs(&s.project, f64::from(PPQ)) - 1.0).abs() < 1e-6);
+        if first != 120.0 {
+            assert!(map.iter().any(|t| t.tick == 1 && (t.bpm - first).abs() < 1e-6));
+        }
+        let secs = |tick| loopcraft_audio::song_secs(&s.project, tick);
+        assert!((secs(24.0) - 15.0 / first).abs() < 1e-6);
+        assert!((secs(48.0) - secs(24.0) - 15.0 / second).abs() < 1e-6);
+        if first == 60.0 {
+            assert!((secs(f64::from(PPQ)) - 1.0).abs() < 1e-6);
+        }
     }
 }
 

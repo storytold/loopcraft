@@ -3328,12 +3328,13 @@ impl TempoMap {
 /// The time the song takes from tick `a` to tick `b` where the tempo is a straight line between
 /// them, in minutes times [`PPQ`].
 fn span_time(project: &Project, a: f64, b: f64) -> f64 {
-    // Read inside both ends: a mirrored Hold jumps immediately after its first
-    // point, and another clip may take over at the far end. A millionth of
-    // a tick stays distinct even after adding the largest clip offset.
-    let mid = (a + b) / 2.0;
-    let from = f64::from(tempo_at(project, (a + 1e-6).min(mid)));
-    let to = (2.0 * f64::from(tempo_at(project, mid)) - from).max(1.0);
+    // Recover the line from two interior samples. Either endpoint can play
+    // the other side of a jump, even after a small offset rounds away.
+    let quarter = (b - a) / 4.0;
+    let left = f64::from(tempo_at(project, a + quarter));
+    let right = f64::from(tempo_at(project, b - quarter));
+    let half = (right - left) / 2.0;
+    let (from, to) = ((left - half).max(1.0), (right + half).max(1.0));
     // Time is the integral of 1 / tempo: a logarithm along a ramp.
     (b - a) * if (to - from).abs() < 1e-9 { 1.0 / from } else { (to / from).ln() / (to - from) }
 }
