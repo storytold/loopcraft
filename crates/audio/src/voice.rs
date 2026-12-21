@@ -758,7 +758,7 @@ impl Voice {
             }
             PluginKind::SoundFont => {
                 let font = bank.fonts.get(&p.sample)?;
-                let mut regions = font.regions(p.get(sf::PRESET).round() as usize, key, (vel.clamp(0.0, 1.0) * 127.0).round() as u8).peekable();
+                let mut regions = font.regions(sf::preset(p), key, (vel.clamp(0.0, 1.0) * 127.0).round() as u8).peekable();
                 // One envelope for the note: the first region's, unless the plugin overrides it.
                 let own = Env::new(regions.peek()?.envelope, sr);
                 let env = if p.get(sf::ENVELOPE) >= 0.5 { adsr(sf::ATTACK, sf::DECAY, sf::SUSTAIN, sf::RELEASE) } else { Some(own) };

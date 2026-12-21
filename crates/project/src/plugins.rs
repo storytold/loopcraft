@@ -209,6 +209,21 @@ pub mod soundfont {
     pub const DECAY: usize = 3;
     pub const SUSTAIN: usize = 4;
     pub const RELEASE: usize = 5;
+    /// Which 256 presets `PRESET` picks among: the preset is `PAGE * PAGE_SIZE + PRESET`.
+    pub const PAGE: usize = 6;
+    pub const PAGE_SIZE: usize = 256;
+    /// The most presets a player reaches (8 pages).
+    pub const PRESETS: usize = 8 * PAGE_SIZE;
+
+    /// The preset `plugin` plays: its place in the file, ordered by bank and program.
+    pub fn preset(plugin: &super::Plugin) -> usize {
+        plugin.get(PAGE).round() as usize * PAGE_SIZE + plugin.get(PRESET).round() as usize
+    }
+
+    /// Sets the page and preset knobs to play preset `index`; false past the last it reaches.
+    pub fn set_preset(plugin: &mut super::Plugin, index: usize) -> bool {
+        index < PRESETS && plugin.set(PAGE, (index / PAGE_SIZE) as f32) && plugin.set(PRESET, (index % PAGE_SIZE) as f32)
+    }
 }
 
 /// Slicer parameter indexes. Slice `n` plays on key `ROOT_KEY + n`.
@@ -910,6 +925,9 @@ const SOUND_FONT: &[ParamDesc] = &[
     ENVELOPE[1],
     ENVELOPE[2],
     ENVELOPE[3],
+    // The big General MIDI fonts have more than 256 presets (GeneralUser GS keeps its drum kits
+    // past the 274th): a page moves the preset knob by 256. Last, so older projects load on page 0.
+    choice("page", "Preset page", &["1–256", "257–512", "513–768", "769–1024", "1025–1280", "1281–1536", "1537–1792", "1793–2048"], 0.0),
 ];
 
 const SLICER: &[ParamDesc] = &[

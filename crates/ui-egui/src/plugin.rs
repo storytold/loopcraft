@@ -341,7 +341,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         let shown = if plugin.kind == PluginKind::SoundFont {
             app.session.soundfont(&plugin.sample).map(|sf| {
                 // The preset the knob picks: its place in the file and its name.
-                let index = (plugin.get(soundfont::PRESET).round() as usize).min(sf.presets.len().saturating_sub(1));
+                let index = soundfont::preset(plugin).min(sf.presets.len().saturating_sub(1));
                 let name = sf.preset(index).map_or("", |preset| preset.name.as_str());
                 p.text(wave.center(), Align2::CENTER_CENTER, format!("{} / {}  {name}", index + 1, sf.presets.len()), t::display(13.0), t::TEXT());
             })
