@@ -616,6 +616,16 @@ impl Renderer {
         scratch + notes + self.fx.capacity() + self.peaks.capacity() + self.scope.capacity()
     }
 
+    /// Forget levels collected before the mixer tracks changed places.
+    pub fn reset_meter_peaks(&mut self) {
+        self.held.fill([0.0; 2]);
+    }
+
+    /// Trade unread levels with a script's rollback buffer under the project swap's lock.
+    pub fn swap_meter_peaks(&mut self, levels: &mut Vec<[f32; 2]>) {
+        std::mem::swap(&mut self.held, levels);
+    }
+
     /// Copies what the interface shows into `into`, which allocates nothing once its meters, its
     /// scope and the spectra it asks for have their size: keep one and pass it every frame.
     pub fn snapshot(&mut self, into: &mut Snapshot) {
@@ -623,7 +633,7 @@ impl Renderer {
         (into.load, into.voices, into.sample_rate) = (self.load, self.voices.len(), self.sample_rate);
         // The meters show the loudest since they were last read, which starts them again.
         into.peaks.clone_from(&self.held);
-        self.held.iter_mut().for_each(|held| *held = [0.0; 2]);
+        self.reset_meter_peaks();
         into.scope.clone_from(&self.scope);
         into.performing = self.performing();
         into.lanes.clone_from(&self.perform.lanes);

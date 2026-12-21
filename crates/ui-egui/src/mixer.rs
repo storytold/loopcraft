@@ -60,6 +60,8 @@ pub struct State {
     shown: (usize, f32),
     /// The highest level each meter has shown since its readout was last clicked (linear gain).
     held: Vec<f32>,
+    /// The mixer numbering both the smoothed meters and their peaks belong to.
+    revision: u64,
     /// What is typed into the effect list of an empty slot.
     search: String,
 }
@@ -155,10 +157,14 @@ pub(crate) fn target_menu(app: &mut LoopcraftApp, ui: &Ui, id: &str, target: Val
     }
 }
 
-/// Mixer tracks were renumbered, or one took another's effects: the peaks held were other tracks'.
-/// (The open effect editors see to themselves: `plugin::show_windows`.)
-fn renumbered(app: &mut LoopcraftApp) {
-    app.mixer.held.clear();
+/// Start over before collecting levels or drawing a changed strip. Otherwise an old meter
+/// still falling from an overload would immediately put the red readout back.
+pub(crate) fn sync_meters(app: &mut LoopcraftApp) {
+    if app.mixer.revision != app.session.mixer_revision {
+        app.mixer.revision = app.session.mixer_revision;
+        app.meters.clear();
+        app.mixer.held.clear();
+    }
 }
 
 /// A click on strip `i`'s name plate: Ctrl+click (with Shift or without) adds it to the tracks
@@ -279,6 +285,8 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, i: usize, rect: Rect, m: &Metrics)
         pick(app, i, ui.input(|input| (input.modifiers.command, input.modifiers.shift)));
     }
     head_menu(app, &head_resp, i);
+    // Shortcuts, automation or the menu may have changed the order since the frame began.
+    sync_meters(app);
     // The track's number on its colour: lettered to read on whatever colour that is.
     let cap = if selected { t::LED() } else { t::rgb_of(ins.color) };
     widgets::raised(&p, Rect::from_min_size(rect.min, vec2(rect.width(), 16.0)).shrink(1.0), 2.0, cap.gamma_multiply(0.8), false);
@@ -524,9 +532,6 @@ fn head_menu(app: &mut LoopcraftApp, resp: &Response, i: usize) {
         let Some(path) = app.pick(dialog) else { return };
         params["path"] = json!(path);
     }
-    if !matches!(command, "channel.set" | "mixer.set" | "mixer.saveState" | "mixer.soloRouted") {
-        renumbered(app);
-    }
     app.exec(command, params);
 }
 
@@ -638,7 +643,6 @@ fn effects(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect) {
     widgets::label(&p, title.with_max_x(title.right() - 4.0), &format!("Mixer – {}", insert_name(&app.session, insert)), 11.0, t::TEXT());
     let (add, width) = keys.split_left_right_at_x(keys.left() + widgets::MIN_HIT);
     if widgets::icon_button(app, ui, "mixer.addInsert", add, Icon::Plus, false, t::TEXT(), "Add a mixer track after this one").clicked() {
-        renumbered(app);
         app.exec("mixer.addInsert", json!({"after": insert}));
     }
     let caption = match app.session.view.mixer_layout {
@@ -987,6 +991,104 @@ mod tests {
             click(&mut h, &format!("mixer.{target}.send"), Modifiers::NONE);
             assert!(h.state().session.project.mixer[1].sends.iter().any(|s| s.to == target && s.level > 0.0));
         }
+    }
+
+    #[test]
+    fn peaks_start_over_when_history_or_a_script_renumbers_the_strips() {
+        let mut h = harness();
+        for i in 1..=3 {
+            run(&mut h, "mixer.set", json!({"insert": i, "name": format!("T{i}")}));
+        }
+        run(&mut h, "mixer.removeInsert", json!({"insert": 1}));
+        h.state_mut().session.with_renderer(|r| r.render(&mut [0.0; 64]));
+        h.run_steps(1);
+        let overload = |h: &mut Harness| {
+            let app = h.state_mut();
+            app.meters[1] = [0.0, 1.5];
+            app.mixer.hold(&app.meters);
+        };
+        let check = |h: &Harness, name: &str| {
+            assert_eq!(insert_name(&h.state().session, 1), name);
+            assert_eq!(h.state().mixer.held[1], 0.0, "{name} inherited a peak");
+            assert_eq!(h.state().meters[1], [0.0; 2]);
+        };
+        overload(&mut h);
+        h.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(3);
+        check(&h, "T1");
+        overload(&mut h);
+        run(&mut h, "edit.redo", json!({}));
+        check(&h, "T2");
+
+        // The same number of tracks, moved inside one script step.
+        overload(&mut h);
+        run(&mut h, "script.run", json!({"text": r#"mixer.moveInsert {"insert": 1, "to": 2}"#}));
+        check(&h, "T3");
+        overload(&mut h);
+        run(&mut h, "edit.undo", json!({}));
+        check(&h, "T2");
+
+        // A level change, even undone, keeps the readout on that track.
+        overload(&mut h);
+        run(&mut h, "mixer.set", json!({"insert": 1, "volume": 0.5}));
+        run(&mut h, "edit.undo", json!({}));
+        assert!(h.state().mixer.held[1] > 1.0);
+
+        // A script that rolled the move back leaves the same track there too.
+        let failed = "mixer.moveInsert {\"insert\": 1, \"to\": 2}\nmixer.removeInsert {\"insert\": 0}";
+        assert!(h.state_mut().session.execute("script.run", &json!({"text": failed})).is_err());
+        h.run_steps(1);
+        assert_eq!(insert_name(&h.state().session, 1), "T2");
+        assert!(h.state().mixer.held[1] > 1.0);
+    }
+
+    #[test]
+    fn a_failed_script_returns_an_unread_overload_to_its_track() {
+        let mut h = harness();
+        let s = &mut h.state_mut().session;
+        s.execute("mixer.set", &json!({"insert": 1, "name": "Lead", "volume": 2.0})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        // A synthetic input overloads the strip after its fader. No snapshot has read it yet.
+        s.with_renderer(|r| {
+            r.set_monitor(Some(1));
+            let ring = r.monitor_ring();
+            for _ in 0..512 {
+                ring.push(0.75, 0.0);
+            }
+            r.render(&mut [0.0; 512]);
+            assert!(r.peaks[1][0] > 1.0);
+        });
+        // The nested script succeeds. Another move must not overwrite the saved levels,
+        // and trying to delete the master rolls everything back.
+        let inner = json!({"text": r#"mixer.moveInsert {"insert": 1, "to": 2}"#});
+        let failed = format!("script.run {inner}\nmixer.moveInsert {{\"insert\": 2, \"to\": 3}}\nmixer.removeInsert {{\"insert\": 0}}");
+        let error = s.execute("script.run", &json!({"text": failed})).unwrap_err();
+        assert!(error.to_string().contains("line 3"), "{error}");
+        h.run_steps(1);
+        assert_eq!(insert_name(&h.state().session, 1), "Lead");
+        assert!(h.state().mixer.held[1] > 1.0);
+        assert_eq!(&h.state().mixer.held[2..=3], &[0.0; 2]);
+    }
+
+    #[test]
+    fn a_move_between_blocks_drops_old_peaks_but_keeps_the_first_new_block() {
+        let mut h = harness();
+        let s = &mut h.state_mut().session;
+        let channel = s.execute("channel.add", &json!({"kind": "fm"})).unwrap()["channel"].clone();
+        s.execute("channel.set", &json!({"channel": channel, "insert": 1})).unwrap();
+        s.execute("channel.select", &json!({"channel": channel})).unwrap();
+        s.execute("note.add", &json!({"start": 0, "key": 60, "len": 384})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        // Both blocks arrive before the UI takes its next snapshot.
+        s.with_renderer(|r| {
+            r.render(&mut [0.0; 1920]);
+            assert!(r.peaks[1][0] > 0.0);
+        });
+        s.execute("mixer.moveInsert", &json!({"insert": 1, "to": 2})).unwrap();
+        s.with_renderer(|r| r.render(&mut [0.0; 1920]));
+        h.run_steps(1);
+        assert_eq!(h.state().mixer.held[1], 0.0);
+        assert!(h.state().mixer.held[2] > 0.0);
     }
 
     #[test]

@@ -322,16 +322,25 @@ fn prune(project: &mut Arc<Project>) {
 const UNDO_LIMIT: usize = 200;
 pub const DEFAULT_SAMPLE_RATE: f32 = 48000.0;
 
+/// Which track positions a history step may have reassigned, including a script's edits.
+#[derive(Clone, Copy)]
+struct TrackChanges {
+    playlist: bool,
+    mixer: bool,
+}
+
 pub struct Session {
     pub project: Arc<Project>,
-    /// Earlier states, oldest first, each with the label of the command that left it and whether
-    /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
-    /// track, as the history keeps projects, not where each track went.
-    undo: Vec<(Arc<Project>, &'static str, bool)>,
-    redo: Vec<(Arc<Project>, &'static str, bool)>,
+    /// Earlier states, oldest first, with the command label and the positions it invalidated.
+    undo: Vec<(Arc<Project>, &'static str, TrackChanges)>,
+    redo: Vec<(Arc<Project>, &'static str, TrackChanges)>,
     /// How many times playlist tracks have been put elsewhere: by a command (insert, delete,
     /// move) or by an undo or redo of such a step. A command or script that changed it is one.
     pub(crate) track_edits: u64,
+    /// Changes when mixer tracks are renumbered or replaced. Meters are indexed by position.
+    pub mixer_revision: u64,
+    /// The numbering the renderer's pending meter levels belong to.
+    synced_mixer_revision: u64,
     /// Shared with the audio callback.
     pub renderer: Arc<Mutex<Renderer>>,
     bank: Arc<SampleBank>,
@@ -418,6 +427,8 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             track_edits: 0,
+            mixer_revision: 0,
+            synced_mixer_revision: 0,
             bank,
             restretch: Arc::default(),
             pattern: 0,
@@ -499,6 +510,7 @@ impl Session {
         let (project, bank, mode, metronome) = (self.project.clone(), self.bank.clone(), self.play_mode(), self.metronome);
         let (lead_in, count_bars, recording) = (self.lead_in(), self.record.precount_bars, self.live.armed);
         let start = if self.record.remember_start { self.live.start } else { 0.0 };
+        let mut meter_backup = self.scripts.meter_backup.take();
         let performing = (self.perform.on, f64::from(self.perform.home));
         let monitor = self.monitor_input.then(|| prefs::with(|p| p.monitor_track as usize));
         let click_sound = prefs::with(|p| p.metronome_sound);
@@ -515,6 +527,18 @@ impl Session {
                 (r.metronome, r.click_sound) = (metronome, click_sound);
                 r.set_half_speed(half_speed);
                 r.set_monitor(monitor);
+                // Drain the old peaks under the same lock as the swap: the first new block counts.
+                if self.synced_mixer_revision != self.mixer_revision {
+                    // A script saves unread peaks as it leaves the original numbering, and
+                    // takes them back on rollback. Intermediate numberings can be discarded.
+                    if let Some((original, levels)) = &mut meter_backup
+                        && (*original == self.synced_mixer_revision || *original == self.mixer_revision)
+                    {
+                        r.swap_meter_peaks(levels);
+                    } else {
+                        r.reset_meter_peaks();
+                    }
+                }
                 if recording != r.recording {
                     r.recording_end = (!recording && r.playing).then(|| r.pos_ticks());
                 }
@@ -528,11 +552,13 @@ impl Session {
                 Some((r.stretched(), r.impulses(), (r.hosts(), r.sample_rate()), (r.install(staged), r.set_bank(bank.clone()))))
             });
             if let Some(installed) = installed {
+                self.synced_mixer_revision = self.mixer_revision;
                 break installed;
             }
             // (The stale staging goes here, off the renderer's lock.)
             drop(staged);
         };
+        self.scripts.meter_backup = meter_backup;
         if !stretched.fits(&project, &bank) || !impulses.fits(&project, &bank) || !hosts.fits(&project, rate) {
             stretch::restretch(&self.restretch, &self.renderer, project, bank);
         }
@@ -661,26 +687,39 @@ impl Session {
 
     /// The mixer tracks went from `before` to the project now by the command `id`: when they may
     /// have been renumbered, those selected together are other tracks now, and the selection ends.
-    fn renumbered(&mut self, before: &Project, id: &str) {
-        if id == "mixer.moveInsert" || before.mixer.len() != self.project.mixer.len() {
+    fn renumbered(&mut self, before: &Project, id: &str, revision: u64) {
+        let moved = id == "mixer.moveInsert" || before.mixer.len() != self.project.mixer.len();
+        if moved {
             self.together.clear();
         }
+        // A script or a history step may already have counted the move. Copying a whole
+        // track's sound over another's also starts its peaks over, but keeps the selection.
+        if self.mixer_revision == revision && (moved || matches!(id, "mixer.duplicate" | "mixer.loadState" | "mixer.reset")) {
+            self.mixer_revision = self.mixer_revision.wrapping_add(1);
+        }
+    }
+
+    fn track_changes(&self, track_edits: u64, mixer_revision: u64) -> TrackChanges {
+        TrackChanges { playlist: self.track_edits != track_edits, mixer: self.mixer_revision != mixer_revision }
     }
 
     pub(crate) fn step_history(&mut self, back: bool) -> bool {
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        let Some((p, label, moves_tracks)) = from.pop() else { return false };
+        let Some((p, label, changes)) = from.pop() else { return false };
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
         // The armed track is an index too, but a step that put tracks elsewhere does not say
         // where: a take must not land on a track that was not armed. Stepping over it puts tracks
         // elsewhere again, which a command that undoes or redoes it is told by the count.
-        if moves_tracks {
+        if changes.playlist {
             self.view.arrange.armed = None;
             self.track_edits = self.track_edits.wrapping_add(1);
         }
-        to.push((std::mem::replace(&mut self.project, p), label, moves_tracks));
+        if changes.mixer {
+            self.mixer_revision = self.mixer_revision.wrapping_add(1);
+        }
+        to.push((std::mem::replace(&mut self.project, p), label, changes));
         self.last_drag = None;
         self.scripts.stepped = self.scripts.stepped.wrapping_add(1);
         // The step may hold any number of mixer track moves (a script's), and tracks alike look the
@@ -709,6 +748,7 @@ impl Session {
         });
         self.cancel_placing_jobs();
         self.project = Arc::new(project);
+        self.mixer_revision = self.mixer_revision.wrapping_add(1);
         prune(&mut self.project);
         self.undo.clear();
         self.redo.clear();
@@ -747,7 +787,7 @@ impl Session {
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
         let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
-        let track_edits = self.track_edits;
+        let (track_edits, mixer_revision) = (self.track_edits, self.mixer_revision);
         let result = (cmd.run)(self, params);
         if result.is_err() {
             // The selection and the armed track go back with the project: they may name what the
@@ -760,7 +800,7 @@ impl Session {
         if !Arc::ptr_eq(&before, &self.project) {
             prune(&mut self.project);
             midiio::follow_channel(self);
-            self.renumbered(&before, id);
+            self.renumbered(&before, id, mixer_revision);
             // Before the check below, which takes an edit that left the project as it was for none.
             pianoroll::follow(self);
         }
@@ -782,7 +822,7 @@ impl Session {
             if cmd.history || pass.is_some() {
                 let drag = pass.or_else(|| params.get("drag").and_then(Value::as_str).map(|d| format!("{id}:{d}")));
                 if drag.is_none() || drag != self.last_drag {
-                    self.undo.push((before, cmd.label, self.track_edits != track_edits));
+                    self.undo.push((before, cmd.label, self.track_changes(track_edits, mixer_revision)));
                     if self.undo.len() > UNDO_LIMIT {
                         self.undo.remove(0);
                     }
