@@ -1766,14 +1766,6 @@ pub fn tempo_at(project: &Project, pos: f64) -> f64 {
     f64::from(loopcraft_audio::tempo_at(project, pos))
 }
 
-/// The tempo automation clips that play, each with its curve.
-fn tempo_clips(project: &Project) -> impl Iterator<Item = (&Clip, &AutomationClip)> {
-    project.clips.iter().filter(|c| plays(project, c)).filter_map(|clip| {
-        let ClipSource::Automation { index } = clip.source else { return None };
-        Some((clip, project.automation.get(index).filter(|auto| auto.target == Target::Tempo)?))
-    })
-}
-
 fn plays(project: &Project, clip: &Clip) -> bool {
     !clip.muted && project.track_audible(clip.track)
 }
@@ -1783,9 +1775,13 @@ fn plays(project: &Project, clip: &Clip) -> bool {
 /// [`TEMPO_TOLERANCE`]. A pattern has the one stored tempo.
 fn tempo_map(project: &Project, song: bool) -> Vec<midi::Tempo> {
     let mut ticks = vec![0u32];
-    for (clip, auto) in tempo_clips(project).filter(|_| song) {
+    for (clip, auto) in project.tempo_placements().filter(|_| song) {
         let (start, end) = (clip.start, clip.end().min(MAX_TICK));
         ticks.extend([start, end]);
+        // A trim can land on a jump whose calculated edge rounds just outside the clip.
+        if clip.offset != 0 && start + 1 < end {
+            ticks.push(start + 1);
+        }
         ticks.extend(clip.automation_tail_start(project).filter(|tick| *tick < end));
         for pt in &auto.points {
             if let Some(tick) = start.saturating_add(pt.tick).checked_sub(clip.offset).filter(|t| (start..end).contains(t)) {

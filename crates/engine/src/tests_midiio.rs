@@ -1754,6 +1754,21 @@ fn mirrored_tempo_jumps_continue_past_the_grid_sampling_limits() {
     assert!((secs(start + 8) - secs(start) - 0.0625).abs() < 1e-6);
     let map = tempo_map(&s.project, true);
     assert_eq!(map.iter().rev().find(|t| t.tick <= start + 3).unwrap().bpm, 60.0);
+    let copy = s.project.clips[0].clone();
+    s.edit().clips.resize(32, copy);
+    assert_eq!(s.project.tempo_placements().count(), 1);
+}
+
+#[test]
+fn midi_reads_the_first_tick_after_a_trim_on_a_pulse_edge() {
+    let mut s = Session::default();
+    run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, 0.1], [2400, 0.9]], "place": true}));
+    run(&mut s, "automation.shape", json!({"automation": 0, "index": 0, "mode": "pulse", "steps": 1, "tension": 0.2}));
+    run(&mut s, "automation.flip", json!({"automation": 0, "axis": "horizontal"}));
+    run(&mut s, "playlist.setClip", json!({"clip": 0, "offset": 984, "len": 100}));
+    let map = tempo_map(&s.project, true);
+    assert_eq!(map[0].bpm, tempo_at(&s.project, 0.0));
+    assert_eq!((map[1].tick, map[1].bpm), (1, tempo_at(&s.project, 1.0)));
 }
 
 #[test]

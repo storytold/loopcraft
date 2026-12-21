@@ -277,6 +277,22 @@ impl Default for AutomationClip {
     }
 }
 
+impl crate::Project {
+    /// Distinct placements for collecting tempo boundaries. Aligned copies share
+    /// the same grid and jumps. Playback still decides which clip wins at a tick.
+    pub fn tempo_placements(&self) -> impl Iterator<Item = (&crate::Clip, &AutomationClip)> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.clips.iter().filter_map(move |clip| {
+            let crate::ClipSource::Automation { index } = clip.source else { return None };
+            let curve = self.automation.get(index)?;
+            if curve.target != Target::Tempo || clip.muted || !self.track_audible(clip.track) {
+                return None;
+            }
+            seen.insert((index, clip.start, clip.offset, clip.len, clip.automation_tail_start(self))).then_some((clip, curve))
+        })
+    }
+}
+
 impl AutomationClip {
     /// Jumps inside reversed stairs and pulses, in song ticks. These are exact
     /// edges like the points themselves, bounded per stretch by MAX_STEPS.

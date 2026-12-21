@@ -3259,9 +3259,7 @@ pub fn song_secs(project: &Project, tick: f64) -> f64 {
 fn tempo_edges(project: &Project) -> Vec<f64> {
     let mut edges = vec![0.0];
     // (Only tempo clips bend time: other automation, however dense, adds no edges.)
-    for clip in &project.clips {
-        let ClipSource::Automation { index } = clip.source else { continue };
-        let Some(auto) = project.automation.get(index).filter(|auto| auto.target == Target::Tempo) else { continue };
+    for (clip, auto) in project.tempo_placements() {
         let (start, offset) = (f64::from(clip.start), f64::from(clip.offset));
         edges.extend([start, f64::from(clip.end())]);
         edges.extend(clip.automation_tail_start(project).map(f64::from));
