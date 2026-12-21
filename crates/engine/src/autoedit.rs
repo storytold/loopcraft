@@ -509,6 +509,10 @@ fn flip(s: &mut Session, p: &Value) -> Result<Value> {
             let span = picked.first().zip(picked.last()).and_then(|(lo, hi)| points.get_mut(*lo..=*hi)).unwrap_or(&mut []);
             let old = span.to_vec();
             let (start, end) = (old.first().map_or(0, |pt| pt.tick), old.last().map_or(0, |pt| pt.tick));
+            // A selection at a single tick has no time to reverse.
+            if start == end {
+                return Ok(json!({"points": picked.len()}));
+            }
             let mut shapes = old.iter().rev().skip(1);
             for (pt, from) in span.iter_mut().zip(old.iter().rev()) {
                 // A point shapes the stretch after it: turned around, that is the stretch that ended at it,
@@ -522,13 +526,6 @@ fn flip(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 pt.tick = start.saturating_add(end.saturating_sub(from.tick)).min(MAX_TICK);
                 pt.value = from.value;
-            }
-            // The last zero-length stretch selects the value at a jump. Reversal
-            // put its direction first, and a partial flip can leave the two different.
-            for jump in span.chunk_by_mut(|a, b| a.tick == b.tick) {
-                if let [first, .., last, _] = jump {
-                    std::mem::swap(&mut first.mirrored, &mut last.mirrored);
-                }
             }
         }
         other => return Err(Error::BadParam(format!("'axis' is vertical or horizontal, not '{other}'"))),
@@ -1605,9 +1602,11 @@ mod tests {
         let flip = json!({"automation": 0, "axis": "horizontal"});
         let mut s = tempo(json!([[0, 0.1], [100, 0.2], [100, 0.6], [100, 0.9], [200, 0.7]]));
         run(&mut s, "automation.shape", json!({"automation": 0, "index": 0, "mode": "hold"}));
-        run(&mut s, "automation.flip", json!({"automation": 0, "axis": "horizontal", "indexes": [1, 2]}));
+        for indexes in [[2, 3], [1, 2]] {
+            run(&mut s, "automation.flip", json!({"automation": 0, "axis": "horizontal", "indexes": indexes}));
+            assert_eq!(s.project.automation[0].curve_at(100.0), Some(0.9));
+        }
         let before = s.project.automation[0].clone();
-        assert_eq!(before.curve_at(100.0), Some(0.9));
         run(&mut s, "automation.flip", flip.clone());
         for t in [99.5, 100.0, 100.5] {
             assert!(close(s.project.automation[0].curve_at(t).unwrap(), before.curve_at(200.0 - t).unwrap()));

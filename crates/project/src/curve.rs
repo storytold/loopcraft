@@ -114,6 +114,7 @@ impl AutoPoint {
         // Keep the point itself. Inside the stretch, reflect time before rounding
         // to f32 so a step boundary lands on the same side as in the original.
         let mirror = self.mirrored && x > 0.0;
+        let inside = x > 0.0 && x < 1.0;
         let (x, tension) = if mirror { ((1.0 - x) as f32, -self.bend()) } else { (x as f32, self.bend()) };
         // The tension bends time. Without, time is left as it is: a straight line stays one to the bit.
         let bent = if tension > 0.0 {
@@ -129,7 +130,9 @@ impl AutoPoint {
             CurveMode::Hold => 0.0,
             CurveMode::Smooth => (bent * bent * (3.0 - 2.0 * bent)).min(1.0),
             CurveMode::HalfSine => 0.5 - 0.5 * (std::f32::consts::PI * bent).cos(),
-            CurveMode::Stairs => (bent * steps).floor() / steps,
+            // The last stair lasts until the endpoint, even if rounding put us at 1.
+            CurveMode::Stairs if inside => (bent * steps).floor().min(steps - 1.0) / steps,
+            CurveMode::Stairs => bent,
             CurveMode::Pulse => f32::from(u8::from((x * steps).fract() >= 0.5 + 0.45 * tension)),
         };
         if mirror { 1.0 - level } else { level }
@@ -282,14 +285,11 @@ impl AutomationClip {
         let after = self.points.partition_point(|p| f64::from(p.tick) <= tick);
         let (left, right) = self.points.split_at(after);
         let Some(a) = left.last() else { return right.first().map(|p| p.value) };
-        // A jump takes its last value at the shared tick. Reversing it puts
-        // that value first, while the stretch after it still leaves from the last.
-        if f64::from(a.tick) == tick
-            && let [.., prev, _] = left
-            && prev.tick == a.tick
-            && prev.mirrored
-        {
-            return left.get(left.partition_point(|p| p.tick < a.tick)).map(|p| p.value);
+        // Each reversed jump leaves one more point after the level played at
+        // this tick. The outgoing stretch still starts at the last point.
+        if f64::from(a.tick) == tick {
+            let jumps = left.iter().rev().skip(1).take_while(|p| p.tick == a.tick);
+            return left.iter().rev().nth(jumps.filter(|p| p.mirrored).count()).map(|p| p.value);
         }
         let Some(b) = right.first() else { return Some(a.value) };
         let span = f64::from(b.tick - a.tick).max(1.0);
@@ -320,7 +320,7 @@ impl AutomationClip {
         let (earlier, on_end) = self.points.split_at(first);
         let first_level = on_end.first().map_or(last.value, |p| p.value);
         let arrival = match earlier.last() {
-            Some(p) if p.mirrored => first_level,
+            Some(p) if p.mirrored && (p.mode == CurveMode::Hold || p.mode.stepped()) => first_level,
             Some(p) if p.mode == CurveMode::Hold => p.value,
             Some(p) if p.mode == CurveMode::Stairs => {
                 let steps = f32::from(p.stairs());

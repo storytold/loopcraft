@@ -374,18 +374,25 @@ fn merge_automation(s: &mut Session, p: &Value) -> Result<Value> {
         let at = |tick: Tick| (clip.start - first.start).saturating_add(tick - from);
         let level = |tick: Tick| curve.curve_at(f64::from(tick)).unwrap_or(0.0);
         // The point whose stretch the clip starts in gives the start its shape.
-        let shaped = curve.points.iter().rev().find(|pt| pt.tick <= from).copied().unwrap_or_default();
-        let start = AutoPoint { tick: at(from), value: level(from), ..shaped };
+        let shaped = curve.points.iter().rev().find(|pt| pt.tick <= from).copied();
+        let start = AutoPoint { tick: at(from), value: level(from), ..shaped.unwrap_or_default() };
+        // A trim on a mirrored jump can start at one level and leave from another.
+        let jump = shaped.filter(|pt| pt.tick == from && pt.value != start.value);
         // Where two clips meet at one level, one point does.
         if points.last().is_some_and(|end| end.tick == start.tick && end.value == start.value) {
             points.pop();
         }
         // Counted before anything is copied: many clips of a dense curve would otherwise take a lot of memory first.
         let inside = curve.points.iter().filter(|pt| pt.tick > from && pt.tick < to).count();
-        if points.len() + inside + 2 > MAX_POINTS {
+        if points.len() + inside + 2 + usize::from(jump.is_some()) > MAX_POINTS {
             return Err(Error::BadParam(format!("the merged curve would have more than {MAX_POINTS} points, the most an automation clip holds")));
         }
-        points.push(start);
+        if let Some(shaped) = jump {
+            points.push(AutoPoint { mirrored: true, ..AutoPoint::at(start.tick, start.value) });
+            points.push(AutoPoint { tick: start.tick, ..shaped });
+        } else {
+            points.push(start);
+        }
         points.extend(curve.points.iter().filter(|pt| pt.tick > from && pt.tick < to).map(|pt| AutoPoint { tick: at(pt.tick), ..*pt }));
         // A clip that ends on a jump (two points at one tick) ends at the level it arrives at, not the one it jumps to.
         let arrives = curve.points.iter().find(|pt| pt.tick >= to).filter(|pt| pt.tick == to).map_or_else(|| level(to), |pt| pt.value);
@@ -606,6 +613,22 @@ mod tests {
     /// The points of the merged curve (the fourth), levels in thousandths.
     fn merged_points(s: &Session) -> Vec<(u32, i32)> {
         s.project.automation[3].points.iter().map(|pt| (pt.tick, (pt.value * 1000.0).round() as i32)).collect()
+    }
+
+    #[test]
+    fn merging_at_a_mirrored_jump_keeps_the_join_and_the_ramp_after_it() {
+        let mut s = Session::default();
+        let volume = json!({"type": "insert-volume", "insert": 1});
+        run(&mut s, "automation.add", json!({"target": volume, "points": [[0, 0.1], [100, 0.3]]}));
+        run(&mut s, "automation.add", json!({"target": volume, "points": [[0, 0.2], [100, 0.4], [100, 0.8], [200, 0.6]]}));
+        run(&mut s, "automation.flip", json!({"automation": 1, "axis": "horizontal"}));
+        run(&mut s, "playlist.addClip", json!({"automation": 0, "track": 0, "start": 0, "len": 100}));
+        run(&mut s, "playlist.addClip", json!({"automation": 1, "track": 0, "start": 100, "len": 200}));
+        run(&mut s, "playlist.setClip", json!({"clip": 1, "offset": 100, "len": 100}));
+        let heard: Vec<_> = (0..200).map(|pos| automated(&s, 0, pos)).collect();
+        assert_eq!(heard[100], Some(0.8));
+        run(&mut s, "playlist.mergeAutomation", json!({"clips": [0, 1]}));
+        assert!(plays(&s, 0, &heard));
     }
 
     #[test]
