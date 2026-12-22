@@ -872,7 +872,21 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(c) = off.get_mut(ch) {
         c.settings.arp = 0.0;
     }
-    if !alike(&off, &before, &pattern_attacks(&off, &written, ms)?) {
+    // Clip ends stop scheduling notes, but a gate already sounding can reach the next clip,
+    // even across a gap. Keep the latest release whose rounding could change a later glide.
+    let mut glide_end = 0.0_f64;
+    let mut same_pattern = |before: &[(f64, Event)], after: &[(f64, Event)]| {
+        if !alike(&off, before, after) {
+            return false;
+        }
+        for ((at, a), (bt, b)) in before.iter().zip(after) {
+            if at + a.len != bt + b.len && off.get(a.channel).is_some_and(|c| c.settings.mono() && c.settings.porta() > 0.0) {
+                glide_end = glide_end.max(at + a.len).max(bt + b.len);
+            }
+        }
+        true
+    };
+    if !same_pattern(&before, &pattern_attacks(&off, &written, ms)?) {
         return Err(bad(format!(
             "channel {ch}'s arpeggio cannot be written as notes that play the same: its key range, layers, echoes, swing or attack order would play them differently"
         )));
@@ -881,7 +895,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     // at full speed may play late when the same shift covers half as many ticks.
     let half_ms = (set.offset() != 0.0).then_some(ms * 0.5);
     if let Some(ms) = half_ms
-        && !alike(&off, &pattern_attacks(&project.channels, score, ms)?, &pattern_attacks(&off, &written, ms)?)
+        && !same_pattern(&pattern_attacks(&project.channels, score, ms)?, &pattern_attacks(&off, &written, ms)?)
     {
         return Err(bad(format!("channel {ch}'s time shift would play the written arpeggio differently at half speed")));
     }
@@ -940,8 +954,8 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         });
         windows.extend(cuts.filter(|c| (1..=playback_end).contains(c)).flat_map(|c| [(0, c, true), (c, playback_end, playback_end != end)]));
         let audible = |c: &&loopcraft_project::Clip| !c.muted && loopcraft_project::track_audible(tracks, groups, c.track);
-        // Check overlapping pattern clips together: a step queued by an earlier chord can
-        // compete for a voice with a note from another clip on the same song tick.
+        // Check clips together while their attacks can compete or a rounded gate can
+        // still hold a voice at the next clip's first attack.
         let mut placements = Vec::new();
         for (i, clip) in clips.iter().enumerate().filter(|(_, c)| competing && audible(c) && c.len > 0 && c.start < playback_end) {
             if let ClipSource::Pattern { index } = clip.source
@@ -953,14 +967,18 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         }
         placements.sort_by_key(|(_, clip, ..)| clip.start);
         let mut remaining = placements.as_mut_slice();
-        while let Some(&(_, first, ..)) = remaining.first() {
-            let mut end = first.end();
+        let sounding_end = |clip: &loopcraft_project::Clip, index| {
+            let end = f64::from(clip.end());
+            if index == pattern { end.max(f64::from(clip.start) - f64::from(clip.offset) + glide_end) } else { end }
+        };
+        while let Some(&(_, first, index, _)) = remaining.first() {
+            let mut end = sounding_end(first, index);
             let mut count = 1;
-            for &(_, clip, ..) in remaining.iter().skip(1) {
-                if clip.start >= end {
+            for &(_, clip, index, _) in remaining.iter().skip(1) {
+                if f64::from(clip.start) >= end {
                     break;
                 }
-                end = end.max(clip.end());
+                end = end.max(sounding_end(clip, index));
                 count += 1;
             }
             let (overlap, rest) = remaining.split_at_mut(count);
@@ -979,7 +997,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             };
             for ms in speeds() {
                 if !alike(&off, &attacks(&project.channels, false, ms)?, &attacks(&off, true, ms)?) {
-                    return Err(bad(format!("channel {ch}'s arpeggio would play differently across overlapping pattern clips")));
+                    return Err(bad(format!("channel {ch}'s arpeggio would play differently across pattern clips")));
                 }
             }
         }
@@ -2256,6 +2274,29 @@ mod tests {
         let before = render(&s);
         run(&mut s, "pianoRoll.writeArpeggio", json!({}));
         assert_eq!(render(&s), before);
+    }
+
+    #[test]
+    fn write_arpeggio_preserves_the_fresh_attack_in_an_adjacent_clip() {
+        let mut s = pitched(&[(0, 26, 60), (0, 26, 64), (0, 26, 67)], json!({"arp": "up", "arp_gate": 1, "gate": 1.3, "mono": 1, "porta": 50}));
+        s.edit().tempo = 120.0;
+        for start in [0, 34] {
+            run(&mut s, "playlist.addClip", json!({"start": start, "len": 34}));
+        }
+        let render = |s: &Session| render_arpeggio(s, loopcraft_audio::PlayMode::Song, 128);
+        // The E ends at 33.8 ticks. Its rounded written gate would hold it until 34.4,
+        // turning the second clip's fresh C into a glide, even across a short clip gap.
+        for len in [34, 33] {
+            run(&mut s, "playlist.setClip", json!({"clip": 0, "len": len}));
+            let before = render(&s);
+            assert!(before[34 * 256..].iter().any(|x| x.abs() > 0.001));
+            let project = s.project.clone();
+            assert!(matches!(s.execute("pianoRoll.writeArpeggio", &json!({})), Err(Error::BadParam(_))));
+            assert_eq!(*s.project, *project);
+            assert_eq!(render(&s), before);
+        }
+        run(&mut s, "playlist.setClip", json!({"clip": 1, "start": 35}));
+        run(&mut s, "pianoRoll.writeArpeggio", json!({}));
     }
 
     #[test]
