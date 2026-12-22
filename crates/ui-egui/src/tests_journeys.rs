@@ -559,6 +559,23 @@ fn journey_4_audio_from_the_browser_to_an_exported_file() {
     let (a, b) = (audio(&rig, 0), audio(&rig, 1));
     assert_eq!((a.audio.fade_out, b.audio.fade_in), (clip.len - start, clip.len - start), "{}", rig.app().status);
 
+    // One clip's menu toggles its direction; of a selection, a submenu sets every clip's at once.
+    let directions = |rig: &Rig| [audio(rig, 0).audio.reversed, audio(rig, 1).audio.reversed];
+    rig.h.state_mut().playlist.selected = vec![];
+    for id in ["playlist.clip0.menu", "playlist.menu.reverse"] {
+        rig.click(id);
+    }
+    assert_eq!(directions(&rig), [true, false]);
+    rig.h.state_mut().playlist.selected = vec![0, 1];
+    for (item, want) in [("flipEach", [false, true]), ("reverseAll", [true, true]), ("forwardAll", [false, false])] {
+        for id in ["playlist.clip0.menu".to_string(), "playlist.menu.reverse".into(), format!("playlist.menu.{item}")] {
+            rig.click(&id);
+        }
+        assert_eq!(directions(&rig), want, "{item}: {}", rig.app().status);
+        assert_eq!(rig.app().playlist.selected, [0, 1], "{item}: the selection stays");
+    }
+    rig.h.state_mut().playlist.selected = vec![];
+
     // Shift+drag on a clip's end stretches it: longer, the same audio.
     let second = rig.rect("playlist.clip1");
     let end = pos2(second.right() - 1.0, second.bottom() - 6.0);

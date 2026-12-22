@@ -20,7 +20,7 @@ use loopcraft_audiofile::WavFormat;
 use loopcraft_dsp::edit::{self, CURVES, Curve, Edit, MAX_REPAIR, RATES};
 use loopcraft_dsp::{AudioBuffer, Quality};
 use loopcraft_project::{
-    CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, drum_pads, sampler, slicer,
+    CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, Clip, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, drum_pads, sampler, slicer,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -147,6 +147,14 @@ pub const COMMANDS: &[Command] = &[
         "",
         "clip (an audio clip), gain? (dB, -48–24), fade_in?, fade_out? (ticks), curve_in?, curve_out? (linear|equalPower|sCurve), reversed?, transpose? (semitones, -24–24), fine? (cents, -100–100), keep_length? (repitch at the clip's length at a stretch of 1), resample? (true changes speed and pitch together when stretched; false preserves pitch), stretch? (0.25–4 times as long; 1 = none) | len? (ticks the clip is stretched to last) | bars? (likewise, in bars) | reset_stretch? (reset the stretch while preserving the source span), anchor_end? (true keeps the clip's end fixed when stretching, moving start instead)",
         clip_props,
+    ),
+    cmd(
+        "playlist.reverseClips",
+        "Reverse audio clips",
+        "",
+        "",
+        "clips (indexes; other than audio clips are left as they are), mode (reverse|forward|flip: each one's own direction turned around): answers the clips it changed as `changed`",
+        reverse_clips,
     ),
 ];
 
@@ -1230,6 +1238,31 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"clip": i, "audio": audio, "start": start, "len": len}))
 }
 
+/// Sets which way several audio clips play, in one step: all backwards, all forwards, or each one turned around.
+fn reverse_clips(s: &mut Session, p: &Value) -> Result<Value> {
+    let list = crate::arrange::clip_list(s, p)?;
+    let to: fn(bool) -> bool = match text(p, "mode") {
+        Some("reverse") => |_| true,
+        Some("forward") => |_| false,
+        Some("flip") => |was| !was,
+        _ => return Err(Error::BadParam("'mode' is one of reverse, forward, flip".into())),
+    };
+    let audio = |c: &Clip| matches!(c.source, ClipSource::Audio { .. });
+    let changed: Vec<usize> =
+        list.into_iter().filter(|i| s.project.clips.get(*i).is_some_and(|c| audio(c) && to(c.audio.reversed) != c.audio.reversed)).collect();
+    // Nothing new is no step to undo.
+    if !changed.is_empty() {
+        let clips = &mut s.edit().clips;
+        for i in &changed {
+            if let Some(clip) = clips.get_mut(*i) {
+                clip.audio.reversed = to(clip.audio.reversed);
+            }
+        }
+    }
+    // Not `clips`: the playlist takes that as the new selection.
+    Ok(json!({"changed": changed}))
+}
+
 #[cfg(test)]
 mod tests {
     use loopcraft_project::{AudioProps, Channel, Plugin};
@@ -1584,6 +1617,42 @@ mod tests {
         assert!((secs - 1.0).abs() < 0.05 && (hz / 440.0 - 1.0).abs() < 0.03, "raised: {secs} s at {hz} Hz");
         assert!((sib_secs - 1.0).abs() < 0.05 && (sib_hz / 220.0 - 1.0).abs() < 0.03, "sibling: {sib_secs} s at {sib_hz} Hz");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn selected_clips_are_reversed_flipped_and_played_forwards_in_one_step() {
+        let (mut s, _, i) = session("reverse-clips");
+        for start in [0, 384, 768] {
+            s.execute("playlist.addClip", &json!({"audio": i, "track": 0, "start": start, "len": 384})).unwrap();
+        }
+        s.execute("playlist.addClip", &json!({"track": 1, "start": 0})).unwrap();
+        assert!(matches!(s.project.clips[3].source, ClipSource::Pattern { .. }));
+        s.execute("playlist.clipProps", &json!({"clip": 1, "reversed": true})).unwrap();
+        let reversed = |s: &Session| s.project.clips.iter().map(|c| c.audio.reversed).collect::<Vec<_>>();
+        let pattern = s.project.clips[3].clone();
+        let steps = s.history().0.len();
+
+        // Each audio clip turns around; the pattern clip is passed over, not an error.
+        let out = s.execute("playlist.reverseClips", &json!({"clips": [0, 1, 2, 3], "mode": "flip"})).unwrap();
+        assert_eq!(out["changed"], json!([0, 1, 2]));
+        assert_eq!(reversed(&s), [true, false, true, false]);
+        assert_eq!((s.history().0.len(), &s.project.clips[3]), (steps + 1, &pattern));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(reversed(&s), [false, true, false, false]);
+
+        let out = s.execute("playlist.reverseClips", &json!({"clips": [0, 1, 2, 3], "mode": "forward"})).unwrap();
+        assert_eq!((&out["changed"], reversed(&s)), (&json!([1]), vec![false; 4]));
+        s.execute("playlist.reverseClips", &json!({"clips": [0, 1, 2], "mode": "reverse"})).unwrap();
+        assert_eq!(reversed(&s), [true, true, true, false]);
+        // Already so: no change and no undo step.
+        let steps = s.history().0.len();
+        let out = s.execute("playlist.reverseClips", &json!({"clips": [0, 1, 2], "mode": "reverse"})).unwrap();
+        assert_eq!((&out["changed"], s.history().0.len()), (&json!([]), steps));
+
+        for bad in [json!({"clips": [0]}), json!({"clips": [0], "mode": "sideways"}), json!({"clips": [9], "mode": "flip"}), json!({"mode": "flip"})] {
+            assert!(s.execute("playlist.reverseClips", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(s.history().0.len(), steps);
     }
 
     #[test]

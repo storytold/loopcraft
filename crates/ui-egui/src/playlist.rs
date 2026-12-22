@@ -2222,9 +2222,23 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             if item(ui, "edit", "Edit sample…", true) {
                 action = Some(("audio.edit", json!({"channel": project.channels.iter().position(|c| c.id == channel)})));
             }
-            if item(ui, "reverse", if audio.reversed { "Play forwards" } else { "Reverse" }, true) {
-                action = Some(("playlist.clipProps", json!({"clip": i, "reversed": !audio.reversed})));
-            }
+            // Of a selection, every clip at once; of one clip, a toggle.
+            let reverse = if group.len() > 1 {
+                Some(widgets::sub_menu(ui, "Reverse", |ui| {
+                    for (id, mode, label) in
+                        [("reverseAll", "reverse", "Reverse all"), ("forwardAll", "forward", "Play all forwards"), ("flipEach", "flip", "Flip each")]
+                    {
+                        if item(ui, id, label, true) {
+                            action = Some(("playlist.reverseClips", json!({"clips": group, "mode": mode, "inSight": true})));
+                        }
+                    }
+                }))
+            } else {
+                if item(ui, "reverse", if audio.reversed { "Play forwards" } else { "Reverse" }, true) {
+                    action = Some(("playlist.clipProps", json!({"clip": i, "reversed": !audio.reversed})));
+                }
+                None
+            };
             let gain = widgets::sub_menu(ui, "Gain", |ui| {
                 for db in CLIP_GAINS {
                     if item(ui, &format!("gain{db}"), &format!("{db:+} dB"), audio.gain != db) {
@@ -2269,6 +2283,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 dialog = Some(("stripSilence", json!({"clip": i})));
             }
             subs = vec![("playlist.menu.gain", "Gain", gain), ("playlist.menu.fadeCurve", "Fade curve", curve)];
+            subs.extend(reverse.map(|entry| ("playlist.menu.reverse", "Reverse", entry)));
         }
         if let ClipSource::Automation { index } = clip.source {
             ui.separator();

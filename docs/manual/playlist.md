@@ -162,7 +162,7 @@ Its menu adds:
 | Item | What it does |
 |---|---|
 | Edit sample… | Opens the [audio editor](audio-editor.md) |
-| Reverse / Play forwards | |
+| Reverse / Play forwards | Turns the clip around. With the clip in a selection of two or more, a **Reverse** submenu instead: **Reverse all**, **Play all forwards**, or **Flip each** (each audio clip turned around from the way it plays now). Pattern and automation clips in the selection are left as they are; it is one undo step |
 | Gain | The clip's own level |
 | Remove fades | |
 | Fade curve | Straight, equal power or S-curve, for both fades |
