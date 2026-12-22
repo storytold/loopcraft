@@ -724,34 +724,73 @@ fn heard<'a>(
     Ok(Heard { attacks: out.into_iter().map(|(at, e, _, _)| (at, e)).collect(), slides })
 }
 
+fn gate_affects_attacks(c: &Channel) -> bool {
+    c.settings.max_voices() > 0 || (c.settings.mono() && c.settings.porta() > 0.0)
+}
+
 /// Whether two lists of [`heard`] notes sound alike: the same notes on the same ticks, each as long
 /// to within what a written length (whole ticks, scaled by its channel's Length) can be.
 fn alike(channels: &[Channel], ch: usize, a: &Heard, b: &Heard, ticks_per_frame: f64) -> bool {
     let bare = |e: &Event| Event { at: 0.0, len: 0.0, ..*e };
     let frame = |tick: f64| (tick / ticks_per_frame).floor();
-    // Playback truncates the trigger and the generated step delay separately.
-    let start = |at: f64, e: &Event| frame(at - e.at) + frame(e.at);
-    let slides_before = |boundary: f64| a.slides.partition_point(|t| frame(*t) < boundary);
+    // A trigger's offset is truncated relative to the audio block. With a non-binary
+    // tick interval an integral frame can land either side of that boundary.
+    // A generated delay, in contrast, is truncated once relative to its trigger.
+    let exact_grid = ticks_per_frame.log2().fract() == 0.0;
+    let margin = |trigger| if exact_grid || trigger == 0.0 { 0.0 } else { 1.0 };
+    let same_side = |(trigger, offset): (f64, f64), (other, offset_b): (f64, f64), (next, delay): (f64, f64), (next_b, delay_b): (f64, f64)| {
+        let gap = offset - frame(delay);
+        let gap_b = offset_b - frame(delay_b);
+        if trigger == other && next == next_b && gap == gap_b {
+            return true;
+        }
+        let bounds = |t, n, gap| {
+            let distance = frame(t) - frame(n) + gap;
+            let error = if t == n { 0.0 } else { margin(t) + margin(n) };
+            (distance - error, distance + error)
+        };
+        let (low, high) = bounds(trigger, next, gap);
+        let (low_b, high_b) = bounds(other, next_b, gap_b);
+        (low > 0.0 && low_b > 0.0) || (high <= 0.0 && high_b <= 0.0)
+    };
     a.attacks.len() == b.attacks.len()
         && a.attacks.iter().zip(&b.attacks).enumerate().all(|(i, ((at, x), (bt, y)))| {
             let step = channels.get(x.channel).map_or(1.0, |c| f64::from(c.settings.gate()));
             if at.round() != bt.round() || (x.len - y.len).abs() > step / 2.0 + 1e-6 || bare(x) != bare(y) {
                 return false;
             }
-            let (on, written_on) = (start(*at, x), start(*bt, y));
+            let (trigger, written_trigger) = (at - x.at, bt - y.at);
+            let (on, written_on) = (frame(x.at), frame(y.at));
             let (end, written_end) = (on + x.len / ticks_per_frame, written_on + y.len / ticks_per_frame);
-            // A slide bends every voice on its channel still held at the slide's frame.
-            if x.channel == ch && (slides_before(on) != slides_before(written_on) || slides_before(end) != slides_before(written_end)) {
-                return false;
+            // Only events near the boundary can switch sides. Allow for the truncation
+            // of both trigger and delay, and the half-tick rounding of a written onset.
+            let window = |t: f64, u: f64| {
+                let pad = 4.0 * ticks_per_frame + 1.0;
+                (t.min(u) - pad)..=(t.max(u) + pad)
+            };
+            if x.channel == ch && !a.slides.is_empty() {
+                for (len, written_len, offset, written_offset) in [(0.0, 0.0, on, written_on), (x.len, y.len, end, written_end)] {
+                    let range = window(at + len, bt + written_len);
+                    let first = a.slides.partition_point(|t| t < range.start());
+                    if a.slides
+                        .iter()
+                        .skip(first)
+                        .take_while(|t| *t <= range.end())
+                        .any(|&t| !same_side((trigger, offset), (written_trigger, written_offset), (t, 0.0), (t, 0.0)))
+                    {
+                        return false;
+                    }
+                }
             }
-            if channels.get(x.channel).is_some_and(|c| c.settings.mono() && c.settings.porta() > 0.0) {
-                let later = a.attacks.get(i + 1..).unwrap_or_default();
-                let next = later.partition_point(|(t, n)| n.channel == x.channel && t == at);
-                if let Some((next_at, n)) = later.get(next)
-                    && n.channel == x.channel
-                    && let Some((written_next, m)) = b.attacks.get(i + 1 + next)
-                {
-                    return (end > start(*next_at, n)) == (written_end > start(*written_next, m));
+            if channels.get(x.channel).is_some_and(gate_affects_attacks) {
+                let range = window(at + x.len, bt + y.len);
+                let later = &a.attacks[i + 1..];
+                let first = later.partition_point(|(t, e)| e.channel == x.channel && t < range.start());
+                for (j, (t, e)) in later.iter().enumerate().skip(first).take_while(|(_, (t, e))| e.channel == x.channel && t <= range.end()) {
+                    let (u, f) = &b.attacks[i + 1 + j];
+                    if !same_side((trigger, end), (written_trigger, written_end), (t - e.at, e.at), (u - f.at, f.at)) {
+                        return false;
+                    }
                 }
             }
             true
@@ -896,8 +935,8 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         c.settings.arp = 0.0;
     }
     // Clip ends stop scheduling notes, but a gate already sounding can reach the next clip,
-    // even across a gap. Keep the latest release whose rounding could affect a glide or slide.
-    let mut glide_end = 0.0_f64;
+    // even across a gap. Keep the latest release whose rounding could affect voice stealing, a glide or a slide.
+    let mut gate_end = 0.0_f64;
     let rate = f64::from(s.with_renderer(|r| r.sample_rate()));
     let ticks_per_frame = |ms: f64| ms * 1000.0 / rate;
     let slides = project.patterns.iter().filter_map(|p| p.notes.get(&live.id)).flatten().any(|n| n.slide && !n.muted);
@@ -906,10 +945,10 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             return false;
         }
         for ((at, a), (bt, b)) in before.attacks.iter().zip(&after.attacks) {
-            let gate_matters = (slides && a.channel == ch) || off.get(a.channel).is_some_and(|c| c.settings.mono() && c.settings.porta() > 0.0);
+            let gate_matters = (slides && a.channel == ch) || off.get(a.channel).is_some_and(gate_affects_attacks);
             if gate_matters && (at != bt || a.at != b.at || a.len != b.len) {
                 // An attack can be scheduled up to two frames early (trigger plus step delay).
-                glide_end = glide_end.max((at + a.len).max(bt + b.len) + 2.0 * ticks_per_frame(ms));
+                gate_end = gate_end.max((at + a.len).max(bt + b.len) + 2.0 * ticks_per_frame(ms));
             }
         }
         true
@@ -921,8 +960,8 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Shift is in milliseconds. A score that compensates for a start clamped at tick zero
     // at full speed may play late when the same shift covers half as many ticks.
-    let glide = before.attacks.iter().any(|(_, e)| off.get(e.channel).is_some_and(|c| c.settings.mono() && c.settings.porta() > 0.0));
-    let half_ms = (set.offset() != 0.0 || slides || glide).then_some(ms * 0.5);
+    let competing_voices = before.attacks.iter().any(|(_, e)| off.get(e.channel).is_some_and(gate_affects_attacks));
+    let half_ms = (set.offset() != 0.0 || slides || competing_voices).then_some(ms * 0.5);
     if let Some(ms) = half_ms
         && !same_pattern(&pattern_attacks(&project.channels, score, ms)?, &pattern_attacks(&off, &written, ms)?, ms)
     {
@@ -998,7 +1037,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         let mut remaining = placements.as_mut_slice();
         let sounding_end = |clip: &loopcraft_project::Clip, index| {
             let end = f64::from(clip.end());
-            if index == pattern { end.max(f64::from(clip.start) - f64::from(clip.offset) + glide_end) } else { end }
+            if index == pattern { end.max(f64::from(clip.start) - f64::from(clip.offset) + gate_end) } else { end }
         };
         while let Some(&(_, first, index, _)) = remaining.first() {
             let mut end = sounding_end(first, index);
@@ -2292,6 +2331,7 @@ mod tests {
     fn write_arpeggio_preserves_the_voice_shared_by_overlapping_clips() {
         let mut s = pitched(&[(0, 48, 60), (0, 48, 64), (0, 48, 67)], json!({"max_voices": 1, "arp": "up", "arp_gate": 1}));
         s.edit().tempo = 120.0;
+        s.with_renderer(|r| r.set_sample_rate(24576.0));
         run(&mut s, "playlist.addClip", json!({"start": 24, "track": 1}));
         run(&mut s, "playlist.addClip", json!({"start": 0, "track": 0}));
         let render = |s: &Session| render_arpeggio(s, loopcraft_audio::PlayMode::Song, 128);
@@ -2313,6 +2353,7 @@ mod tests {
     fn write_arpeggio_preserves_the_fresh_attack_in_an_adjacent_clip() {
         let mut s = pitched(&[(0, 26, 60), (0, 26, 64), (0, 26, 67)], json!({"arp": "up", "arp_gate": 1, "gate": 1.3, "mono": 1, "porta": 50}));
         s.edit().tempo = 120.0;
+        s.with_renderer(|r| r.set_sample_rate(24576.0));
         for start in [0, 34] {
             run(&mut s, "playlist.addClip", json!({"start": start, "len": 34}));
         }
@@ -2344,6 +2385,35 @@ mod tests {
         let project = s.project.clone();
         let before = render(&s);
         assert!(before[8957 * 2..].iter().any(|x| x.abs() > 0.001));
+        assert!(matches!(s.execute("pianoRoll.writeArpeggio", &json!({})), Err(Error::BadParam(_))));
+        assert_eq!(*s.project, *project);
+        assert_eq!(render(&s), before);
+    }
+
+    #[test]
+    fn write_arpeggio_preserves_a_fresh_attack_inside_a_block() {
+        let s = pitched(&[(0, 96, 60), (0, 96, 64), (0, 96, 67)], json!({"arp": "up", "arp_gate": 1, "mono": 1, "porta": 50}));
+        // The generated E starts at frame 6000. Scheduling its written tick inside
+        // the block starting at 5888 truncates its offset to 111 frames.
+        assert_pattern_write_refused(s, 6000);
+    }
+
+    #[test]
+    fn write_arpeggio_preserves_held_voices_at_the_polyphony_limit() {
+        let s =
+            pitched(&[(0, 10, 60), (0, 10, 64), (0, 10, 67), (20, 6, 55), (33, 6, 72)], json!({"arp": "up", "arp_gate": 0.8, "gate": 3.2, "max_voices": 2}));
+        // The E releases at tick 32. Rounding its gate would steal G3 at tick 33.
+        assert_pattern_write_refused(s, 8250);
+    }
+
+    fn assert_pattern_write_refused(mut s: Session, attack_frame: usize) {
+        s.edit().tempo = 120.0;
+        s.with_renderer(|r| r.set_sample_rate(48000.0));
+        let mode = loopcraft_audio::PlayMode::Pattern(s.pattern);
+        let render = |s: &Session| render_arpeggio_at(s, mode, 128, 48000.0, attack_frame + 1024);
+        let before = render(&s);
+        assert!(before[attack_frame * 2..].iter().any(|x| x.abs() > 0.001));
+        let project = s.project.clone();
         assert!(matches!(s.execute("pianoRoll.writeArpeggio", &json!({})), Err(Error::BadParam(_))));
         assert_eq!(*s.project, *project);
         assert_eq!(render(&s), before);
