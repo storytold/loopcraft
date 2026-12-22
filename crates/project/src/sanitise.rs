@@ -223,6 +223,9 @@ impl Report {
             let before = pattern.notes.len();
             pattern.notes.retain(|id, _| ids.contains(id));
             self.say("the notes of a channel that is not there were dropped", before - pattern.notes.len());
+            let before = pattern.loops.len();
+            pattern.loops.retain(|id, _| ids.contains(id));
+            self.say("the loop of a channel that is not there was dropped", before - pattern.loops.len());
             if pattern.bars > MAX_PATTERN_BARS {
                 pattern.bars = MAX_PATTERN_BARS;
                 self.say("a pattern length past the longest was shortened to it", 1);
@@ -433,6 +436,18 @@ mod tests {
         assert_eq!((old.version, old.sanitise(), old.version), (0, Vec::new(), VERSION));
         let mut newer = Project { version: VERSION + 1, ..Project::default() };
         assert!(newer.sanitise()[0].contains("newer LoopCraft") && newer.version == VERSION);
+    }
+
+    #[test]
+    fn a_missing_channels_loop_does_not_pass_to_a_new_channel() {
+        let mut p = Project::default();
+        let next = p.channels.last().unwrap().id + 1;
+        p.patterns[0].loops.insert(next, 3);
+        let mut loaded: Project = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        assert_eq!(loaded.sanitise(), ["the loop of a channel that is not there was dropped"]);
+        let i = loaded.add_channel(crate::Channel::default()).unwrap();
+        assert_eq!(loaded.channels[i].id, next);
+        assert!(!loaded.patterns[0].loops.contains_key(&next));
     }
 
     #[test]

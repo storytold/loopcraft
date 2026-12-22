@@ -1808,6 +1808,28 @@ fn a_song_opening_in_its_own_signature_exports_that_one() {
 }
 
 #[test]
+fn as_heard_midi_repeats_channel_loops_in_patterns_and_trimmed_clips() {
+    let dir = folder("loop-steps");
+    let path = dir.join("out.mid");
+    let mut s = Session::default();
+    for step in [0, 4] {
+        run(&mut s, "channel.step", json!({"channel": 0, "step": step}));
+    }
+    run(&mut s, "channel.loopSteps", json!({"channel": 0, "steps": 3}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 384}));
+    run(&mut s, "playlist.addClip", json!({"start": 384, "len": 144}));
+    Arc::make_mut(&mut s.project).clips[1].offset = 48;
+    let mut starts = |what: &str, expand: bool| {
+        run(&mut s, "file.exportMidi", json!({"path": path, "what": what, "expand": expand}));
+        midi::read(&std::fs::read(&path).unwrap()).unwrap().tracks[0].notes.iter().map(|n| n.start).collect::<Vec<_>>()
+    };
+    assert_eq!(starts("pattern", false), [0, 96]);
+    assert_eq!(starts("pattern", true), [0, 72, 144, 216, 288, 360]);
+    assert_eq!(starts("song", true), [0, 72, 144, 216, 288, 360, 408, 480]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn an_export_writes_what_is_written_or_what_is_heard() {
     let dir = folder("export");
     let path = dir.join("out.mid").to_str().unwrap().to_string();

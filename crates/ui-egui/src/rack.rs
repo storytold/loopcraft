@@ -310,11 +310,20 @@ fn sounding(session: &Session, tick: f64) -> Vec<u32> {
     let (mut ids, mut events, mut chord) = (Vec::new(), Vec::with_capacity(MAX_EVENTS), Vec::with_capacity(MAX_CHORD));
     // The notes of a pattern written from `from` on, with the playhead `at` ticks into it.
     let mut pattern = |index: usize, from: u32, at: f64| {
-        for (id, notes) in project.patterns.get(index).into_iter().flat_map(|p| &p.notes) {
+        let Some(pat) = project.patterns.get(index) else { return };
+        let len = if pat.loops.is_empty() { 0 } else { project.pattern_len(index) };
+        let gate = channels.iter().map(|c| f64::from(c.settings.gate())).fold(1.0, f64::max);
+        let echo = channels.iter().map(|c| u32::from(c.settings.echoes()) * loopcraft_project::division(c.settings.echo_time())).max().unwrap_or(0);
+        for (id, notes) in &pat.notes {
             // A channel that is muted (or not the soloed one) plays none of its notes, layers and all.
             let Some((row, channel)) = channels.iter().enumerate().find(|(i, c)| c.id == *id && project.channel_audible(*i)) else { continue };
             let sounds = |n: &&Note| !n.muted && !n.slide;
-            for n in notes.iter().filter(sounds).filter(|n| n.start >= from && f64::from(n.start) <= at) {
+            let starts = notes.iter().filter(sounds).flat_map(|n| {
+                let back = f64::from(n.len.max(1)) * gate + f64::from(echo) + f64::from(STEP);
+                let window = from.max((at - back) as u32)..=at as u32;
+                pat.loop_starts(*id, len, n.start, window).map(move |start| (n, start))
+            });
+            for (n, start) in starts {
                 chord.clear();
                 if channel.settings.arp() != 0 {
                     // A chord is one arpeggio: its first note plays it, over the keys that start with it.
@@ -326,7 +335,7 @@ fn sounding(session: &Session, tick: f64) -> Vec<u32> {
                     chord.extend(std::iter::once(n).chain(together).take(MAX_CHORD).map(|m| Tone::of(m.key)));
                     Tone::order(&mut chord);
                 }
-                let seed = n.start.wrapping_mul(131).wrapping_add(*id);
+                let seed = start.wrapping_mul(131).wrapping_add(*id);
                 let played = Played {
                     key: n.key,
                     vel: n.vel,
@@ -343,7 +352,7 @@ fn sounding(session: &Session, tick: f64) -> Vec<u32> {
                 expand(channels, row, &played, &chord, &mut events);
                 // A step lights for a whole sixteenth, however short its note.
                 let lit = events.iter().filter(|e| {
-                    let start = f64::from(n.start) + e.at;
+                    let start = f64::from(start) + e.at;
                     start <= at && at < start + e.len.max(f64::from(STEP))
                 });
                 for id in lit.filter_map(|e| channels.get(e.channel)).map(|c| c.id) {
@@ -833,6 +842,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
 
         let notes = notes_of(ch.id);
+        let mark_loop = |x: f32, end| {
+            p.rect_filled(Rect::from_min_max(pos2(x, cy - 10.0), pos2(end, cy + 10.0)), 0.0, t::RACK().gamma_multiply(0.65));
+            p.line_segment([pos2(x, cy - 12.0), pos2(x, cy + 12.0)], egui::Stroke::new(2.0, t::ACCENT()));
+        };
         if let Some(mask) = step_mask(notes) {
             for step in 0..steps {
                 let r = cell(beats.x(step), 13.0, 19.0);
@@ -878,15 +891,22 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             // The loop point: a line in the gap before the step it goes back from, and the steps past it greyed out.
             if (1..=steps).contains(&looped) {
                 let x = rect.left() + beats.x(looped) - (STEP_PITCH - 13.0) / 2.0;
-                p.rect_filled(Rect::from_min_max(pos2(x, cy - 10.0), pos2(rect.left() + beats.x(steps), cy + 10.0)), 0.0, t::RACK().gamma_multiply(0.65));
-                p.line_segment([pos2(x, cy - 12.0), pos2(x, cy + 12.0)], egui::Stroke::new(2.0, t::ACCENT()));
+                mark_loop(x, rect.left() + beats.x(steps));
             }
         } else {
             let r = Rect::from_min_max(cell(STEPS_X, 0.0, 22.0).min, pos2(rect.right() - 8.0, cy + 11.0));
             let resp = widgets::hit(app, ui, &id("notes"), r, Sense::click(), "Click to edit these notes in the piano roll");
             app.focus.cell(ui, resp.id, Cell::at(stepped, 0, row).stop(stepped.with(row)));
             widgets::sunken(&p, r, 2.0, t::INSET());
-            mini_notes(&p, r.shrink(2.0), &project, pattern, Some(ch.id), t::rgb_of(ch.color).gamma_multiply(1.4));
+            let mini = r.shrink(2.0);
+            mini_notes(&p, mini, &project, pattern, Some(ch.id), t::rgb_of(ch.color).gamma_multiply(1.4));
+            if looped > 0 {
+                let len = project.pattern_len(pattern);
+                let end = looped.saturating_mul(STEP);
+                if end <= len {
+                    mark_loop(mini.left() + mini.width() * end as f32 / len as f32, mini.right());
+                }
+            }
             if resp.clicked() {
                 app.exec("channel.select", json!({"channel": i}));
                 app.exec("view.pianoRoll", json!({"open": true}));
@@ -1093,6 +1113,21 @@ mod tests {
     }
 
     #[test]
+    fn row_lights_follow_looped_hits_and_skip_notes_beyond_the_loop() {
+        let mut s = Session::default();
+        for step in [0, 4] {
+            s.execute("channel.step", &json!({"channel": 0, "step": step})).unwrap();
+        }
+        s.execute("channel.loopSteps", &json!({"steps": 3})).unwrap();
+        s.execute("playlist.addClip", &json!({"start": 384})).unwrap();
+        for (song, origin) in [(false, 0.0), (true, 384.0)] {
+            s.song_mode = song;
+            assert_eq!(sounding(&s, origin + 72.0), [s.project.channels[0].id]);
+            assert!(sounding(&s, origin + 96.0).is_empty());
+        }
+    }
+
+    #[test]
     fn the_row_lights_follow_layers_arpeggios_and_echoes_as_the_renderer_plays_them() {
         let mut s = Session::default();
         let ids: Vec<u32> = s.project.channels.iter().map(|c| c.id).collect();
@@ -1248,6 +1283,20 @@ mod tests {
         assert_eq!(loops(&rig.app().session), [(ids[0], 3), (ids[1], 16), (ids[2], 3)], "a row outside the selection loops alone");
         rig.pick(rig.rect("rack.2.name").center(), "rack.2.menu", "loop.off");
         assert_eq!(loops(&rig.app().session), [(ids[0], 3), (ids[1], 16)]);
+    }
+
+    #[test]
+    fn a_loop_point_stays_visible_when_a_long_note_switches_the_row_to_a_miniature() {
+        let mut rig = crate::rig::Rig::with(Session::default(), 1.0 / 60.0);
+        rig.run("channel.loopSteps", json!({"steps": 3}));
+        rig.run("note.add", json!({"channel": 0, "start": 0, "len": 48, "key": 60}));
+        let mini = rig.rect("rack.0.notes").shrink(2.0);
+        let x = mini.left() + mini.width() * 3.0 / 16.0;
+        assert!(rig.h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { points, stroke }
+            if stroke.color == t::ACCENT() && points.iter().all(|p| (p.x - x).abs() < 0.01)
+            && points[0].y < mini.center().y && points[1].y > mini.center().y)));
+        assert!(rig.h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if (r.rect.left() - x).abs() < 0.01 && (r.rect.right() - mini.right()).abs() < 0.01 && r.rect.contains(mini.right_center()))));
     }
 
     #[test]

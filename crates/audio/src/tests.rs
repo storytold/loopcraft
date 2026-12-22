@@ -221,6 +221,10 @@ fn swing_delays_the_off_beat_sixteenths() {
 fn a_looping_row_plays_its_steps_again_in_the_pattern_and_in_playlist_clips() {
     // Step 1 of the kick and a 3-step loop, the clap on step 5, in one bar; the pattern also plays as a clip at bar 2.
     let mut looped = Project { tempo: 120.0, ..Project::default() };
+    looped.channels[0].plugin = Plugin { sample: "pulse".into(), ..Plugin::new(PluginKind::Sampler) };
+    let mut samples = SampleBank::new();
+    samples.insert("pulse".into(), Arc::new(AudioBuffer { sample_rate: 8000, channels: vec![vec![0.75; 48]] }));
+    let samples = Arc::new(samples);
     let (kick, clap) = (looped.channels[0].id, looped.channels[1].id);
     let hit = |step: u32| Note { start: step * STEP, ..Note::default() };
     looped.patterns[0].bars = 1;
@@ -237,7 +241,7 @@ fn a_looping_row_plays_its_steps_again_in_the_pattern_and_in_playlist_clips() {
         audio: Default::default(),
     });
     looped.patterns[0].loops.insert(kick, 3);
-    let render = |p: &Project, mode: PlayMode| render_offline(Arc::new(p.clone()), bank(), 8000, mode, 0.5).channels;
+    let render = |p: &Project, mode: PlayMode| render_offline(Arc::new(p.clone()), samples.clone(), 8000, mode, 0.5).channels;
     // The same as the kick written on steps 1, 4, 7, 10, 13 and 16, with the clap as it was.
     let mut written = looped.clone();
     written.patterns[0].loops.clear();
@@ -247,6 +251,13 @@ fn a_looping_row_plays_its_steps_again_in_the_pattern_and_in_playlist_clips() {
     cleared.patterns[0].loops.insert(kick, 0);
     let mut once = written.clone();
     once.patterns[0].notes.insert(kick, vec![hit(0)]);
+    let sampler_hits = |mut p: Project| {
+        p.channels[1].muted = true;
+        let audio = render(&p, PlayMode::Pattern(0));
+        (0..16).filter(|step| audio[0][step * 1000..step * 1000 + 100].iter().any(|s| s.abs() > 0.01)).collect::<Vec<_>>()
+    };
+    assert_eq!(sampler_hits(looped.clone()), [0, 3, 6, 9, 12, 15]);
+    assert_eq!(sampler_hits(cleared.clone()), [0]);
     for mode in [PlayMode::Pattern(0), PlayMode::Song] {
         let heard = render(&looped, mode);
         assert_eq!(heard, render(&written, mode), "{mode:?}");

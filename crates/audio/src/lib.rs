@@ -258,6 +258,7 @@ struct Later {
     pattern: u32,
     id: u32,
     index: u32,
+    start: Tick,
     channel: u32,
     /// The performance lane of its stretch ([`Gate::lane`]).
     lane: usize,
@@ -545,9 +546,6 @@ pub struct RecordingMove {
 
 pub struct Renderer {
     project: Arc<Project>,
-    /// The notes `project` plays: itself, or with its looping rows written out ([`Project::looped`]),
-    /// made when it is staged.
-    played: Arc<Project>,
     /// The bar map of `project`, made when it is staged: what the metronome and the effects that
     /// keep time with the song go by in song mode.
     bars: Bars,
@@ -840,7 +838,6 @@ impl Renderer {
         let impulses = Arc::new(Impulses::build(&project, &bank, sample_rate, &Impulses::default()));
         let mut renderer = Renderer {
             project: project.clone(),
-            played: project.clone(),
             bars: Bars::default(),
             bank,
             stretched,
@@ -1633,7 +1630,7 @@ impl Renderer {
             resonance: n.resonance,
             release: n.release,
             len: f64::from(n.len.max(1)),
-            seed: n.start.wrapping_mul(131).wrapping_add(written.id),
+            seed: written.start.wrapping_mul(131).wrapping_add(written.id),
             porta: n.porta,
         };
         let clip = written.clip.and_then(|(i, onset)| Some((self.project.clips.get(i)?, onset)));
@@ -1654,7 +1651,7 @@ impl Renderer {
                 pattern: written.pattern,
                 channel: written.id,
                 instrument: instrument.id,
-                start: n.start,
+                start: written.start,
                 key: (!grouped).then_some(n.key),
                 origin: i64::from(clip.start) - i64::from(clip.offset),
             };
@@ -1665,7 +1662,7 @@ impl Renderer {
                 |moved| self.carried.iter().position(|(old, span, off)| *old == key && *off > f64::from(clip.offset) && span.meets(clip, &self.project, moved));
             // A cut can fall between the written start and the delayed onset: it has already
             // been scheduled, even though none of its gate has gone by.
-            let off = if (written.into > 0.0 || n.start < clip.offset)
+            let off = if (written.into > 0.0 || written.start < clip.offset)
                 && let Some(i) = find(false).or_else(|| find(true))
             {
                 self.carried.swap_remove(i).2
@@ -2003,7 +2000,7 @@ impl Renderer {
     /// a clip or lap. `frame0` is the block frame of song tick
     /// `from`, which is `t0` or before it.
     fn trigger(&mut self, channels: &[Channel], (t0, t1): (f64, f64), (from, frame0): (f64, usize), tps: f64) {
-        let (project, played) = (self.project.clone(), self.played.clone());
+        let project = self.project.clone();
         let channel_index = |id: u32| project.channels.iter().position(|c| c.id == id);
         let delay = |tick: f64| frame0 + ((tick - from) / tps).max(0.0) as usize;
         // The scratch is taken for the stretch, so that the notes can be started while it is read.
@@ -2052,7 +2049,8 @@ impl Renderer {
         let elapsed_ms = |start: f64, end: f64| (tempos.secs(&project, end) - tempos.secs(&project, start)) * 1000.0 / speed;
         for &(pattern, a, b, shift, lane, clip, ref placement) in &spans {
             self.note_lane = lane;
-            let Some(pat) = played.patterns.get(pattern) else { continue };
+            let Some(pat) = project.patterns.get(pattern) else { continue };
+            let len = if pat.loops.is_empty() { 0 } else { project.pattern_len(pattern) };
             let entering = placement.start > 0.0 && a == placement.start;
             let resume = entering && project.play_cut_notes;
             for (&id, notes) in &pat.notes {
@@ -2064,14 +2062,18 @@ impl Renderer {
                 if resume && !live.settings.layer.is_empty() {
                     channel::layers(channels, ch, |_, layer| longest = longest.max(f64::from(layer.settings.gate())));
                 }
-                let starts = notes.iter().enumerate().filter_map(|(index, n)| {
-                    if n.muted || (!resume && !near.contains(&n.start)) {
-                        return None;
-                    }
+                let starts = notes.iter().enumerate().filter(|(_, n)| !n.muted).flat_map(|(index, n)| {
+                    let back = if resume { (f64::from(n.len.max(1)) * longest).ceil() as Tick } else { 0 };
+                    // An early note clamped to tick zero can still be held across the trim.
+                    let first = if resume && f64::from(back) >= a { 0 } else { near.start().saturating_sub(back) };
+                    let window = first..=*near.end();
+                    pat.loop_starts(id, len, n.start, window).map(move |start| (index, n, start))
+                });
+                let starts = starts.filter_map(|(index, n, start)| {
                     // Schedule once at the placement tick. Only a seek or the start of a
                     // trimmed piece can pick up a note from before this stretch.
-                    let base = channel::start(live, n.start, swing, if timed { 0.0 } else { ms });
-                    let tick = channel::placement_tick(live, n.start, base);
+                    let base = channel::start(live, start, swing, if timed { 0.0 } else { ms });
+                    let tick = channel::placement_tick(live, start, base);
                     if tick >= b || (tick < a && !seeked && !entering) || (n.slide && tick < placement.start) {
                         return None;
                     }
@@ -2101,16 +2103,16 @@ impl Renderer {
                     if (carry_only && clip.is_none()) || window.is_some_and(|(lo, hi)| tick + shift < lo && past(hi)) {
                         return None;
                     }
-                    Some((index, n, onset, latest, into, carry_only))
+                    Some((index, n, start, onset, latest, into, carry_only))
                 });
                 let mut starts = starts.peekable();
                 if starts.peek().is_none() || !project.channel_audible(ch) {
                     continue;
                 }
                 let later = self.mix.defers.get(ch).is_some_and(|d| *d != NEVER);
-                for (index, n, onset, latest, into, carry_only) in starts {
+                for (index, n, start, onset, latest, into, carry_only) in starts {
                     // The key struck live sounds it already.
-                    let struck = |s: &(usize, u32, Tick, u8, bool)| *s == (pattern, id, n.start, n.key, false) && n.len <= STEP;
+                    let struck = |s: &(usize, u32, Tick, u8, bool)| *s == (pattern, id, start, n.key, false) && n.len <= STEP;
                     if let Some(at) = self.live_strikes.iter().position(struck) {
                         self.live_strikes.swap_remove(at);
                         continue;
@@ -2127,6 +2129,7 @@ impl Renderer {
                         pattern: pattern as u32,
                         id,
                         index: index as u32,
+                        start,
                         channel: ch as u32,
                         lane,
                         defer: (lane != 0 || timed) && onset >= b,
@@ -2149,7 +2152,7 @@ impl Renderer {
         let mut later = std::mem::take(&mut self.later);
         later.sort_unstable_by_key(Later::due);
         for l in &later {
-            let Some(notes) = played.patterns.get(l.pattern as usize).and_then(|p| p.notes.get(&l.id)) else { continue };
+            let Some(notes) = project.patterns.get(l.pattern as usize).and_then(|p| p.notes.get(&l.id)) else { continue };
             // A delayed note can lie beyond this stretch. Leave what waits there in order
             // with the notes the next stretch will bring.
             self.play_later(channels, self.elapsed + l.at.min(delay(t1)) as u64);

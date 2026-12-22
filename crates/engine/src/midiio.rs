@@ -1962,9 +1962,12 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
     // Swing delays every second sixteenth by up to a third of a step, as playback does.
     let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(STEP) / 3.0;
     let (mut events, mut chord) = (Vec::with_capacity(channel::MAX_EVENTS), Vec::new());
+    let longest_gate = project.channels.iter().map(|ch| f64::from(ch.settings.gate())).fold(1.0, f64::max);
+    let mut repeats = 0usize;
     for &(index, from, to, shift, clip) in &spans {
         let resume = clip.is_some_and(|c| resumes && c.offset > 0);
         let Some(pattern) = project.patterns.get(index) else { continue };
+        let len = if expand && !pattern.loops.is_empty() { project.pattern_len(index) } else { 0 };
         for (id, written) in &pattern.notes {
             let Some((ch, live)) = project.channels.iter().enumerate().find(|(_, c)| c.id == *id) else { continue };
             if only.is_some_and(|only| only != ch) || expand && !project.channel_audible(ch) {
@@ -1972,18 +1975,24 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
             }
             let sounds = |n: &&Note| !n.muted && !n.slide;
             let grouped = live.settings.arp() != 0;
-            for (i, n) in written.iter().enumerate() {
+            let shift_bound = (swing.abs() + f64::from(live.settings.offset()).abs() * f64::from(TEMPO_RANGE.1) * f64::from(PPQ) / 60_000.0).ceil() as u32;
+            let starts = written.iter().enumerate().flat_map(|(i, n)| {
+                let gate = if resume { (f64::from(n.len.max(1)) * longest_gate).ceil() as u32 } else { 0 };
+                let window = from.saturating_sub(shift_bound).saturating_sub(gate)..=to.saturating_add(shift_bound);
+                pattern.loop_starts(*id, len, n.start, window).map(move |start| (i, n, start))
+            });
+            for (i, n, start) in starts {
                 let at = if expand && song && live.settings.offset() > 0.0 {
-                    let swung = channel::start(live, n.start, swing, 0.0);
+                    let swung = channel::start(live, start, swing, 0.0);
                     delayed(shift as f64 + swung, f64::from(live.settings.offset())) - shift as f64
                 } else if expand {
                     // The channel's time shift is in milliseconds: so many ticks at the tempo there.
-                    let tempo = if song { loopcraft_audio::tempo_after(project, (shift + i64::from(n.start)) as f64) } else { project.tempo };
-                    channel::start(live, n.start, swing, f64::from(tempo) * f64::from(PPQ) / 60_000.0)
+                    let tempo = if song { loopcraft_audio::tempo_after(project, (shift + i64::from(start)) as f64) } else { project.tempo };
+                    channel::start(live, start, swing, f64::from(tempo) * f64::from(PPQ) / 60_000.0)
                 } else {
-                    f64::from(n.start)
+                    f64::from(start)
                 };
-                let tick = channel::placement_tick(live, n.start, at);
+                let tick = channel::placement_tick(live, start, at);
                 let cut = tick < f64::from(from);
                 if tick >= f64::from(to) || (cut && (!sounds(&n) || !resume && at < f64::from(from))) {
                     continue;
@@ -1996,7 +2005,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                 }
                 events.clear();
                 if expand {
-                    let seed = n.start.wrapping_mul(131).wrapping_add(*id);
+                    let seed = start.wrapping_mul(131).wrapping_add(*id);
                     let played = Played {
                         key: n.key,
                         vel: n.vel,
@@ -2018,7 +2027,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                             return;
                         };
                         // Each instrument carries on what it played in the piece just before, while that still sounds.
-                        let key = (index, *id, instrument.id, n.start, (!grouped).then_some(i), shift, c.track);
+                        let key = (index, *id, instrument.id, start, (!grouped).then_some(i), shift, c.track);
                         // A placement that still plays past the cut from where that piece started
                         // is another copy, stacked over it: this piece starts its own note.
                         let stacked = |start: u32| {
@@ -2065,6 +2074,12 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                         len: f64::from(n.len.max(1)),
                         porta: false,
                     });
+                }
+                if start != n.start {
+                    repeats += events.len().max(1);
+                    if repeats > midi::MAX_EVENTS {
+                        return Err(Error::BadParam(format!("MIDI export exceeds the limit of {} repeated events", midi::MAX_EVENTS)));
+                    }
                 }
                 // Count each setting once per written note that emits a new event.
                 if !events.is_empty() {
