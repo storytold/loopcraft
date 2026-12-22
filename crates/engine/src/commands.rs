@@ -681,6 +681,7 @@ pub(crate) fn remove_channels(s: &mut Session, gone: &[u32]) {
     project.follow_channels(&was);
     for pat in &mut project.patterns {
         pat.notes.retain(|id, _| !gone.contains(id));
+        pat.loops.retain(|id, _| !gone.contains(id));
     }
     for ch in &mut project.channels {
         ch.settings.layer.retain(|child| !gone.contains(child));
@@ -718,6 +719,9 @@ fn channel_clone(s: &mut Session, p: &Value) -> Result<Value> {
     for pat in &mut project.patterns {
         if let Some(notes) = pat.notes.get(&src_id).cloned() {
             pat.notes.insert(new_id, notes);
+        }
+        if let Some(&steps) = pat.loops.get(&src_id) {
+            pat.loops.insert(new_id, steps);
         }
     }
     // Next to its source, like the incumbent.
@@ -1405,7 +1409,8 @@ fn pattern_split(s: &mut Session, p: &Value) -> Result<Value> {
     let mut made = Vec::new();
     for (id, notes) in source.notes.iter().filter(|(_, notes)| !notes.is_empty()) {
         let name = project.channels.iter().find(|c| c.id == *id).map_or_else(|| source.name.clone(), |c| format!("{} - {}", source.name, c.name));
-        project.patterns.push(Pattern { name, color: source.color, notes: [(*id, notes.clone())].into_iter().collect(), bars: source.bars });
+        let loops = source.loops.get(id).map(|&steps| (*id, steps)).into_iter().collect();
+        project.patterns.push(Pattern { name, color: source.color, notes: [(*id, notes.clone())].into_iter().collect(), bars: source.bars, loops });
         made.push(project.patterns.len() - 1);
     }
     Ok(json!({"patterns": made}))

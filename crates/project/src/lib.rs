@@ -177,11 +177,16 @@ pub struct Pattern {
     pub notes: BTreeMap<u32, Vec<Note>>,
     /// The length in bars the pattern is set to; 0 follows the notes (see [`Project::pattern_len`]).
     pub bars: u32,
+    /// The steps each channel's row loops at, by channel id: what starts before the loop point
+    /// repeats to the end of the pattern, and what starts after it is not played (see
+    /// [`Project::looped`]). A channel without an entry (or 0) does not loop.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub loops: BTreeMap<u32, u32>,
 }
 
 impl Default for Pattern {
     fn default() -> Self {
-        Pattern { name: "Pattern 1".into(), color: [72, 128, 150], notes: BTreeMap::new(), bars: 0 }
+        Pattern { name: "Pattern 1".into(), color: [72, 128, 150], notes: BTreeMap::new(), bars: 0, loops: BTreeMap::new() }
     }
 }
 
@@ -1174,6 +1179,30 @@ impl Project {
         bars.saturating_mul(bar)
     }
 
+    /// The project as it plays when a pattern row loops ([`Pattern::loops`]): the notes that start
+    /// before a row's loop point written out again every loop until its pattern ends
+    /// ([`Project::pattern_len`]), and those after it left out. A loop as long as the pattern or
+    /// longer changes nothing. `None` when no row loops. Only its notes count: the last repeat may
+    /// reach past the end, so lengths are still read off `self`.
+    pub fn looped(&self) -> Option<Project> {
+        if self.patterns.iter().all(|p| p.loops.values().all(|&steps| steps == 0)) {
+            return None;
+        }
+        let mut played = self.clone();
+        for (i, pattern) in played.patterns.iter_mut().enumerate() {
+            let len = self.pattern_len(i);
+            let Pattern { notes, loops, .. } = pattern;
+            for (id, &steps) in loops.iter() {
+                let every = steps.saturating_mul(STEP);
+                let Some(row) = notes.get_mut(id).filter(|_| every > 0 && every < len) else { continue };
+                let once: Vec<Note> = row.drain(..).filter(|n| n.start < every).collect();
+                let laps = (0..len.div_ceil(every)).map(|lap| lap * every);
+                *row = laps.flat_map(|at| once.iter().map(move |n| Note { start: n.start + at, ..n.clone() })).filter(|n| n.start < len).collect();
+            }
+        }
+        Some(played)
+    }
+
     /// Where the song ends: at its first end marker, else at the end of the last playlist clip.
     pub fn song_len(&self) -> Tick {
         let ends_at = self.markers.iter().filter(|m| m.kind == MarkerKind::End && m.tick > 0).map(|m| m.tick).min();
@@ -1455,6 +1484,32 @@ mod tests {
         }
         assert_eq!(serde_json::from_str::<Pattern>(r#"{"name": "Old"}"#).unwrap().bars, 0);
         assert!(!p.patterns[0].step_on(1, 0) && !p.patterns[0].step_on(9, 0));
+    }
+
+    #[test]
+    fn a_looping_row_repeats_its_first_steps_to_the_end_of_the_pattern() {
+        let mut p = Project::default();
+        assert!(p.looped().is_none(), "nothing loops");
+        let step = |start: Tick| Note { start, ..Note::default() };
+        // A shifted step 1 and step 2 before a 3-step loop point; step 5 is past it. Channel 2 does not loop.
+        p.patterns[0].notes.insert(1, vec![step(6), step(STEP), step(5 * STEP)]);
+        p.patterns[0].notes.insert(2, vec![step(5 * STEP)]);
+        p.patterns[0].loops.insert(1, 3);
+        let played = p.looped().unwrap();
+        let starts: Vec<Tick> = played.patterns[0].notes[&1].iter().map(|n| n.start).collect();
+        let laps: Vec<Tick> = (0..6).flat_map(|lap| [lap * 3 * STEP + 6, lap * 3 * STEP + STEP]).filter(|&t| t < 16 * STEP).collect();
+        assert_eq!(starts, laps);
+        assert_eq!(played.patterns[0].notes[&2], [step(5 * STEP)]);
+        // A loop as long as the pattern, or 0, leaves the row as it is written.
+        for steps in [0, 16, 99] {
+            p.patterns[0].loops.insert(1, steps);
+            assert_eq!(p.looped().map(|l| l.patterns[0].notes[&1].len()), (steps != 0).then_some(3));
+        }
+        // The loops are kept in the file, and a pattern written before them has none.
+        let json = serde_json::to_string(&p.patterns[0]).unwrap();
+        assert_eq!(serde_json::from_str::<Pattern>(&json).unwrap().loops, p.patterns[0].loops);
+        assert!(serde_json::from_str::<Pattern>(r#"{"name": "Old"}"#).unwrap().loops.is_empty());
+        assert!(!serde_json::to_string(&Pattern::default()).unwrap().contains("loops"));
     }
 
     #[test]

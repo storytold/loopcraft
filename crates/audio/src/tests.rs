@@ -218,6 +218,44 @@ fn swing_delays_the_off_beat_sixteenths() {
 }
 
 #[test]
+fn a_looping_row_plays_its_steps_again_in_the_pattern_and_in_playlist_clips() {
+    // Step 1 of the kick and a 3-step loop, the clap on step 5, in one bar; the pattern also plays as a clip at bar 2.
+    let mut looped = Project { tempo: 120.0, ..Project::default() };
+    let (kick, clap) = (looped.channels[0].id, looped.channels[1].id);
+    let hit = |step: u32| Note { start: step * STEP, ..Note::default() };
+    looped.patterns[0].bars = 1;
+    looped.patterns[0].notes.insert(kick, vec![hit(0)]);
+    looped.patterns[0].notes.insert(clap, vec![hit(4)]);
+    looped.clips.push(Clip {
+        track: 0,
+        start: 384,
+        len: 384,
+        offset: 0,
+        source: ClipSource::Pattern { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    });
+    looped.patterns[0].loops.insert(kick, 3);
+    let render = |p: &Project, mode: PlayMode| render_offline(Arc::new(p.clone()), bank(), 8000, mode, 0.5).channels;
+    // The same as the kick written on steps 1, 4, 7, 10, 13 and 16, with the clap as it was.
+    let mut written = looped.clone();
+    written.patterns[0].loops.clear();
+    written.patterns[0].notes.insert(kick, [0, 3, 6, 9, 12, 15].map(hit).to_vec());
+    // Without the loop, the kick plays once.
+    let mut cleared = looped.clone();
+    cleared.patterns[0].loops.insert(kick, 0);
+    let mut once = written.clone();
+    once.patterns[0].notes.insert(kick, vec![hit(0)]);
+    for mode in [PlayMode::Pattern(0), PlayMode::Song] {
+        let heard = render(&looped, mode);
+        assert_eq!(heard, render(&written, mode), "{mode:?}");
+        assert_eq!(render(&cleared, mode), render(&once, mode), "{mode:?}");
+        assert_ne!(heard, render(&once, mode), "{mode:?}");
+    }
+}
+
+#[test]
 fn automation_clips_drive_their_target_only_while_they_last() {
     use loopcraft_project::{AutoPoint, AutomationClip, Target};
     let mut p = Project { tempo: 120.0, ..Project::default() };

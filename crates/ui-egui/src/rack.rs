@@ -648,6 +648,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
         let mut action: Option<(&str, serde_json::Value)> = None;
         let (mut rename, mut new_group) = (false, false);
+        // Where the row loops in the pattern; 0 is no loop.
+        let looped = project.patterns.get(pattern).and_then(|pat| pat.loops.get(&ch.id)).copied().unwrap_or(0);
         resp.context_menu(|ui| {
             let menu = id("menu");
             // The channels layered under this one, by index, and with the selected ones added.
@@ -703,6 +705,23 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 });
             });
             widgets::submenu(app, ui, &format!("{menu}.input"), "Receive notes from", &entry);
+            // The steps the row repeats to the end of the pattern; with the row among several selected ones, theirs too.
+            let entry = widgets::sub_menu(ui, "Loop steps", |ui| {
+                widgets::menu_scroll(ui, &format!("{menu}.loop"), |ui| {
+                    for n in 0..=steps {
+                        let (item, label) = match n {
+                            0 => ("off".to_string(), "No loop".to_string()),
+                            1 => ("1".to_string(), "1 step".to_string()),
+                            n => (n.to_string(), format!("{n} steps")),
+                        };
+                        let row = widgets::MenuRow::new(&label).mark(widgets::Mark::Radio(n == looped));
+                        if widgets::menu_entry(app, ui, &format!("{menu}.loop"), &item, &label, row, true) {
+                            action = Some(("channel.loopSteps", json!({"channels": targets(i), "steps": n})));
+                        }
+                    }
+                });
+            });
+            widgets::submenu(app, ui, &format!("{menu}.loop"), "Loop steps", &entry);
             for (label, command, params) in [
                 ("", "", json!(null)),
                 ("Piano roll", "view.pianoRoll", json!({"open": true})),
@@ -855,6 +874,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 if want.is_some_and(|want| want != on) {
                     app.exec("channel.step", json!({"channel": i, "step": step, "on": want, "drag": painted.map(|d| d.key("steps"))}));
                 }
+            }
+            // The loop point: a line in the gap before the step it goes back from, and the steps past it greyed out.
+            if (1..=steps).contains(&looped) {
+                let x = rect.left() + beats.x(looped) - (STEP_PITCH - 13.0) / 2.0;
+                p.rect_filled(Rect::from_min_max(pos2(x, cy - 10.0), pos2(rect.left() + beats.x(steps), cy + 10.0)), 0.0, t::RACK().gamma_multiply(0.65));
+                p.line_segment([pos2(x, cy - 12.0), pos2(x, cy + 12.0)], egui::Stroke::new(2.0, t::ACCENT()));
             }
         } else {
             let r = Rect::from_min_max(cell(STEPS_X, 0.0, 22.0).min, pos2(rect.right() - 8.0, cy + 11.0));
@@ -1209,6 +1234,20 @@ mod tests {
         let starts: Vec<u32> = project.patterns[0].notes[&project.channels[0].id].iter().map(|n| n.start).collect();
         assert_eq!(starts, [0], "the last step of the 3/4 bar wraps to the first");
         assert!(!has(&h, "rack.0.menu.rotateRight"), "choosing an item closes the menu");
+    }
+
+    #[test]
+    fn the_row_menu_loops_the_selected_rows_and_clears_their_loop() {
+        let mut rig = crate::rig::Rig::with(Session::default(), 1.0 / 60.0);
+        rig.run("channel.selectMany", json!({"channels": [0, 2], "channel": 0}));
+        let loops = |s: &Session| s.project.patterns[0].loops.clone().into_iter().collect::<Vec<_>>();
+        let ids: Vec<u32> = rig.app().session.project.channels.iter().map(|ch| ch.id).collect();
+        rig.pick(rig.rect("rack.0.name").center(), "rack.0.menu", "loop.3");
+        assert_eq!(loops(&rig.app().session), [(ids[0], 3), (ids[2], 3)]);
+        rig.pick(rig.rect("rack.1.name").center(), "rack.1.menu", "loop.16");
+        assert_eq!(loops(&rig.app().session), [(ids[0], 3), (ids[1], 16), (ids[2], 3)], "a row outside the selection loops alone");
+        rig.pick(rig.rect("rack.2.name").center(), "rack.2.menu", "loop.off");
+        assert_eq!(loops(&rig.app().session), [(ids[0], 3), (ids[1], 16)]);
     }
 
     #[test]

@@ -288,8 +288,9 @@ pub struct Basis {
 
 /// A change made ready for [`Renderer::install`], and afterwards what it replaced.
 pub struct Staged {
-    /// The project, its copy for automation, its bar map and its tempo map.
-    project: Option<(Arc<Project>, Option<Live>, Bars, Arc<TempoMap>)>,
+    /// The project, its copy for automation, its bar map, its tempo map and the notes it plays
+    /// ([`Project::looped`]).
+    project: Option<(Arc<Project>, Option<Live>, Bars, Arc<TempoMap>, Arc<Project>)>,
     /// Per insert: its new effect chain, or one not built where the renderer keeps its own.
     fx: Vec<FxChain>,
     /// The delays that make up for the effects that look ahead, when they are not the ones before.
@@ -367,7 +368,9 @@ impl Basis {
     }
 
     fn stage_with(&self, project: Arc<Project>, hosts: Option<Arc<Hosts>>) -> Staged {
-        let (fx, pdc, scratch) = self.fit(&project, self.rate, hosts.as_deref().unwrap_or(&self.hosts));
+        let played = project.looped().map_or_else(|| project.clone(), Arc::new);
+        // Sized for the notes it plays: a looping row repeats its slides too.
+        let (fx, pdc, scratch) = self.fit(&played, self.rate, hosts.as_deref().unwrap_or(&self.hosts));
         let lanes = Some(vec![Lane::default(); project.tracks.len()]);
         let enveloping = project.mixer.iter().flat_map(|insert| &insert.effects).any(|slot| slot.plugin.kind == PluginKind::EnvelopeController);
         let mut ids: Vec<u32> = project.channels.iter().map(|ch| ch.id).collect();
@@ -379,7 +382,7 @@ impl Basis {
         let struck = (channels > self.struck).then(|| Vec::with_capacity(channels));
         // The tempo map is made again only when the tempo or what automates it changed.
         let tempos = if TempoMap::fits(&self.project, &project) { self.tempos.clone() } else { Arc::new(TempoMap::of(&project)) };
-        let project = Some((project.clone(), Live::of(&project), project.bars(), tempos));
+        let project = Some((project.clone(), Live::of(&project), project.bars(), tempos, played));
         Staged { fx, pdc, scratch, rate: None, hosts, live: None, lanes, rack, envelopes, project, struck, origin: self.origin(None) }
     }
 
@@ -510,7 +513,7 @@ impl Renderer {
                 envelopes.push(envelope);
             }
         }
-        if let Some((project, live, bars, tempos)) = &mut staged.project {
+        if let Some((project, live, bars, tempos, played)) = &mut staged.project {
             // The same project again (a command that changed nothing) keeps the copy as the last
             // block left it; another takes over what drove its controllers there.
             if !Arc::ptr_eq(&self.project, project) || self.live.is_none() {
@@ -522,6 +525,7 @@ impl Renderer {
             std::mem::swap(&mut self.project, project);
             std::mem::swap(&mut self.bars, bars);
             std::mem::swap(&mut self.tempos, tempos);
+            std::mem::swap(&mut self.played, played);
             // A rack edit moves channels: each voice follows its own, and one whose channel is gone ends.
             let (channels, spare) = (&self.project.channels, &mut self.spare);
             self.voices.retain_mut(|v| match channels.iter().position(|ch| ch.id == v.channel_id) {

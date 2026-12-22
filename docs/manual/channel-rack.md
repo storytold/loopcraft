@@ -90,6 +90,7 @@ Right-click a channel's name.
 | Rename…, Color… | The name and the colour of the row |
 | Move to group | Files the channel into a group, or makes a new one |
 | Receive notes from | Binds the channel to a MIDI keyboard (an input switched on in Settings ▸ MIDI), on all its MIDI channels or one of them: that keyboard then plays and records this channel whichever row is selected. **Selected channel** undoes it. Matching rows play together. Notes with no matching assignment play the selected channel. `record.key` with `source` `midi`, its `port` and `midiChannel`, and no `channel` follows the same assignment. Saved with the project |
+| Loop steps | Loops the row at a step: what starts before that step repeats from it to the end of the pattern, and the steps after it are greyed out and not played. A 3-step shaker over a 16-step kick plays on steps 1, 4, 7, 10, 13 and 16. A line on the row marks the loop point. **No loop** clears it. Works on the selection, is kept per pattern and saved with the project; in the pattern and in its playlist clips alike. `channel.loopSteps` with `steps` (0 clears it) |
 | Piano roll | Opens the channel's notes |
 | Fill each 2 steps, Fill each 4 steps | Replaces the steps of the first bar with every second or fourth step; longer notes stay |
 | Rotate left, Rotate right | Moves the steps round by one; the bar wraps |

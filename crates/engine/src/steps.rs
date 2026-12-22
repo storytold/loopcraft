@@ -5,8 +5,8 @@
 
 //!
 //! The rack's own commands live here too: its selection of several channels (which the channel
-//! commands work on when they are given no channel), its groups and the filter that shows one, and
-//! the length a pattern is set to.
+//! commands work on when they are given no channel), its groups and the filter that shows one, the
+//! length a pattern is set to and where a row loops in it.
 
 use loopcraft_project::{MAX_PATTERN_BARS, Note, NoteInput, ROOT_KEY, STEP};
 use serde::{Deserialize, Serialize};
@@ -154,6 +154,30 @@ fn pattern_length(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"bars": bars as u32, "ticks": s.project.pattern_len(pattern)}))
 }
 
+/// Sets where the channels' rows loop in the pattern ([`loopcraft_project::Pattern::loops`]); 0 clears it.
+fn loop_steps(s: &mut Session, p: &Value) -> Result<Value> {
+    let pattern = index(p, "pattern", s.pattern)?;
+    if pattern >= s.project.patterns.len() {
+        return Err(missing("pattern", pattern));
+    }
+    let most = s.project.pattern_len(pattern) / STEP;
+    let steps = need(p, "steps")?;
+    if !(0.0..=f64::from(most)).contains(&steps) || steps.fract() != 0.0 {
+        return Err(Error::BadParam(format!("'steps' must be a whole number from 0 (no loop) to {most}, the pattern's steps, not {steps}")));
+    }
+    let list = targets(s, p)?;
+    let ids = list.iter().map(|&i| s.project.channels.get(i).map(|c| c.id).ok_or_else(|| missing("channel", i))).collect::<Result<Vec<u32>>>()?;
+    let loops = &mut pattern_mut(s, p)?.loops;
+    for id in ids {
+        if steps == 0.0 {
+            loops.remove(&id);
+        } else {
+            loops.insert(id, steps as u32);
+        }
+    }
+    Ok(json!({"steps": steps as u32, "channels": list}))
+}
+
 pub const COMMANDS: &[Command] = &[
     no_history(cmd(
         "channel.selectMany",
@@ -188,6 +212,14 @@ pub const COMMANDS: &[Command] = &[
         filter,
     )),
     cmd("pattern.length", "Set pattern length", "", "", "pattern?, bars (1–64; 0 follows the notes)", pattern_length),
+    cmd(
+        "channel.loopSteps",
+        "Loop steps",
+        "",
+        "",
+        "channel?, channels?, pattern?, steps (the row repeats its first steps to the end of the pattern; 0 is no loop; at most the pattern's steps)",
+        loop_steps,
+    ),
     cmd(
         "step.set",
         "Set step values",
@@ -564,6 +596,55 @@ mod tests {
         for bad in [json!({}), json!({"bars": -1}), json!({"bars": 1.5}), json!({"bars": 65}), json!({"bars": 1, "pattern": 9})] {
             assert!(s.execute("pattern.length", &bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_row_loops_at_its_own_length_and_one_undo_takes_it_back() {
+        let mut s = Session::default();
+        let loops = |s: &Session| s.project.patterns[0].loops.clone().into_iter().collect::<Vec<_>>();
+        let (kick, clap) = (s.project.channels[0].id, s.project.channels[1].id);
+        assert_eq!(run(&mut s, "channel.loopSteps", json!({"channel": 0, "steps": 3})), json!({"steps": 3, "channels": [0]}));
+        assert_eq!(loops(&s), [(kick, 3)]);
+        // The rack's selection, as one undo step; one undo brings back the loop before it.
+        run(&mut s, "channel.selectMany", json!({"channels": [0, 1]}));
+        let before = s.revision;
+        run(&mut s, "channel.loopSteps", json!({"steps": 16}));
+        assert_eq!((loops(&s), s.revision), (vec![(kick, 16), (clap, 16)], before + 1));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(loops(&s), [(kick, 3)]);
+        // 0 clears it.
+        run(&mut s, "channel.loopSteps", json!({"channel": 0, "steps": 0}));
+        assert!(loops(&s).is_empty());
+        run(&mut s, "edit.undo", json!({}));
+        // A pattern of two bars loops at up to its 32 steps.
+        run(&mut s, "pattern.length", json!({"bars": 2}));
+        run(&mut s, "channel.loopSteps", json!({"channel": 1, "steps": 32}));
+        // A clone loops as its source does, and a channel taken out leaves no loop for the next to take its id.
+        run(&mut s, "channel.clone", json!({"channel": 1}));
+        let copy = s.project.channels[2].id;
+        assert_eq!(s.project.patterns[0].loops.get(&copy), Some(&32));
+        run(&mut s, "channel.remove", json!({"channel": 2}));
+        assert!(!s.project.patterns[0].loops.contains_key(&copy));
+        let project = s.project.clone();
+        for bad in [
+            json!({"channel": 0}),
+            json!({"channel": 0, "steps": -1}),
+            json!({"channel": 0, "steps": 33}),
+            json!({"channel": 0, "steps": 2.5}),
+            json!({"channel": 9, "steps": 3}),
+            json!({"channels": [0, 9], "steps": 3}),
+            json!({"channel": 0, "pattern": 9, "steps": 3}),
+        ] {
+            assert!(s.execute("channel.loopSteps", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(*project, *s.project, "a failed command changes nothing");
+        // The loops are project data: they come back from the file.
+        let json = serde_json::to_string(&*s.project).unwrap();
+        assert_eq!(serde_json::from_str::<loopcraft_project::Project>(&json).unwrap().patterns[0].loops, s.project.patterns[0].loops);
+        // Split by channel, the clap's own pattern keeps its loop.
+        run(&mut s, "channel.step", json!({"channel": 1, "step": 0}));
+        let made = run(&mut s, "pattern.splitByChannel", json!({"pattern": 0}))["patterns"][0].as_u64().unwrap() as usize;
+        assert_eq!(s.project.patterns[made].loops.clone().into_iter().collect::<Vec<_>>(), [(clap, 32)]);
     }
 
     #[test]

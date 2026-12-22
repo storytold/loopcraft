@@ -545,6 +545,9 @@ pub struct RecordingMove {
 
 pub struct Renderer {
     project: Arc<Project>,
+    /// The notes `project` plays: itself, or with its looping rows written out ([`Project::looped`]),
+    /// made when it is staged.
+    played: Arc<Project>,
     /// The bar map of `project`, made when it is staged: what the metronome and the effects that
     /// keep time with the song go by in song mode.
     bars: Bars,
@@ -837,6 +840,7 @@ impl Renderer {
         let impulses = Arc::new(Impulses::build(&project, &bank, sample_rate, &Impulses::default()));
         let mut renderer = Renderer {
             project: project.clone(),
+            played: project.clone(),
             bars: Bars::default(),
             bank,
             stretched,
@@ -1999,7 +2003,7 @@ impl Renderer {
     /// a clip or lap. `frame0` is the block frame of song tick
     /// `from`, which is `t0` or before it.
     fn trigger(&mut self, channels: &[Channel], (t0, t1): (f64, f64), (from, frame0): (f64, usize), tps: f64) {
-        let project = self.project.clone();
+        let (project, played) = (self.project.clone(), self.played.clone());
         let channel_index = |id: u32| project.channels.iter().position(|c| c.id == id);
         let delay = |tick: f64| frame0 + ((tick - from) / tps).max(0.0) as usize;
         // The scratch is taken for the stretch, so that the notes can be started while it is read.
@@ -2048,7 +2052,7 @@ impl Renderer {
         let elapsed_ms = |start: f64, end: f64| (tempos.secs(&project, end) - tempos.secs(&project, start)) * 1000.0 / speed;
         for &(pattern, a, b, shift, lane, clip, ref placement) in &spans {
             self.note_lane = lane;
-            let Some(pat) = project.patterns.get(pattern) else { continue };
+            let Some(pat) = played.patterns.get(pattern) else { continue };
             let entering = placement.start > 0.0 && a == placement.start;
             let resume = entering && project.play_cut_notes;
             for (&id, notes) in &pat.notes {
@@ -2145,7 +2149,7 @@ impl Renderer {
         let mut later = std::mem::take(&mut self.later);
         later.sort_unstable_by_key(Later::due);
         for l in &later {
-            let Some(notes) = project.patterns.get(l.pattern as usize).and_then(|p| p.notes.get(&l.id)) else { continue };
+            let Some(notes) = played.patterns.get(l.pattern as usize).and_then(|p| p.notes.get(&l.id)) else { continue };
             // A delayed note can lie beyond this stretch. Leave what waits there in order
             // with the notes the next stretch will bring.
             self.play_later(channels, self.elapsed + l.at.min(delay(t1)) as u64);
