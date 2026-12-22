@@ -25,6 +25,7 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("File/Export/Zipped loop package", "file.exportZip"),
     ("File/Export/Project data files", "file.exportData"),
     ("File/Export/All playlist tracks (stems)", "file.exportStems"),
+    ("File/Export/Last exported format", "file.exportLast"),
     ("File/Revert to last backup", "file.revert"),
     ("File/Exit", "file.exit"),
     ("Edit/Undo", "edit.undo"),

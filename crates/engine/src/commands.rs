@@ -8,7 +8,7 @@ use loopcraft_project::{
 };
 use serde_json::{Value, json};
 
-use crate::package::{EXPORT_PARAMS, Format, Split, export};
+use crate::package::{EXPORT_PARAMS, Format, RenderOptions, Split, export};
 use crate::steps::{MANY, each, is_step};
 use crate::{Error, PROJECT_EXTENSION, Result, Session, View, midiio, prefs, templates};
 
@@ -76,6 +76,14 @@ pub const CORE: &[Command] = &[
     cmd("file.exportMidi", "MIDI file…", "File/Export/MIDI file…", "", midiio::EXPORT_PARAMS, midiio::export_midi),
     cmd("file.exportStems", "All channels as WAV files…", "File/Export/All channels as WAV files…", "", EXPORT_PARAMS, |s, p| {
         export(s, p, Format::Wav, Split::Channels)
+    }),
+    cmd("file.exportLast", "Last exported format…", "File/Export/Last exported format…", "", "path", |s, p| {
+        let options = s.view.last_export.ok_or_else(|| Error::NotFound("Nothing has been exported yet".into()))?;
+        let path = path_of(p)?;
+        if options.format == Format::Midi {
+            return midiio::repeat_export(s, path, options);
+        }
+        export(s, &options.dialog_params(path), options.format, options.split)
     }),
     no_history(cmd("file.exit", "Exit", "File/Exit", "Alt+F4", "", |s, _| {
         // Closing the window is the frontend's: it takes the request on its next frame.
@@ -350,6 +358,7 @@ pub const CORE: &[Command] = &[
             snap,
             layout,
             frames,
+            last_export: s.view.last_export,
             ..View::default()
         };
         Ok(Value::Null)
@@ -357,6 +366,19 @@ pub const CORE: &[Command] = &[
 ];
 
 // ---- parameter helpers ----
+
+impl RenderOptions {
+    /// Parameters for file.export from the dialog or a repeat. MIDI writes one file immediately.
+    pub fn dialog_params(&self, path: &str) -> Value {
+        let mut params = json!(self);
+        if self.format == Format::Midi {
+            params["split"] = json!(Split::Single);
+        }
+        params["path"] = json!(path);
+        params["background"] = json!(self.format != Format::Midi);
+        params
+    }
+}
 
 pub(crate) fn num(p: &Value, key: &str) -> Option<f64> {
     p.get(key).and_then(Value::as_f64)

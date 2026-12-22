@@ -231,7 +231,7 @@ fn io(path: &str) -> impl Fn(std::io::Error) -> Error + '_ {
 
 /// Makes the file that `file` is written to before it gets its name, `<file>.<n>.tmp`. It is always a
 /// new one: what is there already, whoever made it and whenever, is left alone and the next `n` taken.
-fn staging_file(file: &str) -> std::io::Result<(std::fs::File, String)> {
+pub(crate) fn staging_file(file: &str) -> std::io::Result<(std::fs::File, String)> {
     // A name of its own: two jobs may be writing to one place.
     static TEMPS: AtomicU64 = AtomicU64::new(0);
     let mut tries = 0;

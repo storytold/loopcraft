@@ -16,23 +16,33 @@ const PAD: f32 = 12.0;
 const ROW: f32 = 30.0;
 const LABEL_W: f32 = 112.0;
 
-/// Opens the dialog on the format of export command `id`, keeping what is already set when it
-/// is open. Returns whether `id` was such a command.
+/// Handles a repeat directly or opens the requested format with the current or last settings.
 pub fn open(app: &mut LoopcraftApp, id: &str) -> bool {
     let (format, split) = match id {
-        "file.export" => (Format::Wav, Split::Single),
-        "file.exportFlac" => (Format::Flac, Split::Single),
-        "file.exportMp3" => (Format::Mp3, Split::Single),
-        "file.exportOgg" => (Format::Ogg, Split::Single),
-        "file.exportMidi" => (Format::Midi, Split::Single),
-        "file.exportStems" => (Format::Wav, Split::Channels),
+        "file.exportLast" => {
+            if let Some(options) = app.session.view.last_export {
+                if let Some(path) = pick_path(app, options.format, options.split) {
+                    app.exec(id, json!({"path": path}));
+                }
+            } else {
+                app.status = "Nothing has been exported yet".into();
+            }
+            return true;
+        }
+        "file.export" => (Format::Wav, None),
+        "file.exportFlac" => (Format::Flac, None),
+        "file.exportMp3" => (Format::Mp3, None),
+        "file.exportOgg" => (Format::Ogg, None),
+        "file.exportMidi" => (Format::Midi, None),
+        "file.exportStems" => (Format::Wav, Some(Split::Channels)),
         _ => return false,
     };
     let session = &mut app.session;
     // Dither is the right default for a person; commands keep it off so their output never changes.
     let mode = if session.project.clips.is_empty() { Range::Pattern } else { Range::Song };
-    let options = session.view.export.unwrap_or(RenderOptions { mode, dither: true, ..RenderOptions::default() });
-    session.view.export = Some(RenderOptions { format, split, ..options });
+    let options = session.view.export.or(session.view.last_export).unwrap_or(RenderOptions { mode, dither: true, ..RenderOptions::default() });
+    let mode = if options.mode == Range::Auto { mode } else { options.mode };
+    session.view.export = Some(RenderOptions { format, mode, split: split.unwrap_or(options.split), ..options });
     true
 }
 
@@ -53,14 +63,12 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
 /// dialog open.
 fn export(app: &mut LoopcraftApp, options: &RenderOptions) -> bool {
     let Some(path) = pick_path(app, options.format, options.split) else { return false };
-    let mut params = json!(options);
-    if options.format == Format::Midi {
-        params["split"] = json!(Split::Single);
+    if app.exec("file.export", options.dialog_params(&path)).is_none() {
+        return false;
     }
-    params["path"] = json!(path);
-    // (A MIDI file is written at once: there is nothing to render.)
-    params["background"] = json!(options.format != Format::Midi);
-    app.exec("file.export", params).is_some()
+    // MIDI writes one file, but the disabled audio split is still part of the dialog settings.
+    app.session.view.last_export = Some(*options);
+    true
 }
 
 fn pick_path(app: &mut LoopcraftApp, format: Format, split: Split) -> Option<String> {
@@ -324,6 +332,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeat_asks_for_a_new_flac_and_reopening_wav_keeps_the_render_settings() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let dir = crate::rig::sandbox("repeat-export");
+        std::fs::create_dir_all(&dir).unwrap();
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let log = asked.clone();
+        let mut paths = [dir.join("a.flac"), dir.join("b.flac")].into_iter();
+        let mut session = loopcraft_engine::Session::default();
+        session.jobs.sliced = true;
+        let mut rig = crate::rig::Rig::hosted(session, 1.0 / 60.0, move |app| {
+            app.with_file_picker(Box::new(move |dialog| {
+                log.borrow_mut().push(dialog);
+                paths.next().map(|path| path.to_str().unwrap().to_owned())
+            }))
+        });
+        rig.click("menu.file");
+        rig.click("menu.file.sub.export");
+        rig.h.get_by_role_and_label(Role::MenuItem, "Last exported format…").click_accesskit();
+        rig.frames(4);
+        let app = rig.h.state_mut();
+        assert!(app.status.contains("Nothing has been exported") && asked.borrow().is_empty() && !app.session.jobs.busy());
+        app.exec("channel.step", json!({"channel": 0, "step": 0}));
+        app.invoke("file.exportFlac");
+        rig.frames(2);
+        rig.click("export.bits.24");
+        rig.click("export.rate.48000");
+        rig.click("export.tail.cut");
+        rig.click("export.go");
+        let app = rig.h.state_mut();
+        while app.session.jobs.busy() {
+            app.session.poll_jobs();
+        }
+        assert!(dir.join("a.flac").is_file() && app.session.view.export.is_none());
+        app.invoke("view.closeAll");
+        app.invoke("view.arrange");
+        app.invoke("file.exportLast");
+        assert!(app.session.view.export.is_none() && app.session.jobs.busy(), "{}", app.status);
+        assert_eq!(*asked.borrow(), [FileDialog::ExportFlac, FileDialog::ExportFlac]);
+        while app.session.jobs.busy() {
+            app.session.poll_jobs();
+        }
+        let flac = std::fs::read(dir.join("b.flac")).unwrap();
+        assert_eq!(&flac[..4], b"fLaC");
+        // STREAMINFO packs the 20-bit sample rate, channel count and 5-bit depth minus one.
+        let info = u32::from_be_bytes(flac[18..22].try_into().unwrap());
+        assert_eq!((info >> 12, ((info >> 4) & 31) + 1), (48000, 24));
+        app.invoke("file.export");
+        let options = app.session.view.export.unwrap();
+        assert_eq!((options.format, options.sample_rate, options.tail_mode), (Format::Wav, 48000, Tail::Cut));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn export_items_open_the_dialog_and_export_asks_for_the_path_then_runs_the_command() {
         let dir = std::env::temp_dir().join(format!("loopcraft-ui-export-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -371,11 +434,25 @@ mod tests {
         assert!(!export(&mut app, &options) && *asked.borrow() == [FileDialog::ExportFolder]);
         *answer.borrow_mut() = Some(dir.join("stems").to_str().unwrap().to_string());
         assert!(!export(&mut app, &RenderOptions { mode: Range::Loop, ..options }) && app.status.contains("loop region") && !dir.join("stems").exists());
+        assert!(app.session.view.last_export.is_none());
         assert!(export(&mut app, &options) && app.status.is_empty() && app.session.jobs.busy() && !dir.join("stems").exists(), "started, not yet made");
         while app.session.jobs.busy() {
             app.session.poll_jobs();
         }
         assert!(dir.join("stems").join("01 Kick.wav").is_file());
+        let tracks = RenderOptions { split: Split::Tracks, ..options };
+        *answer.borrow_mut() = Some(dir.join("tracks").to_str().unwrap().to_string());
+        assert!(exported(&mut app, &tracks));
+        app.session.view.export = None;
+        app.invoke("file.export");
+        assert_eq!(app.session.view.export, Some(tracks));
+        app.invoke("file.exportStems");
+        assert_eq!(app.session.view.export.unwrap().split, Split::Channels);
+        *answer.borrow_mut() = None;
+        asked.borrow_mut().clear();
+        app.invoke("file.exportLast");
+        assert_eq!(*asked.borrow(), [FileDialog::ExportFolder]);
+        assert!(!app.session.jobs.busy() && app.session.view.last_export == Some(tracks));
         // Each format asks for its own kind of file. An MP3 file's size is its bitrate's.
         let mp3 = RenderOptions { format: Format::Mp3, split: Split::Single, sample_rate: 44100, bitrate: 320, ..options };
         assert_eq!(
@@ -383,7 +460,7 @@ mod tests {
             ("Length 0:01.8, 0.1 MB".into(), "Length 0:01.8, 0.0 MB".into())
         );
         app.invoke("file.exportMp3");
-        assert_eq!(app.session.view.export.map(|o| (o.format, o.split, o.bitrate)), Some((Format::Mp3, Split::Single, 192)));
+        assert_eq!(app.session.view.export.map(|o| (o.format, o.split, o.bitrate)), Some((Format::Mp3, Split::Channels, 192)));
         for (format, dialog, name) in [
             (Format::Wav, FileDialog::ExportWav, "a.wav"),
             (Format::Flac, FileDialog::ExportFlac, "a.flac"),
@@ -395,7 +472,98 @@ mod tests {
             let single = RenderOptions { format, split: if format == Format::Midi { Split::Lanes } else { Split::Single }, ..options };
             assert!(exported(&mut app, &single) && asked.borrow().last() == Some(&dialog) && dir.join(name).is_file(), "{name}");
         }
+        *answer.borrow_mut() = Some(dir.join("repeat.mid").to_str().unwrap().to_string());
+        app.invoke("file.exportLast");
+        assert_eq!(asked.borrow().last(), Some(&FileDialog::ExportMidi));
+        assert!(app.session.jobs.busy() && !dir.join("repeat.mid").exists());
+        while app.session.jobs.busy() {
+            app.session.poll_jobs();
+        }
+        assert_eq!(std::fs::read(dir.join("repeat.mid")).unwrap(), std::fs::read(dir.join("a.mid")).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn midi_from_the_file_menu_keeps_the_previous_wav_split() {
+        let dir = crate::rig::sandbox("wav-midi-wav");
+        std::fs::create_dir_all(&dir).unwrap();
+        let tracks = dir.join("tracks");
+        let midi = dir.join("score.mid");
+        let mut answers = [(FileDialog::ExportFolder, tracks.clone()), (FileDialog::ExportMidi, midi.clone())].into_iter();
+        let mut session = loopcraft_engine::Session::default();
+        session.jobs.sliced = true;
+        let mut rig = crate::rig::Rig::hosted(session, 1.0 / 60.0, move |app| {
+            app.with_file_picker(Box::new(move |dialog| {
+                let (expected, path) = answers.next().unwrap();
+                assert_eq!(dialog, expected);
+                Some(path.to_str().unwrap().to_owned())
+            }))
+        });
+        rig.h.state_mut().exec("channel.step", json!({"channel": 0, "step": 0}));
+        rig.h.state_mut().invoke("file.export");
+        rig.frames(2);
+        rig.click("export.split.tracks");
+        rig.click("export.go");
+        let app = rig.h.state_mut();
+        while app.session.jobs.busy() {
+            app.session.poll_jobs();
+        }
+        assert!(tracks.is_dir() && app.session.view.export.is_none());
+        for id in ["menu.file", "menu.file.sub.export", "menu.file.exportMidi", "export.go"] {
+            rig.click(id);
+        }
+        assert!(std::fs::read(midi).unwrap().starts_with(b"MThd"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let app = rig.h.state_mut();
+        assert!(app.session.view.export.is_none());
+        app.invoke("file.export");
+        assert_eq!(app.session.view.export.map(|o| (o.format, o.split)), Some((Format::Wav, Split::Tracks)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn midi_export_remembers_the_audio_split_and_repeat_preserves_the_destination_until_publish() {
+        let dir = crate::rig::sandbox("repeat-midi");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("score.mid");
+        let answer = path.to_str().unwrap().to_owned();
+        let mut session = loopcraft_engine::Session::default();
+        session.jobs.sliced = true;
+        let mut rig = crate::rig::Rig::hosted(session, 1.0 / 60.0, move |app| {
+            app.with_file_picker(Box::new(move |dialog| {
+                assert_eq!(dialog, FileDialog::ExportMidi);
+                Some(answer.clone())
+            }))
+        });
+        rig.h.state_mut().exec("channel.step", json!({"channel": 0, "step": 0}));
+        rig.h.state_mut().invoke("file.export");
+        rig.frames(2);
+        rig.click("export.split.tracks");
+        rig.click("export.format.midi");
+        rig.click("export.go");
+        assert!(std::fs::read(&path).unwrap().starts_with(b"MThd"));
+        let app = rig.h.state_mut();
+        app.invoke("file.export");
+        assert_eq!(app.session.view.export.unwrap().split, Split::Tracks);
+
+        std::fs::write(&path, b"original").unwrap();
+        for cancel in [true, false] {
+            app.invoke("file.exportLast");
+            app.session.poll_jobs();
+            assert_eq!(std::fs::read(&path).unwrap(), b"original");
+            if cancel {
+                app.session.cancel_jobs(None).unwrap();
+            } else {
+                // Remove the staged file to force the final rename to fail.
+                let staged = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path()).find(|p| p != &path).unwrap();
+                std::fs::remove_file(staged).unwrap();
+                app.session.poll_jobs();
+                assert!(app.session.jobs.finished.last().unwrap().result.is_err());
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

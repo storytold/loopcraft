@@ -29,6 +29,7 @@
 //! score keeps each drum note at its written pitch on a pitched MIDI channel.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -2174,9 +2175,63 @@ pub(crate) fn export_midi(s: &mut Session, p: &Value) -> Result<Value> {
         Some("single") => true,
         Some(split) => return Err(Error::BadParam(format!("'split' is byChannel or single, not '{split}'"))),
     };
+    let (bytes, value) = encode_midi(project, s.pattern, path, song, only, single, flag(p, "expand")?.unwrap_or(false))?;
+    std::fs::write(path, bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    Ok(value)
+}
+
+struct MidiExport {
+    project: Arc<Project>,
+    pattern: usize,
+    path: String,
+    song: bool,
+    options: crate::package::RenderOptions,
+    staged: Option<(String, Value)>,
+}
+
+impl Drop for MidiExport {
+    fn drop(&mut self) {
+        if let Some((temp, _)) = &self.staged {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+}
+
+impl crate::jobs::Job for MidiExport {
+    fn step(&mut self, _: usize) -> Result<Option<crate::jobs::Output>> {
+        let io = |e| Error::Io(format!("{}: {e}", self.path));
+        if let Some((temp, value)) = &mut self.staged {
+            std::fs::rename(temp, &self.path).map_err(io)?;
+            let out = crate::jobs::Output { value: value.take(), ..crate::jobs::Output::default() };
+            self.staged = None;
+            return Ok(Some(out));
+        }
+        let (bytes, value) = encode_midi(&self.project, self.pattern, &self.path, self.song, None, self.options.one_track, self.options.expand)?;
+        let (mut file, temp) = crate::jobs::staging_file(&self.path).map_err(io)?;
+        self.staged = Some((temp, value));
+        file.write_all(&bytes).map_err(io)?;
+        file.sync_all().map_err(io)?;
+        Ok(None)
+    }
+
+    fn progress(&self) -> crate::jobs::Progress {
+        let stage = if self.staged.is_some() { crate::jobs::Stage::Writing } else { crate::jobs::Stage::Encoding(crate::package::Format::Midi) };
+        crate::jobs::Progress { done: usize::from(self.staged.is_some()), total: 2, stage }
+    }
+}
+
+pub(crate) fn repeat_export(s: &mut Session, path: &str, options: crate::package::RenderOptions) -> Result<Value> {
+    let label = format!("Export {}", Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path));
+    let made = crate::jobs::run(s, &json!({"background": true}), label, None, |s| {
+        let song = matches!(options.mode, crate::package::Range::Song) || (options.mode == crate::package::Range::Auto && !s.project.clips.is_empty());
+        Ok(MidiExport { project: s.project.clone(), pattern: s.pattern, path: path.into(), song, options, staged: None })
+    })?;
+    Ok(made.value)
+}
+
+fn encode_midi(project: &Project, pattern: usize, path: &str, song: bool, only: Option<usize>, single: bool, expand: bool) -> Result<(Vec<u8>, Value)> {
     let mut r = Report::default();
-    let expand = flag(p, "expand")?.unwrap_or(false);
-    let mut smf = file_of(project, s.pattern, song, only, single, expand, &mut r)?;
+    let mut smf = file_of(project, pattern, song, only, single, expand, &mut r)?;
     let mut used = BTreeSet::new();
     if smf.tracks.iter().filter_map(|t| t.notes.first()).any(|n| n.channel != midi::DRUMS && !used.insert(n.channel)) {
         r.warn("some exported instruments share a melodic MIDI channel".into());
@@ -2194,8 +2249,7 @@ pub(crate) fn export_midi(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let notes: usize = smf.tracks.iter().map(|t| t.notes.len()).sum();
     let bytes = midi::try_write(&smf).map_err(|e| Error::Io(format!("{path}: MIDI encoding failed: {e}")))?;
-    std::fs::write(path, bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    Ok(r.onto(json!({"path": path, "tracks": smf.tracks.len(), "notes": notes, "tempo_changes": smf.tempos.len().saturating_sub(1)})))
+    Ok((bytes, r.onto(json!({"path": path, "tracks": smf.tracks.len(), "notes": notes, "tempo_changes": smf.tempos.len().saturating_sub(1)}))))
 }
 
 #[cfg(test)]

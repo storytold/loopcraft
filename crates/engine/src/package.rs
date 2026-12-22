@@ -318,15 +318,22 @@ pub(crate) fn check_length(s: &Session, secs: f64, rate: u32) -> Result<()> {
 pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -> Result<Value> {
     let path = path_of(p)?;
     let o = RenderOptions { format, split, ..RenderOptions::default() }.with(p)?;
-    if o.format == Format::Midi {
+    let value = if o.format == Format::Midi {
         if flag(p, "background")? == Some(true) {
             return Err(Error::BadParam("background export requires an audio format".into()));
         }
         let mode = if o.mode == Range::Auto { Value::Null } else { json!(o.mode) };
         // (A file's `split` is of mixer tracks and channels; a MIDI file's own is `file.exportMidi`'s.)
         let split = if o.one_track { "single" } else { "byChannel" };
-        return crate::midiio::export_midi(s, &json!({"path": path, "mode": mode, "expand": o.expand, "split": split}));
-    }
+        crate::midiio::export_midi(s, &json!({"path": path, "mode": mode, "expand": o.expand, "split": split}))?
+    } else {
+        export_audio(s, p, path, o)?
+    };
+    s.view.last_export = Some(o);
+    Ok(value)
+}
+
+fn export_audio(s: &mut Session, p: &Value, path: &str, o: RenderOptions) -> Result<Value> {
     let (mode, span) = o.span(s)?;
     if o.split == Split::Lanes && !matches!(mode, PlayMode::Song) {
         return Err(Error::BadParam("playlist tracks are split from the song: set 'mode' to song or loop".into()));
@@ -937,6 +944,21 @@ mod tests {
 
     fn read(path: &str) -> AudioBuffer {
         loopcraft_audiofile::decode(std::fs::read(path).unwrap(), path.rsplit('.').next()).unwrap()
+    }
+
+    #[test]
+    fn headless_export_repeats_at_a_new_path_with_the_same_options() {
+        let (mut s, dir) = demo();
+        s.jobs.sliced = true;
+        let first = dir.join("first.flac");
+        let second = dir.join("second.flac");
+        let mut call = |command, params| s.control("engine.execute", &json!({"command": command, "params": params})).unwrap().unwrap();
+        call("file.export", json!({"path": first, "format": "flac", "sample_rate": 48000, "mode": "pattern", "tail_mode": "cut"}));
+        let queued = call("file.exportLast", json!({"path": second}));
+        assert!(queued["job"].is_u64() && !second.exists());
+        while !call("job.list", json!({}))["jobs"].as_array().unwrap().is_empty() {}
+        assert_eq!(std::fs::read(first).unwrap(), std::fs::read(second).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

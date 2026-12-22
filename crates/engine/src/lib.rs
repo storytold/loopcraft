@@ -204,6 +204,8 @@ pub struct View {
     pub settings: Option<prefs::Tab>,
     /// The export dialog: closed, or open on these options.
     pub export: Option<package::RenderOptions>,
+    /// Options from the last render export started in this session, without its destination.
+    pub last_export: Option<package::RenderOptions>,
     /// The MIDI import dialog: closed, or open on a file and these options.
     pub midi_import: Option<midiio::Dialog>,
     /// The list of controller links, and the on-screen keyboard and pads.
@@ -254,6 +256,7 @@ impl Default for View {
             theme: Theme::default(),
             settings: None,
             export: None,
+            last_export: None,
             midi_import: None,
             remote_control: false,
             touch_controller: false,
