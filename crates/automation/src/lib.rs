@@ -10,9 +10,53 @@ use std::net::TcpStream;
 use loopcraft_engine::Session;
 use serde_json::{Value, json};
 
+mod confine;
+mod roots;
+
+pub use confine::{vet, vet_method};
+pub use roots::{Access, AutomationRoots};
+
 /// Something that answers control-protocol methods (`engine.execute`, `ui.click`, …).
 pub trait Backend {
     fn call(&mut self, method: &str, params: &Value) -> Result<Value, String>;
+}
+
+/// A [`Backend`] that refuses what reaches a file outside the roots (`--automation-read-root`,
+/// `--automation-write-root`): every call is judged by [`vet_method`] before it is passed on.
+/// A script runs commands the app would judge for itself only when it is the app's own; a bridged
+/// app is not confined by this process, so a script is not run through it, and nor is a
+/// command whose files are not named in its parameters.
+pub struct Confined<B> {
+    inner: B,
+    roots: std::sync::Arc<AutomationRoots>,
+}
+
+impl<B: Backend> Confined<B> {
+    pub fn new(inner: B, roots: std::sync::Arc<AutomationRoots>) -> Self {
+        Self { inner, roots }
+    }
+}
+
+impl<B: Backend> Backend for Confined<B> {
+    fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        vet_method(&self.roots, method, params)?;
+        if method == "engine.execute" && params.get("command").and_then(Value::as_str) == Some("script.run") {
+            return Err(
+                "script.run is not available through a bridged app: its commands cannot be held to the automation roots; send the commands one by one".into()
+            );
+        }
+        self.inner.call(method, params)
+    }
+}
+
+/// Confines a headless session to `roots`: every command it runs, those of a script too, and every
+/// file a project names, is judged against them.
+pub fn confine_session(session: &mut Session, roots: &std::sync::Arc<AutomationRoots>) {
+    let (commands, files) = (roots.clone(), roots.clone());
+    session.confine(loopcraft_engine::Guard {
+        command: Box::new(move |id, params| vet(&commands, id, params)),
+        read: Box::new(move |path| files.check(path, Access::Read)),
+    });
 }
 
 /// An in-process session with no window: commands and inspection only.

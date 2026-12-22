@@ -13,7 +13,7 @@ fn binary() -> Command {
 
 #[test]
 fn mcp_writes_nothing_but_protocol_messages_to_stdout() {
-    let mut child = binary().arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = binary().arg("mcp").args(roots()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"t","version":"1"}}}}}}"#).unwrap();
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).unwrap();
@@ -30,8 +30,35 @@ fn mcp_writes_nothing_but_protocol_messages_to_stdout() {
 
 #[test]
 fn mcp_ends_quietly_when_stdin_is_closed() {
-    let output = binary().arg("mcp").stdin(Stdio::null()).output().unwrap();
+    let output = binary().arg("mcp").args(roots()).stdin(Stdio::null()).output().unwrap();
     assert_eq!((output.status.code(), output.stdout.is_empty(), output.stderr.is_empty()), (Some(0), true, true));
+}
+
+/// The two folders an agent entry point needs (rule 18 of AGENTS.md).
+fn roots() -> [String; 4] {
+    let folder = std::env::temp_dir().to_string_lossy().into_owned();
+    ["--automation-read-root".into(), folder.clone(), "--automation-write-root".into(), folder]
+}
+
+#[test]
+fn mcp_refuses_to_start_without_both_roots() {
+    let folder = std::env::temp_dir().to_string_lossy().into_owned();
+    for args in [
+        vec!["mcp"],
+        vec!["mcp", "--automation-read-root", folder.as_str()],
+        vec!["mcp", "--automation-write-root", folder.as_str()],
+        vec!["mcp", "--bridge", "9878"],
+    ] {
+        let output = binary().args(&args).stdin(Stdio::null()).output().unwrap();
+        assert_eq!((output.status.code(), output.stdout.is_empty()), (Some(2), true), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("automation-"), "{args:?}");
+    }
+    // A root that is not a folder that exists is an error too, not a server with no limit.
+    let missing = std::env::temp_dir().join("loopcraft-no-such-root").to_string_lossy().into_owned();
+    let output =
+        binary().args(["mcp", "--automation-read-root", missing.as_str(), "--automation-write-root", folder.as_str()]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("automation read root"), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// A port nothing listens on.
@@ -45,7 +72,7 @@ fn control_and_the_bridge_name_the_port_when_the_app_is_not_there() {
     let got = invoke(["control", port.as_str(), "engine.inspect"]);
     assert_eq!((got.code, got.out.as_str()), (1, ""));
     assert!(got.err.starts_with(&format!("error: cannot reach the app on port {port}")), "{}", got.err);
-    let output = binary().args(["mcp", "--bridge", port.as_str()]).stdin(Stdio::null()).output().unwrap();
+    let output = binary().args(["mcp", "--bridge", port.as_str()]).args(roots()).stdin(Stdio::null()).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("cannot reach the app") && err.contains("loopcraft --control"), "{err}");

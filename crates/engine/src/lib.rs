@@ -329,6 +329,13 @@ fn same_project(a: &Arc<Project>, b: &Arc<Project>) -> bool {
 
 type HistoryStep = (Arc<Project>, &'static str, bool, Arc<Vec<u64>>);
 
+/// What confines a session to the files its caller may reach: `command` judges every command
+/// before it runs (the commands a script runs too), `read` every file a project names.
+pub struct Guard {
+    pub command: Box<dyn Fn(&str, &Value) -> std::result::Result<(), String> + Send + Sync>,
+    pub read: Box<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>,
+}
+
 pub struct Session {
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
@@ -414,6 +421,8 @@ pub struct Session {
     /// Projects opened and saved here go on the user's list of recent ones (File ▸ Recent). For
     /// hosts with a real user: a headless run leaves the list alone.
     pub keep_recent: bool,
+    /// What an agent entry point confines this session to ([`Guard`]); `None` for a person's own.
+    guard: Option<Arc<Guard>>,
     /// Exports and bounces running in the background ([`Session::poll_jobs`] carries them on).
     pub jobs: jobs::Jobs,
     /// The audio editor's edits not yet applied, and its clipboard.
@@ -436,6 +445,7 @@ impl Session {
         let saved_mixer = project.mixer.iter().map(|t| t.instance).collect();
         let bank = Arc::new(SampleBank::new());
         let mut s = Session {
+            guard: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -591,6 +601,12 @@ impl Session {
         if self.song_mode { loopcraft_audio::song_secs(&self.project, tick) } else { tick * loopcraft_audio::ticks_to_secs(&self.project, 1) }
     }
 
+    /// Confines this session to what `guard` allows: the entry point of an agent calls it once,
+    /// before any command runs.
+    pub fn confine(&mut self, guard: Guard) {
+        self.guard = Some(Arc::new(guard));
+    }
+
     /// Decodes every file a plugin plays (audio, a SoundFont for its player, a convolution
     /// reverb's impulse response) that isn't in the bank yet. Missing or unreadable files stay
     /// silent (a reverb plays its synthesised space) and are reported, never fatal.
@@ -604,7 +620,9 @@ impl Session {
                 continue;
             }
             let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-            let loaded = crate::read_file(path).map_err(|e| e.to_string()).and_then(|bytes| {
+            // A project names its files: one outside what the session may read stays silent.
+            let allowed = self.guard.as_ref().map_or(Ok(()), |g| (g.read)(path));
+            let loaded = allowed.and_then(|()| crate::read_file(path).map_err(|e| e.to_string())).and_then(|bytes| {
                 if font {
                     loopcraft_audiofile::parse_sf2(&bytes).map(|parsed| self.add_soundfont(path, parsed))
                 } else {
@@ -792,6 +810,9 @@ impl Session {
     /// Runs a command by id. A failed command leaves the project untouched. Pass `"drag": "<key>"`
     /// in `params` to merge a continuous gesture (a knob drag) into one undo step.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        if let Some(refusal) = self.guard.as_ref().and_then(|g| (g.command)(id, params).err()) {
+            return Err(Error::Io(refusal));
+        }
         let result = self.run(id, params);
         if result.is_ok() {
             controllers::tweaked(self, id, params);

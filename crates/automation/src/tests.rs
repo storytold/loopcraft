@@ -134,3 +134,135 @@ fn errors_are_reported_not_fatal() {
     assert_eq!(lines.len(), 1, "only the parse error gets a reply");
     assert_eq!(lines[0]["error"]["code"], -32700);
 }
+
+mod confinement {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    /// A folder holding `read`, `write` and `outside`, and the roots over the first two.
+    fn folders(name: &str) -> (PathBuf, Arc<AutomationRoots>) {
+        let base = std::env::temp_dir().join(format!("lc-roots-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["read", "write", "outside"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let roots = AutomationRoots::new(&base.join("read"), &base.join("write")).unwrap();
+        (base, roots)
+    }
+
+    fn text(p: &Path) -> String {
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_command_reaches_only_the_files_inside_its_roots() {
+        let (base, roots) = folders("inside");
+        let (read, write, outside) = (base.join("read"), base.join("write"), base.join("outside"));
+        let ok = |id: &str, p: Value| vet(&roots, id, &p);
+        assert_eq!(ok("file.open", json!({"path": text(&read.join("a.loopproj"))})), Ok(()));
+        assert_eq!(ok("file.saveAs", json!({"path": text(&write.join("new/deep/a.loopproj"))})), Ok(()));
+        assert_eq!(ok("file.export", json!({"path": text(&write.join("a.wav")), "format": "wav"})), Ok(()));
+        assert_eq!(ok("channel.step", json!({"step": 3})), Ok(()), "a command with no file is not touched");
+        // Outside the root: refused, whichever way round.
+        for (id, key, path) in [
+            ("file.open", "path", outside.join("a.loopproj")),
+            ("file.open", "path", write.join("a.loopproj")),
+            ("file.saveAs", "path", outside.join("a.loopproj")),
+            ("file.saveAs", "path", read.join("a.loopproj")),
+            ("file.exportMidi", "path", outside.join("a.mid")),
+            ("file.exportData", "path", outside.join("data")),
+            ("channel.sample", "path", outside.join("kick.wav")),
+            ("browser.list", "path", outside.clone()),
+        ] {
+            let e = ok(id, json!({ key: text(&path) })).unwrap_err();
+            assert!(e.starts_with("automation path rejected: outside the"), "{id} {path:?}: {e}");
+        }
+        let e = ok("file.importMidi", json!({"path": text(&read.join("a.mid")), "soundfont": text(&outside.join("a.sf2"))})).unwrap_err();
+        assert!(e.contains("outside the read root"), "{e}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_path_that_climbs_out_or_goes_through_a_link_is_refused() {
+        let (base, roots) = folders("escape");
+        let (read, write) = (base.join("read"), base.join("write"));
+        std::fs::write(base.join("outside/secret.loopproj"), "x").unwrap();
+        let climb = format!("{}/../outside/secret.loopproj", text(&read));
+        assert!(vet(&roots, "file.open", &json!({"path": climb})).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("outside"), read.join("door")).unwrap();
+            std::os::unix::fs::symlink(base.join("outside/secret.loopproj"), read.join("secret.loopproj")).unwrap();
+            std::os::unix::fs::symlink(base.join("outside"), write.join("door")).unwrap();
+            // A link to a folder or to a file outside leads outside.
+            for path in [read.join("door/secret.loopproj"), read.join("secret.loopproj")] {
+                assert!(vet(&roots, "file.open", &json!({"path": text(&path)})).is_err(), "{path:?}");
+            }
+            assert!(vet(&roots, "file.saveAs", &json!({"path": text(&write.join("door/new.loopproj"))})).is_err());
+            // A save with no extension adds one, so a link by that name is what is written.
+            std::os::unix::fs::symlink(base.join("outside/target.loopproj"), write.join("song.loopproj")).unwrap();
+            assert!(vet(&roots, "file.saveAs", &json!({"path": text(&write.join("song"))})).is_err());
+            assert!(vet(&roots, "file.save", &json!({"path": text(&write.join("song"))})).is_err());
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn what_is_not_listed_or_writes_elsewhere_is_refused() {
+        let (base, roots) = folders("unlisted");
+        let inside = text(&base.join("read/a"));
+        // A command that names a file but is not listed fails closed, and so does a file key it does not take.
+        assert!(vet(&roots, "future.import", &json!({"path": inside})).unwrap_err().contains("not available under automation roots"));
+        assert!(vet(&roots, "future.import", &json!({"deep": [{"sample": inside}]})).is_err());
+        assert!(vet(&roots, "file.open", &json!({"path": inside, "folder": text(&base.join("outside"))})).is_err());
+        // A save in place, or beside the project, goes where the project came from.
+        assert!(vet(&roots, "file.save", &json!({})).is_err());
+        assert!(vet(&roots, "file.saveNewVersion", &json!({})).is_err());
+        // A package unpacks into a folder beside it, which is a write.
+        let package = text(&base.join("read/pack.zip"));
+        assert!(vet(&roots, "file.openZip", &json!({"path": package})).unwrap_err().contains("write root"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn the_calls_of_a_bridged_app_are_confined_too() {
+        struct Recorder(Vec<String>);
+        impl Backend for Recorder {
+            fn call(&mut self, method: &str, _: &Value) -> Result<Value, String> {
+                self.0.push(method.into());
+                Ok(json!({}))
+            }
+        }
+        let (base, roots) = folders("bridge");
+        let mut app = Confined::new(Recorder(Vec::new()), roots);
+        let shot = |dir: &str| json!({"path": text(&base.join(dir).join("s.png"))});
+        assert!(app.call("ui.screenshot", &shot("write")).is_ok());
+        assert!(app.call("ui.screenshot", &shot("outside")).is_err());
+        assert!(app.call("ui.screenshot", &json!({})).is_err());
+        assert!(app.call("engine.execute", &json!({"command": "file.open", "params": {"path": text(&base.join("outside/a"))}})).is_err());
+        assert!(app.call("engine.execute", &json!({"command": "script.run", "params": {"text": "file.open {}"}})).is_err());
+        assert!(app.call("engine.inspect", &json!({})).is_ok());
+        assert_eq!(app.inner.0, ["ui.screenshot", "engine.inspect"], "nothing refused reached the app");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_headless_session_holds_scripts_and_projects_to_the_roots() {
+        let (base, roots) = folders("headless");
+        let mut session = Session::default();
+        confine_session(&mut session, &roots);
+        let outside = text(&base.join("outside/a.loopproj"));
+        // A script runs commands one by one, each judged like one run alone.
+        let script = format!(r#"file.saveAs {{"path": {}}}"#, json!(outside));
+        let refused = session.execute("script.run", &json!({"text": script})).unwrap_err().to_string();
+        assert!(refused.contains("outside the write root"), "{refused}");
+        assert!(!base.join("outside/a.loopproj").exists());
+        let direct = session.execute("file.saveAs", &json!({"path": outside})).unwrap_err().to_string();
+        assert!(direct.contains("outside the write root"), "{direct}");
+        let inside = text(&base.join("write/a.loopproj"));
+        session.execute("file.saveAs", &json!({"path": inside})).unwrap();
+        assert!(base.join("write/a.loopproj").exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+}

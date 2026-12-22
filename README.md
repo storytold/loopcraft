@@ -127,7 +127,7 @@ cd loopcraft
 cargo run --release -p loopcraft -- --demo                          # desktop app, with the demo song
 cargo run --release -p loopcraft -- --demo --control 9878           # + JSON control channel
 cargo run --release -p loopcraft-cli -- render --demo -o first-light.wav   # render without a window
-cargo run --release -p loopcraft-cli -- mcp                         # MCP server (stdio)
+cargo run --release -p loopcraft-cli -- mcp --automation-read-root . --automation-write-root target   # MCP server (stdio)
 cd apps/loopcraft-web && trunk build --release                      # web build (docs/web.md)
 cargo xtask ci                                                      # fmt, clippy, tests, layering, assets, wasm, parity
 ```
@@ -147,7 +147,7 @@ always include: `CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo run --release -p lo
 Register the MCP server with Claude Code:
 
 ```sh
-claude mcp add loopcraft -- /path/to/loopcraft-cli mcp
+claude mcp add loopcraft -- /path/to/loopcraft-cli mcp --automation-read-root ~/music --automation-write-root ~/music/agent
 ```
 
 Everything LoopCraft can do is a command with an id, and every control on screen has a name, so an agent

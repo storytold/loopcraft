@@ -23,7 +23,7 @@ use std::path::Path;
 
 use clap::CommandFactory;
 use loopcraft_audiofile::{WavFormat, decode, encode_wav};
-use loopcraft_automation::{Backend, Bridge, Headless, serve};
+use loopcraft_automation::{AutomationRoots, Backend, Bridge, Confined, Headless, confine_session, serve};
 use loopcraft_engine::package::{Format, Range, RenderOptions, Split, Tail};
 use loopcraft_engine::{COMMANDS, Session};
 use serde_json::{Value, json};
@@ -296,13 +296,21 @@ fn convert_notes(args: &ConvertArgs, (input, output): (Kind, Kind), out: &mut dy
 }
 
 fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
+    // Before anything is opened or connected: without both folders the server does not start.
+    let roots = AutomationRoots::new(&args.automation_read_root, &args.automation_write_root).map_err(CliError::Roots)?;
     let mut backend: Box<dyn Backend> = match args.bridge {
-        Some(port) => Box::new(
+        Some(port) => Box::new(Confined::new(
             Bridge::connect(port)
                 .map_err(|source| CliError::Connect { port, source })
                 .inspect_err(|_| outln!(err, "start it with `loopcraft --control {port}`"))?,
-        ),
-        None => Box::new(Headless(open(&args.source, err)?)),
+            roots,
+        )),
+        None => {
+            // The project or demo the operator names is theirs to open; what the agent does after is confined.
+            let mut session = open(&args.source, err)?;
+            confine_session(&mut session, &roots);
+            Box::new(Headless(session))
+        }
     };
     serve(backend.as_mut(), BufReader::new(std::io::stdin()), std::io::stdout()).map_err(CliError::Serve)
 }

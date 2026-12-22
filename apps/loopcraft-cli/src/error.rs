@@ -30,6 +30,9 @@ pub(crate) enum CliError {
     NotNotes(PathBuf),
     #[error("convert writes a project (.{extension}) or a MIDI file (.mid) of '{}': see `render` for sound", input.display())]
     NotAProjectOrMidi { input: PathBuf, extension: &'static str },
+    /// A root of `mcp` that is not a folder that exists.
+    #[error("{0}")]
+    Roots(String),
     #[error("serving on stdio failed: {0}")]
     Serve(std::io::Error),
 }

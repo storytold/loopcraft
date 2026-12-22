@@ -455,6 +455,12 @@ pub(crate) struct McpArgs {
     /// Bridge to a running app's control port instead of a headless session
     #[arg(long, value_name = "PORT", conflicts_with_all = ["project", "demo"])]
     pub(crate) bridge: Option<u16>,
+    /// The folder the agent may read files from; nothing outside it is read
+    #[arg(long, value_name = "DIR", required = true)]
+    pub(crate) automation_read_root: PathBuf,
+    /// The folder the agent may write files into; nothing outside it is written
+    #[arg(long, value_name = "DIR", required = true)]
+    pub(crate) automation_write_root: PathBuf,
 }
 
 #[derive(Args, Debug)]

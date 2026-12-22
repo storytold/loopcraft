@@ -10,10 +10,18 @@ Omitting a flag selects its command-specific default. Any other supplied value r
 ## MCP
 
 ```bash
-loopcraft-cli mcp --demo
+loopcraft-cli mcp --demo --automation-read-root ~/music --automation-write-root ~/music/agent
 ```
 
-serves the Model Context Protocol on stdio with a headless session. Tools: `execute` (run a command),
+serves the Model Context Protocol on stdio with a headless session. The server will not start
+without both `--automation-read-root` and `--automation-write-root`, which must be folders that
+exist: a command that reads a file outside the read root, or writes one outside the write root, is
+refused with an error, links and `..` followed. That holds for the commands a script runs and for
+the sample files a project names (a sample outside the read root stays silent, with a warning).
+A package opens only when the `<name>_unpacked` folder beside it is inside the write root.
+`file.save` takes an explicit path, and `file.saveNewVersion` and `audio.commit`, which write where
+the project is, are not available. A command that names a file and is not listed in
+`crates/automation/src/confine.rs` is refused until it is. Tools: `execute` (run a command),
 `commands` (list them with parameters), `inspect` (the whole state as JSON), `run_script` (a
 [script](#scripts) of many commands, in one call).
 
@@ -24,8 +32,12 @@ loopcraft --demo --control 9878
 ```
 
 ```bash
-loopcraft-cli mcp --bridge 9878
+loopcraft-cli mcp --bridge 9878 --automation-read-root ~/music --automation-write-root ~/music/agent
 ```
+
+The roots confine what this process passes on, including `ui_screenshot`'s `path`; the app itself is
+not confined, so a bridged `run_script` is refused (send its commands one by one) and a command
+that writes where the app decides (a recording, a render beside the project) is the app's to do.
 
 The bridge adds the UI tools: `ui_widgets`, `ui_click`, `ui_drag`, `ui_scroll`, `ui_key`, `ui_text`
 and `ui_screenshot`. (`ui_widgets` marks a painted control that shows nothing in the hint bar with
