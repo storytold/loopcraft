@@ -980,6 +980,10 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 }
                 if notes.iter().chain(steps).filter(|n| !n.muted && !n.slide).any(|n| {
+                    // With a positive Shift ms the renderer reads settings at the written tick.
+                    if shifted.1 > 0.0 && (f64::from(lo)..f64::from(hi)).contains(&(origin + f64::from(n.start))) {
+                        return true;
+                    }
                     // The isolated arp has neutral channel timing, so apply each possible shift before clamping.
                     let onset = |swing, shift: f64| origin + (channel::start(&alone[0], n.start, swing, 0.0) + shift).max(0.0);
                     let (a, b) = (onset(swing_range.0, shifted.0), onset(swing_range.1, shifted.1));
@@ -2159,6 +2163,19 @@ mod tests {
         run(&mut s, "playlist.addClip", json!({"start": 0}));
         run(&mut s, "automation.add", json!({"target": {"type": "channel-setting", "channel": id, "setting": "gate"}, "place": true}));
         refused(&mut s, "automated Length");
+        // Both attacks sound past the trim. The original chord schedules both at tick 0,
+        // but the second written step reads Fine at tick 6.
+        let mut s = pitched(&[(0, 12, 60), (0, 12, 64), (0, 12, 67)], json!({"arp": "up", "arp_rate": "1/4 step", "offset": 100}));
+        s.edit().tempo = 120.0;
+        let id = s.project.channels[s.channel].id;
+        run(&mut s, "transport.mode", json!({"mode": "song"}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": 9}));
+        let fine = json!({"target": {"type": "channel-setting", "channel": id, "setting": "fine"}, "points": [[0, 1.0]], "place": true});
+        let curve = run(&mut s, "automation.add", fine)["clip"].as_u64().unwrap() as usize;
+        run(&mut s, "playlist.setClip", json!({"clip": curve, "start": 3, "len": 48}));
+        refused(&mut s, "Fine changes between the placement ticks of delayed steps");
+        run(&mut s, "playlist.setClip", json!({"clip": curve, "start": 7}));
+        run(&mut s, "pianoRoll.writeArpeggio", json!({}));
         let mut s = pitched(&triad, json!({"arp": "up", "offset": 100}));
         s.edit().tempo = 120.0;
         let id = s.project.channels[s.channel].id;
