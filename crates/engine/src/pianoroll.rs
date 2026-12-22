@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use loopcraft_audio::channel::{self, Event, Played, Tone};
 use loopcraft_project::{
-    Channel, ChannelSettings, ClipSource, MAX_PATTERN_BARS, MarkerKind, Note, PPQ, PluginKind, Project, STEP, Target as Driven, Tick, sampler,
+    Channel, ChannelSettings, ClipSource, MAX_PATTERN_BARS, MarkerKind, Note, PPQ, PluginKind, Project, STEP, Target as Driven, Tick, drum_pads, sampler,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -667,8 +667,14 @@ fn heard(channels: &[Channel], ch: usize, id: u32, notes: &[Note], swing: f64, m
         a.1.channel.cmp(&b.1.channel).then(a.0.total_cmp(&b.0)).then_with(|| {
             // At a shared attack the earlier trigger queued its step first. Tied triggers
             // keep score order, which decides which pitch gets the last available voice.
-            if channels.get(a.1.channel).is_some_and(|c| c.settings.max_voices() > 0 || c.settings.mono() || c.settings.porta() > 0.0) {
+            let Some(c) = channels.get(a.1.channel) else { return a.1.key.cmp(&b.1.key) };
+            if c.settings.max_voices() > 0 || c.settings.mono() || c.settings.porta() > 0.0 {
                 b.1.at.total_cmp(&a.1.at)
+            } else if c.plugin.kind == PluginKind::DrumPads {
+                // Only hits within the same nonzero choke group cut each other off.
+                let group = |key| drum_pads::pad_of(key).map_or(0, |pad| c.plugin.get(pad * drum_pads::STRIDE + drum_pads::CHOKE) as u8);
+                let (x, y) = (group(a.1.key), group(b.1.key));
+                x.cmp(&y).then_with(|| if x == 0 { a.1.key.cmp(&b.1.key) } else { b.1.at.total_cmp(&a.1.at) })
             } else {
                 a.1.key.cmp(&b.1.key)
             }
@@ -858,19 +864,19 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     // loop or the part of a playlist clip of it the song plays; a written note only when it does. Every
     // step must be on the same side as its chord.
     let (old_len, bar) = (project.pattern_len(pattern), project.bar_ticks().max(1));
-    let split = |(a, b): (Tick, Tick), transport_end: Tick, ms| {
+    let split = |(a, b): (Tick, Tick), cutoff: Option<Tick>, ms| {
         let range = f64::from(a)..f64::from(b);
         let inside = |t: Tick| {
             let onset = channel::start(live, t, swing, ms);
             // A positively delayed chord can schedule its entire run before the clip ends.
             let placed = range.contains(&channel::placement_tick(live, t, onset));
-            (placed, range.contains(&onset) || (placed && onset < f64::from(transport_end)))
+            (placed, range.contains(&onset) || (placed && cutoff.is_none_or(|end| onset < f64::from(end))))
         };
         chords.iter().any(|(at, steps)| written.get(steps.clone()).unwrap_or_default().iter().any(|n| inside(n.start) != inside(*at)))
     };
     let split_error = || bad(format!("channel {ch}'s arpeggio runs past the end of pattern {pattern}'s loop or into or out of a playlist clip of it"));
     let speeds = || std::iter::once(ms).chain(half_ms);
-    if speeds().any(|ms| split((0, old_len), old_len, ms)) {
+    if speeds().any(|ms| split((0, old_len), Some(old_len), ms)) {
         return Err(split_error());
     }
     let active = (&project.clips, &project.markers, &project.tracks, &project.track_groups);
@@ -886,8 +892,10 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         let loops =
             markers.iter().filter(|m| m.kind == MarkerKind::Loop).map(|m| (markers.iter().map(|o| o.tick).filter(|t| *t < m.tick).max().unwrap_or(0), m.tick));
         // Playback can enter a loop from the song start before repeating from the loop start.
-        let mut windows: Vec<_> = std::iter::once((0, end)).chain(s.loop_range.into_iter().chain(loops).flat_map(|(a, b)| [(0, b), (a, b)])).collect();
-        let playback_end = windows.iter().map(|&(_, b)| b).max().unwrap_or(end);
+        // At song end scheduled attacks play out in the tail. A transport cut also checks their onsets.
+        let mut windows: Vec<_> =
+            std::iter::once((0, end, false)).chain(s.loop_range.into_iter().chain(loops).flat_map(|(a, b)| [(0, b, true), (a, b, true)])).collect();
+        let playback_end = windows.iter().map(|&(_, b, _)| b).max().unwrap_or(end);
         // Jump, Skip, Pause and Stop markers leave the song where they act and land it elsewhere:
         // no arpeggio may cross either point, including inside a loop that plays past End.
         let bars = project.bars_for(markers);
@@ -898,7 +906,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             MarkerKind::Pause | MarkerKind::Stop => [m.tick; 2],
             _ => [0; 2],
         });
-        windows.extend(cuts.filter(|c| (1..playback_end).contains(c)).flat_map(|c| [(0, c), (c, playback_end)]));
+        windows.extend(cuts.filter(|c| (1..=playback_end).contains(c)).flat_map(|c| [(0, c, true), (c, playback_end, playback_end != end)]));
         let audible = |c: &&loopcraft_project::Clip| !c.muted && loopcraft_project::track_audible(tracks, groups, c.track);
         // Between consecutive clip edges the same settings are automated. Overlapping curves for
         // one setting extend its active interval, but contribute the same conservative range.
@@ -963,7 +971,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         for clip in clips.iter().filter(audible) {
             let ClipSource::Pattern { index } = clip.source else { continue };
             if index == pattern
-                && windows.iter().any(|&(a, b)| {
+                && windows.iter().any(|&(a, b, cuts_tail)| {
                     let (lo, hi) = (a.max(clip.start), b.min(clip.end()));
                     if lo >= hi {
                         return false;
@@ -985,7 +993,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                         }
                     }
                     let local = |tick: Tick| (tick - clip.start).saturating_add(clip.offset);
-                    speeds().any(|ms| split((local(lo), local(hi)), local(b), ms))
+                    speeds().any(|ms| split((local(lo), local(hi)), cuts_tail.then(|| local(b)), ms))
                 })
             {
                 return Err(split_error());
@@ -2137,6 +2145,7 @@ mod tests {
         let render = |s: &Session, mode| {
             let mut renderer = Renderer::new(s.project.clone(), s.bank(), 24576.0);
             renderer.mode = mode;
+            renderer.looping = false;
             renderer.play();
             let mut samples = vec![0.0; 40 * 256];
             for block in samples.chunks_mut(256) {
@@ -2156,10 +2165,30 @@ mod tests {
         assert_eq!(*s.project, *project);
         assert_eq!(render(&s, mode)[32 * 256..], before[32 * 256..], "the pitch left on the only voice");
 
+        run(&mut s, "channel.settings", json!({"max_voices": 0}));
+        let mut kit = loopcraft_project::Plugin::new(PluginKind::DrumPads);
+        for (key, name, level) in [(64, "low", -0.25), (72, "high", 0.25)] {
+            let pad = drum_pads::pad_of(key).unwrap();
+            assert!(kit.set_pad(pad, name));
+            assert!(kit.set(pad * drum_pads::STRIDE + drum_pads::CHOKE, 1.0));
+            s.add_sample(name, loopcraft_dsp::AudioBuffer { sample_rate: 24576, channels: vec![vec![level; 4096]] });
+        }
+        let ch = s.channel;
+        s.edit().channels[ch].plugin = kit;
+        let before = render(&s, mode);
+        assert!(before[35 * 256] > 0.001, "pad 72 rings after choking pad 64");
+        let project = s.project.clone();
+        assert!(matches!(s.execute("pianoRoll.writeArpeggio", &json!({})), Err(Error::BadParam(_))));
+        assert_eq!(*s.project, *project);
+        assert_eq!(render(&s, mode), before);
+        run(&mut s, "pads.set", json!({"pad": 12, "choke": 2}));
+        let before = render(&s, mode);
+        run(&mut s, "pianoRoll.writeArpeggio", json!({}));
+        assert_eq!(render(&s, mode), before, "independent choke groups");
+
         let mut s = pitched(&[(0, 12, 60), (0, 12, 64), (0, 12, 67)], json!({"arp": "up", "arp_rate": "1/4 step", "arp_gate": 1, "offset": 50}));
         s.edit().tempo = 120.0;
         run(&mut s, "playlist.addClip", json!({"start": 0, "len": 6}));
-        run(&mut s, "marker.add", json!({"tick": 96, "kind": "end"}));
         assert!(matches!(s.execute("pianoRoll.writeArpeggio", &json!({})), Err(Error::BadParam(_))));
         run(&mut s, "playlist.setClip", json!({"clip": 0, "len": 12}));
         let before = render(&s, PlayMode::Song);
@@ -2377,12 +2406,13 @@ mod tests {
         refused(&mut s, "the clip resumes four ticks of the chord after the last written step ends");
         run(&mut s, "options.playCutNotes", json!({"on": false}));
         run(&mut s, "pianoRoll.writeArpeggio", json!({}));
-        // Shifted 50 ms late, the last step plays past a clip that ends after it is written.
+        // Shifted 50 ms late, the last step would start after a Stop at the end of the clip.
         let mut s = pitched(&triad, json!({"arp": "up", "offset": 50}));
         s.edit().tempo = 120.0;
         run(&mut s, "playlist.addClip", json!({"start": 0}));
         run(&mut s, "playlist.setClip", json!({"clip": 0, "len": 76}));
-        refused(&mut s, "a shifted step past the clip's end");
+        run(&mut s, "marker.add", json!({"tick": 76, "kind": "stop"}));
+        refused(&mut s, "a shifted step past Stop");
         let mut s = pitched(&[(84, 96, 60), (84, 96, 64), (84, 96, 67)], json!({"arp": "up", "offset": 100}));
         s.edit().tempo = 120.0;
         run(&mut s, "transport.mode", json!({"mode": "song"}));
