@@ -761,6 +761,21 @@ fn alike(channels: &[Channel], ch: usize, a: &Heard, b: &Heard, ticks_per_frame:
             }
             let (trigger, written_trigger) = (at - x.at, bt - y.at);
             let (on, written_on) = (frame(x.at), frame(y.at));
+            if let Some(channel) = channels.get(x.channel)
+                && let Some(group) = competing_group(channel, x.key)
+            {
+                // For coincident attacks heard() gives queue order. The first attack wins
+                // only if its trigger plus step delay puts it on a strictly later frame.
+                for ((t, e), (u, f)) in
+                    a.attacks[i + 1..].iter().zip(&b.attacks[i + 1..]).take_while(|((t, e), (u, _))| e.channel == x.channel && (t == at || u == bt))
+                {
+                    if competing_group(channel, e.key) == Some(group)
+                        && (t != at || u != bt || !same_side((trigger, on), (written_trigger, written_on), (t - e.at, e.at), (u - f.at, f.at)))
+                    {
+                        return false;
+                    }
+                }
+            }
             let (end, written_end) = (on + x.len / ticks_per_frame, written_on + y.len / ticks_per_frame);
             // Only events near the boundary can switch sides. Allow for the truncation
             // of both trigger and delay, and the half-tick rounding of a written onset.
@@ -2395,6 +2410,14 @@ mod tests {
         let s = pitched(&[(0, 96, 60), (0, 96, 64), (0, 96, 67)], json!({"arp": "up", "arp_gate": 1, "mono": 1, "porta": 50}));
         // The generated E starts at frame 6000. Scheduling its written tick inside
         // the block starting at 5888 truncates its offset to 111 frames.
+        assert_pattern_write_refused(s, 6000);
+    }
+
+    #[test]
+    fn write_arpeggio_preserves_the_voice_at_a_coincident_attack() {
+        let s = pitched(&[(0, 96, 60), (0, 96, 64), (0, 96, 67), (24, 24, 72)], json!({"arp": "up", "arp_gate": 0.5, "max_voices": 1}));
+        // The generated E steals note 72 one frame after it starts. Writing the E
+        // would queue both at frame 5999, where note 72 would steal the E instead.
         assert_pattern_write_refused(s, 6000);
     }
 
