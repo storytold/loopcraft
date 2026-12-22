@@ -152,11 +152,12 @@ changes and the message says why: a key range that leaves out part of the chord 
 layer under or over the channel, more echoes than one note makes, swing that would move an off-beat step,
 a Mono channel with Porta whose written step would glide into the next one instead of striking it, a
 Granular instrument or a Sampler whose random start, detune or random LFO draws each note's sound anew, an arpeggio
-that plays past the pattern's loop, across the edge of a playlist clip of it or across the song's
-loop or end, notes of the channel in other patterns that would play differently without the
-arpeggiator, or audible tempo or channel-setting automation that overlaps the channel's notes.
+whose written steps would play differently at a pattern loop, a playlist clip edge or a song loop,
+notes of the channel in other patterns that would play differently without the arpeggiator, or audible tempo or channel-setting automation that overlaps the channel's notes.
 Linking a mixer Peak Controller or Envelope Controller to tempo or any setting of this channel
 also prevents the write, even in pattern mode.
+At an ordinary song end, delayed attacks can ring into the tail if all steps were scheduled inside the final clip.
+A transport action such as a Stop marker can cancel pending attacks and prevent the write.
 The check covers every arrangement, including the first pass into a song loop and each repeat.
 One undo brings back the chords and the arpeggiator.
 

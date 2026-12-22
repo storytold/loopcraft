@@ -646,8 +646,8 @@ fn played(n: &Note, id: u32) -> Played {
 
 /// What `channels[ch]` (id `id`) plays of its score `notes`, layers and echoes included: each note
 /// it starts with the tick it starts on, in order of channel and tick.
-fn heard(channels: &[Channel], ch: usize, id: u32, notes: &[Note], swing: f64, ms: f64) -> Vec<(f64, Event)> {
-    let Some(live) = channels.get(ch) else { return Vec::new() };
+fn heard(channels: &[Channel], ch: usize, id: u32, notes: &[Note], swing: f64, ms: f64) -> Result<Vec<(f64, Event)>> {
+    let Some(live) = channels.get(ch) else { return Ok(Vec::new()) };
     let mut groups = (live.settings.arp() != 0).then(|| onsets(notes));
     let (mut out, mut events) = (Vec::new(), Vec::with_capacity(channel::MAX_EVENTS));
     for n in notes.iter().filter(|n| !n.muted && !n.slide) {
@@ -661,26 +661,41 @@ fn heard(channels: &[Channel], ch: usize, id: u32, notes: &[Note], swing: f64, m
         channel::expand(channels, ch, &played(n, id), &chord, &mut events);
         events.sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
         let at = channel::start(live, n.start, swing, ms);
-        out.extend(events.iter().map(|e| (at + e.at, *e)));
+        let placement = channel::placement_tick(live, n.start, at);
+        for &e in &events {
+            let group = channels.get(e.channel).and_then(|c| {
+                if c.settings.max_voices() > 0 || c.settings.mono() || c.settings.porta() > 0.0 {
+                    Some(0) // All voices compete, regardless of key.
+                } else if c.plugin.kind == PluginKind::DrumPads {
+                    drum_pads::pad_of(e.key).map(|pad| c.plugin.get(pad * drum_pads::STRIDE + drum_pads::CHOKE) as u8).filter(|&g| g != 0)
+                } else {
+                    None
+                }
+            });
+            out.push((at + e.at, e, group, placement));
+        }
     }
-    out.sort_by(|a, b| {
-        a.1.channel.cmp(&b.1.channel).then(a.0.total_cmp(&b.0)).then_with(|| {
-            // At a shared attack the earlier trigger queued its step first. Tied triggers
-            // keep score order, which decides which pitch gets the last available voice.
-            let Some(c) = channels.get(a.1.channel) else { return a.1.key.cmp(&b.1.key) };
-            if c.settings.max_voices() > 0 || c.settings.mono() || c.settings.porta() > 0.0 {
-                b.1.at.total_cmp(&a.1.at)
-            } else if c.plugin.kind == PluginKind::DrumPads {
-                // Only hits within the same nonzero choke group cut each other off.
-                let group = |key| drum_pads::pad_of(key).map_or(0, |pad| c.plugin.get(pad * drum_pads::STRIDE + drum_pads::CHOKE) as u8);
-                let (x, y) = (group(a.1.key), group(b.1.key));
-                x.cmp(&y).then_with(|| if x == 0 { a.1.key.cmp(&b.1.key) } else { b.1.at.total_cmp(&a.1.at) })
-            } else {
-                a.1.key.cmp(&b.1.key)
-            }
-        })
+    // Stable sorting keeps score order within each group of competing attacks.
+    out.sort_by(|(at, a, group_a, _), (bt, b, group_b, _)| {
+        a.channel
+            .cmp(&b.channel)
+            .then(at.total_cmp(bt))
+            .then(group_a.cmp(group_b))
+            .then_with(|| if group_a.is_none() { a.key.cmp(&b.key) } else { std::cmp::Ordering::Equal })
     });
-    out
+    // Separate blocks queue triggers by placement. A shared block queues them in score order.
+    // If those orders disagree, which voice survives depends on the block boundary.
+    for pair in out.windows(2) {
+        if let [(at, a, Some(group_a), first), (bt, b, Some(group_b), next)] = pair
+            && a.channel == b.channel
+            && at == bt
+            && group_a == group_b
+            && first > next
+        {
+            return Err(bad(format!("channel {ch}'s coincident attack order depends on the audio block size")));
+        }
+    }
+    Ok(out.into_iter().map(|(at, e, _, _)| (at, e)).collect())
 }
 
 /// Whether two lists of [`heard`] notes sound alike: the same notes on the same ticks, each as long
@@ -829,7 +844,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(format!("the arpeggio would make more than {MAX_NEW} notes")));
         }
     }
-    let before = heard(&project.channels, ch, live.id, score, swing, ms);
+    let before = heard(&project.channels, ch, live.id, score, swing, ms)?;
     if before.is_empty() {
         return Err(bad(format!("channel {ch} plays nothing in pattern {pattern} for its arpeggiator to write")));
     }
@@ -841,7 +856,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(c) = off.get_mut(ch) {
         c.settings.arp = 0.0;
     }
-    if !alike(&off, &before, &heard(&off, ch, live.id, &written, swing, ms)) {
+    if !alike(&off, &before, &heard(&off, ch, live.id, &written, swing, ms)?) {
         return Err(bad(format!(
             "channel {ch}'s arpeggio cannot be written as notes that play the same: its key range, layers, echoes, swing or attack order would play them differently"
         )));
@@ -850,7 +865,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     // at full speed may play late when the same shift covers half as many ticks.
     let half_ms = (set.offset() != 0.0).then_some(ms * 0.5);
     if let Some(ms) = half_ms
-        && !alike(&off, &heard(&project.channels, ch, live.id, score, swing, ms), &heard(&off, ch, live.id, &written, swing, ms))
+        && !alike(&off, &heard(&project.channels, ch, live.id, score, swing, ms)?, &heard(&off, ch, live.id, &written, swing, ms)?)
     {
         return Err(bad(format!("channel {ch}'s time shift would play the written arpeggio differently at half speed")));
     }
@@ -2138,21 +2153,49 @@ mod tests {
         s
     }
 
+    fn render_arpeggio(s: &Session, mode: loopcraft_audio::PlayMode, block_frames: usize) -> Vec<f32> {
+        let mut renderer = loopcraft_audio::Renderer::new(s.project.clone(), s.bank(), 24576.0);
+        renderer.mode = mode;
+        renderer.looping = false;
+        renderer.play();
+        let mut samples = vec![0.0; 40 * 256];
+        for block in samples.chunks_mut(block_frames * 2) {
+            renderer.render(block);
+        }
+        samples
+    }
+
+    fn set_choking_pads(s: &mut Session) {
+        let mut kit = loopcraft_project::Plugin::new(PluginKind::DrumPads);
+        for (key, name, level) in [(64, "low", -0.25), (72, "high", 0.25)] {
+            let pad = drum_pads::pad_of(key).unwrap();
+            assert!(kit.set_pad(pad, name));
+            assert!(kit.set(pad * drum_pads::STRIDE + drum_pads::CHOKE, 1.0));
+            s.add_sample(name, loopcraft_dsp::AudioBuffer { sample_rate: 24576, channels: vec![vec![level; 4096]] });
+        }
+        let ch = s.channel;
+        s.edit().channels[ch].plugin = kit;
+    }
+
+    #[test]
+    fn write_arpeggio_preserves_pad_order_within_a_block() {
+        let mut s = pitched(&[(6, 6, 72), (0, 12, 60), (0, 12, 64), (0, 12, 67)], json!({"arp": "up", "arp_rate": "1/4 step", "arp_gate": 1}));
+        s.edit().tempo = 120.0;
+        set_choking_pads(&mut s);
+        let mode = loopcraft_audio::PlayMode::Pattern(s.pattern);
+        let before = render_arpeggio(&s, mode, 1024);
+        assert!(before[9 * 256] < -0.001, "pad 64 rings after choking pad 72");
+        let project = s.project.clone();
+        assert!(matches!(s.execute("pianoRoll.writeArpeggio", &json!({})), Err(Error::BadParam(_))));
+        assert_eq!(*s.project, *project);
+        assert_eq!(render_arpeggio(&s, mode, 1024), before);
+    }
+
     #[test]
     fn write_arpeggio_preserves_coincident_attacks_and_delayed_clip_tails() {
-        use loopcraft_audio::{PlayMode, Renderer};
+        use loopcraft_audio::PlayMode;
         // At 120 BPM each block covers one tick.
-        let render = |s: &Session, mode| {
-            let mut renderer = Renderer::new(s.project.clone(), s.bank(), 24576.0);
-            renderer.mode = mode;
-            renderer.looping = false;
-            renderer.play();
-            let mut samples = vec![0.0; 40 * 256];
-            for block in samples.chunks_mut(256) {
-                renderer.render(block);
-            }
-            samples
-        };
+        let render = |s: &Session, mode| render_arpeggio(s, mode, 128);
         let mut s =
             pitched(&[(24, 6, 72), (26, 12, 60), (26, 12, 64), (26, 12, 67)], json!({"max_voices": 1, "arp": "up", "arp_rate": "1/4 step", "arp_gate": 1}));
         s.edit().tempo = 120.0;
@@ -2166,15 +2209,7 @@ mod tests {
         assert_eq!(render(&s, mode)[32 * 256..], before[32 * 256..], "the pitch left on the only voice");
 
         run(&mut s, "channel.settings", json!({"max_voices": 0}));
-        let mut kit = loopcraft_project::Plugin::new(PluginKind::DrumPads);
-        for (key, name, level) in [(64, "low", -0.25), (72, "high", 0.25)] {
-            let pad = drum_pads::pad_of(key).unwrap();
-            assert!(kit.set_pad(pad, name));
-            assert!(kit.set(pad * drum_pads::STRIDE + drum_pads::CHOKE, 1.0));
-            s.add_sample(name, loopcraft_dsp::AudioBuffer { sample_rate: 24576, channels: vec![vec![level; 4096]] });
-        }
-        let ch = s.channel;
-        s.edit().channels[ch].plugin = kit;
+        set_choking_pads(&mut s);
         let before = render(&s, mode);
         assert!(before[35 * 256] > 0.001, "pad 72 rings after choking pad 64");
         let project = s.project.clone();
