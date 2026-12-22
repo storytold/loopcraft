@@ -645,22 +645,35 @@ fn played(n: &Note, id: u32) -> Played {
 }
 
 /// What `channels[ch]` (id `id`) plays of its score `notes`, layers and echoes included: each note
-/// it starts with the tick it starts on, in order of channel, tick and key.
+/// it starts with the tick it starts on, in order of channel and tick.
 fn heard(channels: &[Channel], ch: usize, id: u32, notes: &[Note], swing: f64, ms: f64) -> Vec<(f64, Event)> {
     let Some(live) = channels.get(ch) else { return Vec::new() };
-    let arp = live.settings.arp() != 0;
+    let mut groups = (live.settings.arp() != 0).then(|| onsets(notes));
     let (mut out, mut events) = (Vec::new(), Vec::with_capacity(channel::MAX_EVENTS));
-    for group in onsets(notes).values() {
-        // Without an arpeggio every note plays alone.
-        let (triggers, chord) = if arp { (group.get(..1).unwrap_or_default(), chord_of(group)) } else { (&group[..], Vec::new()) };
-        for n in triggers {
-            events.clear();
-            channel::expand(channels, ch, &played(n, id), &chord, &mut events);
-            let at = channel::start(live, n.start, swing, ms);
-            out.extend(events.iter().map(|e| (at + e.at, *e)));
-        }
+    for n in notes.iter().filter(|n| !n.muted && !n.slide) {
+        let chord = if let Some(groups) = &mut groups {
+            let Some(group) = groups.remove(&n.start) else { continue };
+            chord_of(&group)
+        } else {
+            Vec::new()
+        };
+        events.clear();
+        channel::expand(channels, ch, &played(n, id), &chord, &mut events);
+        events.sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
+        let at = channel::start(live, n.start, swing, ms);
+        out.extend(events.iter().map(|e| (at + e.at, *e)));
     }
-    out.sort_by(|a, b| a.1.channel.cmp(&b.1.channel).then(a.0.total_cmp(&b.0)).then(a.1.key.cmp(&b.1.key)));
+    out.sort_by(|a, b| {
+        a.1.channel.cmp(&b.1.channel).then(a.0.total_cmp(&b.0)).then_with(|| {
+            // At a shared attack the earlier trigger queued its step first. Tied triggers
+            // keep score order, which decides which pitch gets the last available voice.
+            if channels.get(a.1.channel).is_some_and(|c| c.settings.max_voices() > 0 || c.settings.mono() || c.settings.porta() > 0.0) {
+                b.1.at.total_cmp(&a.1.at)
+            } else {
+                a.1.key.cmp(&b.1.key)
+            }
+        })
+    });
     out
 }
 
@@ -824,7 +837,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !alike(&off, &before, &heard(&off, ch, live.id, &written, swing, ms)) {
         return Err(bad(format!(
-            "channel {ch}'s arpeggio cannot be written as notes that play the same: its key range, layers, echoes or swing would play them differently"
+            "channel {ch}'s arpeggio cannot be written as notes that play the same: its key range, layers, echoes, swing or attack order would play them differently"
         )));
     }
     // Shift is in milliseconds. A score that compensates for a start clamped at tick zero
@@ -845,25 +858,31 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     // loop or the part of a playlist clip of it the song plays; a written note only when it does. Every
     // step must be on the same side as its chord.
     let (old_len, bar) = (project.pattern_len(pattern), project.bar_ticks().max(1));
-    let split = |(a, b): (Tick, Tick), ms| {
+    let split = |(a, b): (Tick, Tick), transport_end: Tick, ms| {
         let range = f64::from(a)..f64::from(b);
         let inside = |t: Tick| {
             let onset = channel::start(live, t, swing, ms);
             // A positively delayed chord can schedule its entire run before the clip ends.
-            (range.contains(&onset), range.contains(&channel::placement_tick(live, t, onset)))
+            let placed = range.contains(&channel::placement_tick(live, t, onset));
+            (placed, range.contains(&onset) || (placed && onset < f64::from(transport_end)))
         };
         chords.iter().any(|(at, steps)| written.get(steps.clone()).unwrap_or_default().iter().any(|n| inside(n.start) != inside(*at)))
     };
     let split_error = || bad(format!("channel {ch}'s arpeggio runs past the end of pattern {pattern}'s loop or into or out of a playlist clip of it"));
     let speeds = || std::iter::once(ms).chain(half_ms);
-    if speeds().any(|ms| split((0, old_len), ms)) {
+    if speeds().any(|ms| split((0, old_len), old_len, ms)) {
         return Err(split_error());
     }
     let active = (&project.clips, &project.markers, &project.tracks, &project.track_groups);
     let others =
         project.arrangements.iter().enumerate().filter(|(i, _)| *i != project.arrangement).map(|(_, a)| (&a.clips, &a.markers, &a.tracks, &a.track_groups));
     for (clips, markers, tracks, groups) in std::iter::once(active).chain(others) {
-        let end = markers.iter().filter(|m| m.kind == MarkerKind::End && m.tick > 0).map(|m| m.tick).min().unwrap_or(Tick::MAX);
+        let end = markers
+            .iter()
+            .filter(|m| m.kind == MarkerKind::End && m.tick > 0)
+            .map(|m| m.tick)
+            .min()
+            .unwrap_or_else(|| clips.iter().map(|c| c.end()).max().unwrap_or(0));
         let loops =
             markers.iter().filter(|m| m.kind == MarkerKind::Loop).map(|m| (markers.iter().map(|o| o.tick).filter(|t| *t < m.tick).max().unwrap_or(0), m.tick));
         // Playback can enter a loop from the song start before repeating from the loop start.
@@ -965,7 +984,8 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                             return true;
                         }
                     }
-                    speeds().any(|ms| split(((lo - clip.start).saturating_add(clip.offset), (hi - clip.start).saturating_add(clip.offset)), ms))
+                    let local = |tick: Tick| (tick - clip.start).saturating_add(clip.offset);
+                    speeds().any(|ms| split((local(lo), local(hi)), local(b), ms))
                 })
             {
                 return Err(split_error());
@@ -2108,6 +2128,45 @@ mod tests {
         }
         run(&mut s, "channel.settings", settings);
         s
+    }
+
+    #[test]
+    fn write_arpeggio_preserves_coincident_attacks_and_delayed_clip_tails() {
+        use loopcraft_audio::{PlayMode, Renderer};
+        // At 120 BPM each block covers one tick.
+        let render = |s: &Session, mode| {
+            let mut renderer = Renderer::new(s.project.clone(), s.bank(), 24576.0);
+            renderer.mode = mode;
+            renderer.play();
+            let mut samples = vec![0.0; 40 * 256];
+            for block in samples.chunks_mut(256) {
+                renderer.render(block);
+            }
+            samples
+        };
+        let mut s =
+            pitched(&[(24, 6, 72), (26, 12, 60), (26, 12, 64), (26, 12, 67)], json!({"max_voices": 1, "arp": "up", "arp_rate": "1/4 step", "arp_gate": 1}));
+        s.edit().tempo = 120.0;
+        s.edit().swing = 1.0;
+        let mode = PlayMode::Pattern(s.pattern);
+        let before = render(&s, mode);
+        assert!(before[32 * 256..].iter().any(|x| x.abs() > 0.001));
+        let project = s.project.clone();
+        assert!(matches!(s.execute("pianoRoll.writeArpeggio", &json!({})), Err(Error::BadParam(_))));
+        assert_eq!(*s.project, *project);
+        assert_eq!(render(&s, mode)[32 * 256..], before[32 * 256..], "the pitch left on the only voice");
+
+        let mut s = pitched(&[(0, 12, 60), (0, 12, 64), (0, 12, 67)], json!({"arp": "up", "arp_rate": "1/4 step", "arp_gate": 1, "offset": 50}));
+        s.edit().tempo = 120.0;
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": 6}));
+        run(&mut s, "marker.add", json!({"tick": 96, "kind": "end"}));
+        assert!(matches!(s.execute("pianoRoll.writeArpeggio", &json!({})), Err(Error::BadParam(_))));
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "len": 12}));
+        let before = render(&s, PlayMode::Song);
+        assert!(before[16 * 256..].iter().any(|x| x.abs() > 0.001));
+        run(&mut s, "pianoRoll.writeArpeggio", json!({}));
+        assert_eq!(notes(&s), [(0, 6, 60), (6, 6, 64)]);
+        assert_eq!(render(&s, PlayMode::Song), before);
     }
 
     #[test]
