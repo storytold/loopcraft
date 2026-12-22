@@ -644,35 +644,50 @@ fn played(n: &Note, id: u32) -> Played {
     }
 }
 
-/// What `channels[ch]` (id `id`) plays of its score `notes`, layers and echoes included: each note
-/// it starts with the tick it starts on, in order of channel and tick.
-fn heard(channels: &[Channel], ch: usize, id: u32, notes: &[Note], swing: f64, ms: f64) -> Result<Vec<(f64, Event)>> {
+/// Attacks in the same group share voices or choke one another on this instrument.
+fn competing_group(c: &Channel, key: u8) -> Option<u8> {
+    if c.settings.max_voices() > 0 || c.settings.mono() || c.settings.porta() > 0.0 {
+        Some(0) // All voices compete, regardless of key.
+    } else if c.plugin.kind == PluginKind::DrumPads {
+        drum_pads::pad_of(key).map(|pad| c.plugin.get(pad * drum_pads::STRIDE + drum_pads::CHOKE) as u8).filter(|&g| g != 0)
+    } else {
+        None
+    }
+}
+
+/// The attacks of the placed scores in playback order. Placements arrive in stored clip order,
+/// with their song origin and the local ticks from which the clip schedules notes.
+fn heard<'a>(
+    channels: &[Channel],
+    ch: usize,
+    id: u32,
+    placements: impl IntoIterator<Item = (&'a [Note], f64, std::ops::Range<f64>)>,
+    swing: f64,
+    ms: f64,
+) -> Result<Vec<(f64, Event)>> {
     let Some(live) = channels.get(ch) else { return Ok(Vec::new()) };
-    let mut groups = (live.settings.arp() != 0).then(|| onsets(notes));
     let (mut out, mut events) = (Vec::new(), Vec::with_capacity(channel::MAX_EVENTS));
-    for n in notes.iter().filter(|n| !n.muted && !n.slide) {
-        let chord = if let Some(groups) = &mut groups {
-            let Some(group) = groups.remove(&n.start) else { continue };
-            chord_of(&group)
-        } else {
-            Vec::new()
-        };
-        events.clear();
-        channel::expand(channels, ch, &played(n, id), &chord, &mut events);
-        events.sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
-        let at = channel::start(live, n.start, swing, ms);
-        let placement = channel::placement_tick(live, n.start, at);
-        for &e in &events {
-            let group = channels.get(e.channel).and_then(|c| {
-                if c.settings.max_voices() > 0 || c.settings.mono() || c.settings.porta() > 0.0 {
-                    Some(0) // All voices compete, regardless of key.
-                } else if c.plugin.kind == PluginKind::DrumPads {
-                    drum_pads::pad_of(e.key).map(|pad| c.plugin.get(pad * drum_pads::STRIDE + drum_pads::CHOKE) as u8).filter(|&g| g != 0)
-                } else {
-                    None
-                }
-            });
-            out.push((at + e.at, e, group, placement));
+    for (notes, origin, range) in placements {
+        let mut groups = (live.settings.arp() != 0).then(|| onsets(notes));
+        for n in notes.iter().filter(|n| !n.muted && !n.slide) {
+            let at = channel::start(live, n.start, swing, ms);
+            let placement = channel::placement_tick(live, n.start, at);
+            if !range.contains(&placement) {
+                continue;
+            }
+            let chord = if let Some(groups) = &mut groups {
+                let Some(group) = groups.remove(&n.start) else { continue };
+                chord_of(&group)
+            } else {
+                Vec::new()
+            };
+            events.clear();
+            channel::expand(channels, ch, &played(n, id), &chord, &mut events);
+            events.sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
+            for &e in &events {
+                let group = channels.get(e.channel).and_then(|c| competing_group(c, e.key));
+                out.push((origin + (at + e.at), e, group, origin + placement));
+            }
         }
     }
     // Stable sorting keeps score order within each group of competing attacks.
@@ -844,7 +859,8 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(format!("the arpeggio would make more than {MAX_NEW} notes")));
         }
     }
-    let before = heard(&project.channels, ch, live.id, score, swing, ms)?;
+    let pattern_attacks = |channels: &[Channel], notes: &[Note], ms| heard(channels, ch, live.id, [(notes, 0.0, 0.0..f64::INFINITY)], swing, ms);
+    let before = pattern_attacks(&project.channels, score, ms)?;
     if before.is_empty() {
         return Err(bad(format!("channel {ch} plays nothing in pattern {pattern} for its arpeggiator to write")));
     }
@@ -856,7 +872,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(c) = off.get_mut(ch) {
         c.settings.arp = 0.0;
     }
-    if !alike(&off, &before, &heard(&off, ch, live.id, &written, swing, ms)?) {
+    if !alike(&off, &before, &pattern_attacks(&off, &written, ms)?) {
         return Err(bad(format!(
             "channel {ch}'s arpeggio cannot be written as notes that play the same: its key range, layers, echoes, swing or attack order would play them differently"
         )));
@@ -865,7 +881,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     // at full speed may play late when the same shift covers half as many ticks.
     let half_ms = (set.offset() != 0.0).then_some(ms * 0.5);
     if let Some(ms) = half_ms
-        && !alike(&off, &heard(&project.channels, ch, live.id, score, swing, ms)?, &heard(&off, ch, live.id, &written, swing, ms)?)
+        && !alike(&off, &pattern_attacks(&project.channels, score, ms)?, &pattern_attacks(&off, &written, ms)?)
     {
         return Err(bad(format!("channel {ch}'s time shift would play the written arpeggio differently at half speed")));
     }
@@ -894,6 +910,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     if speeds().any(|ms| split((0, old_len), Some(old_len), ms)) {
         return Err(split_error());
     }
+    let competing = before.iter().any(|(_, e)| off.get(e.channel).and_then(|c| competing_group(c, e.key)).is_some());
     let active = (&project.clips, &project.markers, &project.tracks, &project.track_groups);
     let others =
         project.arrangements.iter().enumerate().filter(|(i, _)| *i != project.arrangement).map(|(_, a)| (&a.clips, &a.markers, &a.tracks, &a.track_groups));
@@ -923,6 +940,49 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         });
         windows.extend(cuts.filter(|c| (1..=playback_end).contains(c)).flat_map(|c| [(0, c, true), (c, playback_end, playback_end != end)]));
         let audible = |c: &&loopcraft_project::Clip| !c.muted && loopcraft_project::track_audible(tracks, groups, c.track);
+        // Check overlapping pattern clips together: a step queued by an earlier chord can
+        // compete for a voice with a note from another clip on the same song tick.
+        let mut placements = Vec::new();
+        for (i, clip) in clips.iter().enumerate().filter(|(_, c)| competing && audible(c) && c.len > 0 && c.start < playback_end) {
+            if let ClipSource::Pattern { index } = clip.source
+                && let Some(notes) = project.patterns.get(index).and_then(|pat| pat.notes.get(&live.id))
+                && !notes.is_empty()
+            {
+                placements.push((i, clip, index, notes.as_slice()));
+            }
+        }
+        placements.sort_by_key(|(_, clip, ..)| clip.start);
+        let mut remaining = placements.as_mut_slice();
+        while let Some(&(_, first, ..)) = remaining.first() {
+            let mut end = first.end();
+            let mut count = 1;
+            for &(_, clip, ..) in remaining.iter().skip(1) {
+                if clip.start >= end {
+                    break;
+                }
+                end = end.max(clip.end());
+                count += 1;
+            }
+            let (overlap, rest) = remaining.split_at_mut(count);
+            remaining = rest;
+            if overlap.len() < 2 || !overlap.iter().any(|&(_, _, index, _)| index == pattern) {
+                continue;
+            }
+            overlap.sort_by_key(|&(i, ..)| i);
+            let attacks = |channels: &[Channel], write: bool, ms| {
+                let placed = overlap.iter().map(|&(_, clip, index, notes)| {
+                    let origin = f64::from(clip.start) - f64::from(clip.offset);
+                    let range = f64::from(clip.offset)..f64::from(clip.end().min(playback_end)) - origin;
+                    (if write && index == pattern { &written[..] } else { notes }, origin, range)
+                });
+                heard(channels, ch, live.id, placed, swing, ms)
+            };
+            for ms in speeds() {
+                if !alike(&off, &attacks(&project.channels, false, ms)?, &attacks(&off, true, ms)?) {
+                    return Err(bad(format!("channel {ch}'s arpeggio would play differently across overlapping pattern clips")));
+                }
+            }
+        }
         // Between consecutive clip edges the same settings are automated. Overlapping curves for
         // one setting extend its active interval, but contribute the same conservative range.
         let mut edges: BTreeMap<_, Vec<_>> = BTreeMap::new();
@@ -2175,6 +2235,27 @@ mod tests {
         }
         let ch = s.channel;
         s.edit().channels[ch].plugin = kit;
+    }
+
+    #[test]
+    fn write_arpeggio_preserves_the_voice_shared_by_overlapping_clips() {
+        let mut s = pitched(&[(0, 48, 60), (0, 48, 64), (0, 48, 67)], json!({"max_voices": 1, "arp": "up", "arp_gate": 1}));
+        s.edit().tempo = 120.0;
+        run(&mut s, "playlist.addClip", json!({"start": 24, "track": 1}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "track": 0}));
+        let render = |s: &Session| render_arpeggio(s, loopcraft_audio::PlayMode::Song, 128);
+        let before = render(&s);
+        assert!(before[24 * 256..].iter().any(|x| x.abs() > 0.001));
+        let project = s.project.clone();
+        assert!(matches!(s.execute("pianoRoll.writeArpeggio", &json!({})), Err(Error::BadParam(_))));
+        assert_eq!(*s.project, *project);
+        assert_eq!(render(&s), before);
+
+        // The clips still overlap when the later one starts a tick later, but their attacks are distinct.
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "start": 25}));
+        let before = render(&s);
+        run(&mut s, "pianoRoll.writeArpeggio", json!({}));
+        assert_eq!(render(&s), before);
     }
 
     #[test]
