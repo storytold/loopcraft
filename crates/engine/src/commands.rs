@@ -506,9 +506,29 @@ pub(crate) fn insert_mut<'a>(s: &'a mut Session, p: &Value) -> Result<&'a mut In
 
 // ---- file ----
 
+/// Starts from the default template (Settings ▸ General) as File ▸ New from template opens it; one
+/// of the user's that is gone leaves a basic project and a warning, and stays chosen.
 fn file_new(s: &mut Session, _: &Value) -> Result<Value> {
-    s.replace_project(prefs::new_project(), None);
-    Ok(Value::Null)
+    let name = prefs::stored().default_template;
+    let own = match (name.strip_prefix(templates::YOURS), templates::find(&name)) {
+        (Some(own), _) => own,
+        (None, Some(starter)) => {
+            templates::start(s, starter);
+            return Ok(Value::Null);
+        }
+        // `basic` or `empty`: the kept preference names nothing else bare (`templates::default_name`).
+        (None, None) => return file_new_from_template(s, &json!({"template": name})),
+    };
+    match crate::bounce::own_template(own) {
+        Some(project) => {
+            s.replace_project(project, None);
+            Ok(Value::Null)
+        }
+        None => {
+            s.replace_project(prefs::new_project(), None);
+            Ok(json!({"warning": format!("the default template '{own}' is gone or cannot be read: started a basic project instead (Settings > General)")}))
+        }
+    }
 }
 
 pub(crate) fn path_of(p: &Value) -> Result<&str> {

@@ -33,6 +33,7 @@ pub const COMMANDS: &[Command] = &[
          monitor_track (the mixer track Options > Monitor input plays through; 0 = master), \
          metronome_track (0 = direct output, -1 = master, positive = mixer insert), \
          buffer_size (frames, 0 = device default), sample_rate (Hz, 0 = device default), ui_scale (0.5–2.5; null = the system's text scale), autosave_secs (5–3600), default_tempo (10–522), \
+         default_template (what File > New starts from: basic or '' = the four-channel project, empty, a starter's title, or yours:<name> (or just the name) for a template of yours), \
          midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_rack_preview (1–16: the MIDI channel whose keys play the channel rack's rows in turn from C4 (48); 0 = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), shortcuts, script_shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         always_piano_roll (a double-click on a pattern opens the piano roll even when the pattern is only steps), \n         piano_roll_at_click (a double-click on a pattern clip opens the piano roll at the pattern's bar under the pointer, else at its first bar), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling; null = as the system's own setting says)",
         set,
     ),
@@ -182,6 +183,8 @@ pub struct Prefs {
     pub autosave_secs: u32,
     /// Tempo of new projects.
     pub default_tempo: f64,
+    /// What File ▸ New starts from: one of the templates `file.templates` lists; empty is `basic`.
+    pub default_template: String,
     /// The MIDI input ports that are listened to, by name. One that is not connected just waits.
     pub midi_inputs: BTreeSet<String>,
     /// How the notes of each MIDI input port are struck, by port name; one not named is linear.
@@ -248,6 +251,7 @@ impl Default for Prefs {
             ui_scale: None,
             autosave_secs: 15,
             default_tempo: f64::from(Project::default().tempo),
+            default_template: "basic".into(),
             midi_inputs: BTreeSet::new(),
             midi_velocity: BTreeMap::new(),
             midi_output_port: String::new(),
@@ -666,11 +670,12 @@ impl Prefs {
         self.default_tempo = finite(self.default_tempo, defaults.default_tempo, 10.0, 522.0);
         self.midi_rack_preview = self.midi_rack_preview.min(16);
         self.controllers.timecode_fps = loopcraft_midi::sync::Rate::of(self.controllers.timecode_fps).fps();
-        for name in [&mut self.output_device, &mut self.input_device, &mut self.midi_output_port] {
+        for name in [&mut self.output_device, &mut self.input_device, &mut self.midi_output_port, &mut self.default_template] {
             if name.chars().count() > MAX_NAME {
                 *name = name.chars().take(MAX_NAME).collect();
             }
         }
+        self.default_template = crate::templates::default_name(&self.default_template);
         self.midi_inputs = std::mem::take(&mut self.midi_inputs).into_iter().take(MAX_PORTS).map(|name| name.chars().take(MAX_NAME).collect()).collect();
         // Only what differs from linear is kept.
         self.midi_velocity = std::mem::take(&mut self.midi_velocity)
@@ -1814,7 +1819,7 @@ pub(crate) mod tests {
         let mut wanted = json!({
             "theme": "light", "layout": "windows", "metronome": true, "typing_keyboard": false, "record_audio": true, "output_device": "Speakers", "input_device": "Mic",
             "precount": true, "start_on_input": true, "blend_notes": false, "loop_record": false, "step_edit": true, "auto_scroll": false, "record_automation": true,
-            "buffer_size": 256, "sample_rate": 44100, "ui_scale": 1.25, "autosave_secs": 60, "default_tempo": 96.0,
+            "buffer_size": 256, "sample_rate": 44100, "ui_scale": 1.25, "autosave_secs": 60, "default_tempo": 96.0, "default_template": "Mixing",
             "midi_inputs": ["Keys", "Pads"], "midi_velocity": {"Keys": {"curve": "soft", "amount": 0.25}}, "shortcuts": {"file.save": "Ctrl+K"}, "script_shortcuts": {}, "hidden_toolbars": ["snap"],
             "backups_keep": 3, "backup_folder": "", "favorite_plugins": ["pluck"], "hidden_plugins": ["delay"],
             "background": "grid", "background_tone": "mint", "groups": true,
@@ -1849,10 +1854,10 @@ pub(crate) mod tests {
         assert_eq!(json!(next.prefs()), wanted);
         assert_eq!(next.with_renderer(|r| r.metronome_track), Some(0));
         assert!(!path.with_extension("json.tmp").exists());
-        // New projects start at the chosen tempo.
+        // New projects start at the chosen tempo, from the chosen template.
         next.execute("file.new", &json!({})).unwrap();
-        assert_eq!(next.project.tempo, 96.0);
-        next.execute("options.set", &json!({"default_tempo": Prefs::default().default_tempo})).unwrap();
+        assert_eq!((next.project.tempo, next.project.mixer[1].name.as_str()), (96.0, "Drums"));
+        next.execute("options.set", &json!({"default_tempo": Prefs::default().default_tempo, "default_template": "basic"})).unwrap();
 
         // The existing option commands and the preferences are one state.
         next.execute("options.metronome", &json!({"on": false})).unwrap();

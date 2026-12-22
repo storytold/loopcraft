@@ -1078,14 +1078,17 @@ fn the_welcome_window_shows_on_a_start_without_a_project_and_every_column_opens_
     rig.click("welcome.recent.0");
     let session = &rig.app().session;
     assert!(session.project.tempo == 99.0 && session.path.as_deref().is_some_and(|path| path.ends_with("song.loopproj")) && !open(&rig));
-    // Start: a new project, asked about first when there is unsaved work.
+    // Start: a new empty project with its four drum channels, whatever File ▸ New's default template
+    // is, asked about first when there is unsaved work.
     rig.run("transport.tempo", json!({"bpm": 90}));
+    rig.run("options.set", json!({"default_template": "Mixing"}));
     rig.run("help.welcome", json!({}));
     rig.click("welcome.start.0");
     assert!(rig.has("confirm.dontsave") && !open(&rig) && rig.app().session.project.tempo == 90.0);
     rig.click("confirm.dontsave");
     let session = &rig.app().session;
-    assert!(session.path.is_none() && !session.dirty && session.project.tempo != 90.0);
+    assert!(session.path.is_none() && !session.dirty && session.project.tempo != 90.0 && session.project.channels.len() == 4);
+    rig.run("options.set", json!({"default_template": "basic"}));
 
     // Arrows move the highlight, Enter opens what it is on (the second demo song), Escape closes.
     rig.run("help.welcome", json!({}));

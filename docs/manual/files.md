@@ -11,7 +11,7 @@ uses, which it refers to by path.
 
 | File menu | Key | What it does |
 |---|---|---|
-| New | <kbd>Ctrl</kbd>+<kbd>N</kbd> | An empty project with four drum channels |
+| New | <kbd>Ctrl</kbd>+<kbd>N</kbd> | A project from the [default template](#templates): as it comes, an empty project with four drum channels |
 | New from template ▸ | | An empty project or one of the [starter templates](#templates) |
 | Open… | <kbd>Ctrl</kbd>+<kbd>O</kbd> | |
 | Recent ▸ | | The ten projects last opened or saved, newest first. One whose file is gone is dimmed: choosing it takes it off the list. **Clear list** empties it |
@@ -95,6 +95,15 @@ from template**, in alphabetical order, and open untitled as the starters do (un
 about first). A command opens one with `file.newFromTemplate` and its name (`file.templates` lists
 every template); one of yours with the name of a starter is the one that command opens, and
 `own: true` opens only one of yours, even one named `basic` or `empty`.
+
+**Settings ▸ General ▸ Default template** picks what **File ▸ New** starts from: **basic** (the
+four drum channels, as it comes), **empty**, a starter or one of yours. One of yours with the name of
+a built-in template is a choice of its own, marked "(yours)". It is the `default_template`
+preference (`options.set`): `basic`, `empty`, a starter's title, or `yours:` and the name of one of
+yours (a bare name that is no built-in one is yours too). When one of yours that is chosen there has
+been deleted, New starts the basic project and says so; the choice stays, shown as gone, until you
+pick another. **New empty project** in the Welcome window and starting the app without a project
+always give the basic project.
 
 ## Packages
 

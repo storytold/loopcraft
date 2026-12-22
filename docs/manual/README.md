@@ -48,7 +48,8 @@ limits.
 
 ## Ten minutes: a first beat from an empty project
 
-1. **File ▸ New** (<kbd>Ctrl</kbd>+<kbd>N</kbd>), or **New empty project** in the Welcome window. The rack holds four drum channels: Kick, Clap, Hat
+1. **New empty project** in the Welcome window, or **File ▸ New** (<kbd>Ctrl</kbd>+<kbd>N</kbd>) while
+   Settings ▸ General ▸ Default template is **basic**, as it comes. The rack holds four drum channels: Kick, Clap, Hat
    and Snare. (**File ▸ New from template** has other places to start: see
    [Files](files.md#templates).)
 2. Click steps 1, 5, 9 and 13 of the Kick row, and steps 5 and 13 of the Clap row. Right-click a

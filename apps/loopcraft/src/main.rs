@@ -208,8 +208,8 @@ fn main() -> eframe::Result {
         Some(path) => session.execute("file.open", &json!({"path": path})),
         None => match demo {
             Some(name) => session.execute("file.openDemo", &json!({"name": name})),
-            // A new project as the preferences say (its tempo).
-            None => session.execute("file.new", &json!({})),
+            // A new project at the preferences' tempo; the default template is File ▸ New's alone.
+            None => session.execute("file.newFromTemplate", &json!({"template": "basic"})),
         },
     };
     if let Err(e) = opened {

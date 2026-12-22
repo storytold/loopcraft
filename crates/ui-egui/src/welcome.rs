@@ -51,7 +51,8 @@ fn entry(name: impl Into<Cow<'static, str>>, detail: impl Into<Cow<'static, str>
 }
 
 fn columns() -> [Vec<Entry>; 3] {
-    let mut start = vec![entry("New empty project", "", Go::Run("file.new", json!({})))];
+    // The four-channel project its name promises, whatever File ▸ New's default template is.
+    let mut start = vec![entry("New empty project", "", Go::Run("file.newFromTemplate", json!({"template": "basic"})))];
     start.extend(templates::TEMPLATES.iter().map(|template| entry(template.title, "", Go::Run("file.newFromTemplate", json!({"template": template.id})))));
     start.push(entry("Open…", "", Go::Run("file.open", json!({}))));
 
@@ -69,7 +70,7 @@ fn columns() -> [Vec<Entry>; 3] {
 
 fn hint(entry: &Entry) -> Cow<'static, str> {
     match &entry.go {
-        Go::Run("file.new", _) => "Start a new project".into(),
+        Go::Run("file.newFromTemplate", p) if p["template"] == "basic" => "Start a new project".into(),
         Go::Run("file.open", _) => "Open a project from disk".into(),
         Go::Run("file.newFromTemplate", _) => format!("Start a new project from the template {}", entry.name).into(),
         Go::Run(..) => format!("Open the demo song {}: {}", entry.name, entry.detail).into(),
