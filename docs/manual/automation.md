@@ -151,6 +151,9 @@ controller. From then on that controller moves the parameter. The hint bar says 
 - The sustain pedal and the pitch wheel link like any knob. Linked, with Remote control on, they
   move their parameter instead of holding or bending the notes; unlinked, they keep playing the
   selected channel.
+- **Smoothing**: the small knob on each link sets how long its parameter takes to glide from its
+  current level to the latest controller value, up to 5 seconds. At
+  **Off** (double-click the knob) each value lands at once. Removing the link clears it.
 
 Links are saved with the project. Ordinary controller moves stay outside the undo history.
 Moves recorded as automation belong to the pass's single undo step.
