@@ -655,9 +655,11 @@ fn competing_group(c: &Channel, key: u8) -> Option<u8> {
     }
 }
 
+#[derive(Default)]
 struct Heard {
     attacks: Vec<(f64, Event)>,
     slides: Vec<f64>,
+    block_dependent_order: bool,
 }
 
 /// The attacks of the placed scores in playback order. Placements arrive in stored clip order,
@@ -669,8 +671,8 @@ fn heard<'a>(
     placements: impl IntoIterator<Item = (&'a [Note], f64, std::ops::Range<f64>)>,
     swing: f64,
     ms: f64,
-) -> Result<Heard> {
-    let Some(live) = channels.get(ch) else { return Ok(Heard { attacks: Vec::new(), slides: Vec::new() }) };
+) -> Heard {
+    let Some(live) = channels.get(ch) else { return Heard::default() };
     let mut slides = Vec::new();
     let (mut out, mut events) = (Vec::new(), Vec::with_capacity(channel::MAX_EVENTS));
     for (notes, origin, range) in placements {
@@ -710,22 +712,47 @@ fn heard<'a>(
     });
     // Separate blocks queue triggers by placement. A shared block queues them in score order.
     // If those orders disagree, which voice survives depends on the block boundary.
-    for pair in out.windows(2) {
-        if let [(at, a, Some(group_a), first), (bt, b, Some(group_b), next)] = pair
-            && a.channel == b.channel
-            && at == bt
-            && group_a == group_b
-            && first > next
-        {
-            return Err(bad(format!("channel {ch}'s coincident attack order depends on the audio block size")));
-        }
-    }
+    let block_dependent_order = out.windows(2).any(|pair| {
+        matches!(pair,
+        [(at, a, Some(group_a), first), (bt, b, Some(group_b), next)]
+            if a.channel == b.channel && at == bt && group_a == group_b && first > next)
+    });
     slides.sort_by(f64::total_cmp);
-    Ok(Heard { attacks: out.into_iter().map(|(at, e, _, _)| (at, e)).collect(), slides })
+    Heard { attacks: out.into_iter().map(|(at, e, _, _)| (at, e)).collect(), slides, block_dependent_order }
 }
 
 fn gate_affects_attacks(c: &Channel) -> bool {
     c.settings.max_voices() > 0 || (c.settings.mono() && c.settings.porta() > 0.0)
+}
+
+/// Whether the first event starts strictly after the second in both schedules, or in neither.
+/// Each pair contains a trigger tick and its offset (frames for the first event, ticks for the second).
+fn same_frame_side(
+    ticks_per_frame: f64,
+    (trigger, offset): (f64, f64),
+    (other, offset_b): (f64, f64),
+    (next, delay): (f64, f64),
+    (next_b, delay_b): (f64, f64),
+) -> bool {
+    let frame = |tick: f64| (tick / ticks_per_frame).floor();
+    // A trigger's offset is truncated relative to the audio block. With a non-binary
+    // tick interval an integral frame can land either side of that boundary.
+    // A generated delay, in contrast, is truncated once relative to its trigger.
+    let exact_grid = ticks_per_frame.log2().fract() == 0.0;
+    let margin = |trigger| if exact_grid || trigger == 0.0 { 0.0 } else { 1.0 };
+    let gap = offset - frame(delay);
+    let gap_b = offset_b - frame(delay_b);
+    if trigger == other && next == next_b && gap == gap_b {
+        return true;
+    }
+    let bounds = |t, n, gap| {
+        let distance = frame(t) - frame(n) + gap;
+        let error = if t == n { 0.0 } else { margin(t) + margin(n) };
+        (distance - error, distance + error)
+    };
+    let (low, high) = bounds(trigger, next, gap);
+    let (low_b, high_b) = bounds(other, next_b, gap_b);
+    (low > 0.0 && low_b > 0.0) || (high <= 0.0 && high_b <= 0.0)
 }
 
 /// Whether two lists of [`heard`] notes sound alike: the same notes on the same ticks, each as long
@@ -733,27 +760,9 @@ fn gate_affects_attacks(c: &Channel) -> bool {
 fn alike(channels: &[Channel], ch: usize, a: &Heard, b: &Heard, ticks_per_frame: f64) -> bool {
     let bare = |e: &Event| Event { at: 0.0, len: 0.0, ..*e };
     let frame = |tick: f64| (tick / ticks_per_frame).floor();
-    // A trigger's offset is truncated relative to the audio block. With a non-binary
-    // tick interval an integral frame can land either side of that boundary.
-    // A generated delay, in contrast, is truncated once relative to its trigger.
-    let exact_grid = ticks_per_frame.log2().fract() == 0.0;
-    let margin = |trigger| if exact_grid || trigger == 0.0 { 0.0 } else { 1.0 };
-    let same_side = |(trigger, offset): (f64, f64), (other, offset_b): (f64, f64), (next, delay): (f64, f64), (next_b, delay_b): (f64, f64)| {
-        let gap = offset - frame(delay);
-        let gap_b = offset_b - frame(delay_b);
-        if trigger == other && next == next_b && gap == gap_b {
-            return true;
-        }
-        let bounds = |t, n, gap| {
-            let distance = frame(t) - frame(n) + gap;
-            let error = if t == n { 0.0 } else { margin(t) + margin(n) };
-            (distance - error, distance + error)
-        };
-        let (low, high) = bounds(trigger, next, gap);
-        let (low_b, high_b) = bounds(other, next_b, gap_b);
-        (low > 0.0 && low_b > 0.0) || (high <= 0.0 && high_b <= 0.0)
-    };
-    a.attacks.len() == b.attacks.len()
+    !a.block_dependent_order
+        && !b.block_dependent_order
+        && a.attacks.len() == b.attacks.len()
         && a.attacks.iter().zip(&b.attacks).enumerate().all(|(i, ((at, x), (bt, y)))| {
             let step = channels.get(x.channel).map_or(1.0, |c| f64::from(c.settings.gate()));
             if at.round() != bt.round() || (x.len - y.len).abs() > step / 2.0 + 1e-6 || bare(x) != bare(y) {
@@ -770,7 +779,9 @@ fn alike(channels: &[Channel], ch: usize, a: &Heard, b: &Heard, ticks_per_frame:
                     a.attacks[i + 1..].iter().zip(&b.attacks[i + 1..]).take_while(|((t, e), (u, _))| e.channel == x.channel && (t == at || u == bt))
                 {
                     if competing_group(channel, e.key) == Some(group)
-                        && (t != at || u != bt || !same_side((trigger, on), (written_trigger, written_on), (t - e.at, e.at), (u - f.at, f.at)))
+                        && (t != at
+                            || u != bt
+                            || !same_frame_side(ticks_per_frame, (trigger, on), (written_trigger, written_on), (t - e.at, e.at), (u - f.at, f.at)))
                     {
                         return false;
                     }
@@ -791,7 +802,7 @@ fn alike(channels: &[Channel], ch: usize, a: &Heard, b: &Heard, ticks_per_frame:
                         .iter()
                         .skip(first)
                         .take_while(|t| *t <= range.end())
-                        .any(|&t| !same_side((trigger, offset), (written_trigger, written_offset), (t, 0.0), (t, 0.0)))
+                        .any(|&t| !same_frame_side(ticks_per_frame, (trigger, offset), (written_trigger, written_offset), (t, 0.0), (t, 0.0)))
                     {
                         return false;
                     }
@@ -803,7 +814,7 @@ fn alike(channels: &[Channel], ch: usize, a: &Heard, b: &Heard, ticks_per_frame:
                 let first = later.partition_point(|(t, e)| e.channel == x.channel && t < range.start());
                 for (j, (t, e)) in later.iter().enumerate().skip(first).take_while(|(_, (t, e))| e.channel == x.channel && t <= range.end()) {
                     let (u, f) = &b.attacks[i + 1 + j];
-                    if !same_side((trigger, end), (written_trigger, written_end), (t - e.at, e.at), (u - f.at, f.at)) {
+                    if !same_frame_side(ticks_per_frame, (trigger, end), (written_trigger, written_end), (t - e.at, e.at), (u - f.at, f.at)) {
                         return false;
                     }
                 }
@@ -937,7 +948,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let pattern_attacks = |channels: &[Channel], notes: &[Note], ms| heard(channels, ch, live.id, [(notes, 0.0, 0.0..f64::INFINITY)], swing, ms);
-    let before = pattern_attacks(&project.channels, score, ms)?;
+    let before = pattern_attacks(&project.channels, score, ms);
     if before.attacks.is_empty() {
         return Err(bad(format!("channel {ch} plays nothing in pattern {pattern} for its arpeggiator to write")));
     }
@@ -968,7 +979,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         }
         true
     };
-    if !same_pattern(&before, &pattern_attacks(&off, &written, ms)?, ms) {
+    if !same_pattern(&before, &pattern_attacks(&off, &written, ms), ms) {
         return Err(bad(format!(
             "channel {ch}'s arpeggio cannot be written as notes that play the same: its key range, layers, echoes, swing or attack order would play them differently"
         )));
@@ -976,9 +987,18 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     // Shift is in milliseconds. A score that compensates for a start clamped at tick zero
     // at full speed may play late when the same shift covers half as many ticks.
     let competing_voices = before.attacks.iter().any(|(_, e)| off.get(e.channel).is_some_and(gate_affects_attacks));
-    let half_ms = (set.offset() != 0.0 || slides || competing_voices).then_some(ms * 0.5);
+    let sounding: BTreeSet<_> = before.attacks.iter().map(|(_, e)| e.channel).collect();
+    let mut cut_channels = BTreeSet::new();
+    for &source in &sounding {
+        for peer in 0..off.len() {
+            if source != peer && (channel::cuts(&off, source, peer) || channel::cuts(&off, peer, source)) {
+                cut_channels.extend([source, peer]);
+            }
+        }
+    }
+    let half_ms = (set.offset() != 0.0 || slides || competing_voices || !cut_channels.is_empty()).then_some(ms * 0.5);
     if let Some(ms) = half_ms
-        && !same_pattern(&pattern_attacks(&project.channels, score, ms)?, &pattern_attacks(&off, &written, ms)?, ms)
+        && !same_pattern(&pattern_attacks(&project.channels, score, ms), &pattern_attacks(&off, &written, ms), ms)
     {
         return Err(bad(format!("channel {ch}'s written arpeggio would play differently at half speed")));
     }
@@ -1004,6 +1024,60 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let split_error = || bad(format!("channel {ch}'s arpeggio runs past the end of pattern {pattern}'s loop or into or out of a playlist clip of it"));
     let speeds = || std::iter::once(ms).chain(half_ms);
+    // A cut applies only when its target started strictly earlier. Include notes from
+    // other rack rows and pattern clips, whose triggers do not move with the written steps.
+    let check_cuts = |placements: &[(usize, f64, std::ops::Range<f64>)], ms| -> Result<()> {
+        let mut attacks = Vec::new();
+        for (index, origin, range) in placements {
+            let Some(pat) = project.patterns.get(*index) else { continue };
+            for (&id, notes) in &pat.notes {
+                let Some(row) = off.iter().position(|c| c.id == id) else { continue };
+                if !cut_channels.contains(&row) && off[row].settings.layer.is_empty() {
+                    continue;
+                }
+                let placed = |channels: &[Channel], notes: &[Note]| heard(channels, row, id, [(notes, *origin, range.clone())], swing, ms);
+                let original = placed(&project.channels, notes);
+                let changed = if *index == pattern && row == ch { Some(placed(&off, &written)) } else { None };
+                let after = changed.as_ref().unwrap_or(&original);
+                if original.attacks.len() != after.attacks.len() {
+                    return Err(split_error());
+                }
+                for ((at, e), (bt, f)) in original.attacks.iter().zip(&after.attacks) {
+                    if e.channel != f.channel {
+                        return Err(split_error());
+                    }
+                    if cut_channels.contains(&e.channel) {
+                        attacks.push((*at, e.channel, (at - e.at, e.at), (bt - f.at, f.at)));
+                    }
+                }
+            }
+        }
+        attacks.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let tpf = ticks_per_frame(ms);
+        let frames = |(trigger, delay): (f64, f64)| (trigger, (delay / tpf).floor());
+        // Each onset can round by one tick and truncate its trigger and step delay.
+        let pad = 2.0 + 4.0 * tpf;
+        for &(at, source, original, written) in &attacks {
+            if original == written {
+                continue;
+            }
+            let first = attacks.partition_point(|e| e.0 < at - pad);
+            for &(_, peer, peer_original, peer_written) in attacks[first..].iter().take_while(|e| e.0 <= at + pad) {
+                if source != peer
+                    && ((channel::cuts(&off, source, peer) && !same_frame_side(tpf, frames(original), frames(written), peer_original, peer_written))
+                        || (channel::cuts(&off, peer, source) && !same_frame_side(tpf, frames(peer_original), frames(peer_written), original, written)))
+                {
+                    return Err(bad(format!("writing channel {ch}'s arpeggio could change which notes its cut group stops")));
+                }
+            }
+        }
+        Ok(())
+    };
+    if !cut_channels.is_empty() {
+        for ms in speeds() {
+            check_cuts(&[(pattern, 0.0, 0.0..f64::INFINITY)], ms)?;
+        }
+    }
     if speeds().any(|ms| split((0, old_len), Some(old_len), ms)) {
         return Err(split_error());
     }
@@ -1037,6 +1111,23 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         });
         windows.extend(cuts.filter(|c| (1..=playback_end).contains(c)).flat_map(|c| [(0, c, true), (c, playback_end, playback_end != end)]));
         let audible = |c: &&loopcraft_project::Clip| !c.muted && loopcraft_project::track_audible(tracks, groups, c.track);
+        if !cut_channels.is_empty() {
+            let placed: Vec<_> = clips
+                .iter()
+                .filter(audible)
+                .filter(|c| c.len > 0 && c.start < playback_end)
+                .filter_map(|clip| {
+                    let ClipSource::Pattern { index } = clip.source else { return None };
+                    let origin = f64::from(clip.start) - f64::from(clip.offset);
+                    Some((index, origin, f64::from(clip.offset)..f64::from(clip.end().min(playback_end)) - origin))
+                })
+                .collect();
+            if placed.iter().any(|(index, ..)| *index == pattern) {
+                for ms in speeds() {
+                    check_cuts(&placed, ms)?;
+                }
+            }
+        }
         // Check clips together while their attacks can compete or a rounded gate can
         // still hold a voice at the next clip's first attack.
         let mut placements = Vec::new();
@@ -1079,7 +1170,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                 heard(channels, ch, live.id, placed, swing, ms)
             };
             for ms in speeds() {
-                if !alike(&off, ch, &attacks(&project.channels, false, ms)?, &attacks(&off, true, ms)?, ticks_per_frame(ms)) {
+                if !alike(&off, ch, &attacks(&project.channels, false, ms), &attacks(&off, true, ms), ticks_per_frame(ms)) {
                     return Err(bad(format!("channel {ch}'s arpeggio would play differently across pattern clips")));
                 }
             }
@@ -2419,6 +2510,43 @@ mod tests {
         // The generated E steals note 72 one frame after it starts. Writing the E
         // would queue both at frame 5999, where note 72 would steal the E instead.
         assert_pattern_write_refused(s, 6000);
+    }
+
+    #[test]
+    fn write_arpeggio_preserves_cuts_between_channels() {
+        let mut s = pitched(&[(0, 96, 60), (0, 96, 64), (0, 96, 67)], json!({"arp": "up", "arp_gate": 0.5, "cut": 1}));
+        let arp = s.channel;
+        run(&mut s, "channel.add", json!({"kind": "pluck"}));
+        run(&mut s, "channel.settings", json!({"cut_by": 1}));
+        run(&mut s, "note.add", json!({"key": 72, "start": 24, "len": 96}));
+        run(&mut s, "channel.select", json!({"channel": arp}));
+        // E cuts the second Pluck one frame after it starts. Simultaneous attacks would let it ring.
+        assert_pattern_write_refused(s, 6000);
+    }
+
+    #[test]
+    fn write_arpeggio_preserves_cuts_across_pattern_clips() {
+        let mut s = pitched(&[(0, 96, 60), (0, 96, 64), (0, 96, 67)], json!({"arp": "up", "arp_gate": 0.5, "cut": 1}));
+        s.edit().tempo = 120.0;
+        s.with_renderer(|r| r.set_sample_rate(48000.0));
+        let write = json!({"channel": s.channel, "pattern": s.pattern});
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "pattern.add", json!({}));
+        run(&mut s, "channel.add", json!({"kind": "pluck"}));
+        run(&mut s, "channel.settings", json!({"cut_by": 1}));
+        run(&mut s, "note.add", json!({"key": 72, "start": 0, "len": 96}));
+        run(&mut s, "playlist.addClip", json!({"start": 24, "track": 1}));
+        let render = |s: &Session| render_arpeggio_at(s, loopcraft_audio::PlayMode::Song, 128, 48000.0, 7024);
+        let before = render(&s);
+        assert!(before[6000 * 2..].iter().any(|x| x.abs() > 0.001));
+        let project = s.project.clone();
+        assert!(matches!(s.execute("pianoRoll.writeArpeggio", &write), Err(Error::BadParam(_))));
+        assert_eq!(*s.project, *project);
+        assert_eq!(render(&s), before);
+
+        // One tick earlier, the second Pluck is already sounding in either schedule.
+        run(&mut s, "playlist.setClip", json!({"clip": 1, "start": 23}));
+        run(&mut s, "pianoRoll.writeArpeggio", write);
     }
 
     #[test]
