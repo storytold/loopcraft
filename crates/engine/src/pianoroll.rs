@@ -827,6 +827,14 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             "channel {ch}'s arpeggio cannot be written as notes that play the same: its key range, layers, echoes or swing would play them differently"
         )));
     }
+    // Shift is in milliseconds. A score that compensates for a start clamped at tick zero
+    // at full speed may play late when the same shift covers half as many ticks.
+    let half_ms = (set.offset() != 0.0).then_some(ms * 0.5);
+    if let Some(ms) = half_ms
+        && !alike(&off, &heard(&project.channels, ch, live.id, score, swing, ms), &heard(&off, ch, live.id, &written, swing, ms))
+    {
+        return Err(bad(format!("channel {ch}'s time shift would play the written arpeggio differently at half speed")));
+    }
     // Arp is the channel's own: its notes in the other patterns, left as they are, must play exactly as
     // they do without it.
     let elsewhere = project.patterns.iter().enumerate().filter(|(i, _)| *i != pattern).filter_map(|(_, pat)| pat.notes.get(&live.id));
@@ -837,12 +845,18 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     // loop or the part of a playlist clip of it the song plays; a written note only when it does. Every
     // step must be on the same side as its chord.
     let (old_len, bar) = (project.pattern_len(pattern), project.bar_ticks().max(1));
-    let split = |(a, b): (Tick, Tick)| {
-        let inside = |t: Tick| (f64::from(a)..f64::from(b)).contains(&channel::start(live, t, swing, ms));
+    let split = |(a, b): (Tick, Tick), ms| {
+        let range = f64::from(a)..f64::from(b);
+        let inside = |t: Tick| {
+            let onset = channel::start(live, t, swing, ms);
+            // A positively delayed chord can schedule its entire run before the clip ends.
+            (range.contains(&onset), range.contains(&channel::placement_tick(live, t, onset)))
+        };
         chords.iter().any(|(at, steps)| written.get(steps.clone()).unwrap_or_default().iter().any(|n| inside(n.start) != inside(*at)))
     };
     let split_error = || bad(format!("channel {ch}'s arpeggio runs past the end of pattern {pattern}'s loop or into or out of a playlist clip of it"));
-    if split((0, old_len)) {
+    let speeds = || std::iter::once(ms).chain(half_ms);
+    if speeds().any(|ms| split((0, old_len), ms)) {
         return Err(split_error());
     }
     let active = (&project.clips, &project.markers, &project.tracks, &project.track_groups);
@@ -937,19 +951,21 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     if project.play_cut_notes && lo == clip.start && clip.offset > 0 {
                         let mut chord = Vec::with_capacity(MAX_CHORD);
-                        let cut = score.iter().chain(&written).filter(|n| !n.slide && !n.muted).any(|n| {
-                            let into = f64::from(clip.offset) - channel::start(live, n.start, swing, ms);
-                            let mut held = false;
-                            if into > 0.0 {
-                                channel::written(&project.channels, ch, (std::slice::from_ref(n), n), into, &mut chord, tone, |_, _, _, _| held = true);
-                            }
-                            held
+                        let cut = speeds().any(|ms| {
+                            score.iter().chain(&written).filter(|n| !n.slide && !n.muted).any(|n| {
+                                let into = f64::from(clip.offset) - channel::start(live, n.start, swing, ms);
+                                let mut held = false;
+                                if into > 0.0 {
+                                    channel::written(&project.channels, ch, (std::slice::from_ref(n), n), into, &mut chord, tone, |_, _, _, _| held = true);
+                                }
+                                held
+                            })
                         });
                         if cut {
                             return true;
                         }
                     }
-                    split(((lo - clip.start).saturating_add(clip.offset), (hi - clip.start).saturating_add(clip.offset)))
+                    speeds().any(|ms| split(((lo - clip.start).saturating_add(clip.offset), (hi - clip.start).saturating_add(clip.offset)), ms))
                 })
             {
                 return Err(split_error());
@@ -2291,6 +2307,21 @@ mod tests {
         run(&mut s, "playlist.addClip", json!({"start": 0}));
         run(&mut s, "playlist.setClip", json!({"clip": 0, "len": 76}));
         refused(&mut s, "a shifted step past the clip's end");
+        let mut s = pitched(&[(84, 96, 60), (84, 96, 64), (84, 96, 67)], json!({"arp": "up", "offset": 100}));
+        s.edit().tempo = 120.0;
+        run(&mut s, "transport.mode", json!({"mode": "song"}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": 96}));
+        refused(&mut s, "only the delayed chord's first written step belongs to the clip");
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "len": 92}));
+        refused(&mut s, "the chord still belongs to the clip when all attacks fall outside at both speeds");
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "len": 192}));
+        run(&mut s, "pianoRoll.writeArpeggio", json!({}));
+        let mut s = pitched(&triad, json!({"arp": "up", "offset": -100}));
+        s.edit().tempo = 120.0;
+        for half in [true, false] {
+            run(&mut s, "transport.halfSpeed", json!({"on": half}));
+            refused(&mut s, "a written start compensating for the clamped chord would play late at half speed");
+        }
         // The same chord in another pattern would lose its arpeggio.
         let mut s = pitched(&triad, json!({"arp": "up"}));
         run(&mut s, "pattern.clone", json!({}));
