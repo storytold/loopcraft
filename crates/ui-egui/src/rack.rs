@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use egui::{Align2, PointerButton, Pos2, Rect, Response, Sense, Ui, pos2, vec2};
+use loopcraft_audio::MAX_VOICES;
 use loopcraft_audio::channel::{MAX_EVENTS, Played, Tone, expand};
 use loopcraft_engine::{Session, prefs, steps};
 use loopcraft_project::{ClipSource, Note, PluginKind, Project, ROOT_KEY, STEP, drum_pads};
@@ -318,9 +319,11 @@ fn sounding(session: &Session, tick: f64) -> Vec<u32> {
             // A channel that is muted (or not the soloed one) plays none of its notes, layers and all.
             let Some((row, channel)) = channels.iter().enumerate().find(|(i, c)| c.id == *id && project.channel_audible(*i)) else { continue };
             let sounds = |n: &&Note| !n.muted && !n.slide;
+            // As in the renderer, no more laps of a looping note than it has voices sound together.
+            let laps = pat.loop_period(*id, len).map_or(u32::MAX, |p| p.saturating_mul(MAX_VOICES as u32));
             let starts = notes.iter().filter(sounds).flat_map(|n| {
                 let back = f64::from(n.len.max(1)) * gate + f64::from(echo) + f64::from(STEP);
-                let window = from.max((at - back) as u32)..=at as u32;
+                let window = from.max((at - back) as u32).max((at as u32).saturating_sub(laps))..=at as u32;
                 pat.loop_starts(*id, len, n.start, window).map(move |start| (n, start))
             });
             for (n, start) in starts {
@@ -656,7 +659,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             }
         }
         let mut action: Option<(&str, serde_json::Value)> = None;
-        let (mut rename, mut new_group) = (false, false);
+        let (mut rename, mut new_group, mut loop_length) = (false, false, false);
         // Where the row loops in the pattern; 0 is no loop.
         let looped = project.patterns.get(pattern).and_then(|pat| pat.loops.get(&ch.id)).copied().unwrap_or(0);
         resp.context_menu(|ui| {
@@ -727,6 +730,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                         if widgets::menu_entry(app, ui, &format!("{menu}.loop"), &item, &label, row, true) {
                             action = Some(("channel.loopSteps", json!({"channels": targets(i), "steps": n})));
                         }
+                        // Past the row's buttons, a length is typed; a loop there shows its own here, near the top.
+                        if n == 0 && (looped > steps || project.pattern_len(pattern) / STEP > steps) {
+                            let label = if looped > steps { format!("{looped} steps…") } else { "Other length…".to_string() };
+                            let row = widgets::MenuRow::new(&label).mark(widgets::Mark::Radio(looped > steps));
+                            loop_length = widgets::menu_entry(app, ui, &format!("{menu}.loop"), "other", &label, row, true);
+                        }
                     }
                 });
             });
@@ -788,6 +797,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
         if new_group {
             app.ask("New channel group", "", "channel.group", json!({"channels": targets(i)}));
+        }
+        if loop_length {
+            app.ask("Loop steps", &looped.to_string(), "channel.loopSteps", json!({"pattern": pattern, "channels": targets(i)}));
         }
         if let Some((command, mut params)) = action {
             if command != "channel.sort" {
@@ -1128,6 +1140,17 @@ mod tests {
     }
 
     #[test]
+    fn a_held_note_looping_every_step_lights_far_into_the_longest_pattern_with_bounded_work() {
+        let mut s = Session::default();
+        let p = Arc::make_mut(&mut s.project);
+        let id = p.channels[0].id;
+        p.patterns[0].notes.insert(id, vec![Note { start: 0, len: loopcraft_project::MAX_TICK, ..Note::default() }]);
+        p.patterns[0].loops.insert(id, 1);
+        // Tens of millions of laps are held there; only the renderer's voices' worth are looked at.
+        assert_eq!(sounding(&s, f64::from(loopcraft_project::MAX_TICK - 10)), [id]);
+    }
+
+    #[test]
     fn the_row_lights_follow_layers_arpeggios_and_echoes_as_the_renderer_plays_them() {
         let mut s = Session::default();
         let ids: Vec<u32> = s.project.channels.iter().map(|c| c.id).collect();
@@ -1283,6 +1306,30 @@ mod tests {
         assert_eq!(loops(&rig.app().session), [(ids[0], 3), (ids[1], 16), (ids[2], 3)], "a row outside the selection loops alone");
         rig.pick(rig.rect("rack.2.name").center(), "rack.2.menu", "loop.off");
         assert_eq!(loops(&rig.app().session), [(ids[0], 3), (ids[1], 16)]);
+    }
+
+    #[test]
+    fn a_loop_past_the_row_buttons_is_typed_and_shown_with_its_length() {
+        let mut rig = crate::rig::Rig::with(Session::default(), 1.0 / 60.0);
+        let loops = |rig: &crate::rig::Rig| rig.app().session.project.patterns[0].loops.values().copied().collect::<Vec<_>>();
+        // Eight bars of 4/4 are 128 steps, past the row's 64 buttons.
+        rig.run("pattern.length", json!({"bars": 8}));
+        rig.pick(rig.rect("rack.0.name").center(), "rack.0.menu", "loop.other");
+        rig.text("80");
+        rig.click("prompt.ok");
+        assert_eq!(loops(&rig), [80]);
+        // The menu shows that length, checked, where the typed one is asked for.
+        rig.click_at(rig.rect("rack.0.name").center(), json!({"button": "secondary"}));
+        rig.click("rack.0.menu.loop");
+        assert!(rig.has("rack.0.menu.loop.other") && !rig.has("rack.0.menu.loop.80"));
+        assert!(rig.h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "80 steps…")));
+        // Past the pattern's steps, or not a number, nothing changes.
+        for typed in ["129", "many"] {
+            rig.pick(rig.rect("rack.0.name").center(), "rack.0.menu", "loop.other");
+            rig.text(typed);
+            rig.click("prompt.ok");
+            assert_eq!(loops(&rig), [80], "{typed}");
+        }
     }
 
     #[test]

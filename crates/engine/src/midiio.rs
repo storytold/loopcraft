@@ -1964,6 +1964,13 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
     let (mut events, mut chord) = (Vec::with_capacity(channel::MAX_EVENTS), Vec::new());
     let longest_gate = project.channels.iter().map(|ch| f64::from(ch.settings.gate())).fold(1.0, f64::max);
     let mut repeats = 0usize;
+    let mut repeat = |more: usize| {
+        repeats = repeats.saturating_add(more);
+        if repeats > midi::MAX_EVENTS {
+            return Err(Error::BadParam(format!("MIDI export exceeds the limit of {} repeated events", midi::MAX_EVENTS)));
+        }
+        Ok(())
+    };
     for &(index, from, to, shift, clip) in &spans {
         let resume = clip.is_some_and(|c| resumes && c.offset > 0);
         let Some(pattern) = project.patterns.get(index) else { continue };
@@ -1982,6 +1989,10 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                 pattern.loop_starts(*id, len, n.start, window).map(move |start| (i, n, start))
             });
             for (i, n, start) in starts {
+                // Every lap counts, muted, slide and skipped ones too, so no loop runs unbounded.
+                if start != n.start {
+                    repeat(1)?;
+                }
                 let at = if expand && song && live.settings.offset() > 0.0 {
                     let swung = channel::start(live, start, swing, 0.0);
                     delayed(shift as f64 + swung, f64::from(live.settings.offset())) - shift as f64
@@ -2076,10 +2087,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                     });
                 }
                 if start != n.start {
-                    repeats += events.len().max(1);
-                    if repeats > midi::MAX_EVENTS {
-                        return Err(Error::BadParam(format!("MIDI export exceeds the limit of {} repeated events", midi::MAX_EVENTS)));
-                    }
+                    repeat(events.len().saturating_sub(1))?;
                 }
                 // Count each setting once per written note that emits a new event.
                 if !events.is_empty() {

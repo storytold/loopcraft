@@ -136,7 +136,8 @@ impl ClickSound {
     }
 }
 
-const MAX_VOICES: usize = 256;
+/// The most voices that sound at once.
+pub const MAX_VOICES: usize = 256;
 /// The most keys of a chord an arpeggio runs over.
 const MAX_CHORD: usize = 16;
 /// The most legato notes' glides and filters and slide notes' glides that wait at once for the
@@ -2062,11 +2063,13 @@ impl Renderer {
                 if resume && !live.settings.layer.is_empty() {
                     channel::layers(channels, ch, |_, layer| longest = longest.max(f64::from(layer.settings.gate())));
                 }
+                // No more laps of a looping note than the renderer has voices can still sound together.
+                let laps = pat.loop_period(id, len).map_or(Tick::MAX, |p| p.saturating_mul(MAX_VOICES as Tick));
                 let starts = notes.iter().enumerate().filter(|(_, n)| !n.muted).flat_map(|(index, n)| {
                     let back = if resume { (f64::from(n.len.max(1)) * longest).ceil() as Tick } else { 0 };
                     // An early note clamped to tick zero can still be held across the trim.
                     let first = if resume && f64::from(back) >= a { 0 } else { near.start().saturating_sub(back) };
-                    let window = first..=*near.end();
+                    let window = first.max(near.start().saturating_sub(laps))..=*near.end();
                     pat.loop_starts(id, len, n.start, window).map(move |start| (index, n, start))
                 });
                 let starts = starts.filter_map(|(index, n, start)| {

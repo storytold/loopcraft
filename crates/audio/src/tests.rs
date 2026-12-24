@@ -267,6 +267,26 @@ fn a_looping_row_plays_its_steps_again_in_the_pattern_and_in_playlist_clips() {
 }
 
 #[test]
+fn a_held_note_looping_every_step_resumes_far_into_a_trim_with_bounded_work() {
+    // A note held to the end of the longest pattern, looping each step, entered a bar before that end:
+    // tens of millions of laps are held there, and only the renderer's voices' worth are started.
+    let mut p = Project { play_cut_notes: true, ..Project::default() };
+    p.channels[0].plugin = Plugin::new(PluginKind::TripleOsc);
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Note { start: 0, len: loopcraft_project::MAX_TICK, ..Note::default() }]);
+    p.patterns[0].loops.insert(id, 1);
+    let offset = loopcraft_project::MAX_TICK - 384;
+    p.clips.push(Clip { track: 0, start: 0, len: 384, offset, source: ClipSource::Pattern { index: 0 }, muted: false, group: 0, audio: Default::default() });
+    let mut r = Renderer::new(Arc::new(p), bank(), 8000.0);
+    r.mode = PlayMode::Song;
+    r.play();
+    let mut block = vec![0.0f32; 512];
+    r.render(&mut block);
+    assert!((1..=MAX_VOICES).contains(&r.voice_count()), "{}", r.voice_count());
+    assert!(block.iter().any(|s| s.abs() > 0.01));
+}
+
+#[test]
 fn automation_clips_drive_their_target_only_while_they_last() {
     use loopcraft_project::{AutoPoint, AutomationClip, Target};
     let mut p = Project { tempo: 120.0, ..Project::default() };

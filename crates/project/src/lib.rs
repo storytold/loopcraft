@@ -196,10 +196,15 @@ impl Pattern {
         self.notes.values().flatten().map(|n| n.start.saturating_add(n.len)).max().unwrap_or(0)
     }
 
+    /// The ticks a channel's row repeats at in a pattern `len` ticks long; `None` when it does not loop.
+    pub fn loop_period(&self, channel: u32, len: Tick) -> Option<Tick> {
+        self.loops.get(&channel).and_then(|steps| steps.checked_mul(STEP)).filter(|&p| p > 0 && p < len)
+    }
+
     /// Effective starts of one written note within the requested window. Jump straight to
     /// the first possible lap, including for clips trimmed far into an automatic pattern.
     pub fn loop_starts(&self, channel: u32, len: Tick, start: Tick, window: std::ops::RangeInclusive<Tick>) -> impl ExactSizeIterator<Item = Tick> {
-        let period = self.loops.get(&channel).and_then(|steps| steps.checked_mul(STEP)).filter(|&p| p > 0 && p < len);
+        let period = self.loop_period(channel, len);
         let first = match period {
             Some(p) if start < p => window.start().saturating_sub(start).div_ceil(p).checked_mul(p).and_then(|at| start.checked_add(at)),
             Some(_) => None,

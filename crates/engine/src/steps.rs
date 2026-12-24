@@ -161,7 +161,12 @@ fn loop_steps(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(missing("pattern", pattern));
     }
     let most = s.project.pattern_len(pattern) / STEP;
-    let steps = need(p, "steps")?;
+    // The rack's prompt passes what was typed as `name`.
+    let typed = text(p, "name").map(|t| t.trim().parse::<f64>().map_err(|_| Error::BadParam(format!("'{t}' is not a number of steps"))));
+    let steps = match typed {
+        Some(typed) => typed?,
+        None => need(p, "steps")?,
+    };
     if !(0.0..=f64::from(most)).contains(&steps) || steps.fract() != 0.0 {
         return Err(Error::BadParam(format!("'steps' must be a whole number from 0 (no loop) to {most}, the pattern's steps, not {steps}")));
     }
@@ -217,7 +222,7 @@ pub const COMMANDS: &[Command] = &[
         "Loop steps",
         "",
         "",
-        "channel?, channels?, pattern?, steps (the row repeats its first steps to the end of the pattern; 0 is no loop; at most the pattern's steps)",
+        "channel?, channels?, pattern?, steps (the row repeats its first steps to the end of the pattern; 0 is no loop; at most the pattern's steps), name? (the steps as typed text, in place of steps)",
         loop_steps,
     ),
     cmd(

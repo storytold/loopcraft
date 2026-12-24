@@ -1830,6 +1830,25 @@ fn as_heard_midi_repeats_channel_loops_in_patterns_and_trimmed_clips() {
 }
 
 #[test]
+fn as_heard_midi_stops_at_the_limit_on_muted_and_slide_notes_looping_to_a_distant_end() {
+    let dir = folder("loop-muted");
+    let path = dir.join("out.mid");
+    let mut s = Session::default();
+    let p = Arc::make_mut(&mut s.project);
+    let (looped, far) = (p.channels[0].id, p.channels[1].id);
+    let notes = vec![Note { muted: true, ..Note::default() }, Note { slide: true, ..Note::default() }];
+    p.patterns[0].notes.insert(looped, notes);
+    // A note at the very end makes the pattern as long as a song can be.
+    p.patterns[0].notes.insert(far, vec![Note { start: loopcraft_project::MAX_TICK - STEP, ..Note::default() }]);
+    run(&mut s, "channel.loopSteps", json!({"channel": 0, "steps": 1}));
+    let failed = s.execute("file.exportMidi", &json!({"path": path, "what": "pattern", "expand": true}));
+    assert!(matches!(&failed, Err(Error::BadParam(why)) if why.contains("repeated events")), "{failed:?}");
+    // As written, nothing repeats.
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "pattern", "expand": false}));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn an_export_writes_what_is_written_or_what_is_heard() {
     let dir = folder("export");
     let path = dir.join("out.mid").to_str().unwrap().to_string();
