@@ -448,9 +448,12 @@ impl IEditControllerTrait for Mapping {
 impl IMidiMappingTrait for Mapping {
     unsafe fn getMidiControllerAssignment(&self, bus: int32, channel: int16, number: CtrlNumber, id: *mut ParamID) -> tresult {
         if self.broken {
-            // An access violation, as a plugin with a bug makes one.
+            // SAFETY: none, on purpose: an access violation, as a plugin with a bug makes one, for
+            // the guard to catch. Only the test that loads the broken controller asks for it.
             unsafe { (16 as *mut u8).write_volatile(1) };
         }
+        // SAFETY: the host passes where it wants the id, valid for the call or null; null is
+        // refused here.
         let Some(id) = (unsafe { id.as_mut() }) else { return kInvalidArgument };
         // The constants are `i32` on Windows and `u32` elsewhere: compared as `i64` on both.
         let (number, bend, pressure) = (i64::from(number), ControllerNumbers_::kPitchBend as i64, ControllerNumbers_::kAfterTouch as i64);
@@ -684,6 +687,8 @@ impl IPluginFactoryTrait for Factory {
                 return kResultFalse;
             }
             let mapping = Mapping { broken: wanted == BROKEN_MAPPING.map(byte) };
+            // SAFETY: the host passes a slot for the object, valid for the call; the one reference
+            // `into_raw` hands over is the host's, which its release gives back.
             unsafe { *obj = ComWrapper::new(mapping).to_com_ptr::<IEditController>().map_or(std::ptr::null_mut(), |p| p.into_raw().cast()) };
             return kResultOk;
         }
