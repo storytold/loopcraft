@@ -433,10 +433,10 @@ fn the_rack_and_the_mixer_are_grids_and_a_row_is_two_tab_stops() {
     assert_eq!(at(&rig), "rack.0.step5");
     // AccessKit's place in the set is zero-based: "Step 6" is at 5 of 16.
     assert_eq!(step(&rig, 6), (Some(5), Some(16), Some(Toggled::False)));
-    press(&mut rig, none, Key::Space);
+    press(&mut rig, none, Key::Enter);
     assert_eq!(toggled(&rig, 6), Some(Toggled::True));
     let project = rig.app().session.project.clone();
-    assert!(project.patterns[0].notes.get(&project.channels[0].id).into_iter().flatten().any(|n| n.start == 5 * TICKS), "Space wrote the step");
+    assert!(project.patterns[0].notes.get(&project.channels[0].id).into_iter().flatten().any(|n| n.start == 5 * TICKS), "Enter wrote the step");
     // The rows are a grid: Down is the same step of the next row, Ctrl+Left a beat back.
     press(&mut rig, none, Key::ArrowDown);
     assert_eq!(at(&rig), "rack.1.step5");

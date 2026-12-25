@@ -784,6 +784,29 @@ impl LoopcraftApp {
         self.late_input || self.input_waits()
     }
 
+    /// Space is Play / stop and nothing else: it is taken before the widgets see it, so it never
+    /// presses whatever was clicked or focused last (Enter still does). A field being typed in,
+    /// an open menu or dialog, the shortcut recorder and a rebound Play / stop keep the key as it was.
+    fn space_plays(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>, overlay: bool) {
+        let recording = self.session.view.settings == Some(prefs::Tab::Keyboard) && self.settings.recording_shortcut();
+        let rebound = self.session.prefs().shortcuts.get("transport.toggle").is_some_and(|keys| keys != "Space");
+        if overlay || recording || rebound || ctx.text_edit_focused() {
+            return;
+        }
+        let mut toggles = 0;
+        events.retain(|event| match event {
+            egui::Event::Key { key: egui::Key::Space, pressed, repeat, modifiers, .. } if !modifiers.any() => {
+                toggles += usize::from(*pressed && !*repeat);
+                false
+            }
+            egui::Event::Text(text) => text != " ",
+            _ => true,
+        });
+        for _ in 0..toggles {
+            self.invoke("transport.toggle");
+        }
+    }
+
     /// The one pre-input step: runs the commands the last frame fired, hands the runtime this
     /// frame's root env, command states, bindings and host, then queues the control channel's
     /// input requests. Both the window and the eframe harness use `raw_input_hook` once per
@@ -844,6 +867,9 @@ impl LoopcraftApp {
         if !raw.focused {
             raw.events.append(&mut self.waiting_input);
         }
+        // An open menu, popup or dialog takes its own keys.
+        let overlay = self.dialogs.shows_modal() || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
+        self.space_plays(ctx, &mut raw.events, overlay);
         self.piano.read_stretch_key(&raw.events);
         let recording = self.session.view.settings == Some(prefs::Tab::Keyboard) && self.settings.recording_shortcut();
         // Craft delivers a shared chord to the first capture. Over the roll its colour
@@ -2455,6 +2481,32 @@ mod tests {
         rig.h.state_mut().session.typing_keyboard = false;
         assert!(strike(&mut rig, K::L, Some(K::U)).is_empty());
         assert_eq!(rig.app().session.song_mode, song);
+    }
+
+    #[test]
+    fn space_plays_and_stops_and_never_presses_what_was_clicked_last() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.click("rack.0.mute");
+        let muted = rig.app().session.project.channels[0].muted;
+        for playing in [true, false] {
+            // A keyboard's own events, which pass `before_input` as a person's do.
+            rig.h.key_down(egui::Key::Space);
+            rig.h.key_up(egui::Key::Space);
+            rig.frames(3);
+            assert_eq!(rig.app().transport.playing, playing);
+            assert_eq!(rig.app().session.project.channels[0].muted, muted, "Space left the clicked button alone");
+        }
+    }
+
+    #[test]
+    fn space_in_an_open_menu_is_the_menus_and_starts_nothing() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        for key in [egui::Key::F10, egui::Key::ArrowDown, egui::Key::Space] {
+            rig.h.key_down(key);
+            rig.h.key_up(key);
+            rig.frames(3);
+        }
+        assert!(!rig.app().transport.playing);
     }
 
     #[test]

@@ -248,7 +248,7 @@ one is. [Accessibility](../accessibility.md) lists how far that goes.
 | <kbd>F10</kbd> | Puts the keyboard on the menu bar; again takes it off |
 | <kbd>Alt</kbd>+a menu's first letter | Opens that menu: <kbd>Alt</kbd>+<kbd>F</kbd> is File, <kbd>Alt</kbd>+<kbd>O</kbd> Options. A command bound to the same keys wins: <kbd>Alt</kbd>+<kbd>T</kbd> adds a time marker until you rebind it, so Tools is reached with <kbd>F10</kbd> and the arrows |
 | Arrow keys | The nearest control in that direction, or the neighbour in a grid (below) |
-| <kbd>Space</kbd> or <kbd>Enter</kbd> | Presses the focused control. A list or a window the press opens takes the keyboard, and the key that opened it does nothing more there |
+| <kbd>Enter</kbd> | Presses the focused control. A list or a window the press opens takes the keyboard, and the key that opened it does nothing more there |
 | <kbd>Shift</kbd>+<kbd>F10</kbd> | Opens the focused control's right-click menu, with the keyboard on its first entry |
 | <kbd>Esc</kbd> | Lets go of the focused control. In a menu it closes the menu, a submenu first; in a tool window it closes the window. Either way the keyboard goes back to the control that opened it |
 
@@ -288,8 +288,8 @@ not have to visit every one:
 
 | Where | <kbd>Tab</kbd> | Arrows |
 |---|---|---|
-| A row of the channel rack | Two stops: the row's controls (mute, pan, volume, mixer track, name, selector), then its steps. Each remembers where you were in it | <kbd>←</kbd> <kbd>→</kbd> along the row, <kbd>↑</kbd> <kbd>↓</kbd> to the same control or step of the row above or below. On the steps <kbd>Ctrl</kbd>+<kbd>←</kbd> <kbd>→</kbd> go a beat; <kbd>Space</kbd> or <kbd>Enter</kbd> switches the step |
-| The drum pads | One stop | From pad to pad; <kbd>Enter</kbd> or <kbd>Space</kbd> strikes the pad for as long as it is held |
+| A row of the channel rack | Two stops: the row's controls (mute, pan, volume, mixer track, name, selector), then its steps. Each remembers where you were in it | <kbd>←</kbd> <kbd>→</kbd> along the row, <kbd>↑</kbd> <kbd>↓</kbd> to the same control or step of the row above or below. On the steps <kbd>Ctrl</kbd>+<kbd>←</kbd> <kbd>→</kbd> go a beat; <kbd>Enter</kbd> switches the step |
+| The drum pads | One stop | From pad to pad; <kbd>Enter</kbd> strikes the pad for as long as it is held |
 | The playlist's pattern list | One stop | <kbd>↑</kbd> <kbd>↓</kbd> from pattern to pattern; <kbd>Enter</kbd> selects the one to place |
 | The playlist's track headers | One stop for all of them, before the grid. It remembers where you were | <kbd>↑</kbd> <kbd>↓</kbd> from track to track and onto a track group's header row (the playlist scrolls along; a folded group's tracks are stepped over), <kbd>←</kbd> <kbd>→</kbd> along a header: name, menu key, padlock, record-arm light, mute light (a track under 40 points tall has only the name and the mute light), or along a group's row: fold arrow, name, mute light. <kbd>Enter</kbd> on the name renames the track; on the menu key it opens the track's menu; on a light it switches it |
 | The mixer | Every control of a strip, as before | <kbd>←</kbd> <kbd>→</kbd> to the same control of the strip beside it (the mixer scrolls along), <kbd>↑</kbd> <kbd>↓</kbd> along the strip |
@@ -358,11 +358,13 @@ previous marker away from the grid.
 ### Which keys go where
 
 While a control has the keyboard, it keeps only the keys that press and adjust it:
-<kbd>Space</kbd>, <kbd>Enter</kbd>, <kbd>Tab</kbd>, the arrows, <kbd>Home</kbd>, <kbd>End</kbd>,
+<kbd>Enter</kbd>, <kbd>Tab</kbd>, the arrows, <kbd>Home</kbd>, <kbd>End</kbd>,
 <kbd>Delete</kbd> and <kbd>Esc</kbd>. Every other shortcut runs as always, and the typing keyboard
 keeps playing. While you type in a text field, only shortcuts with <kbd>Ctrl</kbd> run.
-<kbd>Esc</kbd>, or a click anywhere else, lets go of the control, and <kbd>Space</kbd> plays and
-stops again.
+<kbd>Space</kbd> is not one of them: it plays and stops whatever has the focus, and never presses the
+control clicked last. It is left to a text field being typed in, to an open menu or dialog (where it presses
+what has the focus), and to the shortcut recorder; rebinding **Play / stop** to another key gives
+it back to the controls.
 
 Two things take more while they have the keyboard. An open menu takes the letters, to jump to its
 entries. Both grids take their cursor arrows with any modifiers and their editing keys with the

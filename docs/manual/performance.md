@@ -54,8 +54,8 @@ move it where you want it, or keep the song and the jam side by side.
 
 ## With the keyboard
 
-The pads are one Tab stop: the arrow keys go from pad to pad, and <kbd>Enter</kbd> or
-<kbd>Space</kbd> launch the pad that has the keyboard (held down, they hold a gate clip). A screen
+The pads are one Tab stop: the arrow keys go from pad to pad, and <kbd>Enter</kbd>
+launches the pad that has the keyboard (held down, they hold a gate clip). A screen
 reader hears each pad as its track, its clip, its column and its state, like "Drums, Drum fill clip
 4, queued".
 
