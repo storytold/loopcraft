@@ -1,0 +1,70 @@
+{
+  "schema": "craft-design-theme",
+  "schema_version": 1,
+  "id": "loopcraft.rose",
+  "name": "Rose",
+  "version": 1,
+  "variants": "dark",
+  "contrast_intent": "standard",
+  "seeds": {
+    "accent": "#f76198",
+    "neutral": "#37282f",
+    "status": {
+      "bad": "#f05260",
+      "good": "#6ed6be",
+      "info": "#94bcff",
+      "warn": "#f6c07a"
+    }
+  },
+  "shape": {
+    "edge": "flat",
+    "radius": {
+      "button": 3.0,
+      "control": 3.0,
+      "panel": 6.0,
+      "surface": 2.0,
+      "window": 6.0
+    }
+  },
+  "dark": {
+    "accent.indicator": "#f76198",
+    "line.border": "#191215",
+    "line.divider": "#281d22",
+    "line.focus": "#faa0c1",
+    "surface.background": "#2a1f24",
+    "surface.canvas": "#2e2128",
+    "surface.chrome": "#3c2b33",
+    "surface.control": "#4f3944",
+    "surface.knob": "#533c48",
+    "surface.lane": "#44313b",
+    "surface.panel": "#37282f",
+    "surface.raised": "#402f38",
+    "surface.sunken": "#251b20",
+    "surface.title": "#402f38",
+    "text.on_accent_fill": "#2b0211",
+    "data.key_white": "#e8ecf1",
+    "data.key_black": "#3e2d35",
+    "data.playhead": "#ff9654",
+    "text.muted": "#bea5b1",
+    "text.normal": "#eee7ea",
+    "line.control_edge": "#1d1519",
+    "line.button_edge": "#634856",
+    "overlay.grid": "#161013"
+  },
+  "high_contrast": {
+    "dark": {
+      "accent.indicator": "#f989b2",
+      "line.border": "#b193a2",
+      "surface.background": "#1f171b",
+      "surface.chrome": "#251b20",
+      "surface.control": "#281d22",
+      "surface.lane": "#281d22",
+      "surface.raised": "#281d22",
+      "text.muted": "#ddd0d7",
+      "text.normal": "#ffffff",
+      "line.control_edge": "#b193a2",
+      "line.button_edge": "#b193a2",
+      "overlay.grid": "#b193a2"
+    }
+  }
+}

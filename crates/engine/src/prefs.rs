@@ -25,7 +25,7 @@ pub const COMMANDS: &[Command] = &[
         "Change preferences",
         "",
         "",
-        "any of: theme (charcoal|dark|light), layout (tiled|windows), metronome, metronome_sound (beep|wood|cowbell|tick: the click of the metronome and the count-in), typing_keyboard, record_audio, precount, precount_bars (1–4), start_on_input, blend_notes, loop_record, record_steps, step_edit, \
+        "any of: theme (charcoal|dark|light|midnight|ocean|forest|ember|rose|graphite|sand|mint), layout (tiled|windows), metronome, metronome_sound (beep|wood|cowbell|tick: the click of the metronome and the count-in), typing_keyboard, record_audio, precount, precount_bars (1–4), start_on_input, blend_notes, loop_record, record_steps, step_edit, \
          auto_scroll, smooth_scroll, record_automation, punch, remember_start, output_device, input_device ('' = system default), \
          input_channel (the first input channel recorded, counted from 0), input_stereo (it and the next one, as a stereo pair), \
          mono_files (one channel is kept as a mono file), record_offset_ms (-500–500: takes are moved this much earlier on top of the reported latency), \
@@ -76,12 +76,19 @@ pub const COMMANDS: &[Command] = &[
     cmd("options.midi", "MIDI settings", "Options/MIDI settings", "", "", |s, _| open(s, Tab::Midi)),
     cmd("options.audio", "Audio settings", "Options/Audio settings", "", "", |s, _| open(s, Tab::Audio)),
     cmd("options.general", "General settings", "Options/General settings", "", "", |s, _| open(s, Tab::General)),
-    cmd("options.theme", "Theme settings", "Options/Theme settings", "", "theme? (charcoal|dark|light: also switches to it)", |s, p| {
-        if let Some(theme) = text(p, "theme") {
-            set(s, &json!({"theme": theme}))?;
-        }
-        open(s, Tab::Theme)
-    }),
+    cmd(
+        "options.theme",
+        "Theme settings",
+        "Options/Theme settings",
+        "",
+        "theme? (charcoal|dark|light|midnight|ocean|forest|ember|rose|graphite|sand|mint: also switches to it)",
+        |s, p| {
+            if let Some(theme) = text(p, "theme") {
+                set(s, &json!({"theme": theme}))?;
+            }
+            open(s, Tab::Theme)
+        },
+    ),
     cmd("options.keyboard", "Keyboard shortcuts", "Options/Keyboard shortcuts", "", "", |s, _| open(s, Tab::Keyboard)),
     cmd("options.nextTheme", "Next theme", "Options/Next theme", "", "", |s, _| {
         let theme = s.view.theme.next();

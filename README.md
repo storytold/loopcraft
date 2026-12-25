@@ -82,7 +82,7 @@
 <tr>
 <td colspan="2" valign="top">
   <img src="docs/images/light-theme.png" alt="LoopCraft in its light theme: the same tiled desk on cool light grey panels with dark lettering and a violet accent" width="100%">
-  <p align="center"><sub><b>Three themes</b>: Charcoal by default, Dark for late nights, Light for bright rooms · Options ▸ Theme settings</sub></p>
+  <p align="center"><sub><b>Themes</b>: Charcoal by default, Dark for late nights, Light for bright rooms, and more · Options ▸ Theme settings</sub></p>
 </td>
 </tr>
 </table>
@@ -239,7 +239,7 @@ window is covered step by step in the [user manual](docs/manual/README.md).
 - **Browser.** Add your own folders, preview files with a click, drag sounds, instruments and effects
   where you want them, star favourites, tag files and search everything. The sampler reads WAV, AIFF,
   FLAC, MP3, Ogg Vorbis, AAC/M4A, ALAC and CAF.
-- **Look and layout.** Three themes (Charcoal, Dark and Light), interface scale, trimmable toolbars, and
+- **Look and layout.** Eleven themes, interface scale, trimmable toolbars, and
   a tiled desk whose windows float from their title bars, or a layout where windows float over the workspace.
 - **Keyboard and screen readers.** Tab, the arrows and Ctrl+F6 reach every control; every control tells
   a screen reader its role, name and value. High contrast, reduce motion and interface scale follow the

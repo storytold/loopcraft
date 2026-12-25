@@ -1591,32 +1591,53 @@ fn general_page(app: &mut LoopcraftApp, ui: &mut Ui, current: &Value) {
     follow_row(app, ui, "settings.general.reduceMotion", ("reduce_motion", "Reduce motion"), current, reduce_motion, hint);
 }
 
-/// The three themes as miniatures, each in its own colours; the chosen one is outlined. A pick
+/// The themes as miniatures, each in its own colours; the chosen one is outlined. A pick
 /// goes to the preferences, and the root env takes the theme from there.
 fn theme_page(app: &mut LoopcraftApp, ui: &mut Ui) {
-    const THEMES: [(Theme, &str, &str); 3] = [(Theme::Charcoal, "charcoal", "Charcoal"), (Theme::Dark, "dark", "Dark"), (Theme::Light, "light", "Light")];
+    const THEMES: [(Theme, &str, &str); 11] = [
+        (Theme::Charcoal, "charcoal", "Charcoal"),
+        (Theme::Dark, "dark", "Dark"),
+        (Theme::Light, "light", "Light"),
+        (Theme::Midnight, "midnight", "Midnight"),
+        (Theme::Ocean, "ocean", "Ocean"),
+        (Theme::Forest, "forest", "Forest"),
+        (Theme::Ember, "ember", "Ember"),
+        (Theme::Rose, "rose", "Rose"),
+        (Theme::Graphite, "graphite", "Graphite"),
+        (Theme::Sand, "sand", "Sand"),
+        (Theme::Mint, "mint", "Mint"),
+    ];
     let current = app.session.view.theme;
-    let picked = RadioGroup::new("Theme", Bind::given(current))
+    let picked = Stack::new()
+        .scroll(Scroll::vertical())
+        .fill()
+        .automation_key("settings.theme.list")
         .show(ui, |ui, _| {
-            Row::new().fill_width().show(ui, |ui, _| {
-                for (theme, id, name) in THEMES {
-                    // A theme whose file fails to parse has no def and no chip; the others still pick.
-                    let Some((def, dark)) = t::def(theme) else { continue };
-                    ThemeChip::new(def, dark)
-                        .member(theme)
-                        .look(ThemeChipLook::Sequencer)
-                        .can_favorite(false)
-                        .label(name)
-                        .tooltip(format!("Use the {name} theme"))
-                        .automation_key(format!("settings.theme.{id}"))
-                        .show(ui);
-                }
-            });
+            RadioGroup::new("Theme", Bind::given(current))
+                .show(ui, |ui, _| {
+                    for row in THEMES.chunks(3) {
+                        Row::new().fill_width().show(ui, |ui, _| {
+                            for &(theme, id, name) in row {
+                                // A theme whose file fails to parse has no def and no chip; the others still pick.
+                                let Some((def, dark)) = t::def(theme) else { continue };
+                                ThemeChip::new(def, dark)
+                                    .member(theme)
+                                    .look(ThemeChipLook::Sequencer)
+                                    .can_favorite(false)
+                                    .label(name)
+                                    .tooltip(format!("Use the {name} theme"))
+                                    .automation_key(format!("settings.theme.{id}"))
+                                    .show(ui);
+                            }
+                        });
+                    }
+                })
+                .output
+                .value()
+                .copied()
         })
-        .output
-        .value()
-        .copied();
-    if let Some(theme) = picked.filter(|theme| *theme != current) {
+        .inner;
+    if let Some(theme) = picked.flatten().filter(|theme| *theme != current) {
         app.exec("options.set", json!({"theme": theme}));
     }
 }
@@ -1630,6 +1651,21 @@ mod tests {
 
     use super::*;
     use crate::rig::{Rig, sandbox};
+
+    #[test]
+    fn every_theme_chip_stays_within_the_width_of_its_list_and_the_last_can_be_picked() {
+        let mut rig = Rig::with(loopcraft_engine::Session::default(), 0.1);
+        rig.run("options.theme", json!({}));
+        rig.frames(3);
+        let list = rig.rect("settings.theme.list");
+        for theme in Theme::ALL {
+            let chip = rig.rect(&format!("settings.theme.{}", format!("{theme:?}").to_lowercase()));
+            assert!(list.x_range().contains(chip.left()) && list.x_range().contains(chip.right()), "{theme:?}: {chip:?} in {list:?}");
+        }
+        rig.click("settings.theme.mint");
+        rig.frames(3);
+        assert_eq!(rig.app().session.view.theme, Theme::Mint);
+    }
 
     #[test]
     fn clicked_bar_switch_announces_its_label_and_state() {
