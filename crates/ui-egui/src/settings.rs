@@ -3428,7 +3428,7 @@ mod tests {
 
         // A parameter that waited but has left the project links nothing: the pedal it took still holds.
         let gone = serde_json::from_value(json!({"type": "channel-pan", "channel": 99})).unwrap_or(loopcraft_project::Target::Tempo);
-        app.session.controllers.learning.push_back(gone);
+        app.session.controllers.learning.push_back(loopcraft_engine::controllers::Waiting { target: gone, global: false });
         play(&mut app, [0xB2, 64, 127]);
         assert!(app.session.controllers.learning.is_empty() && !app.session.project.controllers.iter().any(|l| l.channel == 2));
         assert_eq!(app.pedal, [2]);

@@ -463,6 +463,22 @@ fn transport_and_inspect() {
 }
 
 #[test]
+fn asking_for_the_current_mode_keeps_the_position() {
+    let mut s = Session::default();
+    run(&mut s, "file.openDemo", json!({}));
+    let at = |s: &Session| (s.inspect()["transport"]["tick"].as_f64(), s.live.start);
+    for mode in ["song", "pattern"] {
+        run(&mut s, "transport.mode", json!({"mode": mode}));
+        run(&mut s, "transport.seek", json!({"tick": 96}));
+        assert_eq!(run(&mut s, "transport.mode", json!({"mode": mode}))["mode"], mode);
+        assert_eq!(at(&s), (Some(96.0), 96.0), "{mode}");
+    }
+    // A real change, asked for or toggled, still starts over.
+    run(&mut s, "transport.mode", json!({}));
+    assert_eq!(at(&s), (Some(0.0), 0.0));
+}
+
+#[test]
 fn pattern_reordering_keeps_clips_on_their_patterns() {
     let mut s = Session::default();
     run(&mut s, "file.openDemo", json!({}));

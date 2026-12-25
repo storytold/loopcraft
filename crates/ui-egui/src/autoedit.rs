@@ -1,6 +1,6 @@
 //! The automation editor: one automation clip's curve at full size, with a pencil and a line
 //! tool, a selection that moves as one, and a key for every edit; and the automation clip
-//! properties, which hold the clip's LFO.
+//! properties, which hold the clip's output range and LFO.
 //!
 //! What both show is `Session::view.automation` (so `inspect` shows it too), and every edit is an
 //! `automation.*` command. The curve itself is drawn, hit and dragged by [`crate::autocurve`], as
@@ -16,7 +16,7 @@ use crate::theme::{self as t, font, line};
 use crate::{LoopcraftApp, widgets};
 
 const SIZE: egui::Vec2 = vec2(940.0, 430.0);
-const PROPS: egui::Vec2 = vec2(430.0, 236.0);
+const PROPS: egui::Vec2 = vec2(640.0, 236.0);
 const PAD: f32 = 10.0;
 const ROW: f32 = 24.0;
 const GAP: f32 = 6.0;
@@ -388,7 +388,7 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usize, a
         app.exec("automation.scale", of(clip, json!({"levels": levels})));
     }
     let lfo = Rect::from_min_max(pos2(keys.right() - 60.0, keys.top()), keys.max);
-    if widgets::text_button(app, ui, "autoedit.lfo", lfo, "LFO…", auto.lfo.on, "The clip's properties: an LFO on top of the drawn curve") {
+    if widgets::text_button(app, ui, "autoedit.lfo", lfo, "LFO…", auto.lfo.on, "The clip's output range and LFO") {
         app.exec("automation.props", of(clip, json!({})));
     }
 }
@@ -421,7 +421,7 @@ fn properties(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usiz
     let lfo = auto.lfo;
     let set = |app: &mut LoopcraftApp, params: Value| app.exec("automation.lfo", of(clip, params));
 
-    // What the song hears, over the drawn curve: the whole clip at a glance.
+    // The LFO over the drawn curve, before the output range.
     let well = Rect::from_min_size(inner.min, vec2(inner.width(), 72.0));
     widgets::sunken(&p, well, 3.0, t::INSET_DARK());
     let view = well.shrink(1.0);
@@ -453,14 +453,18 @@ fn properties(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usiz
         set(app, json!({"multiply": !lfo.multiply}));
     }
 
-    // Rate, depth and phase, each under its name and over its value.
+    // LFO and output knobs, each under its name and over its value.
     let dials = Rect::from_min_max(pos2(inner.left(), row.bottom() + GAP), inner.max);
-    let cell = |n: f32| Rect::from_min_size(pos2(dials.left() + 132.0 * n, dials.top()), vec2(124.0, dials.height()));
+    let width = dials.width() / 5.0;
+    let cell = |n: f32| Rect::from_min_size(pos2(dials.left() + width * n, dials.top()), vec2(width, dials.height()));
     let dial = |app: &mut LoopcraftApp, n: f32, id: &str, name: &str, at: f32, default: f32, shown: String, hint: &str| {
         let cell = cell(n);
         p.text(cell.center_top() + vec2(0.0, 7.0), Align2::CENTER_CENTER, name, font(11.0), t::TEXT_DIM());
-        p.text(cell.center_bottom() - vec2(0.0, 7.0), Align2::CENTER_CENTER, shown, font(11.0), t::TEXT());
-        widgets::knob(app, ui, &format!("autoprops.lfo.{id}"), Rect::from_center_size(cell.center(), egui::Vec2::splat(40.0)), at, default, hint)
+        p.with_clip_rect(cell).text(cell.center_bottom() - vec2(0.0, 7.0), Align2::CENTER_CENTER, &shown, font(11.0), t::TEXT());
+        let id = format!("autoprops.{id}");
+        let changed = widgets::knob(app, ui, &id, Rect::from_center_size(cell.center(), egui::Vec2::splat(40.0)), at, default, hint);
+        widgets::access(app, ui, egui::Id::unique(&id), |node| node.set_value(shown));
+        changed
     };
     let key = app.drag_key("lfo");
     if lfo.sync {
@@ -474,14 +478,23 @@ fn properties(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip: usiz
         if let Some(beats) = picked.and_then(|n| LFO_BEATS.get(n)) {
             set(app, json!({"beats": beats}));
         }
-    } else if let Some(at) = dial(app, 0.0, "hz", "Rate", hz_knob(lfo.hz), hz_knob(2.0), format!("{:.2} Hz", lfo.hz), "How fast the LFO runs") {
+    } else if let Some(at) = dial(app, 0.0, "lfo.hz", "Rate", hz_knob(lfo.hz), hz_knob(2.0), format!("{:.2} Hz", lfo.hz), "How fast the LFO runs") {
         set(app, json!({"hz": knob_hz(at), "drag": key}));
     }
-    if let Some(depth) = dial(app, 1.0, "depth", "Depth", lfo.depth, 0.5, format!("{:.0}%", lfo.depth * 100.0), "How far the LFO swings") {
+    if let Some(depth) = dial(app, 1.0, "lfo.depth", "Depth", lfo.depth, 0.5, format!("{:.0}%", lfo.depth * 100.0), "How far the LFO swings") {
         set(app, json!({"depth": depth, "drag": key}));
     }
-    if let Some(phase) = dial(app, 2.0, "phase", "Phase", lfo.phase, 0.0, format!("{:.0}°", lfo.phase * 360.0), "Where in its cycle the LFO starts") {
+    if let Some(phase) = dial(app, 2.0, "lfo.phase", "Phase", lfo.phase, 0.0, format!("{:.0}°", lfo.phase * 360.0), "Where in its cycle the LFO starts") {
         set(app, json!({"phase": phase, "drag": key}));
+    }
+    for (n, id, name, value, default, hint) in [
+        (3.0, "min", "Min", auto.min, 0.0, "Min: output at the bottom of the curve"),
+        (4.0, "max", "Max", auto.max, 1.0, "Max: output at the top of the curve"),
+    ] {
+        let shown = readout(project, &auto.target, value);
+        if let Some(at) = dial(app, n, id, name, value, default, shown, hint) {
+            app.exec("automation.range", of(clip, json!({(id): at, "drag": app.drag_key(id)})));
+        }
     }
 }
 
@@ -693,6 +706,13 @@ mod tests {
         // The LFO key opens the clip's properties, where the LFO is set.
         rig.click("autoedit.lfo");
         assert_eq!(rig.state().props, Some(0));
+        let points = rig.clip().points.clone();
+        let min = rig.rect("autoprops.min").center();
+        rig.drag(min, min - vec2(0.0, 40.0));
+        let max = rig.rect("autoprops.max").center();
+        rig.drag(max, max + vec2(0.0, 40.0));
+        assert!(rig.clip().min > 0.0 && rig.clip().max < 1.0);
+        assert_eq!(rig.clip().points, points);
         for key in ["on", "sync", "multiply"] {
             rig.click(&format!("autoprops.lfo.{key}"));
         }
@@ -712,6 +732,24 @@ mod tests {
             rig.run(command, json!({"open": false}));
         }
         assert!(!rig.h.state().last_widgets.iter().any(|(id, _)| id.starts_with("autoedit.") || id.starts_with("autoprops.")));
+    }
+
+    #[test]
+    fn output_knobs_expose_the_fader_readout_and_numeric_travel() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut rig = Rig::with(Session::default(), 0.25);
+        rig.run("automation.add", json!({"target": {"type": "insert-volume", "insert": 1}}));
+        rig.run("automation.props", json!({"automation": 0}));
+        for (min, max) in [(0.4, 0.8), (0.8, 0.4)] {
+            rig.run("automation.range", json!({"automation": 0, "min": min, "max": max}));
+            for (name, level) in [("Min", min), ("Max", max)] {
+                let knob = rig.h.get_by_role_and_label(Role::Slider, name);
+                assert_eq!(knob.value().as_deref(), Some(if level == 0.4 { "-12.0 dB" } else { "+0.0 dB" }));
+                assert_eq!(knob.accesskit_node().numeric_value(), Some(level * 100.0));
+            }
+        }
     }
 
     #[test]

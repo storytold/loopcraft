@@ -8,12 +8,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use loopcraft_audio::ClickSound;
-use loopcraft_project::Project;
+use loopcraft_project::{PITCH_BEND, Project, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, index, missing, no_history, text};
-use crate::controllers::Switches;
+use crate::controllers::{GlobalLink, Switches};
 use crate::recopts::RecordOptions;
 use crate::scope::Scoped;
 use crate::{COMMANDS as ALL, Error, Result, Session, Theme, autosave, bounce, gridkeys, views, workspace};
@@ -34,7 +34,7 @@ pub const COMMANDS: &[Command] = &[
          metronome_track (0 = direct output, -1 = master, positive = mixer insert), \
          buffer_size (frames, 0 = device default), sample_rate (Hz, 0 = device default), ui_scale (0.5–2.5; null = the system's text scale), autosave_secs (5–3600), default_tempo (10–522), \
          default_template (what File > New starts from: basic or '' = the four-channel project, empty, a starter's title, or yours:<name> (or just the name) for a template of yours), \
-         midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_rack_preview (1–16: the MIDI channel whose keys play the channel rack's rows in turn from C4 (48); 0 = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), shortcuts, script_shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         always_piano_roll (a double-click on a pattern opens the piano roll even when the pattern is only steps), \n         piano_roll_at_click (a double-click on a pattern clip opens the piano roll at the pattern's bar under the pointer, else at its first bar), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling; null = as the system's own setting says)",
+         midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_rack_preview (1–16: the MIDI channel whose keys play the channel rack's rows in turn from C4 (48); 0 = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), global_links (controller links of every project: see controller.link), shortcuts, script_shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         always_piano_roll (a double-click on a pattern opens the piano roll even when the pattern is only steps), \n         piano_roll_at_click (a double-click on a pattern clip opens the piano roll at the pattern's bar under the pointer, else at its first bar), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling; null = as the system's own setting says)",
         set,
     ),
     no_history(cmd(
@@ -197,6 +197,10 @@ pub struct Prefs {
     /// MIDI remote control, output, master sync, external clock and time code (the Options menu's switches).
     #[serde(flatten)]
     pub controllers: Switches,
+    /// Controller links that work in every project (`controller.link` with `global`): one whose
+    /// target the open project lacks is skipped, and the project's own link on the same
+    /// controller wins.
+    pub global_links: Vec<GlobalLink>,
     /// Keyboard shortcuts that differ from the commands' own: command id to shortcut; empty is none.
     pub shortcuts: BTreeMap<String, String>,
     /// Keyboard shortcuts of the user's scripts (Tools ▸ Scripts): script name to shortcut. A
@@ -257,6 +261,7 @@ impl Default for Prefs {
             midi_output_port: String::new(),
             midi_rack_preview: 0,
             controllers: Switches::default(),
+            global_links: Vec::new(),
             shortcuts: BTreeMap::new(),
             script_shortcuts: BTreeMap::new(),
             hidden_toolbars: BTreeSet::new(),
@@ -670,6 +675,16 @@ impl Prefs {
         self.default_tempo = finite(self.default_tempo, defaults.default_tempo, 10.0, 522.0);
         self.midi_rack_preview = self.midi_rack_preview.min(16);
         self.controllers.timecode_fps = loopcraft_midi::sync::Rate::of(self.controllers.timecode_fps).fps();
+        // As `controller.link` keeps them: one parameter per controller and one controller per
+        // parameter (the last named wins), and none that a MIDI controller cannot drive.
+        let drivable = |global: &GlobalLink| {
+            let l = &global.link;
+            l.channel <= 15 && l.cc <= PITCH_BEND && !matches!(l.target, Target::ChannelPluginParam { .. } | Target::EffectPluginParam { .. })
+        };
+        for link in std::mem::take(&mut self.global_links).into_iter().filter(drivable) {
+            // Past the most kept, the rest are dropped.
+            let _full = crate::controllers::relink_global(&mut self.global_links, link);
+        }
         for name in [&mut self.output_device, &mut self.input_device, &mut self.midi_output_port, &mut self.default_template] {
             if name.chars().count() > MAX_NAME {
                 *name = name.chars().take(MAX_NAME).collect();
@@ -804,6 +819,21 @@ pub fn script_shortcut(name: &str) -> String {
 /// new start of the app would.
 pub fn reload() {
     store(None);
+}
+
+/// The controller links that work in every project ([`Prefs::global_links`]).
+pub fn global_links() -> Vec<GlobalLink> {
+    with(|prefs| prefs.global_links.clone())
+}
+
+/// Saves a global link edit independently of the open session's settings. A failed write
+/// leaves the edit in memory and returns a warning alongside the result.
+pub(crate) fn edit_global_links<T>(change: impl FnOnce(&mut Vec<GlobalLink>) -> Result<T>) -> Result<(T, Value)> {
+    let mut prefs = stored();
+    let result = change(&mut prefs.global_links)?;
+    let warning = save(&prefs).err().map(|e| format!("not saved: {e}"));
+    store(Some(prefs));
+    Ok((result, json!(warning)))
 }
 
 /// Whether the toolbar shows the group `id` (View ▸ Toolbars).
@@ -1831,6 +1861,7 @@ pub(crate) mod tests {
         let midi = json!({
             "midi_output_port": "Synth", "midi_rack_preview": 10, "midi_remote": true, "midi_output": true, "midi_sync": false,
             "midi_clock_in": true, "midi_timecode": true, "timecode_fps": 30,
+            "global_links": [{"channel": 1, "cc": 20, "target": {"type": "insert-volume", "insert": 0}}],
         });
         let installed = json!({"plugin_folders": [], "favorite_installed": ["clap:c:/p/keys.clap:keys"], "hidden_installed": []});
         for more in [recording, midi, installed, json!({"always_piano_roll": true, "piano_roll_at_click": true, "metronome_sound": "cowbell"})] {

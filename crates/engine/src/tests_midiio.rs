@@ -1337,6 +1337,18 @@ fn only_the_parts_chosen_come_into_a_project() {
     assert_eq!(s.view.midi_import.as_ref().unwrap().options.parts, Some(vec![1]));
     run(&mut s, "view.midiImport", json!({"split": "single"}));
     assert_eq!(s.view.midi_import.as_ref().unwrap().options.parts, None);
+
+    run(&mut s, "view.midiImport", json!({"path": path, "split": "byTrack"}));
+    run(&mut s, "view.midiImport", json!({"parts": [0, 2]}));
+    run(&mut s, "view.midiImport", json!({"tempo": false}));
+    assert_eq!(s.view.midi_import.as_ref().unwrap().options.parts, Some(vec![0, 2]));
+    run(&mut s, "view.midiImport", json!({"path": path, "mode": "newProject"}));
+    let shown = s.view.midi_import.as_ref().unwrap();
+    assert_eq!(shown.options.parts, None);
+    let mut params = json!(shown.options);
+    params["path"] = json!(shown.path);
+    run(&mut s, "file.importMidi", params);
+    assert_eq!(names(&s, 0), ["Bass", "Pad", "Lead"]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -86,8 +86,8 @@ Right-click a strip's name: **Rename…**, **Color…**, **Route selected channe
 selected in the rack goes to this track), **Route selected channels starting here** (the selected
 channels, in rack order, go to this track and the ones after it, one each: three channels from track 4
 go to tracks 4, 5 and 6; it is greyed out on the master or when the run would pass the last track),
-**Copy state to** (name, colour, level, pan, polarity, width and effects to another
-track; routing stays), **Reverse polarity**, **Stereo width**, **Render to audio file**, **Move left**, **Move right**,
+**Copy state to** (name, colour, level, pan, polarity, swap, width and effects to another
+track; routing stays), **Reverse polarity**, **Swap left and right**, **Stereo width**, **Render to audio file**, **Move left**, **Move right**,
 **Solo with its routing** (as <kbd>Alt</kbd>+click on the light), **Add track after**, **Save state…** and **Load state…** (a `.loopmix` file), **Reset**,
 **Delete track**, **Trim unused tracks**.
 
@@ -115,6 +115,11 @@ the render ends with an error and keeps no files. `mixer.renderTracks` with
 recordings of the same signal have opposite polarity, reversing one makes them add together. If the
 recordings are identical, aligned and at equal levels, reversing one makes them cancel to silence.
 A tick shows that polarity is reversed. The project saves this setting. Choose it again to turn it off.
+
+**Swap left and right** exchanges the track's two channels after its effects, before its width, level
+and pan, so pan still means the left and right of the screen. Use it to fix a stereo recording whose
+cables were crossed, or to make recorded panning match the picture. A tick shows it is on; the project,
+**Copy state to** and `.loopmix` files keep it, and `mixer.set` takes it as `swap`.
 
 **Stereo width** narrows or widens the track's stereo image before its level and pan: **Mono** sends
 the same signal to both sides, **100%** leaves it as it comes, and **150%** and **200%** raise the

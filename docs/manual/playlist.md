@@ -104,7 +104,7 @@ Click the small triangle at a clip's top right corner, or <kbd>Alt</kbd>+right-c
 | Slice at the playhead | Cuts the clip where the playhead is, when it is inside the clip |
 | Quantize start times | Moves the start of the clip, or of each selected clip, to the nearest snap line (default shortcut <kbd>Shift</kbd>+<kbd>Q</kbd>) |
 | Split selected at the playhead | Cuts every selected clip the playhead lies inside (<kbd>Ctrl</kbd>+<kbd>E</kbd>) |
-| Make unique | Gives a pattern clip its own copy of the pattern, or an audio clip its own sampler channel. Both samplers use the original WAV, so you can retune one placement independently. Unfreeze a frozen track first. |
+| Make unique | Gives a pattern clip its own copy of the pattern, an audio clip its own sampler channel. Both samplers use the original WAV, so you can retune one placement independently. An automation clip gets its own copy of the curve, to edit without changing the other clips of that curve. Unfreeze a frozen track first. |
 | Replace with full pattern | Choose another pattern. This clip stays in place and plays the replacement from its beginning for its full length. |
 | Replace pattern and keep trim | Choose another pattern. This clip keeps its position, source offset and length. A clip trimmed to its second bar plays the replacement's second bar. |
 | Group, Ungroup | With two or more clips selected: they then move, mute and delete as one while **Options ▸ Enable groups** is on |

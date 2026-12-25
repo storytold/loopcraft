@@ -1837,15 +1837,16 @@ fn dialog(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"open": false}));
     }
     let shown = s.view.midi_import.clone();
-    let path = match (text(p, "path"), &shown) {
+    let requested_path = text(p, "path");
+    let path = match (requested_path, &shown) {
         (Some(path), _) => path.to_string(),
         (None, Some(shown)) => shown.path.clone(),
         (None, None) => return Err(Error::BadParam("'path' is required".into())),
     };
     let kept = shown.filter(|shown| shown.path == path).map(|shown| shown.options);
     let mut o = kept.clone().unwrap_or_default().with(p)?;
-    // Split another way, the file has other parts: all of them are brought in again.
-    if kept.is_some_and(|kept| kept.split != o.split) && p.get("parts").is_none() {
+    // Opening a file again or changing its split starts with every part selected.
+    if p.get("parts").is_none() && (requested_path.is_some() || kept.is_some_and(|kept| kept.split != o.split)) {
         o.parts = None;
     }
     let smf = load(&path)?;

@@ -321,6 +321,8 @@ impl Project {
                 clip.points.sort_by_key(|point| point.tick);
                 r.say("automation points out of order were sorted", 1);
             }
+            r.float(&mut clip.min, (0.0, 1.0), 0.0, "an automation minimum out of range was brought into it");
+            r.float(&mut clip.max, (0.0, 1.0), 1.0, "an automation maximum out of range was brought into it");
             let lfo = &mut clip.lfo;
             r.float(&mut lfo.beats, LFO_BEAT_RANGE, 1.0, "an LFO setting out of its range was brought into it");
             r.float(&mut lfo.hz, LFO_HZ_RANGE, 2.0, "an LFO setting out of its range was brought into it");

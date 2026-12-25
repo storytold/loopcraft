@@ -499,9 +499,11 @@ fn head_menu(app: &mut LoopcraftApp, resp: &Response, i: usize) {
             });
         });
         widgets::submenu(app, ui, &format!("{menu}.copyTo"), "Copy state to", &entry);
-        let polarity = widgets::MenuRow::new("Reverse polarity").mark(widgets::Mark::Tick(ins.invert));
-        if widgets::menu_entry(app, ui, &menu, "polarity", "Reverse polarity", polarity, true) {
-            picked = Some(("mixer.set", json!({"insert": i, "invert": !ins.invert})));
+        for (id, label, key, on) in [("polarity", "Reverse polarity", "invert", ins.invert), ("swap", "Swap left and right", "swap", ins.swap)] {
+            let row = widgets::MenuRow::new(label).mark(widgets::Mark::Tick(on));
+            if widgets::menu_entry(app, ui, &menu, id, label, row, true) {
+                picked = Some(("mixer.set", json!({"insert": i, key: !on})));
+            }
         }
         let entry = widgets::sub_menu(ui, "Stereo width", |ui| {
             for (label, width) in [("Mono", 0.0), ("50%", 0.5), ("100%", 1.0), ("150%", 1.5), ("200%", 2.0)] {
@@ -1146,6 +1148,15 @@ mod tests {
         click(&mut h, "mixer.2.menu.soloWithItsRouting", Modifiers::NONE);
         assert_eq!(solos(&h), [1, 2]);
         run(&mut h, "mixer.routeTo", json!({"insert": 1, "to": 0}));
+        // The same menu ticks the swap of the track's sides on and off.
+        for on in [true, false] {
+            for pressed in [true, false] {
+                h.event(Event::PointerButton { pos: head, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            }
+            h.run_steps(3);
+            click(&mut h, "mixer.2.menu.swap", Modifiers::NONE);
+            assert_eq!(h.state().session.project.mixer[2].swap, on);
+        }
 
         // With more tracks than fit, a newly selected one scrolls into view; the master stays put.
         let master = rect(&h, "mixer.0.select");
