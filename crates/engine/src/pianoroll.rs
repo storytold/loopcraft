@@ -990,8 +990,9 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     let sounding: BTreeSet<_> = before.attacks.iter().map(|(_, e)| e.channel).collect();
     let mut cut_channels = BTreeSet::new();
     for &source in &sounding {
-        for peer in 0..off.len() {
-            if source != peer && (channel::cuts(&off, source, peer) || channel::cuts(&off, peer, source)) {
+        // A muted peer starts no voice. A channel whose Cut matches its own Cut by, or a mono one, cuts itself.
+        for peer in (0..off.len()).filter(|&peer| !off[peer].muted) {
+            if channel::cuts(&off, source, peer) || channel::cuts(&off, peer, source) {
                 cut_channels.extend([source, peer]);
             }
         }
@@ -1032,7 +1033,8 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(pat) = project.patterns.get(*index) else { continue };
             for (&id, notes) in &pat.notes {
                 let Some(row) = off.iter().position(|c| c.id == id) else { continue };
-                if !cut_channels.contains(&row) && off[row].settings.layer.is_empty() {
+                // Playback skips a muted or unsoloed row before triggering its notes.
+                if !project.channel_audible(row) || (!cut_channels.contains(&row) && off[row].settings.layer.is_empty()) {
                     continue;
                 }
                 let placed = |channels: &[Channel], notes: &[Note]| heard(channels, row, id, [(notes, *origin, range.clone())], swing, ms);
@@ -1057,13 +1059,13 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         let frames = |(trigger, delay): (f64, f64)| (trigger, (delay / tpf).floor());
         // Each onset can round by one tick and truncate its trigger and step delay.
         let pad = 2.0 + 4.0 * tpf;
-        for &(at, source, original, written) in &attacks {
+        for (i, &(at, source, original, written)) in attacks.iter().enumerate() {
             if original == written {
                 continue;
             }
             let first = attacks.partition_point(|e| e.0 < at - pad);
-            for &(_, peer, peer_original, peer_written) in attacks[first..].iter().take_while(|e| e.0 <= at + pad) {
-                if source != peer
+            for (j, &(_, peer, peer_original, peer_written)) in attacks.iter().enumerate().skip(first).take_while(|(_, e)| e.0 <= at + pad) {
+                if i != j
                     && ((channel::cuts(&off, source, peer) && !same_frame_side(tpf, frames(original), frames(written), peer_original, peer_written))
                         || (channel::cuts(&off, peer, source) && !same_frame_side(tpf, frames(peer_original), frames(peer_written), original, written)))
                 {
@@ -1123,6 +1125,15 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                 })
                 .collect();
             if placed.iter().any(|(index, ..)| *index == pattern) {
+                // An audio clip's voice starts before the block's notes, but after the arpeggiator queued its steps.
+                // shortcut: refuses any audible audio clip in the cut group; compare its start with the moved attacks if that proves too strict.
+                let cut_audio = clips.iter().filter(audible).filter(|c| c.len > 0 && c.start < playback_end).any(|c| {
+                    matches!(c.source, ClipSource::Audio { channel } if project.channels.iter().position(|o| o.id == channel)
+                        .is_some_and(|row| cut_channels.contains(&row) && project.channel_audible(row)))
+                });
+                if cut_audio {
+                    return Err(bad(format!("writing channel {ch}'s arpeggio could change which audio clips its cut group stops")));
+                }
                 for ms in speeds() {
                     check_cuts(&placed, ms)?;
                 }
@@ -2522,6 +2533,54 @@ mod tests {
         run(&mut s, "channel.select", json!({"channel": arp}));
         // E cuts the second Pluck one frame after it starts. Simultaneous attacks would let it ring.
         assert_pattern_write_refused(s, 6000);
+    }
+
+    #[test]
+    fn write_arpeggio_ignores_a_muted_cut_group_peer() {
+        let mut s = pitched(&[(0, 96, 60), (0, 96, 64), (0, 96, 67)], json!({"arp": "up", "arp_gate": 0.5, "cut": 1}));
+        let arp = s.channel;
+        run(&mut s, "channel.add", json!({"kind": "pluck"}));
+        run(&mut s, "channel.settings", json!({"cut_by": 1}));
+        run(&mut s, "note.add", json!({"key": 72, "start": 24, "len": 96}));
+        let peer = s.channel;
+        s.edit().channels[peer].muted = true;
+        s.edit().tempo = 120.0;
+        s.with_renderer(|r| r.set_sample_rate(48000.0));
+        run(&mut s, "pianoRoll.writeArpeggio", json!({"channel": arp}));
+    }
+
+    #[test]
+    fn write_arpeggio_preserves_a_channel_cutting_itself() {
+        let s = pitched(&[(0, 96, 60), (0, 96, 64), (0, 96, 67), (24, 12, 72)], json!({"arp": "up", "arp_gate": 0.5, "cut": 1, "cut_by": 1}));
+        // E cuts the tick-24 note one frame after it starts. Simultaneous attacks would let it ring.
+        assert_pattern_write_refused(s, 6000);
+    }
+
+    #[test]
+    fn write_arpeggio_preserves_cuts_of_audio_clips() {
+        let mut s = pitched(&[(0, 96, 60), (0, 96, 64), (0, 96, 67)], json!({"arp": "up", "arp_gate": 0.5, "cut": 1, "offset": 1}));
+        s.edit().tempo = 120.0;
+        s.with_renderer(|r| r.set_sample_rate(48000.0));
+        let write = json!({"channel": s.channel, "pattern": s.pattern});
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        s.add_sample("held", loopcraft_dsp::AudioBuffer { sample_rate: 48000, channels: vec![vec![0.25; 48000]] });
+        run(&mut s, "channel.add", json!({"kind": "sampler"}));
+        run(&mut s, "channel.settings", json!({"cut_by": 1}));
+        let sampler = s.channel;
+        s.edit().channels[sampler].plugin.sample = "held".into();
+        let source = ClipSource::Audio { channel: s.project.channels[sampler].id };
+        s.edit().clips.push(loopcraft_project::Clip { track: 1, start: 24, len: 96, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+        let render = |s: &Session| render_arpeggio_at(s, loopcraft_audio::PlayMode::Song, 128, 48000.0, 7024);
+        let before = render(&s);
+        assert!(before[6000 * 2..].iter().any(|x| x.abs() > 0.001));
+        let project = s.project.clone();
+        assert!(matches!(s.execute("pianoRoll.writeArpeggio", &write), Err(Error::BadParam(_))));
+        assert_eq!(*s.project, *project);
+        assert_eq!(render(&s), before);
+
+        // A muted sampler starts no voice to cut.
+        s.edit().channels[sampler].muted = true;
+        run(&mut s, "pianoRoll.writeArpeggio", write);
     }
 
     #[test]
