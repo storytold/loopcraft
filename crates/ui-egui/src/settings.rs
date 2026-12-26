@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use craft::audio::ui::meter::{LevelMeter, MeterZones};
-use craft::behavior::{Axis, ColumnWidth, DragModifier, DragModifiers, EditEvent, MotionMode};
+use craft::behavior::{Axis, ColumnWidth, DragModifier, DragModifiers, EditEvent, MotionMode, NavShape};
 use craft::keymap::{CommandRef, Trigger};
 use craft::menu::shortcuts::{BindingEdit, DialogState, Options, ShortcutsPage};
 use craft::theme::Contrast;
@@ -1598,7 +1598,7 @@ fn wallpaper_source(app: &mut LoopcraftApp, ui: &mut Ui) {
         .map(|(name, value)| (name.to_string(), json!(value)));
     let hint = "Which tool's colours to wear";
     choice_row(app, ui, "settings.theme.source", "Color source", "wallpaper_source", &current, &sources, hint);
-    ui.label(t::wallpaper::status());
+    ui.label(t::wallpaper::status(app.session.prefs().wallpaper_source));
 }
 
 /// The themes as miniatures, each in its own colours; the chosen one is outlined. A pick
@@ -1625,6 +1625,8 @@ fn theme_page(app: &mut LoopcraftApp, ui: &mut Ui) {
         .automation_key("settings.theme.list")
         .show(ui, |ui, _| {
             let picked = RadioGroup::new("Theme", Bind::given(current))
+                // The chips wrap in rows: Up and Down go to the chip above or below.
+                .nav(NavShape::Spatial)
                 .show(ui, |ui, _| {
                     for row in THEMES.chunks(3) {
                         Row::new().fill_width().show(ui, |ui, _| {
@@ -1680,6 +1682,24 @@ mod tests {
         rig.click("settings.theme.mint");
         rig.frames(3);
         assert_eq!(rig.app().session.view.theme, Theme::Mint);
+    }
+
+    #[test]
+    fn the_arrows_walk_the_theme_grid_and_keep_the_chip_in_view() {
+        let mut rig = Rig::with(loopcraft_engine::Session::default(), 0.1);
+        rig.run("options.theme", json!({}));
+        rig.frames(3);
+        rig.send("ui.focus", json!({"id": "settings.theme.charcoal"}));
+        rig.frames(3);
+        // Three rows down the first column, then one to the right.
+        for key in [egui::Key::ArrowDown, egui::Key::ArrowDown, egui::Key::ArrowDown, egui::Key::ArrowRight, egui::Key::Enter] {
+            rig.h.key_down(key);
+            rig.h.key_up(key);
+            rig.frames(4);
+        }
+        assert_eq!(rig.app().session.view.theme, Theme::Mint);
+        let (list, chip) = (rig.rect("settings.theme.list"), rig.rect("settings.theme.mint"));
+        assert!(list.expand(1.0).contains_rect(chip), "{chip:?} in {list:?}");
     }
 
     #[test]

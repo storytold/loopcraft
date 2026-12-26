@@ -239,7 +239,7 @@ window is covered step by step in the [user manual](docs/manual/README.md).
 - **Browser.** Add your own folders, preview files with a click, drag sounds, instruments and effects
   where you want them, star favourites, tag files and search everything. The sampler reads WAV, AIFF,
   FLAC, MP3, Ogg Vorbis, AAC/M4A, ALAC and CAF.
-- **Look and layout.** Eleven themes, interface scale, trimmable toolbars, and
+- **Look and layout.** Eleven built-in themes plus Match wallpaper, interface scale, trimmable toolbars, and
   a tiled desk whose windows float from their title bars, or a layout where windows float over the workspace.
 - **Keyboard and screen readers.** Tab, the arrows and Ctrl+F6 reach every control; every control tells
   a screen reader its role, name and value. High contrast, reduce motion and interface scale follow the

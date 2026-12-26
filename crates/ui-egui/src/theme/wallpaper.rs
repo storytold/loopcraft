@@ -1,6 +1,7 @@
 //! The wallpaper theme: the palette a tool made from the wallpaper (matugen, pywal, wallust), as
 //! a theme, read again when its file changes.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
@@ -24,15 +25,10 @@ fn candidates(source: WallpaperSource, data: Option<&Path>, cache: Option<&Path>
     all.into_iter().filter(|(tool, _)| source == Auto || source == *tool).filter_map(|(tool, path)| path.map(|path| (tool, path))).collect()
 }
 
-fn here() -> Vec<(WallpaperSource, PathBuf)> {
+fn here(source: WallpaperSource) -> Vec<(WallpaperSource, PathBuf)> {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let cache = var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|home| home.join(".cache")));
-    candidates(
-        loopcraft_engine::prefs::wallpaper_source(),
-        loopcraft_engine::autosave::matugen_theme_file().as_deref(),
-        cache.as_deref(),
-        var("PYWAL_CACHE_DIR").as_deref(),
-    )
+    candidates(source, loopcraft_engine::autosave::matugen_theme_file().as_deref(), cache.as_deref(), var("PYWAL_CACHE_DIR").as_deref())
 }
 
 /// `#rrggbb`.
@@ -183,52 +179,84 @@ fn parsed(tool: WallpaperSource, bytes: &[u8]) -> Option<(Arc<ThemeDef>, bool)> 
     Some((Arc::new(theme), dark))
 }
 
+/// A palette file as it was last seen: its tool, path, time and size.
+type Stamp = (WallpaperSource, PathBuf, SystemTime, u64);
+
+/// The theme in the file at `path`, reading no more than a palette can be.
+fn load(tool: WallpaperSource, path: &Path) -> Option<(Arc<ThemeDef>, bool)> {
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    parsed(tool, &bytes)
+}
+
 /// What is shown, and the file it came from.
 #[derive(Default)]
 struct Watched {
     looked: Option<Instant>,
     asked: Vec<(WallpaperSource, PathBuf)>,
-    /// The file being worn: its tool, path, time and size.
-    file: Option<(WallpaperSource, PathBuf, SystemTime, u64)>,
+    /// The file being worn.
+    file: Option<Stamp>,
     def: Option<(Arc<ThemeDef>, bool)>,
+    /// The newest file that could not be read at the last look.
+    broken: Option<PathBuf>,
     revision: u64,
 }
 
 impl Watched {
-    /// Wears the newest of `candidates`, reading it when it is another file or has changed. A file
-    /// that does not parse (half written, say) keeps the colours already shown from it; no file
-    /// drops them.
+    /// Wears the newest of `candidates` that can be read. A file already worn that stops parsing
+    /// (half written, say) keeps the colours shown from it, another one that does not parse is
+    /// passed over, and either is tried again at the next look. No usable file drops the colours.
     fn look(&mut self, candidates: Vec<(WallpaperSource, PathBuf)>) {
-        let newest = candidates
+        let mut found: Vec<Stamp> = candidates
             .iter()
             .filter_map(|(tool, path)| {
                 let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
                 Some((*tool, path.clone(), meta.modified().ok()?, meta.len()))
             })
-            .max_by_key(|(_, _, time, _)| *time);
+            .collect();
+        // Stable: of two written at once, the first asked for wins.
+        found.sort_by_key(|(_, _, time, _)| std::cmp::Reverse(*time));
         self.asked = candidates;
-        if newest == self.file {
-            return;
+        self.broken = None;
+        for stamp in found {
+            if self.file.as_ref() == Some(&stamp) {
+                return;
+            }
+            let (tool, path, ..) = &stamp;
+            if let Some(def) = load(*tool, path) {
+                self.def = Some(def);
+                self.file = Some(stamp);
+                self.revision = self.revision.wrapping_add(1);
+                return;
+            }
+            self.broken.get_or_insert_with(|| path.clone());
+            if self.file.as_ref().is_some_and(|worn| worn.1 == *path) {
+                return;
+            }
         }
-        let same_path = newest.as_ref().map(|f| &f.1) == self.file.as_ref().map(|f| &f.1);
-        if !same_path {
-            self.def = None;
-        }
-        self.file = newest;
-        self.revision = self.revision.wrapping_add(1);
-        let Some((tool, path, _, len)) = &self.file else { return };
-        if *len <= MAX_BYTES
-            && let Some(def) = std::fs::read(path).ok().and_then(|bytes| parsed(*tool, &bytes))
-        {
-            self.def = Some(def);
+        self.file = None;
+        if self.def.take().is_some() {
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
     fn status(&self) -> String {
-        match &self.file {
-            Some((_, path, ..)) if self.def.is_some() => format!("Colors from {}", path.display()),
-            Some((_, path, ..)) => format!("Cannot read {}", path.display()),
-            None => {
+        match (&self.file, &self.broken) {
+            (Some((_, worn, ..)), Some(broken)) if worn == broken => {
+                format!("Cannot read {}: keeping the colors last read from it", broken.display())
+            }
+            (Some((_, worn, ..)), Some(broken)) => format!("Cannot read {}. Colors from {}", broken.display(), worn.display()),
+            (Some((_, worn, ..)), None) => format!("Colors from {}", worn.display()),
+            (None, Some(broken)) => format!("Cannot read {}", broken.display()),
+            (None, None) if self.asked.is_empty() => "No palette files can be read here".to_string(),
+            (None, None) => {
                 let wanted: Vec<String> = self.asked.iter().map(|(_, path)| path.display().to_string()).collect();
                 format!("No palette found. Looked for {}", wanted.join(", "))
             }
@@ -238,10 +266,14 @@ impl Watched {
 
 static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
 
-fn watched<R>(read: impl FnOnce(&Watched) -> R) -> R {
+fn watched<R>(source: WallpaperSource, read: impl FnOnce(&Watched) -> R) -> R {
+    // The web has no files to watch, and no `Instant` either.
+    if cfg!(target_arch = "wasm32") {
+        return read(&Watched::default());
+    }
     let mut held = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
     let watched = held.get_or_insert_with(Watched::default);
-    let wanted = here();
+    let wanted = here(source);
     if wanted != watched.asked || watched.looked.is_none_or(|at| at.elapsed() >= super::WALLPAPER_POLL) {
         watched.looked = Some(Instant::now());
         watched.look(wanted);
@@ -249,17 +281,17 @@ fn watched<R>(read: impl FnOnce(&Watched) -> R) -> R {
     read(watched)
 }
 
-pub(crate) fn current() -> Option<(Arc<ThemeDef>, bool)> {
-    watched(|w| w.def.clone())
+pub(crate) fn current(source: WallpaperSource) -> Option<(Arc<ThemeDef>, bool)> {
+    watched(source, |w| w.def.clone())
 }
 
-pub(crate) fn revision() -> u64 {
-    watched(|w| w.revision)
+pub(crate) fn revision(source: WallpaperSource) -> u64 {
+    watched(source, |w| w.revision)
 }
 
 /// Where the colours come from, for the settings page.
-pub(crate) fn status() -> String {
-    watched(Watched::status)
+pub(crate) fn status(source: WallpaperSource) -> String {
+    watched(source, Watched::status)
 }
 
 #[cfg(test)]
@@ -311,5 +343,35 @@ mod tests {
         assert!(Arc::ptr_eq(&watched.def.as_ref().unwrap().0, &light), "a broken file keeps what was shown");
         watched.look(candidates(WallpaperSource::Matugen, Some(&data), Some(&cache), None));
         assert!(watched.def.as_ref().unwrap().1, "the source picked, though older");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_reported_passed_over_and_tried_again() {
+        let dir = crate::rig::sandbox("wallpaper-broken");
+        let (data, cache) = (dir.join("matugen-theme.json"), dir.join("cache"));
+        std::fs::create_dir_all(cache.join("wal")).unwrap();
+        let wal = cache.join("wal/colors.json");
+        let at = |path: &Path, bytes: &[u8], seconds: u64| {
+            std::fs::write(path, bytes).unwrap();
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
+        };
+        let files = || candidates(WallpaperSource::Auto, Some(&data), Some(&cache), None);
+        let good = pywal("#101418", "#d8dee9", "#5e81ac");
+        let broken = vec![b' '; good.len()];
+        at(&data, super::super::CHARCOAL_FILE, 1000);
+        at(&wal, &broken, 2000);
+        let mut watched = Watched::default();
+        watched.look(files());
+        assert!(watched.def.is_some(), "the older provider is worn");
+        assert!(watched.status().starts_with("Cannot read") && watched.status().contains("Colors from"));
+        // Same time and size, now whole: read again all the same.
+        at(&wal, &good, 2000);
+        watched.look(files());
+        assert!(watched.status().starts_with("Colors from") && watched.status().contains("wal"));
+        let worn = watched.revision;
+        at(&wal, &vec![b' '; MAX_BYTES as usize + 1], 3000);
+        watched.look(files());
+        assert!(watched.status().contains("keeping the colors"));
+        assert_eq!(watched.revision, worn, "nothing changed on screen");
     }
 }

@@ -198,6 +198,20 @@ wallust writes no `colors.json` of its own. Copy
 loopcraft = { template = 'loopcraft.json', target = '~/.cache/wallust/colors.json' }
 ```
 
+Where `XDG_CACHE_HOME` is set, LoopCraft looks there instead of `~/.cache`: put that folder in
+`target`.
+
+For matugen, copy [`matugen-theme.json.template`](../matugen-theme.json.template) to
+`~/.config/matugen/templates/loopcraft.json` and add to matugen's `config.toml`:
+
+```toml
+[templates.loopcraft]
+input_path = "~/.config/matugen/templates/loopcraft.json"
+output_path = "~/.local/share/loopcraft/matugen-theme.json"
+```
+
+The output goes in the [user data folder](troubleshooting.md), which `XDG_DATA_HOME` moves.
+
 ![LoopCraft in the Light theme with the settings window on its Theme tab](images/theme-light.png)
 
 ## Names in other scripts

@@ -129,7 +129,8 @@ pub fn motion(prefs: &Prefs) -> MotionChoice {
 /// no tooltips, and the app-wide looks (the drag badge's landing edge, the desk meter, the
 /// sequencer transport). Contrast, motion and scale the user left unset follow the system's.
 pub fn root_env(prefs: &Prefs, base: RootEnv) -> RootEnv {
-    let (theme, dark) = library(prefs.theme);
+    // The palette source is the one of the preferences given, not of the stored ones.
+    let (theme, dark) = if prefs.theme == Theme::Wallpaper { wallpaper_theme(prefs.wallpaper_source) } else { library(prefs.theme) };
     let mut env = base
         .mode(if dark { ModeChoice::Dark } else { ModeChoice::Light })
         .contrast(match prefs.high_contrast {
@@ -148,7 +149,7 @@ pub fn root_env(prefs: &Prefs, base: RootEnv) -> RootEnv {
     if let Some(theme) = theme {
         env = env.library_theme(theme);
     }
-    env.values.set(Shown(prefs.theme, if prefs.theme == Theme::Wallpaper { wallpaper::revision() } else { 0 }));
+    env.values.set(Shown(prefs.theme, if prefs.theme == Theme::Wallpaper { wallpaper::revision(prefs.wallpaper_source) } else { 0 }));
     // Enter in a number field first ends the typing; the next one answers the dialog around it.
     env.values.set(NumberEnter::EndsEdit);
     // Escape in a field gives the keyboard back to the window (the typing keyboard, the shortcuts), as it always did.
@@ -334,8 +335,13 @@ fn library(theme: Theme) -> (Option<Arc<ThemeDef>>, bool) {
         Theme::Graphite => (GRAPHITE.get_or_init(|| parsed(GRAPHITE_FILE)).clone(), true),
         Theme::Sand => (SAND.get_or_init(|| parsed(SAND_FILE)).clone(), false),
         Theme::Mint => (MINT.get_or_init(|| parsed(MINT_FILE)).clone(), false),
-        Theme::Wallpaper => wallpaper::current().map_or_else(|| library(Theme::Charcoal), |(def, dark)| (Some(def), dark)),
+        Theme::Wallpaper => wallpaper_theme(loopcraft_engine::prefs::wallpaper_source()),
     }
+}
+
+/// The palette `source` made, or Charcoal where there is none to read.
+fn wallpaper_theme(source: loopcraft_engine::WallpaperSource) -> (Option<Arc<ThemeDef>>, bool) {
+    wallpaper::current(source).map_or_else(|| library(Theme::Charcoal), |(def, dark)| (Some(def), dark))
 }
 
 /// How often a window wearing the wallpaper theme looks for new colours.
