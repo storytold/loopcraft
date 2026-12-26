@@ -2116,7 +2116,7 @@ impl eframe::App for LoopcraftApp {
             self.send_program_changes();
             self.record_pass();
             self.keyboards();
-            self.midi_output();
+            self.midi_output(self.now);
             self.record_audio();
             plugin::follow_windows(self);
             let outputs = self.settings.outputs;

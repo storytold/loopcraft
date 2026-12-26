@@ -209,6 +209,11 @@ impl State {
         }
     }
 
+    /// Whether the MIDI output still holds messages for their time.
+    pub fn midi_waiting(&self) -> bool {
+        self.midi_out.as_ref().is_some_and(|host| host.waiting())
+    }
+
     /// Sends messages to another MIDI output port, leaving the open one as it is.
     pub fn midi_send_to(&mut self, port: &str, messages: &[Vec<u8>]) -> Result<(), String> {
         self.midi_out.as_mut().map_or(Ok(()), |host| host.send_to(port, messages))
@@ -232,8 +237,8 @@ pub(crate) fn apply_midi_output(app: &mut LoopcraftApp, port: &str) {
     if app.settings.midi_out_applied.as_deref() == Some(port) {
         return;
     }
+    app.release_midi_notes();
     let Some(midi) = app.settings.midi_out.as_mut() else { return };
-    app.controllers.release_output_notes(midi.as_mut());
     app.session.controllers.available_output = match midi.open(port) {
         Ok(()) => midi.ports().into_iter().find(|name| !port.is_empty() && name == port),
         Err(e) => {
@@ -241,6 +246,8 @@ pub(crate) fn apply_midi_output(app: &mut LoopcraftApp, port: &str) {
             None
         }
     };
+    // An audio callback may have started the sync again while the port was opened, on the old one.
+    app.session.with_renderer(|r| r.restart_midi_sync());
     app.settings.midi_out_applied = Some(port.to_owned());
 }
 
