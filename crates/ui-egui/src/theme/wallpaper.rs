@@ -179,21 +179,15 @@ fn parsed(tool: WallpaperSource, bytes: &[u8]) -> Option<(Arc<ThemeDef>, bool)> 
     Some((Arc::new(theme), dark))
 }
 
-/// A palette file as it was last seen: its tool, path, time and size.
-type Stamp = (WallpaperSource, PathBuf, SystemTime, u64);
-
-/// The theme in the file at `path`, reading no more than a palette can be.
-fn load(tool: WallpaperSource, path: &Path) -> Option<(Arc<ThemeDef>, bool)> {
-    let file = std::fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+/// The bytes of the file at `path`, no more than a palette can be.
+fn read(path: &Path) -> Option<Vec<u8>> {
+    // Asked of the path first: opening a pipe would wait for its writer.
+    if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return None;
-    }
-    parsed(tool, &bytes)
+    std::fs::File::open(path).ok()?.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_BYTES).then_some(bytes)
 }
 
 /// What is shown, and the file it came from.
@@ -201,8 +195,8 @@ fn load(tool: WallpaperSource, path: &Path) -> Option<(Arc<ThemeDef>, bool)> {
 struct Watched {
     looked: Option<Instant>,
     asked: Vec<(WallpaperSource, PathBuf)>,
-    /// The file being worn.
-    file: Option<Stamp>,
+    /// The file being worn and what it held: dates are no proof (a Nix store file has none).
+    file: Option<(PathBuf, Vec<u8>)>,
     def: Option<(Arc<ThemeDef>, bool)>,
     /// The newest file that could not be read at the last look.
     broken: Option<PathBuf>,
@@ -214,30 +208,30 @@ impl Watched {
     /// (half written, say) keeps the colours shown from it, another one that does not parse is
     /// passed over, and either is tried again at the next look. No usable file drops the colours.
     fn look(&mut self, candidates: Vec<(WallpaperSource, PathBuf)>) {
-        let mut found: Vec<Stamp> = candidates
+        let mut found: Vec<(SystemTime, WallpaperSource, PathBuf)> = candidates
             .iter()
             .filter_map(|(tool, path)| {
                 let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
-                Some((*tool, path.clone(), meta.modified().ok()?, meta.len()))
+                Some((meta.modified().ok()?, *tool, path.clone()))
             })
             .collect();
         // Stable: of two written at once, the first asked for wins.
-        found.sort_by_key(|(_, _, time, _)| std::cmp::Reverse(*time));
+        found.sort_by_key(|(time, ..)| std::cmp::Reverse(*time));
         self.asked = candidates;
         self.broken = None;
-        for stamp in found {
-            if self.file.as_ref() == Some(&stamp) {
+        for (_, tool, path) in found {
+            let bytes = read(&path);
+            if bytes.is_some() && self.file.as_ref().is_some_and(|(worn, held)| *worn == path && Some(held) == bytes.as_ref()) {
                 return;
             }
-            let (tool, path, ..) = &stamp;
-            if let Some(def) = load(*tool, path) {
+            if let Some((def, bytes)) = bytes.and_then(|bytes| Some((parsed(tool, &bytes)?, bytes))) {
                 self.def = Some(def);
-                self.file = Some(stamp);
+                self.file = Some((path, bytes));
                 self.revision = self.revision.wrapping_add(1);
                 return;
             }
             self.broken.get_or_insert_with(|| path.clone());
-            if self.file.as_ref().is_some_and(|worn| worn.1 == *path) {
+            if self.file.as_ref().is_some_and(|(worn, _)| *worn == path) {
                 return;
             }
         }
@@ -249,11 +243,11 @@ impl Watched {
 
     fn status(&self) -> String {
         match (&self.file, &self.broken) {
-            (Some((_, worn, ..)), Some(broken)) if worn == broken => {
+            (Some((worn, _)), Some(broken)) if worn == broken => {
                 format!("Cannot read {}: keeping the colors last read from it", broken.display())
             }
-            (Some((_, worn, ..)), Some(broken)) => format!("Cannot read {}. Colors from {}", broken.display(), worn.display()),
-            (Some((_, worn, ..)), None) => format!("Colors from {}", worn.display()),
+            (Some((worn, _)), Some(broken)) => format!("Cannot read {}. Colors from {}", broken.display(), worn.display()),
+            (Some((worn, _)), None) => format!("Colors from {}", worn.display()),
             (None, Some(broken)) => format!("Cannot read {}", broken.display()),
             (None, None) if self.asked.is_empty() => "No palette files can be read here".to_string(),
             (None, None) => {
@@ -373,5 +367,9 @@ mod tests {
         watched.look(files());
         assert!(watched.status().contains("keeping the colors"));
         assert_eq!(watched.revision, worn, "nothing changed on screen");
+        // Other colours in a file of the same date and length (as in a Nix store).
+        at(&wal, &pywal("#181410", "#d8dee9", "#5e81ac"), 2000);
+        watched.look(files());
+        assert_eq!(watched.revision, worn + 1);
     }
 }
