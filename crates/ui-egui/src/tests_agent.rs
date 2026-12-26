@@ -811,6 +811,102 @@ fn presets_of_ones_own_are_saved_asked_about_loaded_renamed_and_deleted_in_the_p
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Guards File ▸ Save as template… asking before it replaces a template of the user's, as Save
+/// preset… does: a name that makes the same file (whatever its case) asks first, Cancel keeps the
+/// old one and Replace writes the new.
+#[test]
+fn a_template_name_in_use_is_asked_about_before_it_is_replaced() {
+    use loopcraft_engine::bounce;
+    let mut rig = rig(bare());
+    let tempo = |name: &str| bounce::template_taken(name).and_then(|own| bounce::own_template(&own)).map(|project| project.tempo);
+    let save = |rig: &mut Rig, name: &str| {
+        choose(rig, &["menu.file", "menu.file.saveAsTemplate"]);
+        assert!(rig.has("prompt.text"), "the name is asked for");
+        rig.text(name);
+        rig.key("Enter");
+    };
+    rig.run("transport.tempo", json!({"bpm": 87}));
+    save(&mut rig, "Jam");
+    assert_eq!((bounce::templates(), rig.has("confirm.replace")), (vec!["Jam".to_string()], false), "{}", rig.app().status);
+
+    rig.run("transport.tempo", json!({"bpm": 120}));
+    save(&mut rig, "jam");
+    assert!(rig.has("confirm.replace") && rig.has("confirm.cancel"));
+    rig.key("Escape");
+    assert_eq!((bounce::templates().len(), tempo("Jam")), (1, Some(87.0)), "Cancel kept the first");
+    save(&mut rig, "jam");
+    rig.click("confirm.replace");
+    assert_eq!((bounce::templates().len(), tempo("Jam")), (1, Some(120.0)), "{}", rig.app().status);
+}
+
+/// Guards the Replace template? question naming the template it replaces and replacing only that
+/// one, with the project that was open when it asked.
+#[test]
+fn the_template_replace_asks_about_is_the_one_named_and_the_project_is_the_one_asked_with() {
+    use loopcraft_engine::bounce;
+    let dir = sandbox("template-shown");
+    let mut rig = rig(bare());
+    let tempo = |name: &str| bounce::own_template(name).map(|project| project.tempo);
+    let ask = |rig: &mut Rig, name: &str| {
+        choose(rig, &["menu.file", "menu.file.saveAsTemplate"]);
+        rig.text(name);
+        rig.key("Enter");
+        assert!(rig.has("confirm.replace"), "{}", rig.app().status);
+    };
+    rig.run("transport.tempo", json!({"bpm": 87}));
+    rig.run("file.saveAsTemplate", json!({"name": "A_B"}));
+    // A name that makes the same file is asked about by the name of the template it replaces.
+    ask(&mut rig, "A/B");
+    assert!(
+        egui_kittest::kittest::Queryable::query_by_label_contains(&*rig.h, "a template called \"A_B\"").is_some(),
+        "the question names the template it replaces"
+    );
+    rig.key("Escape");
+
+    // The project changed while it asked: Replace saves nothing.
+    rig.run("transport.tempo", json!({"bpm": 120}));
+    ask(&mut rig, "a_b");
+    rig.run("transport.tempo", json!({"bpm": 140}));
+    rig.click("confirm.replace");
+    assert_eq!((bounce::templates(), tempo("A_B")), (vec!["A_B".to_string()], Some(87.0)), "{}", rig.app().status);
+    assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
+
+    // Replace replaces the template it named, though one spelled as typed came while it asked
+    // (where the folder tells case apart).
+    ask(&mut rig, "a_b");
+    let (named, other) = (
+        dir.join("templates").join(format!("A_B.{}", loopcraft_engine::PROJECT_EXTENSION)),
+        dir.join("templates").join(format!("a_b.{}", loopcraft_engine::PROJECT_EXTENSION)),
+    );
+    // Only where it is another file: where case is ignored the two names are one file.
+    if !other.exists() {
+        std::fs::copy(&named, &other).unwrap();
+    }
+    rig.click("confirm.replace");
+    assert_eq!(tempo("A_B"), Some(140.0), "{}", rig.app().status);
+    if bounce::templates().len() == 2 {
+        assert_eq!(tempo("a_b"), Some(87.0), "the other one is left alone");
+        std::fs::remove_file(&other).unwrap();
+    }
+
+    // The template it named went while it asked, and one spelled otherwise is there: that one
+    // is not the one asked about, and is left alone.
+    rig.run("transport.tempo", json!({"bpm": 160}));
+    ask(&mut rig, "a_b");
+    std::fs::rename(&named, &other).unwrap();
+    rig.click("confirm.replace");
+    assert_eq!((bounce::templates(), tempo("a_b")), (vec!["a_b".to_string()], Some(140.0)), "{}", rig.app().status);
+    assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
+
+    // The only one went while it asked: Replace makes no new one.
+    ask(&mut rig, "a_b");
+    std::fs::remove_file(&other).unwrap();
+    rig.click("confirm.replace");
+    assert!(bounce::templates().is_empty(), "{:?}: {}", bounce::templates(), rig.app().status);
+    assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The names a screen reader reads for the controls keyed `key`.
 fn names(rig: &Rig, key: &str) -> Vec<String> {
     let tree = rig.tree();
