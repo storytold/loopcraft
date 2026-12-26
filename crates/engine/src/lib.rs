@@ -190,10 +190,26 @@ pub enum Theme {
     Graphite,
     Sand,
     Mint,
+    /// The colours of the wallpaper, read from what matugen, pywal or wallust wrote, again
+    /// whenever it changes (see [`WallpaperSource`]).
+    Wallpaper,
+}
+
+/// Which tool's colours [`Theme::Wallpaper`] wears.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WallpaperSource {
+    /// Whichever wrote its colours last.
+    #[default]
+    Auto,
+    Matugen,
+    /// pywal and pywal16, which write the same file.
+    Pywal,
+    Wallust,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 11] = [
+    pub const ALL: [Theme; 12] = [
         Theme::Charcoal,
         Theme::Dark,
         Theme::Light,
@@ -205,6 +221,7 @@ impl Theme {
         Theme::Graphite,
         Theme::Sand,
         Theme::Mint,
+        Theme::Wallpaper,
     ];
 
     /// The one after this in [`Theme::ALL`], round to the first.

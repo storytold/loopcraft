@@ -12,6 +12,7 @@ use loopcraft_project::{PITCH_BEND, Project, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::WallpaperSource;
 use crate::commands::{Command, cmd, flag, index, missing, no_history, text};
 use crate::controllers::{GlobalLink, Switches};
 use crate::recopts::RecordOptions;
@@ -25,7 +26,7 @@ pub const COMMANDS: &[Command] = &[
         "Change preferences",
         "",
         "",
-        "any of: theme (charcoal|dark|light|midnight|ocean|forest|ember|rose|graphite|sand|mint), layout (tiled|windows), metronome, metronome_sound (beep|wood|cowbell|tick: the click of the metronome and the count-in), typing_keyboard, record_audio, precount, precount_bars (1–4), start_on_input, blend_notes, loop_record, record_steps, step_edit, \
+        "any of: theme (charcoal|dark|light|midnight|ocean|forest|ember|rose|graphite|sand|mint|wallpaper), layout (tiled|windows), wallpaper_source (auto|matugen|pywal|wallust: whose colours the wallpaper theme wears), metronome, metronome_sound (beep|wood|cowbell|tick: the click of the metronome and the count-in), typing_keyboard, record_audio, precount, precount_bars (1–4), start_on_input, blend_notes, loop_record, record_steps, step_edit, \
          auto_scroll, smooth_scroll, record_automation, punch, remember_start, output_device, input_device ('' = system default), \
          input_channel (the first input channel recorded, counted from 0), input_stereo (it and the next one, as a stereo pair), \
          mono_files (one channel is kept as a mono file), record_offset_ms (-500–500: takes are moved this much earlier on top of the reported latency), \
@@ -81,7 +82,7 @@ pub const COMMANDS: &[Command] = &[
         "Theme settings",
         "Options/Theme settings",
         "",
-        "theme? (charcoal|dark|light|midnight|ocean|forest|ember|rose|graphite|sand|mint: also switches to it)",
+        "theme? (charcoal|dark|light|midnight|ocean|forest|ember|rose|graphite|sand|mint|wallpaper: also switches to it)",
         |s, p| {
             if let Some(theme) = text(p, "theme") {
                 set(s, &json!({"theme": theme}))?;
@@ -149,6 +150,8 @@ pub struct Prefs {
     #[serde(default)]
     pub version: u32,
     pub theme: Theme,
+    /// Whose colours [`Theme::Wallpaper`] wears.
+    pub wallpaper_source: WallpaperSource,
     /// How the workspace windows are laid out (`view.layout`).
     pub layout: views::Layout,
     pub metronome: bool,
@@ -242,6 +245,7 @@ impl Default for Prefs {
         Prefs {
             version: PREFS_VERSION,
             theme: Theme::default(),
+            wallpaper_source: WallpaperSource::default(),
             layout: views::Layout::default(),
             metronome: false,
             metronome_sound: ClickSound::default(),
@@ -825,6 +829,11 @@ pub(crate) fn with<T>(read: impl FnOnce(&Prefs) -> T) -> T {
 /// The colour theme in force.
 pub fn theme() -> Theme {
     with(|prefs| prefs.theme)
+}
+
+/// Whose colours the wallpaper theme wears.
+pub fn wallpaper_source() -> WallpaperSource {
+    with(|prefs| prefs.wallpaper_source)
 }
 
 /// The saved preferences.

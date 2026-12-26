@@ -176,8 +176,19 @@ See [Browser](browser.md) for what each kind of row does.
 
 **Options ▸ Theme settings** offers Charcoal (the default: cool slate greys with a violet accent),
 Dark (deeper, towards blue-black), Light (cool light greys with a deeper violet accent), the dark
-palettes Midnight, Ocean, Forest, Ember, Rose and Graphite, and the light palettes Sand and Mint.
+palettes Midnight, Ocean, Forest, Ember, Rose and Graphite, and the light palettes Sand and Mint, and
+Match wallpaper.
 **Options ▸ Next theme** goes to the next. The choice is remembered.
+
+**Match wallpaper** wears the colours a wallpaper tool made, and reads them again whenever they
+change, so a new wallpaper recolours the running app. **Color source** under the themes picks the
+tool; **Auto** takes whichever wrote last. Without a palette it looks like Charcoal.
+
+| Source | File read | What to set up |
+|---|---|---|
+| pywal, pywal16 | `~/.cache/wal/colors.json` | Nothing |
+| wallust | `~/.cache/wallust/colors.json` | A template that writes pywal's `colors.json` there |
+| matugen | `~/.local/share/loopcraft/matugen-theme.json` | [`matugen-theme.json.template`](../matugen-theme.json.template) |
 
 ![LoopCraft in the Light theme with the settings window on its Theme tab](images/theme-light.png)
 

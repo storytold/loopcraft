@@ -1591,10 +1591,20 @@ fn general_page(app: &mut LoopcraftApp, ui: &mut Ui, current: &Value) {
     follow_row(app, ui, "settings.general.reduceMotion", ("reduce_motion", "Reduce motion"), current, reduce_motion, hint);
 }
 
+/// Whose colours the wallpaper theme wears, and the file they are read from.
+fn wallpaper_source(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let current = json!(app.session.prefs());
+    let sources = [("Auto (most recent)", "auto"), ("matugen", "matugen"), ("pywal / pywal16", "pywal"), ("wallust", "wallust")]
+        .map(|(name, value)| (name.to_string(), json!(value)));
+    let hint = "Which tool's colours to wear";
+    choice_row(app, ui, "settings.theme.source", "Color source", "wallpaper_source", &current, &sources, hint);
+    ui.label(t::wallpaper::status());
+}
+
 /// The themes as miniatures, each in its own colours; the chosen one is outlined. A pick
 /// goes to the preferences, and the root env takes the theme from there.
 fn theme_page(app: &mut LoopcraftApp, ui: &mut Ui) {
-    const THEMES: [(Theme, &str, &str); 11] = [
+    const THEMES: [(Theme, &str, &str); 12] = [
         (Theme::Charcoal, "charcoal", "Charcoal"),
         (Theme::Dark, "dark", "Dark"),
         (Theme::Light, "light", "Light"),
@@ -1606,6 +1616,7 @@ fn theme_page(app: &mut LoopcraftApp, ui: &mut Ui) {
         (Theme::Graphite, "graphite", "Graphite"),
         (Theme::Sand, "sand", "Sand"),
         (Theme::Mint, "mint", "Mint"),
+        (Theme::Wallpaper, "wallpaper", "Match wallpaper"),
     ];
     let current = app.session.view.theme;
     let picked = Stack::new()
@@ -1613,14 +1624,14 @@ fn theme_page(app: &mut LoopcraftApp, ui: &mut Ui) {
         .fill()
         .automation_key("settings.theme.list")
         .show(ui, |ui, _| {
-            RadioGroup::new("Theme", Bind::given(current))
+            let picked = RadioGroup::new("Theme", Bind::given(current))
                 .show(ui, |ui, _| {
                     for row in THEMES.chunks(3) {
                         Row::new().fill_width().show(ui, |ui, _| {
                             for &(theme, id, name) in row {
                                 // A theme whose file fails to parse has no def and no chip; the others still pick.
                                 let Some((def, dark)) = t::def(theme) else { continue };
-                                ThemeChip::new(def, dark)
+                                ThemeChip::new(&def, dark)
                                     .member(theme)
                                     .look(ThemeChipLook::Sequencer)
                                     .can_favorite(false)
@@ -1634,7 +1645,11 @@ fn theme_page(app: &mut LoopcraftApp, ui: &mut Ui) {
                 })
                 .output
                 .value()
-                .copied()
+                .copied();
+            if current == Theme::Wallpaper {
+                wallpaper_source(app, ui);
+            }
+            picked
         })
         .inner;
     if let Some(theme) = picked.flatten().filter(|theme| *theme != current) {

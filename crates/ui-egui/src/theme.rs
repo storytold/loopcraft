@@ -97,17 +97,18 @@ pub fn fonts<'a>(scripts: &'a dyn LanguageScripts) -> UiFonts<'a> {
 
 /// The theme the root env was made for, which the scopes below take their colours from.
 #[derive(Clone, Copy, PartialEq)]
-struct Shown(Theme);
+struct Shown(Theme, u64);
 
 impl MemoProps for Shown {
     fn key(&self, key: &mut MemoKey) {
         (self.0 as u8).key(key);
+        self.1.key(key);
     }
 }
 
 impl EnvValue for Shown {
     fn root() -> Self {
-        Shown(Theme::default())
+        Shown(Theme::default(), 0)
     }
 }
 
@@ -145,9 +146,9 @@ pub fn root_env(prefs: &Prefs, base: RootEnv) -> RootEnv {
         None => env.system_scale(),
     };
     if let Some(theme) = theme {
-        env = env.library_theme(Arc::clone(theme));
+        env = env.library_theme(theme);
     }
-    env.values.set(Shown(prefs.theme));
+    env.values.set(Shown(prefs.theme, if prefs.theme == Theme::Wallpaper { wallpaper::revision() } else { 0 }));
     // Enter in a number field first ends the typing; the next one answers the dialog around it.
     env.values.set(NumberEnter::EndsEdit);
     // Escape in a field gives the keyboard back to the window (the typing keyboard, the shortcuts), as it always did.
@@ -269,17 +270,22 @@ impl Part {
 
     /// The scope a container of this part takes (`Row::theme`).
     pub(crate) fn scope(self, ui: &egui::Ui) -> ThemeScope {
-        static PARTS: Mutex<BTreeMap<(Part, u8), Arc<ThemeDef>>> = Mutex::new(BTreeMap::new());
-        let Shown(theme) = shown(ui);
+        static PARTS: Mutex<BTreeMap<(Part, u8), (Arc<ThemeDef>, Arc<ThemeDef>)>> = Mutex::new(BTreeMap::new());
+        let Shown(theme, _) = shown(ui);
         let Some(def) = library(theme).0 else { return ThemeScope::new() };
         let mut parts = PARTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let part = parts.entry((self, theme as u8)).or_insert_with(|| {
-            let mut def = ThemeDef::clone(def);
+        let derive = || {
+            let mut moved = ThemeDef::clone(&def);
             for mode in [Mode::Light, Mode::Dark] {
-                self.shade(def.pins.get_mut(mode), mode == Mode::Light);
+                self.shade(moved.pins.get_mut(mode), mode == Mode::Light);
             }
-            Arc::new(def)
-        });
+            (Arc::clone(&def), Arc::new(moved))
+        };
+        let (source, part) = parts.entry((self, theme as u8)).or_insert_with(derive);
+        // The wallpaper's colours were read again: shade the new ones.
+        if !Arc::ptr_eq(source, &def) {
+            (*source, *part) = derive();
+        }
         ThemeScope::new().theme(Arc::clone(part))
     }
 }
@@ -292,19 +298,20 @@ pub(crate) fn fine(scope: ThemeScope) -> ThemeScope {
 
 /// The scope of the theme's own colours, for what stands inside a [`Part`].
 pub(crate) fn own(ui: &egui::Ui) -> ThemeScope {
-    library(shown(ui).0).0.map_or_else(ThemeScope::new, |def| ThemeScope::new().theme(Arc::clone(def)))
+    library(shown(ui).0).0.map_or_else(ThemeScope::new, |def| ThemeScope::new().theme(def))
 }
 
 /// The parsed def and dark flag of a theme, for the theme chips.
 // PLAN: `Option` because a theme file that fails to parse has no def; settings-performance-w5 shows the framework's default look for `None`.
-pub(crate) fn def(theme: Theme) -> Option<(&'static ThemeDef, bool)> {
+pub(crate) fn def(theme: Theme) -> Option<(Arc<ThemeDef>, bool)> {
     let (def, dark) = library(theme);
-    def.map(|def| (def.as_ref(), dark))
+    def.map(|def| (def, dark))
 }
 
 /// The one map from the preference to a library theme and whether it shows in dark mode. A theme
 /// whose file fails to parse has none: the root env then keeps the framework's own default theme.
-fn library(theme: Theme) -> (Option<&'static Arc<ThemeDef>>, bool) {
+/// The wallpaper theme with no palette to read looks like Charcoal.
+fn library(theme: Theme) -> (Option<Arc<ThemeDef>>, bool) {
     static CHARCOAL: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
     static DESK: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
     static MIDNIGHT: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
@@ -316,19 +323,25 @@ fn library(theme: Theme) -> (Option<&'static Arc<ThemeDef>>, bool) {
     static SAND: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
     static MINT: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
     match theme {
-        Theme::Charcoal => (CHARCOAL.get_or_init(|| parsed(CHARCOAL_FILE)).as_ref(), true),
-        Theme::Dark => (DESK.get_or_init(|| parsed(DESK_FILE)).as_ref(), true),
-        Theme::Light => (DESK.get_or_init(|| parsed(DESK_FILE)).as_ref(), false),
-        Theme::Midnight => (MIDNIGHT.get_or_init(|| parsed(MIDNIGHT_FILE)).as_ref(), true),
-        Theme::Ocean => (OCEAN.get_or_init(|| parsed(OCEAN_FILE)).as_ref(), true),
-        Theme::Forest => (FOREST.get_or_init(|| parsed(FOREST_FILE)).as_ref(), true),
-        Theme::Ember => (EMBER.get_or_init(|| parsed(EMBER_FILE)).as_ref(), true),
-        Theme::Rose => (ROSE.get_or_init(|| parsed(ROSE_FILE)).as_ref(), true),
-        Theme::Graphite => (GRAPHITE.get_or_init(|| parsed(GRAPHITE_FILE)).as_ref(), true),
-        Theme::Sand => (SAND.get_or_init(|| parsed(SAND_FILE)).as_ref(), false),
-        Theme::Mint => (MINT.get_or_init(|| parsed(MINT_FILE)).as_ref(), false),
+        Theme::Charcoal => (CHARCOAL.get_or_init(|| parsed(CHARCOAL_FILE)).clone(), true),
+        Theme::Dark => (DESK.get_or_init(|| parsed(DESK_FILE)).clone(), true),
+        Theme::Light => (DESK.get_or_init(|| parsed(DESK_FILE)).clone(), false),
+        Theme::Midnight => (MIDNIGHT.get_or_init(|| parsed(MIDNIGHT_FILE)).clone(), true),
+        Theme::Ocean => (OCEAN.get_or_init(|| parsed(OCEAN_FILE)).clone(), true),
+        Theme::Forest => (FOREST.get_or_init(|| parsed(FOREST_FILE)).clone(), true),
+        Theme::Ember => (EMBER.get_or_init(|| parsed(EMBER_FILE)).clone(), true),
+        Theme::Rose => (ROSE.get_or_init(|| parsed(ROSE_FILE)).clone(), true),
+        Theme::Graphite => (GRAPHITE.get_or_init(|| parsed(GRAPHITE_FILE)).clone(), true),
+        Theme::Sand => (SAND.get_or_init(|| parsed(SAND_FILE)).clone(), false),
+        Theme::Mint => (MINT.get_or_init(|| parsed(MINT_FILE)).clone(), false),
+        Theme::Wallpaper => wallpaper::current().map_or_else(|| library(Theme::Charcoal), |(def, dark)| (Some(def), dark)),
     }
 }
+
+/// How often a window wearing the wallpaper theme looks for new colours.
+pub(crate) const WALLPAPER_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+pub(crate) mod wallpaper;
 
 /// The theme in `bytes`; a file that fails to parse (which the tests below rule out) gives the
 /// suite's default theme, so the app still opens in a complete look.
