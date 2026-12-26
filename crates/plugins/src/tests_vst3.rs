@@ -2,7 +2,9 @@
 //! note's velocity as a level and keeps a gain as its state, and an effect that halves its input
 //! and reports a delay. Each is a component and processor in one, with no controller of its own.
 //! A third is the effect again with its processor apart from its component, to show the order the
-//! two go in. The synth's parameters are told by an edit controller of its own.
+//! two go in. The synth's parameters are told by an edit controller of its own. A fourth is the
+//! instrument with a controller whose MIDI mapping names parameters for the pitch wheel and
+//! channel pressure.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -12,14 +14,15 @@ use std::sync::{Arc, Mutex};
 
 use loopcraft_audio::hosted::{Change, Cycle, Note, Param, Plugin as Played, Touch, Transport};
 use vst3::Steinberg::Vst::{
-    AudioBusBuffers, BusDirection, BusDirections, BusDirections_, BusInfo, Event, Event_, IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentHandler,
-    IComponentTrait, IComponentVtbl, IEditController, IEditControllerTrait, IEventListTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges,
-    IParameterChangesTrait, IoMode, MediaType, MediaTypes, MediaTypes_, ParamID, ParamValue, ParameterInfo, ParameterInfo_, ProcessContext, ProcessContext_,
-    ProcessData, ProcessSetup, RoutingInfo, SpeakerArr, SpeakerArrangement, String128, TChar,
+    AudioBusBuffers, BusDirection, BusDirections, BusDirections_, BusInfo, ControllerNumbers_, CtrlNumber, Event, Event_, IAudioProcessor,
+    IAudioProcessorTrait, IComponent, IComponentHandler, IComponentTrait, IComponentVtbl, IEditController, IEditControllerTrait, IEventListTrait, IMidiMapping,
+    IMidiMappingTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, IoMode, MediaType, MediaTypes, MediaTypes_, ParamID,
+    ParamValue, ParameterInfo, ParameterInfo_, ProcessContext, ProcessContext_, ProcessData, ProcessSetup, RoutingInfo, SpeakerArr, SpeakerArrangement,
+    String128, TChar,
 };
 use vst3::Steinberg::{
     FIDString, FUnknown, FUnknownVtbl, IBStream, IBStreamTrait, IPlugView, IPluginBase, IPluginBaseTrait, IPluginBaseVtbl, IPluginFactory, IPluginFactoryTrait,
-    PClassInfo, PFactoryInfo, TBool, TUID, int32, kInvalidArgument, kNoInterface, kResultFalse, kResultOk, tresult, uint32,
+    PClassInfo, PFactoryInfo, TBool, TUID, int16, int32, kInvalidArgument, kNoInterface, kResultFalse, kResultOk, kResultTrue, tresult, uint32,
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
@@ -28,7 +31,16 @@ use crate::vst3::{Binary, Module, byte, hex, load, remember};
 const SYNTH: TUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 const HALF: TUID = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
 const SPLIT: TUID = [9; 16];
+const MAPPED: TUID = [5; 16];
+/// The mapped instrument's controller class.
+const MAPPING: TUID = [6; 16];
+/// The instrument again, whose controller crashes when asked for its MIDI mapping, and that controller.
+const BROKEN: TUID = [3; 16];
+const BROKEN_MAPPING: TUID = [4; 16];
 const LATE: u32 = 64;
+/// The parameters the mapped instrument's controller gives the pitch wheel and channel pressure.
+const BEND: ParamID = 100;
+const PRESSURE: ParamID = 101;
 /// The synth's edit controller.
 const CONTROLLER: TUID = [7; 16];
 /// An effect whose controller crashes when asked for its parameters, and that controller. Not
@@ -63,8 +75,8 @@ impl Stand {
     }
 }
 
-/// The effect with the crashing controller was let go: its code was called again, outside the
-/// guard, after it crashed.
+/// A plugin whose controller crashed (telling its parameters or its MIDI mapping) was let go: its
+/// code was called again, outside the guard, after it crashed.
 #[cfg_attr(not(guarded), allow(dead_code))]
 static BROKEN_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -73,7 +85,7 @@ impl Drop for Stand {
         if self.noted {
             RELEASED.lock().unwrap().push("processor");
         }
-        if self.controller == Some(CRASHING_CONTROLLER) {
+        if self.controller == Some(CRASHING_CONTROLLER) || self.controller == Some(BROKEN_MAPPING) {
             BROKEN_RELEASED.store(true, Ordering::SeqCst);
         }
     }
@@ -371,6 +383,89 @@ unsafe fn report(changes: *mut IParameterChanges, level: f64, at: int32) -> bool
     }
 }
 
+/// The mapped instrument's controller: no parameters of its own to show, only a MIDI mapping that
+/// gives the pitch wheel [`BEND`] and channel pressure [`PRESSURE`]. A broken one crashes when
+/// asked for an assignment, as a plugin with a bug does.
+struct Mapping {
+    broken: bool,
+}
+
+impl Class for Mapping {
+    type Interfaces = (IEditController, IMidiMapping);
+}
+
+impl IPluginBaseTrait for Mapping {
+    unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        kResultOk
+    }
+    unsafe fn terminate(&self) -> tresult {
+        kResultOk
+    }
+}
+
+impl IEditControllerTrait for Mapping {
+    unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn getParameterCount(&self) -> int32 {
+        0
+    }
+    unsafe fn getParameterInfo(&self, _index: int32, _info: *mut ParameterInfo) -> tresult {
+        kInvalidArgument
+    }
+    unsafe fn getParamStringByValue(&self, _id: ParamID, _value: ParamValue, _string: *mut String128) -> tresult {
+        kResultFalse
+    }
+    unsafe fn getParamValueByString(&self, _id: ParamID, _string: *mut TChar, _value: *mut ParamValue) -> tresult {
+        kResultFalse
+    }
+    unsafe fn normalizedParamToPlain(&self, _id: ParamID, value: ParamValue) -> ParamValue {
+        value
+    }
+    unsafe fn plainParamToNormalized(&self, _id: ParamID, value: ParamValue) -> ParamValue {
+        value
+    }
+    unsafe fn getParamNormalized(&self, _id: ParamID) -> ParamValue {
+        0.0
+    }
+    unsafe fn setParamNormalized(&self, _id: ParamID, _value: ParamValue) -> tresult {
+        kResultOk
+    }
+    unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+        kResultOk
+    }
+    unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+        std::ptr::null_mut()
+    }
+}
+
+impl IMidiMappingTrait for Mapping {
+    unsafe fn getMidiControllerAssignment(&self, bus: int32, channel: int16, number: CtrlNumber, id: *mut ParamID) -> tresult {
+        if self.broken {
+            // SAFETY: none, on purpose: an access violation, as a plugin with a bug makes one, for
+            // the guard to catch. Only the test that loads the broken controller asks for it.
+            unsafe { (16 as *mut u8).write_volatile(1) };
+        }
+        // SAFETY: the host passes where it wants the id, valid for the call or null; null is
+        // refused here.
+        let Some(id) = (unsafe { id.as_mut() }) else { return kInvalidArgument };
+        // The constants are `i32` on Windows and `u32` elsewhere: compared as `i64` on both.
+        let (number, bend, pressure) = (i64::from(number), ControllerNumbers_::kPitchBend as i64, ControllerNumbers_::kAfterTouch as i64);
+        *id = match (bus, channel) {
+            (0, 0) if number == bend => BEND,
+            (0, 0) if number == pressure => PRESSURE,
+            _ => return kResultFalse,
+        };
+        kResultTrue
+    }
+}
+
 /// What the split stand-in and a noting factory let go, in the order it went.
 static RELEASED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 /// Held by a test that reads [`RELEASED`], so that no other notes in it meanwhile.
@@ -547,18 +642,22 @@ impl IPluginFactoryTrait for Factory {
         kResultFalse
     }
     unsafe fn countClasses(&self) -> int32 {
-        3
+        7
     }
     unsafe fn getClassInfo(&self, index: int32, info: *mut PClassInfo) -> tresult {
         let Some(info) = (unsafe { info.as_mut() }) else { return kInvalidArgument };
-        let (cid, title) = match index {
-            0 => (SYNTH, "Synth"),
-            1 => (HALF, "Half"),
-            2 => (SPLIT, "Split"),
+        let (cid, title, category) = match index {
+            0 => (SYNTH, "Synth", "Audio Module Class"),
+            1 => (HALF, "Half", "Audio Module Class"),
+            2 => (SPLIT, "Split", "Audio Module Class"),
+            3 => (MAPPED, "Mapped", "Audio Module Class"),
+            4 => (MAPPING, "Mapped Controller", "Component Controller Class"),
+            5 => (BROKEN, "Broken", "Audio Module Class"),
+            6 => (BROKEN_MAPPING, "Broken Controller", "Component Controller Class"),
             _ => return kInvalidArgument,
         };
         info.cid = cid.map(|b| b as std::ffi::c_char);
-        name("Audio Module Class", &mut info.category);
+        name(category, &mut info.category);
         name(title, &mut info.name);
         kResultOk
     }
@@ -583,10 +682,22 @@ impl IPluginFactoryTrait for Factory {
             unsafe { *obj = Component::make() };
             return kResultOk;
         }
+        if wanted == MAPPING.map(byte) || wanted == BROKEN_MAPPING.map(byte) {
+            if iid != IEditController::IID {
+                return kResultFalse;
+            }
+            let mapping = Mapping { broken: wanted == BROKEN_MAPPING.map(byte) };
+            // SAFETY: the host passes a slot for the object, valid for the call; the one reference
+            // `into_raw` hands over is the host's, which its release gives back.
+            unsafe { *obj = ComWrapper::new(mapping).to_com_ptr::<IEditController>().map_or(std::ptr::null_mut(), |p| p.into_raw().cast()) };
+            return kResultOk;
+        }
         let (instrument, controller) = match wanted {
             w if w == SYNTH.map(byte) => (true, Some(CONTROLLER)),
             w if w == HALF.map(byte) => (false, None),
             w if w == BROKEN_PARAMS.map(byte) => (false, Some(CRASHING_CONTROLLER)),
+            w if w == MAPPED.map(byte) => (true, Some(MAPPING)),
+            w if w == BROKEN.map(byte) => (true, Some(BROKEN_MAPPING)),
             _ => return kInvalidArgument,
         };
         let stand = ComWrapper::new(Stand::naming(instrument, false, controller));
@@ -623,7 +734,73 @@ fn copy(cid: &TUID, state: &[u8]) -> Box<dyn Played> {
 fn the_audio_classes_are_listed_by_their_ids() {
     let module = module();
     let ids: Vec<&str> = module.plugins.iter().map(|d| d.id.as_str()).collect();
-    assert_eq!(ids, ["0102030405060708090A0B0C0D0E0F10", "100F0E0D0C0B0A090807060504030201", "09090909090909090909090909090909"]);
+    assert_eq!(
+        ids,
+        [
+            "0102030405060708090A0B0C0D0E0F10",
+            "100F0E0D0C0B0A090807060504030201",
+            "09090909090909090909090909090909",
+            "05050505050505050505050505050505",
+            "03030303030303030303030303030303"
+        ]
+    );
+}
+
+#[test]
+#[cfg(guarded)]
+fn an_instrument_whose_midi_mapping_crashes_does_not_load() {
+    let _module = module();
+    let made = load(Path::new("stand.vst3"), &hex(&BROKEN.map(|b| b as std::ffi::c_char)), &[], 48000.0, 512);
+    let error = made.err().unwrap();
+    assert!(error.contains("was stopped after"), "{error}");
+    // The crashed copy is left as it is: nothing lets go of what it holds outside the guard.
+    assert!(!BROKEN_RELEASED.load(Ordering::SeqCst));
+}
+
+#[test]
+fn the_pitch_wheel_and_channel_pressure_reach_the_parameters_its_midi_mapping_names() {
+    let _module = module();
+    let mut mapped = copy(&MAPPED, &[]);
+    let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
+    let touch = |at, vel, touch| Note { at, key: 0, vel, note_id: -1, touch };
+    let notes = [
+        Note { at: 0, key: 60, vel: 1.0, note_id: 0, touch: Touch::Key },
+        touch(8, 0.5, Touch::Bend),
+        touch(16, 0.25, Touch::ChannelPressure),
+        touch(24, -1.0, Touch::Bend),
+        // Past the block: not handed over.
+        touch(40, 1.0, Touch::Bend),
+    ];
+    mapped.process(&notes, &Transport::default(), &mut l, &mut r);
+    assert_eq!(CHANGED.with_borrow(Clone::clone), [(BEND, 8, 0.75), (BEND, 24, 0.0), (PRESSURE, 16, 0.25)]);
+    // The notes still play beside them.
+    assert!(l.iter().all(|x| *x == 0.5));
+    // More wheel moves than a block holds points for: it still ends where the wheel did.
+    let moves: Vec<Note> = (0..32).map(|i| touch(i, if i == 31 { 1.0 } else { 0.0 }, Touch::Bend)).collect();
+    mapped.process(&moves, &Transport::default(), &mut l, &mut r);
+    let points = CHANGED.with_borrow(Clone::clone);
+    assert_eq!((points.len(), points.last()), (16, Some(&(BEND, 31, 1.0))));
+    assert!(points.iter().all(|(id, ..)| *id == BEND));
+    assert!(points.windows(2).all(|w| w[0].1 < w[1].1));
+}
+
+#[test]
+fn an_instrument_without_a_midi_mapping_plays_its_notes_and_is_not_handed_the_wheel() {
+    let _module = module();
+    // The synth's controller has parameters, but no MIDI mapping.
+    let mut synth = copy(&SYNTH, &[]);
+    let (mut l, mut r) = (vec![1.0; 64], vec![1.0; 64]);
+    let notes = [
+        Note { at: 5, key: 0, vel: 1.0, note_id: -1, touch: Touch::Bend },
+        Note { at: 10, key: 60, vel: 1.0, note_id: 0, touch: Touch::Key },
+        Note { at: 20, key: 0, vel: 0.8, note_id: -1, touch: Touch::ChannelPressure },
+        Note { at: 30, key: 60, vel: 0.0, note_id: 0, touch: Touch::Key },
+    ];
+    // Something to be replaced, so that an empty list is what the block handed it.
+    CHANGED.with_borrow_mut(|changed| *changed = vec![(0, 0, 0.0)]);
+    synth.process(&notes, &Transport::default(), &mut l, &mut r);
+    assert_eq!((l[9], l[10], l[29], l[30]), (0.0, 0.5, 0.5, 0.0));
+    assert_eq!(CHANGED.with_borrow(Clone::clone), []);
 }
 
 /// A bundle's binary, as a stand-in: notes in [`RELEASED`] when it is told it goes and when it is
