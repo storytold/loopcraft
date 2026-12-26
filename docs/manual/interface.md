@@ -175,8 +175,42 @@ See [Browser](browser.md) for what each kind of row does.
 ## Themes
 
 **Options ▸ Theme settings** offers Charcoal (the default: cool slate greys with a violet accent),
-Dark (deeper, towards blue-black) and Light (cool light greys with a deeper violet accent).
+Dark (deeper, towards blue-black), Light (cool light greys with a deeper violet accent), the dark
+palettes Midnight, Ocean, Forest, Ember, Rose and Graphite, and the light palettes Sand and Mint, and
+Match wallpaper.
 **Options ▸ Next theme** goes to the next. The choice is remembered.
+
+**Match wallpaper** wears the colours a wallpaper tool made, and reads them again whenever they
+change, so a new wallpaper recolours the running app. **Color source** under the themes picks the
+tool; **Auto** takes whichever wrote last. Without a palette it looks like Charcoal.
+
+| Source | File read | What to set up |
+|---|---|---|
+| pywal, pywal16 | `~/.cache/wal/colors.json` | Nothing |
+| wallust | `~/.cache/wallust/colors.json` | The template below |
+| matugen | `~/.local/share/loopcraft/matugen-theme.json` | [`matugen-theme.json.template`](../matugen-theme.json.template) |
+
+wallust writes no `colors.json` of its own. Copy
+[`wallust-colors.json.template`](../wallust-colors.json.template) to
+`~/.config/wallust/templates/loopcraft.json`, and add it under `[templates]` in `wallust.toml`:
+
+```toml
+loopcraft = { template = 'loopcraft.json', target = '~/.cache/wallust/colors.json' }
+```
+
+Where `XDG_CACHE_HOME` is set, LoopCraft looks there instead of `~/.cache`: put that folder in
+`target`.
+
+For matugen, copy [`matugen-theme.json.template`](../matugen-theme.json.template) to
+`~/.config/matugen/templates/loopcraft.json` and add to matugen's `config.toml`:
+
+```toml
+[templates.loopcraft]
+input_path = "~/.config/matugen/templates/loopcraft.json"
+output_path = "~/.local/share/loopcraft/matugen-theme.json"
+```
+
+The output goes in the [user data folder](troubleshooting.md), which `XDG_DATA_HOME` moves.
 
 ![LoopCraft in the Light theme with the settings window on its Theme tab](images/theme-light.png)
 
@@ -200,7 +234,7 @@ The Options menu opens the settings window on one of five tabs.
 | MIDI | Input ports to listen to, **Incoming MIDI** (the latest messages from them), **Program change**, the output port, **Rescan devices** |
 | General | Interface scale, how often the recovery copy is written, tempo of new projects, typing keyboard, metronome and its sound (Beep, Wood, Cowbell or Tick), reopen the last project on start, show the welcome window on start, **High contrast**, **Reduce motion** (interface scale, high contrast and reduce motion can each follow the system: see [Seeing](#seeing)) |
 | Keyboard | Every command with its shortcut |
-| Theme | Charcoal, Dark, Light |
+| Theme | The colour themes (see [Themes](#themes)) |
 
 Under **Options ▸ Audio settings ▸ Metronome destination**, choose **Output** (the default) to bypass the mixer, or choose **Master** or an insert to send the click through that track’s fader, mute and effects. Choose an empty insert to adjust the click independently of your instruments. The click follows its insert when mixer tracks move. Removing that insert sends the click to **Output**, and so does reverting the project to a saved version that does not have it yet. Undo restores its routing. Offline exports omit the click in every case.
 

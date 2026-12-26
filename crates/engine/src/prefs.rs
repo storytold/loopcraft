@@ -12,6 +12,7 @@ use loopcraft_project::{PITCH_BEND, Project, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::WallpaperSource;
 use crate::commands::{Command, cmd, flag, index, missing, no_history, text};
 use crate::controllers::{GlobalLink, Switches};
 use crate::recopts::RecordOptions;
@@ -25,7 +26,7 @@ pub const COMMANDS: &[Command] = &[
         "Change preferences",
         "",
         "",
-        "any of: theme (charcoal|dark|light), layout (tiled|windows), metronome, metronome_sound (beep|wood|cowbell|tick: the click of the metronome and the count-in), typing_keyboard, record_audio, precount, precount_bars (1–4), start_on_input, blend_notes, loop_record, record_steps, step_edit, \
+        "any of: theme (charcoal|dark|light|midnight|ocean|forest|ember|rose|graphite|sand|mint|wallpaper), layout (tiled|windows), wallpaper_source (auto|matugen|pywal|wallust: whose colours the wallpaper theme wears), metronome, metronome_sound (beep|wood|cowbell|tick: the click of the metronome and the count-in), typing_keyboard, record_audio, precount, precount_bars (1–4), start_on_input, blend_notes, loop_record, record_steps, step_edit, \
          auto_scroll, smooth_scroll, record_automation, punch, remember_start, output_device, input_device ('' = system default), \
          input_channel (the first input channel recorded, counted from 0), input_stereo (it and the next one, as a stereo pair), \
          mono_files (one channel is kept as a mono file), record_offset_ms (-500–500: takes are moved this much earlier on top of the reported latency), \
@@ -76,12 +77,19 @@ pub const COMMANDS: &[Command] = &[
     cmd("options.midi", "MIDI settings", "Options/MIDI settings", "", "", |s, _| open(s, Tab::Midi)),
     cmd("options.audio", "Audio settings", "Options/Audio settings", "", "", |s, _| open(s, Tab::Audio)),
     cmd("options.general", "General settings", "Options/General settings", "", "", |s, _| open(s, Tab::General)),
-    cmd("options.theme", "Theme settings", "Options/Theme settings", "", "theme? (charcoal|dark|light: also switches to it)", |s, p| {
-        if let Some(theme) = text(p, "theme") {
-            set(s, &json!({"theme": theme}))?;
-        }
-        open(s, Tab::Theme)
-    }),
+    cmd(
+        "options.theme",
+        "Theme settings",
+        "Options/Theme settings",
+        "",
+        "theme? (charcoal|dark|light|midnight|ocean|forest|ember|rose|graphite|sand|mint|wallpaper: also switches to it)",
+        |s, p| {
+            if let Some(theme) = text(p, "theme") {
+                set(s, &json!({"theme": theme}))?;
+            }
+            open(s, Tab::Theme)
+        },
+    ),
     cmd("options.keyboard", "Keyboard shortcuts", "Options/Keyboard shortcuts", "", "", |s, _| open(s, Tab::Keyboard)),
     cmd("options.nextTheme", "Next theme", "Options/Next theme", "", "", |s, _| {
         let theme = s.view.theme.next();
@@ -142,6 +150,8 @@ pub struct Prefs {
     #[serde(default)]
     pub version: u32,
     pub theme: Theme,
+    /// Whose colours [`Theme::Wallpaper`] wears.
+    pub wallpaper_source: WallpaperSource,
     /// How the workspace windows are laid out (`view.layout`).
     pub layout: views::Layout,
     pub metronome: bool,
@@ -235,6 +245,7 @@ impl Default for Prefs {
         Prefs {
             version: PREFS_VERSION,
             theme: Theme::default(),
+            wallpaper_source: WallpaperSource::default(),
             layout: views::Layout::default(),
             metronome: false,
             metronome_sound: ClickSound::default(),
@@ -787,11 +798,23 @@ pub fn revision() -> u64 {
     STORE.with(|store| store.revision)
 }
 
+/// The preferences a file holds. A theme this version does not know (one of a newer version) is
+/// read as the default one, so that it does not take every other setting with it.
+fn from_file(bytes: &[u8]) -> Option<Prefs> {
+    let mut file = serde_json::from_slice::<Value>(bytes).ok()?;
+    if let Some(fields) = file.as_object_mut()
+        && fields.get("theme").is_some_and(|theme| Theme::deserialize(theme).is_err())
+    {
+        fields.remove("theme");
+    }
+    serde_json::from_value(file).ok()
+}
+
 /// Reads the saved preferences in place. A missing, unreadable or damaged file gives the defaults.
 pub(crate) fn with<T>(read: impl FnOnce(&Prefs) -> T) -> T {
     STORE.with(|store| {
         read(store.prefs.get_or_insert_with(|| {
-            let read = file().and_then(|path| crate::read_file(path).ok()).and_then(|bytes| serde_json::from_slice::<Prefs>(&bytes).ok()).unwrap_or_default();
+            let read = file().and_then(|path| crate::read_file(path).ok()).and_then(|bytes| from_file(&bytes)).unwrap_or_default();
             let prefs = read.clone().clamped();
             // A script's shortcut that was dropped stays dropped: a script made again under its
             // name later does not get it back. (Unwritable, it is dropped again on the next read.)
@@ -806,6 +829,11 @@ pub(crate) fn with<T>(read: impl FnOnce(&Prefs) -> T) -> T {
 /// The colour theme in force.
 pub fn theme() -> Theme {
     with(|prefs| prefs.theme)
+}
+
+/// Whose colours the wallpaper theme wears.
+pub fn wallpaper_source() -> WallpaperSource {
+    with(|prefs| prefs.wallpaper_source)
 }
 
 /// The saved preferences.
@@ -1865,7 +1893,7 @@ pub(crate) mod tests {
 
         // Round trip: set, read back, and a later run finds it on disk.
         let mut wanted = json!({
-            "theme": "light", "layout": "windows", "metronome": true, "typing_keyboard": false, "record_audio": true, "output_device": "Speakers", "input_device": "Mic",
+            "theme": "light", "wallpaper_source": "pywal", "layout": "windows", "metronome": true, "typing_keyboard": false, "record_audio": true, "output_device": "Speakers", "input_device": "Mic",
             "precount": true, "start_on_input": true, "blend_notes": false, "loop_record": false, "step_edit": true, "auto_scroll": false, "record_automation": true,
             "buffer_size": 256, "sample_rate": 44100, "ui_scale": 1.25, "autosave_secs": 60, "default_tempo": 96.0,
             "midi_inputs": ["Keys", "Pads"], "midi_velocity": {"Keys": {"curve": "soft", "amount": 0.25}}, "shortcuts": {"file.save": "Ctrl+K"}, "script_shortcuts": {}, "hidden_toolbars": ["snap"],
@@ -1994,6 +2022,8 @@ pub(crate) mod tests {
             (br#"{"version": 2, "theme": "slate"}"#, Theme::Charcoal, Tiled),
             (br#"{"version": 2, "theme": "dark", "layout": "windows"}"#, Theme::Dark, Tiled),
             (br#"{"version": 3, "theme": "dark", "layout": "windows"}"#, Theme::Dark, Windows),
+            // A theme of a newer version: the other settings stay.
+            (br#"{"version": 3, "theme": "of-a-newer-version", "layout": "windows"}"#, Theme::Charcoal, Windows),
         ] {
             std::fs::write(&path, file).unwrap();
             store(None);

@@ -60,6 +60,11 @@ pub(crate) fn data_dir() -> Option<PathBuf> {
         })
 }
 
+/// The theme file matugen writes for [`crate::Theme::Wallpaper`], in LoopCraft's data folder.
+pub fn matugen_theme_file() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join("matugen-theme.json"))
+}
+
 /// The name of the `n`th recovery copy: `autosave.loopproj`, `autosave-2.loopproj` and so on.
 fn name(n: u32) -> String {
     if n < 2 { "autosave.loopproj".into() } else { format!("autosave-{n}.loopproj") }
