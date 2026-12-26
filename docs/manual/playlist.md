@@ -160,6 +160,10 @@ An audio clip is drawn with its waveform. Make one by dragging a sound from the
 [Recording](recording.md)) or by rendering a pattern (**Patterns ▸ Quick render as audio clip**).
 Each one plays a sampler channel that is added to the rack.
 
+To use a sample that is already loaded, drag its name from the [Channel Rack](channel-rack.md)
+onto a Playlist track, or open the channel name's menu and choose **Place sample at Playlist cursor**.
+The clip uses the existing sampler. Moving a row within the rack still reorders the channels.
+
 ![The menu of an audio clip](images/playlist-audio-clip-menu.png)
 
 Its menu adds:

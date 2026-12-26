@@ -4,6 +4,44 @@ use egui::{Modifiers, PointerButton, pos2, vec2};
 use loopcraft_engine::Session;
 use loopcraft_project::Section;
 const CLIP_TITLE: f32 = 15.;
+
+#[test]
+fn a_rack_sample_plays_from_its_own_channel_by_drag_or_keyboard() {
+    let mut session = Session::default();
+    session.view.browser = false;
+    session.add_sample("take.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.4; 8000]] });
+    session.execute("channel.add", &json!({"kind": "sampler", "at": 0, "sample": "take.wav"})).unwrap();
+    session.execute("channel.add", &json!({"kind": "sampler", "at": 1})).unwrap();
+    let order = |s: &Session| s.project.channels.iter().map(|ch| ch.id).collect::<Vec<_>>();
+    let before = order(&session);
+    let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+    let lane = rig.rect("playlist.track1.name").center().y;
+    let destination = pos2(rig.rect("playlist.grid").left() + 80.0, lane);
+    let steps = rig.app().session.history().0.len();
+
+    // An empty sampler has no audio to place.
+    rig.drag(rig.rect("rack.1.name").center(), destination);
+    assert!(rig.app().session.project.clips.is_empty());
+    rig.drag(rig.rect("rack.0.name").center(), destination);
+    let session = &rig.app().session;
+    assert_eq!(order(session), before);
+    assert_eq!(session.history().0.len(), steps + 1);
+    let [clip] = session.project.clips.as_slice() else { panic!("expected one clip") };
+    assert_eq!(clip.source, ClipSource::Audio { channel: before[0] });
+    assert!(clip.track == 1 && clip.start > 0 && clip.len > 0, "{clip:?}");
+    rig.run("edit.undo", json!({}));
+    assert!(rig.app().session.project.clips.is_empty());
+
+    // The menu places the same audio at the keyboard cursor without moving focus to the grid.
+    rig.h.state_mut().playlist.cursor = (at(384), TrackId(1));
+    rig.send("ui.focus", json!({"id": "rack.0.name"}));
+    crate::tests_journeys::chord(&mut rig, "shift", "F10");
+    let shortcut = crate::tests_journeys::letter_of(&rig, "rack.0.menu.placeSample");
+    rig.key(&shortcut);
+    let [clip] = rig.app().session.project.clips.as_slice() else { panic!("expected one clip from the menu") };
+    assert_eq!((&clip.source, clip.start, clip.track), (&ClipSource::Audio { channel: before[0] }, 384, 1));
+}
+
 #[test]
 fn an_effect_dropped_on_a_linked_track_header_joins_its_mixer_track() {
     let dir = crate::rig::sandbox("playlist-head-effect");

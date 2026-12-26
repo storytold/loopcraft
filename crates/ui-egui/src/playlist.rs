@@ -501,6 +501,15 @@ impl LoopcraftApp {
         Some(result)
     }
 
+    /// Keyboard and menu equivalent of dragging a sampler from the rack onto a lane.
+    pub(crate) fn place_sample_at_cursor(&mut self, channel: usize) {
+        let Some(track) = self.playlist.visible_cursor_track(&self.session.project) else { return };
+        let start = ticks(self.playlist.cursor.0);
+        if self.clip_command("playlist.addClip", json!({"audio": channel, "track": track, "start": start})).is_some() {
+            self.notice = format!("Placed audio clip on Playlist track {} at tick {start}", track + 1);
+        }
+    }
+
     /// Places the picker's choice (the selected pattern, or an automation clip) on a track.
     pub(crate) fn place_clip(&mut self, track: usize, start: u32, drag: Option<&str>) -> Option<usize> {
         let mut params = json!({"track": track, "start": start});
@@ -747,6 +756,12 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         } else {
             0
         };
+        // A channel index may belong to a different sample after a reorder or a project switch.
+        if let DragPayload::Channel { sampler: Some(source), .. } = hover.payload
+            && *source != song
+        {
+            return None;
+        }
         let linked = if !hover.in_lane && hover.payload.on_playlist(track.0 as usize, start).is_none() {
             let insert = project.tracks.get(track.0 as usize)?.insert?;
             hover.payload.on_mixer(insert)?;
