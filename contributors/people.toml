@@ -15,3 +15,8 @@
 # contributors.py run, and the next build, drop them.
 
 [people]
+
+[people.MOzcelik14]
+real_name = "Murat Özçelik"
+display_name = "Murat Özçelik"
+sync_github_name = false
