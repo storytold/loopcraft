@@ -1893,7 +1893,7 @@ pub(crate) mod tests {
 
         // Round trip: set, read back, and a later run finds it on disk.
         let mut wanted = json!({
-            "theme": "light", "layout": "windows", "metronome": true, "typing_keyboard": false, "record_audio": true, "output_device": "Speakers", "input_device": "Mic",
+            "theme": "light", "wallpaper_source": "pywal", "layout": "windows", "metronome": true, "typing_keyboard": false, "record_audio": true, "output_device": "Speakers", "input_device": "Mic",
             "precount": true, "start_on_input": true, "blend_notes": false, "loop_record": false, "step_edit": true, "auto_scroll": false, "record_automation": true,
             "buffer_size": 256, "sample_rate": 44100, "ui_scale": 1.25, "autosave_secs": 60, "default_tempo": 96.0,
             "midi_inputs": ["Keys", "Pads"], "midi_velocity": {"Keys": {"curve": "soft", "amount": 0.25}}, "shortcuts": {"file.save": "Ctrl+K"}, "script_shortcuts": {}, "hidden_toolbars": ["snap"],

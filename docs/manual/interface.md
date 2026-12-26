@@ -187,8 +187,16 @@ tool; **Auto** takes whichever wrote last. Without a palette it looks like Charc
 | Source | File read | What to set up |
 |---|---|---|
 | pywal, pywal16 | `~/.cache/wal/colors.json` | Nothing |
-| wallust | `~/.cache/wallust/colors.json` | A template that writes pywal's `colors.json` there |
+| wallust | `~/.cache/wallust/colors.json` | The template below |
 | matugen | `~/.local/share/loopcraft/matugen-theme.json` | [`matugen-theme.json.template`](../matugen-theme.json.template) |
+
+wallust writes no `colors.json` of its own. Copy
+[`wallust-colors.json.template`](../wallust-colors.json.template) to
+`~/.config/wallust/templates/loopcraft.json`, and add it under `[templates]` in `wallust.toml`:
+
+```toml
+loopcraft = { template = 'loopcraft.json', target = '~/.cache/wallust/colors.json' }
+```
 
 ![LoopCraft in the Light theme with the settings window on its Theme tab](images/theme-light.png)
 
