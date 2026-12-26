@@ -182,10 +182,30 @@ pub enum Theme {
     Charcoal,
     Dark,
     Light,
+    Midnight,
+    Ocean,
+    Forest,
+    Ember,
+    Rose,
+    Graphite,
+    Sand,
+    Mint,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 3] = [Theme::Charcoal, Theme::Dark, Theme::Light];
+    pub const ALL: [Theme; 11] = [
+        Theme::Charcoal,
+        Theme::Dark,
+        Theme::Light,
+        Theme::Midnight,
+        Theme::Ocean,
+        Theme::Forest,
+        Theme::Ember,
+        Theme::Rose,
+        Theme::Graphite,
+        Theme::Sand,
+        Theme::Mint,
+    ];
 
     /// The one after this in [`Theme::ALL`], round to the first.
     pub fn next(self) -> Theme {
