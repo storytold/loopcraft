@@ -33,7 +33,7 @@ reads UI Automation directly, which is what the tree is published as), then NVDA
   letters in a menu), grids (a rack row's steps and controls, the drum pads, the playlist's pattern
   list and all its track headers are one Tab stop each, walked by the arrows; the mixer's strips
   are walked the same way) and the cursors of the piano roll and the playlist. Space only plays and stops
-  (outside text fields and dialogs). The Enter that presses a control is spent on it: the list or window it opens takes the keyboard but not
+  (outside text fields and dialogs; on the piano roll's grid, a grid shortcut you put on Space keeps it). The Enter that presses a control is spent on it: the list or window it opens takes the keyboard but not
   that key (tested).
 - `ui.widgets` is the projection of that access tree: what agents drive is what assistive
   technology reads, and `ui.widgets` gives each control's value as a screen reader is told it (the

@@ -581,6 +581,26 @@ fn the_grid_keys_are_commands_one_undo_step_each_rebound_like_any_and_the_grids_
     assert!(rig.app().transport.tick < 768.0, "the song position went back to the marker");
 }
 
+/// Guards a grid command the user put on Space: on the grid the key is that command's, and off it
+/// Space is Play / stop again.
+#[test]
+fn space_bound_to_a_grid_command_is_the_grids_on_the_grid_and_plays_elsewhere() {
+    let mut rig = rig();
+    let none = Modifiers::NONE;
+    rig.run("view.pianoRoll", json!({"open": true}));
+    rig.run("options.shortcut", json!({"command": "pianoRoll.addNote", "shortcut": "Space"}));
+    rig.send("ui.focus", json!({"id": "piano"}));
+    rig.frames(3);
+    press(&mut rig, none, Key::Space);
+    assert_eq!(notes(&rig).len(), 1, "Space wrote the note");
+    assert!(!rig.app().transport.playing);
+    press(&mut rig, none, Key::Tab);
+    assert_ne!(at(&rig), "piano");
+    press(&mut rig, none, Key::Space);
+    assert!(rig.app().transport.playing);
+    assert_eq!(notes(&rig).len(), 1);
+}
+
 /// The pattern picker lies beside the grid in the same playlist. Select All there acts on the
 /// arrangement, even when the clips lie on different tracks.
 #[test]
