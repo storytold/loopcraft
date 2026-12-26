@@ -26,6 +26,7 @@ mod chansettings;
 mod chanstate;
 mod clipcursor;
 pub mod clips;
+mod cliptrim;
 mod commands;
 pub mod composer;
 pub mod controllers;

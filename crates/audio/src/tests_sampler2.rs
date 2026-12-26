@@ -476,6 +476,30 @@ fn no_setting_makes_it_anything_but_finite_and_bounded() {
     }
 }
 
+/// A clip played backwards from some way in is where the whole of it would have been, also after
+/// many turns in a ping-pong loop so short that a frame or two cross it.
+#[test]
+fn a_voice_turned_around_far_into_a_tiny_ping_pong_loop_plays_what_the_whole_does() {
+    const LEN: usize = 6000;
+    let sample: Vec<f32> = (0..64).map(|i| (i * 7 % 64) as f32 / 64.0).collect();
+    for (frames, key) in [2.0, 3.0, 4.0, 9.0].into_iter().flat_map(|frames| [53, 60, 72, 84, 96].map(|key| (frames, key))) {
+        let around = [(sm::LOOP, 2.0), (sm::LOOP_START, 0.5), (sm::LOOP_END, 0.5 + frames / 64.0), (sm::ATTACK, 0.0)];
+        let shot = Shot { key, ..Shot::looped(sample.clone(), &around) };
+        let from = |played: usize| {
+            let mut voice = shot.voice();
+            voice.reverse(0, (played as f64, 0.0), LEN as f64);
+            std::iter::from_fn(move || voice.next()).take(LEN - played).map(|(l, _)| l).collect::<Vec<f32>>()
+        };
+        let whole = from(0);
+        for played in [10, 3000, 3001, 3002, 3003, 5000] {
+            // (Past the envelope's half-millisecond attack.)
+            let (rest, want) = (from(played), &whole[played..]);
+            assert_eq!(rest.len(), want.len(), "{frames} frames on key {key} from {played}");
+            assert!(rest.iter().zip(want).skip(20).all(|(a, b)| near(*a, *b, 0.001)), "{frames} frames on key {key} from {played}");
+        }
+    }
+}
+
 /// What the shaping costs: an eight-note chord of the plain sampler and of one with everything
 /// on, in milliseconds of one core per second of audio (see [`super::bench`]).
 #[test]

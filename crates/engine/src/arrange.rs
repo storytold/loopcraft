@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use loopcraft_project::{AudioProps, AutomationClip, Clip, ClipSource, MAX_TICK, Marker, MarkerKind, PPQ, Project, Tick, Track, TrackGroup, settle_groups};
+use loopcraft_project::{
+    AudioProps, AutomationClip, Clip, ClipSource, MAX_TICK, Marker, MarkerKind, PPQ, Project, Tick, Track, TrackGroup, Untrimmed, settle_groups,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -436,12 +438,14 @@ pub(crate) struct Sound {
     /// It reaches its sampler's loop and goes round it: no part of it could start where it is
     /// then (a part plays back from the top of its own length), so it is not cut ([`uncut`]).
     pub loops: bool,
+    /// The whole play of a clip that was trimmed, which its parts stay parts of.
+    pub untrimmed: Option<Untrimmed>,
 }
 
 impl Sound {
     /// A clip that plays all through, from the end of its length back to its offset.
     pub(crate) fn whole(clip: &Clip) -> Self {
-        Sound { heard: clip.len, top: f64::from(clip.offset) + f64::from(clip.len), rate: 1.0, loops: false }
+        Sound { heard: clip.len, top: f64::from(clip.offset) + f64::from(clip.len), rate: 1.0, loops: false, untrimmed: None }
     }
 }
 
@@ -472,11 +476,14 @@ fn uncut(s: &Session, clips: impl IntoIterator<Item = usize>, cuts: &[Tick]) -> 
 /// plays the rest of the sound and a silent one, so the clip keeps its length: a clip can start
 /// its sample backwards from a point or end in silence, not both. The sounding one keeps the
 /// clip's fade out, which reaches silence past its end (`AudioProps::fade_out_past`) where the
-/// clip's did, so no level changes where the sound ends.
+/// clip's did, so no level changes where the sound ends. (A clip that was trimmed can do both,
+/// so its parts stay parts of its whole play: `AudioProps::untrimmed`.)
+/// shortcut: of a trimmed clip whose sampler starts late (ENV DELAY), the part before a cut ends as
+/// much later, over the part after it; have it stop at the cut if that is heard.
 pub(crate) fn pieces(clip: &Clip, sound: Sound, from: Tick, to: Tick) -> Vec<Clip> {
     let heard = clip.start.saturating_add(sound.heard.min(clip.len));
     let (start, end) = (clip.start.max(from), clip.end().min(to));
-    if clip.audio.reversed && clip.start < start && start < heard && heard < end {
+    if clip.audio.reversed && sound.untrimmed.is_none() && clip.start < start && start < heard && heard < end {
         let past = clip.audio.fade_out_past.saturating_add(clip.end() - heard);
         let fades = |c: Clip| Clip { audio: AudioProps { fade_out: clip.audio.fade_out, fade_out_past: past, ..c.audio }, ..c };
         let sounding = piece(clip, sound, heard, start, heard).map(fades);
@@ -513,7 +520,9 @@ fn piece(clip: &Clip, sound: Sound, heard: Tick, start: Tick, end: Tick) -> Opti
     let sliced = matches!(clip.source, ClipSource::Automation { .. }) && (start != clip.start || end != clip.end());
     let trims = (start - clip.start, clip.end().saturating_sub(end));
     let fades = (clip.audio.fade_in.saturating_sub(trims.0), fade_out);
+    let untrimmed = sound.untrimmed.map(|whole| whole.after(trims.0));
     let audio = AudioProps {
+        untrimmed,
         automation_trimmed: if sliced { Some(true) } else { clip.audio.automation_trimmed },
         fade_in: fades.0,
         fade_out,
@@ -522,18 +531,28 @@ fn piece(clip: &Clip, sound: Sound, heard: Tick, start: Tick, end: Tick) -> Opti
         marker_slice: clip.audio.marker_slice.map(|slice| slice.trimmed(&clip.audio, trims, fades, false)),
         ..clip.audio
     };
+    let offset = match untrimmed {
+        Some(_) => clip.offset,
+        None if clip.audio.reversed => offset_backwards(clip, sound, heard, (start, end)),
+        None => clip.offset.saturating_add(trims.0).min(MAX_TICK),
+    };
+    Some(Clip { start, len: end - start, offset, audio, ..clip.clone() })
+}
+
+/// The offset of the part of a reversed, never trimmed `clip` from `start` to `end` ([`piece`]).
+fn offset_backwards(clip: &Clip, sound: Sound, heard: Tick, (start, end): (Tick, Tick)) -> Tick {
     let skipped = start - clip.start;
-    let offset = if clip.audio.reversed && end <= heard {
+    let offset = if end <= heard {
         // It plays back from where the clip was in its sample at the part's end.
         (sound.top - f64::from(end - clip.start) * sound.rate).round().clamp(0.0, f64::from(MAX_TICK)) as Tick
-    } else if !clip.audio.reversed || skipped == 0 {
-        // (A reversed part from the clip's start into the silence plays as the clip did.)
-        clip.offset.saturating_add(skipped)
+    } else if skipped == 0 {
+        // (A part from the clip's start into the silence plays as the clip did.)
+        clip.offset
     } else {
         // In the silence: past the end of what the clip plays (as far past as it was), it stays silent.
         clip.offset.saturating_add(skipped).max(sound.top.ceil().clamp(0.0, f64::from(MAX_TICK)) as Tick)
     };
-    Some(Clip { start, len: end - start, offset: offset.min(MAX_TICK), audio, ..clip.clone() })
+    offset.min(MAX_TICK)
 }
 
 /// Replaces the song from `from` to `to` with `gap` ticks of silence: what lies in the range goes,

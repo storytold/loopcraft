@@ -313,7 +313,27 @@ struct ClipDrag {
     revision: u64,
     /// A speed limit can keep a stretched clip longer than the request.
     stretch_from: Option<u32>,
+    reversed_from: Option<ReversedDrag>,
 }
+
+/// What the trims and slips of a reversed clip are worked out from.
+#[derive(Clone)]
+struct ReversedDrag {
+    /// The clip at the press, or as another command placed it during the drag.
+    whole: loopcraft_project::Clip,
+    /// How far the drag had come by `whole`.
+    done: i64,
+    /// Where the press was, while `whole` is the clip as it was there.
+    pressed: Option<PointerSpot>,
+    /// Where the drag last left the clip: anywhere else, another command placed it.
+    left: ClipPlace,
+}
+
+/// A clip's start, length and offset, and the whole play it is a part of.
+type ClipPlace = (u32, u32, u32, Option<loopcraft_project::Untrimmed>);
+
+/// How far across the screen the pointer is, and the time the view starts at.
+type PointerSpot = (f32, craft::time::Tick);
 
 /// Clips held by the body of one of them: they follow the pointer over time and tracks.
 struct Carried {

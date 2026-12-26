@@ -20,7 +20,7 @@ use loopcraft_audiofile::WavFormat;
 use loopcraft_dsp::edit::{self, CURVES, Curve, Edit, MAX_REPAIR, RATES};
 use loopcraft_dsp::{AudioBuffer, Quality};
 use loopcraft_project::{
-    CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, drum_pads, sampler, slicer,
+    CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, Clip, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, Untrimmed, drum_pads, sampler, slicer,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1219,6 +1219,7 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
         let by = |ticks: Tick| (f64::from(ticks) * ratio).round().min(f64::from(MAX_TICK)) as Tick;
         (len, offset) = (by(original.len).max(1), by(original.offset));
         (audio.fade_in, audio.fade_out) = (by(before.fade_in), by(before.fade_out));
+        audio.untrimmed = before.untrimmed.map(|whole| Untrimmed { lead: whole.lead * ratio, len: whole.len * ratio }.clamped());
         audio.fade_out_past = by(before.fade_out_past);
         (audio.stretch, audio.keep_length) = (target.stretch, target.keep_length);
         if anchor_end {
@@ -1237,7 +1238,11 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
     for (key, shape) in [("curve_in", &mut audio.curve_in), ("curve_out", &mut audio.curve_out)] {
         *shape = crate::clips::curve(p, key)?.unwrap_or(*shape);
     }
-    audio.reversed = flag(p, "reversed")?.unwrap_or(audio.reversed);
+    if flag(p, "reversed")? == Some(!audio.reversed) {
+        // Played forwards, a trimmed clip starts with what it played last.
+        offset = s.own_offset(&Clip { start, len, offset, audio, ..clip.clone() });
+        (audio.reversed, audio.untrimmed) = (!audio.reversed, None);
+    }
     audio.keep_length = keep.unwrap_or(audio.keep_length);
     // Nothing new is no step to undo.
     if (audio, start, len, offset) != (clip.audio, clip.start, clip.len, clip.offset)

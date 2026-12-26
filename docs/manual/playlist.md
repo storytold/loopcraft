@@ -483,6 +483,8 @@ table is under [Keyboard and screen readers](interface.md#keyboard-and-screen-re
   length. No part of it could start where it is in the loop, so a slice, split or cut of time
   through it is refused and the clip is left as it is. Turn the loop off or play the clip
   forwards to cut it; time edits that only move it still work.
+  Once its start is trimmed it remembers what it was trimmed from, and can be cut anywhere: each
+  cut makes two parts, also where it goes round its loop or falls silent.
 - From the keyboard a clip is placed, selected, moved, trimmed at either end and removed; fades,
   gain, stretch and the points of an automation clip are the pointer's (or the clip menu's and the
   automation editor's).

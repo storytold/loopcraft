@@ -4,7 +4,7 @@
 use loopcraft_audio::ticks_to_secs;
 use loopcraft_project::{
     AudioProps, AutoPoint, AutomationClip, Channel, ChannelSettings, Clip, ClipSource, EffectSlot, Insert, MASTER_PITCH, MAX_TICK, NOTE_COLORS, Note, Pattern,
-    Plugin, PluginKind, Project, ROOT_KEY, Rgb, STEP, TEMPO_RANGE, TRACK_HEIGHT, Target, Track,
+    Plugin, PluginKind, Project, ROOT_KEY, Rgb, STEP, TEMPO_RANGE, TRACK_HEIGHT, Target, Track, Untrimmed,
 };
 use serde_json::{Value, json};
 
@@ -267,7 +267,7 @@ pub const CORE: &[Command] = &[
         "Change clip",
         "",
         "",
-        "clip, track?, start?, len?, offset?, muted?, pattern?, preserveTrim? (keep offset and length instead of using the full replacement pattern); or clips (indexes) and dlen (ticks, the change of length), least? (ticks, the shortest a shortening leaves)",
+        "clip, track?, start?, len? (moves the end; a reversed clip grows no further than its sample), offset?, untrimmed? ({lead, len} in ticks: the whole play a trimmed reversed clip is a part of, null for none), muted?, pattern?, preserveTrim? (keep offset and length instead of using the full replacement pattern); or clips (indexes) and dlen (ticks, the change of length), least? (ticks, the shortest a shortening leaves)",
         playlist_set_clip,
     ),
     cmd("playlist.removeClip", "Delete clip", "", "", "clip", playlist_remove_clip),
@@ -1090,8 +1090,13 @@ fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = tick(p, "offset") {
         clip.offset = v;
     }
+    if let Some(whole) = p.get("untrimmed") {
+        clip.audio.untrimmed = untrimmed(whole, &clip)?;
+    }
     if let Some(v) = tick(p, "len") {
-        clip.len = v.max(1);
+        // An offset or a whole play given with it says what the clip plays: it is taken as it is.
+        let as_given = p.get("offset").is_some() || p.get("untrimmed").is_some();
+        clip = if as_given { Clip { len: v.max(1), ..clip } } else { s.trim_end(&clip, clip.start.saturating_add(v), 1) };
         if matches!(clip.source, ClipSource::Automation { .. }) {
             let restored = (clip.len, clip.offset) == (original_len, original_offset);
             clip.audio.automation_trimmed = if restored { audio.automation_trimmed } else { Some(true) };
@@ -1105,17 +1110,31 @@ fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+fn untrimmed(value: &Value, clip: &Clip) -> Result<Option<Untrimmed>> {
+    let whole: Option<Untrimmed> = serde_json::from_value(value.clone()).map_err(|e| Error::BadParam(format!("'untrimmed': {e}")))?;
+    if whole.is_some() && !clip.plays_backwards() {
+        return Err(Error::BadParam("'untrimmed' is for reversed audio clips".into()));
+    }
+    if whole.is_some_and(|whole| !whole.in_range()) {
+        return Err(Error::BadParam("'untrimmed' is out of range".into()));
+    }
+    Ok(whole)
+}
+
 /// `playlist.setClip` on `clips` (and the groups they are in): each one's length changes by
 /// `dlen`, and a shortening stops at `least` (1 when omitted), or at the clip's own length when it
 /// is already shorter. One command for every clip, so one undo step.
 fn set_clip_lengths(s: &mut Session, p: &Value) -> Result<Value> {
     let list = crate::arrange::clip_list(s, p)?;
     let (by, least) = (delta(p, "dlen"), i64::from(tick(p, "least").unwrap_or(1).max(1)));
-    let clips = &mut s.edit().clips;
     for i in list {
-        let Some(clip) = clips.get_mut(i) else { continue };
+        let Some(clip) = s.project.clips.get(i) else { continue };
         let len = i64::from(clip.len);
-        clip.len = len.saturating_add(by).max(least.min(len)).clamp(1, i64::from(MAX_TICK)) as u32;
+        let len = len.saturating_add(by).max(least.min(len)).clamp(1, i64::from(MAX_TICK)) as u32;
+        let cut = s.trim_end(clip, clip.start.saturating_add(len), 1);
+        if let Some(clip) = s.edit().clips.get_mut(i) {
+            *clip = cut;
+        }
     }
     Ok(Value::Null)
 }

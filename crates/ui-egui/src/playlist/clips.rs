@@ -25,7 +25,7 @@ use loopcraft_engine::views::Tool;
 use loopcraft_project::{CLIP_GAIN_DB, Clip, ClipSource, FadeCurve, PPQ, Project, sampler};
 use serde_json::{Value, json};
 
-use super::{ClipDrag, ClipMenuAt};
+use super::{ClipDrag, ClipMenuAt, ClipPlace, ReversedDrag};
 use crate::{LoopcraftApp, autocurve, gesture, grid, plots, rack};
 
 /// The clip menu's rows are `playlist.menu.<item>`; an automation point's are `playlist.point.<item>`.
@@ -138,8 +138,9 @@ impl ClipLaneData<'_> {
                     range: TimeRange::from_bounds(grid::at(clip.start), grid::at(clip.end())),
                     name: &shown.name,
                     enabled: shown.enabled,
-                    // The whole sample under an audio clip: the lane's trim and slip stop at it.
-                    source: shown.sample.as_ref().map(|sample| sample_range(project, clip, &sample.buffer)),
+                    // The whole sample under an audio clip: the lane's trim and slip stop at it. How far a
+                    // reversed one goes is up to its sampler ([`reversed_edit`]).
+                    source: shown.sample.as_ref().filter(|_| !clip.plays_backwards()).map(|sample| sample_range(project, clip, &sample.buffer)),
                     handles: audio.then(|| {
                         let mut handles = ClipHandles::new(
                             gain_position(clip.audio.gain),
@@ -404,7 +405,7 @@ pub(super) fn events(
         // Follow the pointer across visible rows while the source lane keeps the press.
         // A group header or space off the stack leaves the clips on the last valid row.
         let destination = event.pointer.and_then(|at| rows.iter().find(|row| row.visible.y_range().contains(at.y))).map(|row| row.track);
-        clip_edits(app, &event.clip, stretch_min, destination);
+        clip_edits(app, ctx, &event.clip, stretch_min, destination);
     }
     lay(app, event, track, ctx);
     let on_track = |id: ClipId| Some(id.0 as usize).filter(|i| project.clips.get(*i).is_some_and(|clip| clip.track == track));
@@ -582,7 +583,7 @@ fn take_move(app: &mut LoopcraftApp, project: &Project, edits: &EditEvents<ClipE
 /// Applies the moves and edge trims a row reported as the steps of their gesture (one undo step
 /// per gesture). An edit carries its shift since the press, so each step applies the part not
 /// yet applied (`Playlist::dragged`). STR or Shift on either edge of an audio clip stretches what it plays.
-fn clip_edits(app: &mut LoopcraftApp, edits: &EditEvents<ClipEdit>, stretch_min: u32, destination: Option<TrackId>) {
+fn clip_edits(app: &mut LoopcraftApp, ctx: &egui::Context, edits: &EditEvents<ClipEdit>, stretch_min: u32, destination: Option<TrackId>) {
     // On Escape the track returns its idle edit, which has no clip IDs. Undo only the
     // live movement of this press, and never use stale indices after a project change.
     if let Some(EditEvent::Cancel { id, reason: CancelReason::Escape, .. }) = edits.ended()
@@ -597,6 +598,9 @@ fn clip_edits(app: &mut LoopcraftApp, edits: &EditEvents<ClipEdit>, stretch_min:
         return;
     }
     for (edit, key) in gesture::steps(edits, "clip") {
+        if reversed_edit(app, ctx, &edit, key.as_deref()) {
+            continue;
+        }
         let (done_t, done_k, mut stretch_from) = match (&key, &app.playlist.dragged) {
             (Some(now), Some(held)) if now == &held.key => (held.ticks, held.tracks, held.stretch_from),
             _ => (0, 0, None),
@@ -663,10 +667,8 @@ fn clip_edits(app: &mut LoopcraftApp, edits: &EditEvents<ClipEdit>, stretch_min:
             ClipEdit::Slip { clip, delta } => {
                 let i = clip.0 as usize;
                 let Some(c) = app.session.project.clips.get(i) else { continue };
-                // The lane clamps the source delta against the waveform as shown. For reversed
-                // audio, its visible lead shrinks as the stored sample offset grows.
-                let reversed = c.audio.reversed && matches!(c.source, ClipSource::Audio { .. });
-                let d = at(if reversed { -delta } else { delta });
+                // The lane clamps the source delta against the waveform as shown.
+                let d = at(delta);
                 let by = d - done_t;
                 if by == 0 {
                     continue;
@@ -688,8 +690,76 @@ fn clip_edits(app: &mut LoopcraftApp, edits: &EditEvents<ClipEdit>, stretch_min:
             } else {
                 total
             };
-            app.playlist.dragged = key.map(|key| ClipDrag { key, ticks, tracks, moving, revision: app.session.revision, stretch_from });
+            app.playlist.dragged = key.map(|key| ClipDrag { key, ticks, tracks, moving, revision: app.session.revision, stretch_from, reversed_from: None });
         }
+    }
+}
+
+/// Applies a trim or a slip of a reversed clip, worked out from what it was at the press, so that a
+/// drag out and back leaves it as it was, also off the grid. Whether `edit` was one.
+fn reversed_edit(app: &mut LoopcraftApp, ctx: &egui::Context, edit: &ClipEdit, key: Option<&str>) -> bool {
+    let (ClipEdit::Trim { clip, delta, .. } | ClipEdit::Slip { clip, delta }) = edit else { return false };
+    let (index, come) = (clip.0 as usize, grid::app_tick(*delta).round() as i64);
+    let Some(now) = app.session.project.clips.get(index).filter(|clip| clip.plays_backwards()) else { return false };
+    let (origin, pointer) = ctx.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
+    let spot = |pos: Option<Pos2>| pos.map(|pos| (pos.x, app.playlist.view.start));
+    let held = app.playlist.dragged.as_ref().filter(|held| Some(held.key.as_str()) == key);
+    let from = held.map_or_else(|| ReversedDrag { whole: now.clone(), done: 0, pressed: spot(origin), left: place(now) }, |held| held.reversed(now));
+    let Some(cut) = reversed_cut(&app.session, &from.whole, edit, come.saturating_sub(from.done)) else { return false };
+    let cut = if from.pressed.is_some() && from.pressed == spot(pointer) { from.whole.clone() } else { cut };
+    if cut != *now {
+        let mut params = json!({"clip": index, "start": cut.start, "len": cut.len, "offset": cut.offset, "untrimmed": cut.audio.untrimmed});
+        if let Some(key) = key {
+            params["drag"] = json!(key);
+        }
+        if app.clip_command("playlist.setClip", params).is_none() {
+            return true;
+        }
+    }
+    let left = place(&app.session.project.clips[index]);
+    app.playlist.dragged = key.map(|key| ClipDrag {
+        key: key.into(),
+        ticks: come,
+        tracks: 0,
+        moving: Vec::new(),
+        revision: app.session.revision,
+        stretch_from: None,
+        reversed_from: Some(ReversedDrag { left, ..from }),
+    });
+    true
+}
+
+impl ClipDrag {
+    /// What this drag's next step is worked out from: the clip `now`, and no longer the one at the
+    /// press, once another command placed it elsewhere.
+    fn reversed(&self, now: &Clip) -> ReversedDrag {
+        match &self.reversed_from {
+            Some(from) if from.left == place(now) => ReversedDrag { whole: placed(now, place(&from.whole)), ..from.clone() },
+            _ => ReversedDrag { whole: now.clone(), done: self.ticks, pressed: None, left: place(now) },
+        }
+    }
+}
+
+fn place(clip: &Clip) -> ClipPlace {
+    (clip.start, clip.len, clip.offset, clip.audio.untrimmed)
+}
+
+fn placed(clip: &Clip, (start, len, offset, untrimmed): ClipPlace) -> Clip {
+    let mut clip = Clip { start, len, offset, ..clip.clone() };
+    clip.audio.untrimmed = untrimmed;
+    clip
+}
+
+/// What a trim or a slip of `by` ticks makes of the reversed clip `whole`; `None` for any other edit.
+fn reversed_cut(session: &loopcraft_engine::Session, whole: &Clip, edit: &ClipEdit, by: i64) -> Option<Clip> {
+    let moved = |from: u32| i64::from(from).saturating_add(by).clamp(0, i64::from(u32::MAX)) as u32;
+    match edit {
+        ClipEdit::Trim { kind: TrimKind::Stretch, .. } => None,
+        ClipEdit::Trim { .. } | ClipEdit::Slip { .. } if by == 0 => Some(whole.clone()),
+        ClipEdit::Trim { edge: ClipEdge::In, .. } => Some(session.trim_start(whole, moved(whole.start), 1)),
+        ClipEdit::Trim { .. } => Some(session.trim_end(whole, moved(whole.end()), 1)),
+        ClipEdit::Slip { .. } => Some(session.slide_reversed(whole, by.saturating_neg())),
+        _ => None,
     }
 }
 
@@ -1023,11 +1093,15 @@ fn sample_ticks(project: &Project, clip: &Clip, buf: &AudioBuffer) -> f32 {
     if ticks.is_finite() { ticks.max(0.0) } else { 0.0 }
 }
 
-/// [`reversed_window`] of `clip` as the sampler `p` plays it, from where its random start puts it.
+/// [`reversed_window`] of `clip` as the sampler `p` plays it, from where its random start puts it:
+/// the part of its whole play that a trimmed one keeps.
 fn played_window(p: &loopcraft_project::Plugin, clip: &Clip, ticks: f32, rate: f32) -> Option<(f32, f32)> {
     let (region, _) = sampler::regions(p);
     let ahead = loopcraft_engine::clips::start_drawn(p) as f32 * (region.1 - region.0) * ticks;
-    reversed_window(clip.offset as f32 + ahead, clip.len as f32, ticks, region, rate, p.get(sampler::REVERSE) >= 0.5)
+    let whole = clip.untrimmed();
+    let (before, shown) = reversed_window(clip.offset as f32 + ahead, whole.len as f32, ticks, region, rate, p.get(sampler::REVERSE) >= 0.5)?;
+    let shown = (shown - whole.lead as f32).min(clip.len as f32);
+    (shown > 0.0).then_some((before + whole.lead as f32, shown))
 }
 
 /// Where a reversed clip `len` ticks long at `offset` draws its sample, `ticks` long as its
@@ -1047,7 +1121,7 @@ fn reversed_window(offset: f32, len: f32, ticks: f32, region: (f32, f32), rate: 
 
 #[cfg(test)]
 mod reversed_tests {
-    use loopcraft_project::{Clip, ClipSource, Plugin, PluginKind, sampler};
+    use loopcraft_project::{AudioProps, Clip, ClipSource, Plugin, PluginKind, Untrimmed, sampler};
 
     use super::{played_window, reversed_window};
 
@@ -1063,6 +1137,23 @@ mod reversed_tests {
         assert!((shown - 720.0).abs() < 0.5, "{shown}");
         // The silent part a cut leaves after that draws nothing.
         assert_eq!(played_window(&p, &clip(720, 432), 768.0, 1.0), None);
+    }
+
+    #[test]
+    fn a_trimmed_reversed_clip_is_drawn_where_it_was() {
+        let p = Plugin::new(PluginKind::Sampler);
+        let part = |lead, len| {
+            let audio = AudioProps { reversed: true, untrimmed: Some(Untrimmed { lead, len: 384.0 }), ..Default::default() };
+            let clip = Clip { track: 0, start: 0, len, offset: 0, source: ClipSource::Audio { channel: 0 }, muted: false, group: 0, audio };
+            played_window(&p, &clip, 768.0, 2.0)
+        };
+        // Two times as fast the whole plays the sample in its 384 ticks.
+        assert_eq!(part(0.0, 384), Some((0.0, 384.0)));
+        assert_eq!(part(96.0, 288), Some((96.0, 288.0)));
+        assert_eq!(part(96.0, 192), Some((96.0, 192.0)));
+        // Grown past the sample's start it is silent there, and past that it draws nothing.
+        assert_eq!(part(96.0, 480), Some((96.0, 288.0)));
+        assert_eq!(part(384.0, 96), None);
     }
 
     #[test]
@@ -1102,7 +1193,8 @@ mod reversed_tests {
 /// shows forwards from the far end back, so the mirrored sample lies with the end of that part at
 /// the clip's start.
 fn lead(clip: &Clip, ticks: f32) -> f32 {
-    if clip.audio.reversed { ticks - (clip.offset.saturating_add(clip.len) as f32).min(ticks) } else { clip.offset as f32 }
+    let whole = clip.untrimmed();
+    if clip.audio.reversed { ticks - (clip.offset as f32 + whole.len as f32).min(ticks) + whole.lead as f32 } else { clip.offset as f32 }
 }
 
 /// The whole sample under `clip`, on the song's axis.

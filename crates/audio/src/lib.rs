@@ -613,6 +613,20 @@ fn fold(first: Move, then: Move) -> Move {
     }
 }
 
+/// The whole play a reversed clip plays on with: the song tick it starts at and the ticks per
+/// frame there, and in output frames how far it has got and how long it is, both from `first`: its
+/// start, or the clip's where that comes first.
+struct WholePlay {
+    start: f64,
+    first: f64,
+    tps: f64,
+    played: f64,
+    len: f64,
+}
+
+/// How little before a frame a tick still counts as on it: rounding noise.
+const FRAME_ROUNDING: f64 = 1e-6;
+
 pub struct Renderer {
     project: Arc<Project>,
     /// The bar map of `project`, made when it is staged: what the metronome and the effects that
@@ -687,6 +701,10 @@ pub struct Renderer {
     live: Option<Live>,
     /// What automation sends installed plugins in the block being rendered ([`Live::sent`]).
     sent: hosted::Sent,
+    /// Scratch for the channels of a reversed clip's voice in that block ([`Live::then`]).
+    then: Option<Project>,
+    /// What the controllers drive in that block ([`Live::driven`]).
+    driven: Vec<Option<f32>>,
     /// The scratch of a block: a buffer and a sidechain bus per insert, the routing order (in
     /// `waiting`, [`ROUTED`] marks an insert that is in the order) and what the playhead passes.
     mix: Scratch,
@@ -953,6 +971,8 @@ impl Renderer {
             pdc: Pdc::default(),
             output_insert: None,
             live: None,
+            then: None,
+            driven: Vec::new(),
             sent: hosted::Sent::default(),
             mix: Scratch::default(),
             peaks: Vec::new(),
@@ -2051,6 +2071,35 @@ impl Renderer {
         true
     }
 
+    /// The whole play that `clip`, a reversed one lying from song tick `start`, plays on with from
+    /// tick `from`. `tps` is the tempo there.
+    fn whole_play(&self, project: &Project, clip: &Clip, (start, from): (f64, f64), tps: f64) -> WholePlay {
+        let whole = clip.untrimmed();
+        let (clip_start, start) = (start, start - whole.lead);
+        // (A performance, past the song's end, has the one tempo.)
+        if self.performing() {
+            let first = clip_start.min(start);
+            return WholePlay { start, first, tps, played: (from - first) / tps, len: (whole.len + start - first) / tps };
+        }
+        let tps = self.ticks_per_sample(tempo_after(project, start.max(0.0)) * self.speed());
+        // The frame a tick is played at. What lies before the song is timed as its start is.
+        let rate = f64::from(self.sample_rate) / f64::from(self.speed());
+        let frame = |tick: f64| (self.tempos.secs(project, tick) * rate + tick.min(0.0) / tps + FRAME_ROUNDING).floor();
+        let first = clip_start.min(start);
+        let played_first = frame(first);
+        WholePlay { start, first, tps, played: frame(from) - played_first, len: whole.len / tps + frame(start) - played_first }
+    }
+
+    /// How many ticks of the song, on from the first of `whole` and up to tick `to`, go by in `frames`.
+    fn ticks_in(&self, project: &Project, whole: &WholePlay, to: f64, frames: f64) -> f64 {
+        if frames == 0.0 || self.performing() || self.tempos.0.is_empty() {
+            return (frames * whole.tps).min(to - whole.first);
+        }
+        let (early, first) = ((frames * whole.tps).min((-whole.first).max(0.0)), whole.first.max(0.0));
+        let secs = (frames - early / whole.tps) * f64::from(self.speed()) / f64::from(self.sample_rate);
+        early + tick_after(project, (first, to), secs) - first
+    }
+
     /// Plays what `clip` holds in `[t0, t1)`, the clip lying from song tick `start` to `end`: the
     /// stretch of its pattern there goes into `spans`, its audio starts a voice. `delay` gives the
     /// block frame of a song tick.
@@ -2083,7 +2132,6 @@ impl Renderer {
                     && project.channel_audible(ch)
                 {
                     let from = if starts_now { start } else { t0 };
-                    let root = channels.get(ch).map_or(60.0, |c| c.plugin.get(loopcraft_project::sampler::ROOT)) as u8;
                     let (left, props) = ((end - from) / tps, clip.audio);
                     // Under a tempo curve the clip has a copy of its own, made along the curve (which
                     // a performance, past the song's end, does not play).
@@ -2106,13 +2154,28 @@ impl Renderer {
                     } else {
                         0.0
                     };
-                    let mut into = (from - start + offset) / tps / f64::from(self.sample_rate);
+                    let whole = props.reversed.then(|| self.whole_play(project, clip, (start, from), tps));
+                    let mut into = whole.as_ref().map_or((from - start + offset) / tps, |whole| offset / whole.tps) / f64::from(self.sample_rate);
                     if resampled || repitched || slowed {
                         into *= f64::from(key_ratio(tune));
                     }
+                    // A reversed clip keeps the settings its whole play starts with.
+                    let mut then = self.then.take();
+                    let set = match (&mut then, &whole) {
+                        (Some(then), Some(whole)) if !self.performing() => {
+                            let wheel = self.written.get(ch).copied().unwrap_or(false);
+                            realtime::channel_then(then, project, (channels, &self.driven, wheel), ch, whole.start);
+                            &then.channels
+                        }
+                        _ => channels,
+                    };
+                    let root = set.get(ch).map_or(60.0, |c| c.plugin.get(loopcraft_project::sampler::ROOT)) as u8;
                     let slice = props.marker_slice.unwrap_or_default();
                     // The frames of the sampler's envelope delay, as the voice counts them.
-                    let amp_delay = channels.get(ch).map_or(0.0, |c| (c.plugin.get(loopcraft_project::sampler::ENV_DELAY) * self.sample_rate) as usize as f64);
+                    let amp_delay = set
+                        .get(ch)
+                        .filter(|c| c.plugin.kind == PluginKind::Sampler)
+                        .map_or(0.0, |c| (c.plugin.get(loopcraft_project::sampler::ENV_DELAY) * self.sample_rate) as usize as f64);
                     let continued = slice.before > 0;
                     let envelope_frames = (starts_now && continued).then(|| {
                         let original = start - f64::from(slice.before);
@@ -2131,9 +2194,14 @@ impl Renderer {
                     } else {
                         left
                     };
+                    // The delay that a reversed clip's whole play has waited out by the clip's start, and by
+                    // now: its fades and its end come as many ticks late, whatever the tempo since.
+                    let waited = |to: f64| whole.as_ref().map_or(0.0, |whole| self.ticks_in(project, whole, to, played_delay) / tps);
+                    let waited_before = waited(start);
+                    let waited = if from > start { waited(from) } else { waited_before };
                     self.spare.clip = true;
                     self.spare.continued = continued;
-                    let mut voice = self.spawn(channels, ch, root, 1.0, 0.0, onset, gate, into, copy.as_ref());
+                    let mut voice = self.spawn(set, ch, root, 1.0, 0.0, onset, gate, into, copy.as_ref());
                     if let (Some(v), Some((copy, secs))) = (voice.as_deref_mut(), own) {
                         v.play_copy(copy, secs);
                     }
@@ -2160,14 +2228,22 @@ impl Renderer {
                                 (f64::from(own) / tps, 0.0, 0.0)
                             }
                         };
-                        let ((fade_in, cut_in, lag_in), (fade_out, cut_out, lag_out)) =
+                        let ((fade_in, mut cut_in, lag_in), (fade_out, cut_out, lag_out)) =
                             (fade(props.fade_in, slice.fade_in), fade(props.fade_out, slice.fade_out));
+                        // A trimmed clip's own fade in starts at its edge, though its delay went by before that.
+                        if !slice.fade_in.inherited(props.fade_in) {
+                            cut_in = waited_before;
+                        }
                         v.cut_at_gate = slice.after > 0;
                         let fades = (fade_in, fade_out, f64::from(props.fade_out_past) / tps);
                         let gain = db_to_gain(props.gain.clamp(CLIP_GAIN_DB.0, CLIP_GAIN_DB.1));
                         let (span, trimmed) = (((from - start) / tps, left), (cut_in - lag_in, cut_out + lag_out));
-                        v.shape(gain, fades, (props.curve_in, props.curve_out), span, trimmed, props.reversed);
+                        v.shape(gain, fades, (props.curve_in, props.curve_out), span, trimmed);
+                        if let Some(whole) = whole {
+                            v.reverse(onset, (whole.played, waited), whole.len);
+                        }
                     }
+                    self.then = then;
                 }
             }
         }
@@ -2726,10 +2802,14 @@ impl Renderer {
         // processes it ([`hosted::Sent`]).
         if let Some(live) = live.as_mut() {
             std::mem::swap(&mut self.sent, &mut live.sent);
+            std::mem::swap(&mut self.driven, &mut live.driven);
+            self.then = live.then.take();
         }
         let unstaged = self.block(out, &project, live.as_ref().filter(|_| automated).map_or(&project, |live| &live.project));
         if let Some(live) = live.as_mut() {
             std::mem::swap(&mut self.sent, &mut live.sent);
+            std::mem::swap(&mut self.driven, &mut live.driven);
+            live.then = self.then.take();
         }
         self.live = live;
         self.unwrite_without_curves();
@@ -3640,6 +3720,25 @@ fn automation_at(project: &Project, pos: f64) -> impl Iterator<Item = (&Target, 
     automation_of(project, pos, |_| true).filter_map(move |(clip, auto, _)| Some((&auto.target, placed_after(clip, auto, pos, project.tempo)?)))
 }
 
+/// The automation that what started at song position `pos` plays: that of the placements there. The
+/// block it started in most often began before it, so a step right there came too late, unless its
+/// placement starts there too.
+fn automation_before(project: &Project, pos: f64) -> impl Iterator<Item = (&Target, f32)> {
+    let pos = pos.max(0.0);
+    automation_of(project, pos, |_| true).filter_map(move |(clip, auto, _)| {
+        let read = pos.next_down().max(f64::from(clip.start));
+        Some((&auto.target, placed_after(clip, auto, read, project.tempo)?))
+    })
+}
+
+/// The channel `id` as a clip that starts at song position `pos` plays it ([`automation_before`]).
+pub fn channel_at(project: &Project, id: u32, pos: f64) -> Option<Channel> {
+    let channel = project.channels.iter().find(|c| c.id == id)?.clone();
+    let mut alone = Project { channels: vec![channel], ..Project::default() };
+    automation_before(project, pos).for_each(|(target, value)| alone.apply_automation(target, value));
+    alone.channels.pop()
+}
+
 /// The value `auto`, placed as `clip`, gives the interval right after song tick `pos`. A stretch
 /// is measured from its first point in song ticks, as [`TempoRun::next_edge`] measures its
 /// steps, so a block scheduled at a step plays the level after it from that very tick.
@@ -3923,6 +4022,30 @@ fn clock_secs(project: &Project, a: f64, b: f64) -> f64 {
 pub(crate) fn clock_pieces(project: &Project, a: f64, b: f64) -> impl Iterator<Item = (f64, f64)> {
     clock_chunks(project, a, b)
         .flat_map(move |(run, grid)| run.intervals(grid).map(move |(start, end)| (end, TempoRun { start, end, ..run }.seconds(project.tempo, grid))))
+}
+
+/// The tick the song gets to in `secs` seconds from tick `a`, but no later than `b`.
+fn tick_after(project: &Project, (a, b): (f64, f64), mut secs: f64) -> f64 {
+    for (run, grid) in clock_chunks(project, a, b) {
+        for (start, end) in run.intervals(grid) {
+            let until = |end: f64| TempoRun { start, end, ..run }.seconds(project.tempo, grid);
+            let all = until(end);
+            if all >= secs {
+                return last_place((start, end), |tick| until(tick) <= secs);
+            }
+            secs -= all;
+        }
+    }
+    b
+}
+
+/// The last place from `low` to `high` that `holds`, halved down to.
+fn last_place((mut low, mut high): (f64, f64), holds: impl Fn(f64) -> bool) -> f64 {
+    for _ in 0..30 {
+        let middle = f64::midpoint(low, high);
+        if holds(middle) { low = middle } else { high = middle }
+    }
+    low
 }
 
 fn interval_time(a: f64, b: f64, tempo: impl Fn(f64) -> f32) -> f64 {

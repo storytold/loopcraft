@@ -195,7 +195,7 @@ An audio clip's own fields are part of the clip in `engine.inspect` (`project.cl
 | `playlist.chop` | `clip`, `sensitivity?` (0 to 1; 0.5). Answers `clips`: the clip and the parts after it |
 | `playlist.chopMarkers` | `clip`. Cuts a forward audio clip where the markers of its sample (a WAV file's cue points) play, as playback reaches them (the clip's offset, stretch and pitch, the sampler's pitch, tempo and loop, the song's tempo); each part's offset has it play on from its marker, and what plays before the first marker stays the first part. Refused when the sampler plays backwards or no marker plays inside the clip. Answers `clips` as `playlist.chop` does |
 | `playlist.stripSilence` | `clip`, `threshold?` (dB; -48), `min?` (milliseconds; 100). Answers `clips` and `removed` (0 when nothing was silent: no undo step) |
-| `playlist.setClip` | `offset` slides what a clip plays under it (slip editing) |
+| `playlist.setClip` | `start` moves the clip, then `len` moves its end: a reversed clip still plays what it did from its start, and grows no further than its sample. With `offset` or `untrimmed` too, a reversed clip takes any `len` as it is. `offset` slides what a clip plays under it (slip editing). `untrimmed` (`{lead, len}` in ticks, or null) is the whole backwards play that a trimmed reversed clip is a part of, begun `lead` ticks before it |
 | `playlist.stretchMode` | `open?` (toggles when omitted): dragging either edge of an audio clip stretches it instead of trimming (`view.arrange.stretch_mode`) |
 
 A stretched clip plays a copy made on a worker (an offline render — an export, a bounce — always has

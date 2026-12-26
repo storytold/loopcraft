@@ -411,6 +411,10 @@ impl Project {
             r.float(&mut clip.audio.stretch, CLIP_STRETCH, 1.0, pitch);
             r.float(&mut clip.audio.transpose, (-CLIP_TRANSPOSE, CLIP_TRANSPOSE), 0.0, pitch);
             r.float(&mut clip.audio.fine, (-CLIP_FINE, CLIP_FINE), 0.0, pitch);
+            if clip.audio.untrimmed.is_some_and(|whole| !whole.in_range() || !clip.plays_backwards()) {
+                clip.audio.untrimmed = None;
+                r.say("a clip's untrimmed length out of its range, or of a clip that is not reversed audio, was dropped", 1);
+            }
         }
         for marker in &mut self.markers {
             r.tick(&mut marker.tick, 0, "a marker past the end of time was moved to it");
@@ -454,6 +458,22 @@ mod tests {
         let mut reopened: Project = serde_json::from_str(&saved).unwrap();
         assert_eq!(reopened.mixer[0].width, 1.0);
         assert!(reopened.sanitise().is_empty());
+    }
+
+    #[test]
+    fn only_a_reversed_audio_clip_keeps_the_play_it_was_trimmed_from() {
+        let clip = |source: &ClipSource, reversed, lead| {
+            let audio = crate::AudioProps { reversed, untrimmed: Some(crate::Untrimmed { lead, len: 288.0 }), ..Default::default() };
+            Clip { track: 0, start: 0, len: 96, offset: 0, source: source.clone(), muted: false, group: 0, audio }
+        };
+        let (audio, pattern) = (&ClipSource::Audio { channel: 1 }, &ClipSource::Pattern { index: 0 });
+        let clips = vec![clip(audio, true, 96.0), clip(audio, false, 96.0), clip(pattern, true, 96.0), clip(audio, true, f64::NAN), clip(audio, true, 1e40)];
+        let mut p = Project { clips, ..Project::default() };
+        assert_eq!(p.sanitise().len(), 1);
+        assert_eq!(p.clips.iter().map(|clip| clip.audio.untrimmed.is_some()).collect::<Vec<_>>(), [true, false, false, false, false]);
+        // One left on another kind of clip is not cut as if it were.
+        assert_eq!(clip(audio, false, 96.0).source_after(48), (48, None));
+        assert_eq!(clip(audio, true, 96.0).source_after(48).1.map(|whole| whole.lead), Some(144.0));
     }
 
     #[test]
