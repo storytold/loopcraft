@@ -790,16 +790,16 @@ impl LoopcraftApp {
 
     /// Space is Play / stop and nothing else: it is taken before the widgets see it, so it never
     /// presses whatever was clicked or focused last (Enter still does). A field being typed in,
-    /// an open menu or dialog, the shortcut recorder, a rebound Play / stop and the piano roll's grid
-    /// with a shortcut of its own on Space keep the key as it was.
+    /// an open menu or dialog, the shortcut recorder, a rebound Play / stop and Space given to
+    /// another command keep the key as it was.
     fn space_plays(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>, overlay: bool) {
         let recording = self.session.view.settings == Some(prefs::Tab::Keyboard) && self.settings.recording_shortcut();
         let rebound = self.session.prefs().shortcuts.get("transport.toggle").is_some_and(|keys| keys != "Space");
-        // The piano roll's grid has its own shortcuts: one of them on Space is the grid's there.
-        let grids = self.session.view.piano_roll
-            && self.piano.on_grid()
-            && self.session.prefs().shortcuts.iter().any(|(id, keys)| keys == "Space" && loopcraft_engine::gridkeys::on_grid(id));
-        let taken = !(overlay || recording || rebound || grids || ctx.text_edit_focused());
+        // A command or script of the user's own on Space: who reads it depends on focus and pointer.
+        let prefs = self.session.prefs();
+        let shared =
+            prefs.shortcuts.iter().any(|(id, keys)| id != "transport.toggle" && keys == "Space") || prefs.script_shortcuts.values().any(|keys| keys == "Space");
+        let taken = !(overlay || recording || rebound || shared || ctx.text_edit_focused());
         let mut toggles = 0;
         events.retain(|event| match event {
             egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => !self.space_press.take().unwrap_or(false),

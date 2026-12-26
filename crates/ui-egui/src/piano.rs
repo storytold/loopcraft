@@ -515,13 +515,6 @@ pub(crate) struct View {
     fit: Option<Fit>,
 }
 
-impl View {
-    /// Whether the roll's grid had the keyboard in the last pass.
-    pub(crate) fn on_grid(&self) -> bool {
-        self.on_grid
-    }
-}
-
 /// A View menu request to bring a stretch of the pattern into view.
 struct Fit {
     /// The span to show across the grid.

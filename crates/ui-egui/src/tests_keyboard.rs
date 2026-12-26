@@ -581,10 +581,10 @@ fn the_grid_keys_are_commands_one_undo_step_each_rebound_like_any_and_the_grids_
     assert!(rig.app().transport.tick < 768.0, "the song position went back to the marker");
 }
 
-/// Guards a grid command the user put on Space: on the grid the key is that command's, and off it
-/// Space is Play / stop again.
+/// Guards a command the user put on Space: the key is dispatched as it was before Space was taken
+/// from the widgets.
 #[test]
-fn space_bound_to_a_grid_command_is_the_grids_on_the_grid_and_plays_elsewhere() {
+fn space_given_to_another_command_is_left_to_it() {
     let mut rig = rig();
     let none = Modifiers::NONE;
     rig.run("view.pianoRoll", json!({"open": true}));
