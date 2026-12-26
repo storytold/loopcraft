@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 mod bars;
 mod curve;
 pub mod hosted;
+mod newer;
 pub mod perform;
 mod plugins;
 mod sanitise;
@@ -778,16 +779,26 @@ impl Project {
     /// channel to where it is now, and is 0 (none) once the channel is gone. A number that named
     /// no channel stays.
     pub fn follow_channels(&mut self, was: &[u32]) {
-        use plugins::envelope_controller as ev;
-        let now: Vec<u32> = self.channels.iter().map(|ch| ch.id).collect();
-        if was == now {
+        if self.channels.iter().map(|ch| ch.id).eq(was.iter().copied()) {
             return;
         }
+        // The first row of each id.
+        let mut now = std::collections::HashMap::new();
+        for (row, ch) in self.channels.iter().enumerate() {
+            now.entry(ch.id).or_insert(row);
+        }
+        self.follow_rows(&was.iter().map(|id| now.get(id).copied()).collect::<Vec<_>>());
+    }
+
+    /// [`Project::follow_channels`], given the row each row of the rack is at now (`None`: its
+    /// channel is gone).
+    fn follow_rows(&mut self, now: &[Option<usize>]) {
+        use plugins::envelope_controller as ev;
         // A channel number as it was, as it is now; `None` for one that named no channel.
         let follow = |number: f32| {
             let number = number.round();
-            let id = (number >= 1.0).then(|| was.get(number as usize - 1)).flatten()?;
-            Some(now.iter().position(|other| other == id).map_or(0.0, |at| (at + 1) as f32))
+            let row = (number >= 1.0).then(|| now.get(number as usize - 1)).flatten()?;
+            Some(row.map_or(0.0, |at| (at + 1) as f32))
         };
         let plugins = self.mixer.iter_mut().flat_map(|insert| &mut insert.effects).map(|slot| &mut slot.plugin);
         for plugin in plugins.filter(|plugin| plugin.kind == PluginKind::EnvelopeController) {
