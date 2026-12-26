@@ -794,11 +794,23 @@ pub fn revision() -> u64 {
     STORE.with(|store| store.revision)
 }
 
+/// The preferences a file holds. A theme this version does not know (one of a newer version) is
+/// read as the default one, so that it does not take every other setting with it.
+fn from_file(bytes: &[u8]) -> Option<Prefs> {
+    let mut file = serde_json::from_slice::<Value>(bytes).ok()?;
+    if let Some(fields) = file.as_object_mut()
+        && fields.get("theme").is_some_and(|theme| Theme::deserialize(theme).is_err())
+    {
+        fields.remove("theme");
+    }
+    serde_json::from_value(file).ok()
+}
+
 /// Reads the saved preferences in place. A missing, unreadable or damaged file gives the defaults.
 pub(crate) fn with<T>(read: impl FnOnce(&Prefs) -> T) -> T {
     STORE.with(|store| {
         read(store.prefs.get_or_insert_with(|| {
-            let read = file().and_then(|path| crate::read_file(path).ok()).and_then(|bytes| serde_json::from_slice::<Prefs>(&bytes).ok()).unwrap_or_default();
+            let read = file().and_then(|path| crate::read_file(path).ok()).and_then(|bytes| from_file(&bytes)).unwrap_or_default();
             let prefs = read.clone().clamped();
             // A script's shortcut that was dropped stays dropped: a script made again under its
             // name later does not get it back. (Unwritable, it is dropped again on the next read.)
@@ -2001,6 +2013,8 @@ pub(crate) mod tests {
             (br#"{"version": 2, "theme": "slate"}"#, Theme::Charcoal, Tiled),
             (br#"{"version": 2, "theme": "dark", "layout": "windows"}"#, Theme::Dark, Tiled),
             (br#"{"version": 3, "theme": "dark", "layout": "windows"}"#, Theme::Dark, Windows),
+            // A theme of a newer version: the other settings stay.
+            (br#"{"version": 3, "theme": "of-a-newer-version", "layout": "windows"}"#, Theme::Charcoal, Windows),
         ] {
             std::fs::write(&path, file).unwrap();
             store(None);
