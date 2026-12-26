@@ -807,6 +807,12 @@ impl LoopcraftApp {
                 })
             }
             egui::Event::Text(text) => !(taken && self.space_press == Some(true)) || text != " ",
+            // In order with the keys: focus can be lost and regained within one frame, and the
+            // release then goes to the other window.
+            egui::Event::WindowFocused(false) => {
+                self.space_press = None;
+                true
+            }
             _ => true,
         });
         for _ in 0..toggles {
@@ -2535,6 +2541,22 @@ mod tests {
         rig.frames(2);
         assert!(!rig.h.ctx.input(|i| i.key_down(egui::Key::Space)), "egui still holds Space down");
         assert!(!rig.app().transport.playing);
+    }
+
+    #[test]
+    fn a_space_release_lost_to_another_window_does_not_swallow_the_next_press() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.h.key_down(egui::Key::Space);
+        rig.frames(2);
+        assert!(rig.app().transport.playing);
+        // Away and back within one frame; the release went to the other window.
+        rig.h.event(egui::Event::WindowFocused(false));
+        rig.h.event(egui::Event::WindowFocused(true));
+        rig.frames(2);
+        rig.h.key_down(egui::Key::Space);
+        rig.h.key_up(egui::Key::Space);
+        rig.frames(3);
+        assert!(!rig.app().transport.playing, "the press after coming back was swallowed");
     }
 
     #[test]
