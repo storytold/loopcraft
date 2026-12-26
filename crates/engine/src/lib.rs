@@ -328,8 +328,8 @@ fn with_warnings(value: Value, warnings: Vec<String>) -> Value {
 /// Drops the note lists that hold nothing: a channel without notes in a pattern is one the
 /// pattern does not list. Kept true of every project a session holds, so that a command which
 /// only looked at a channel's notes, or took the last of them away, leaves the project as one
-/// that never had them.
-fn prune(project: &mut Arc<Project>) {
+/// that never had them. A plugin given a uid gets one past `last_uid` ([`Session::last_uid`]).
+fn prune(project: &mut Arc<Project>, last_uid: u64) {
     if project.patterns.iter().any(|pattern| pattern.notes.values().any(Vec::is_empty)) {
         for pattern in &mut Arc::make_mut(project).patterns {
             pattern.notes.retain(|_, notes| !notes.is_empty());
@@ -337,7 +337,7 @@ fn prune(project: &mut Arc<Project>) {
     }
     // A copied plugin plays a copy of its own.
     if !project.uids_given() {
-        Arc::make_mut(project).give_uids();
+        Arc::make_mut(project).give_uids(last_uid);
     }
 }
 
@@ -449,6 +449,9 @@ pub struct Session {
     pub view: View,
     pub path: Option<String>,
     pub dirty: bool,
+    /// The highest uid an installed plugin had in any project played here. A running copy is known
+    /// by its uid and keeps its own settings, so a plugin that comes in gets one never used before.
+    last_uid: u64,
     /// Bumped on every project change; UIs cache against it.
     pub revision: u64,
     /// The revision that last changed what the channel rack shows, and the one for the mixer: a clip dragged in the
@@ -502,8 +505,12 @@ impl Default for Session {
 impl Session {
     pub fn new(mut project: Project) -> Self {
         autoedit::restore_placement_modes(&mut project);
+        // Uids near the highest there is (a damaged file's) would leave none to give: count anew.
+        if project.last_uid() > u64::MAX / 2 {
+            project.hosted_mut().for_each(|hosted| hosted.uid = 0);
+        }
         let mut project = Arc::new(project);
-        prune(&mut project);
+        prune(&mut project, 0);
         let saved_mixer = project.mixer.iter().map(|t| t.instance).collect();
         let bank = Arc::new(SampleBank::new());
         let mut s = Session {
@@ -540,6 +547,7 @@ impl Session {
             view: View::default(),
             path: None,
             dirty: false,
+            last_uid: 0,
             revision: 0,
             rack_revision: 0,
             mixer_revision: 0,
@@ -589,6 +597,7 @@ impl Session {
     /// Stretched sampler audio and reverb impulse responses the project newly asks for follow
     /// from a worker: until they are there, the renderer plays what it has.
     pub(crate) fn sync(&mut self) {
+        self.last_uid = self.last_uid.max(self.project.last_uid());
         let last = |len: usize| len.saturating_sub(1);
         self.pattern = self.pattern.min(last(self.project.patterns.len()));
         self.channel = self.channel.min(last(self.project.channels.len()));
@@ -842,8 +851,8 @@ impl Session {
     }
 
     pub(crate) fn step_history(&mut self, back: bool) -> bool {
-        let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        let Some((p, label, moves_tracks, ids)) = from.pop() else { return false };
+        let from = if back { &mut self.undo } else { &mut self.redo };
+        let Some((mut p, label, moves_tracks, ids)) = from.pop() else { return false };
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
@@ -855,7 +864,12 @@ impl Session {
             self.track_edits = self.track_edits.wrapping_add(1);
         }
         self.controllers.retain_waiting(|target| routing::same_target(&self.project, &p, target));
-        to.push((std::mem::replace(&mut self.project, p), label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids)));
+        let mut was = self.project.clone();
+        hosting::keep_removed(self, &mut was, &p);
+        hosting::carry_states(&self.project, &mut p);
+        self.project = p;
+        let to = if back { &mut self.redo } else { &mut self.undo };
+        to.push((was, label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids)));
         self.last_drag = None;
         self.scripts.stepped = self.scripts.stepped.wrapping_add(1);
         // The step may hold any number of mixer track moves (a script's), and tracks alike look the
@@ -888,8 +902,10 @@ impl Session {
         self.cancel_placing_jobs();
         self.metronome_insert = None;
         self.monitor_insert = None;
+        // Its installed plugins are its own, not the running ones of the project it replaces.
+        project.hosted_mut().for_each(|hosted| hosted.uid = 0);
         self.project = Arc::new(project);
-        prune(&mut self.project);
+        prune(&mut self.project, self.last_uid);
         self.saved_mixer = self.project.mixer.iter().map(|t| t.instance).collect();
         self.pattern_ids = Arc::default();
         self.view.composer.render = None;
@@ -958,7 +974,7 @@ impl Session {
 
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
-        let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
+        let (mut before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
         let track_edits = self.track_edits;
@@ -973,6 +989,9 @@ impl Session {
         autoedit::leaving(self, id, params);
         let result = (cmd.run)(self, params);
         if result.is_err() {
+            // A script that failed may have let go of installed plugins, which load again: it put
+            // the project back with the settings they had.
+            hosting::carry_states(&self.project, &mut before);
             // The selection and the armed track go back with the project: they may name what the
             // command made or moved before it failed.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (before, selected, armed);
@@ -982,7 +1001,7 @@ impl Session {
         // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.
         let (pass, failed) = autoedit::follow(self, id, params, &before);
         if !Arc::ptr_eq(&before, &self.project) {
-            prune(&mut self.project);
+            prune(&mut self.project, self.last_uid);
             midiio::follow_channel(self);
             self.renumbered(&before, id);
             // Before the check below, which takes an edit that left the project as it was for none.
@@ -1010,6 +1029,7 @@ impl Session {
             if cmd.history || pass.is_some() {
                 let drag = pass.or(drag);
                 if drag.is_none() || drag != self.last_drag {
+                    hosting::keep_removed(self, &mut before, &self.project);
                     if drag.is_some() && drag.as_deref() == self.live.take_key() {
                         self.live.take_began(&before);
                     }
@@ -1018,11 +1038,18 @@ impl Session {
                         self.undo.remove(0);
                     }
                     self.last_drag = drag;
-                } else if self.undo.last().is_some_and(|(began, _, _, ids)| same_project(began, &self.project) && ids == &self.pattern_ids) {
-                    // The gesture is back where it began: its step would undo nothing. What it
-                    // does next starts a step again.
-                    self.undo.pop();
-                    self.last_drag = None;
+                } else {
+                    // A plugin the gesture lets go of later leaves its settings in its step too.
+                    if let Some(mut began) = self.undo.pop() {
+                        hosting::keep_removed(self, &mut began.0, &self.project);
+                        self.undo.push(began);
+                    }
+                    if self.undo.last().is_some_and(|(began, _, _, ids)| same_project(began, &self.project) && ids == &self.pattern_ids) {
+                        // The gesture is back where it began: its step would undo nothing. What it
+                        // does next starts a step again.
+                        self.undo.pop();
+                        self.last_drag = None;
+                    }
                 }
                 self.redo.clear();
                 self.dirty = true;

@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use loopcraft_project::{Channel, EffectSlot, Format, Hosted, MAX_EFFECTS, Plugin};
+use loopcraft_project::{Channel, EffectSlot, Format, Hosted, MAX_EFFECTS, Plugin, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -229,7 +229,7 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     if found.instrument {
         crate::commands::room_in_rack(s, 1)?;
     }
-    let uid = s.project.fresh_uid();
+    let uid = s.project.fresh_uid().max(s.last_uid.saturating_add(1));
     let hosted = Hosted { format: found.format, path: found.path, id: found.id, name: found.name.clone(), vendor: found.vendor, state: String::new(), uid };
     let plugin = Plugin::of_hosted(hosted, found.instrument);
     if found.instrument {
@@ -247,16 +247,54 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"insert": insert, "slot": effects.len() - 1, "uid": uid}))
 }
 
-/// Writes the state each loaded copy has now into the project, so that what is written to disk
-/// is what is heard. No undo step: the plugins' own editors changed it, not a command.
-pub(crate) fn store_states(s: &mut Session) {
+/// The project with the state each loaded copy has now, so that what is written to disk is what is
+/// heard.
+pub(crate) fn stored(s: &Session) -> Arc<Project> {
     if s.project.hosted().next().is_none() {
-        return;
+        return s.project.clone();
     }
     let hosts = s.with_renderer(|r| r.hosts());
     let mut project = (*s.project).clone();
-    if hosts.store(&mut project) > 0 {
-        s.project = Arc::new(project);
+    if hosts.store(&mut project) > 0 { Arc::new(project) } else { s.project.clone() }
+}
+
+/// Keeps in the open project what [`stored`] reads. No undo step: the plugins' own editors changed
+/// it, not a command.
+pub(crate) fn store_states(s: &mut Session) {
+    s.project = stored(s);
+}
+
+/// Makes `plugin`, a clone of one of the project's, a copy with the settings that one has now: an
+/// installed plugin is loaded anew for it.
+pub(crate) fn copied(s: &Session, plugin: &mut Plugin) {
+    if let Some(hosted) = &mut plugin.hosted {
+        s.with_renderer(|r| r.hosts()).keep(hosted);
+        hosted.uid = 0;
+    }
+}
+
+/// Keeps in `was`, which goes to the history as the project turns into `now`, the settings of the
+/// installed plugins `now` has no longer: their running copies go, and an undo loads them again.
+pub(crate) fn keep_removed(s: &Session, was: &mut Arc<Project>, now: &Project) {
+    let removed = |hosted: &Hosted| !now.hosted().any(|h| h.uid == hosted.uid);
+    if was.hosted().any(removed) {
+        let hosts = s.with_renderer(|r| r.hosts());
+        for hosted in Arc::make_mut(was).hosted_mut().filter(|h| removed(h)) {
+            hosts.keep(hosted);
+        }
+    }
+}
+
+/// Brings the installed plugins `to`, a project of the history, shares with `now` to the state
+/// `now` keeps: theirs may be from before it was last stored, and still have to be loaded.
+pub(crate) fn carry_states(now: &Project, to: &mut Arc<Project>) {
+    let newer = |hosted: &Hosted| now.hosted().find(|h| h.uid == hosted.uid && h.state != hosted.state);
+    if to.hosted().any(|h| newer(h).is_some()) {
+        for hosted in Arc::make_mut(to).hosted_mut() {
+            if let Some(newer) = newer(hosted) {
+                hosted.state.clone_from(&newer.state);
+            }
+        }
     }
 }
 
