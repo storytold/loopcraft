@@ -401,8 +401,9 @@ struct HeldKey(u8, HeldChannel, Option<f64>, Option<f32>, MidiSource, u64);
 pub struct LoopcraftApp {
     waiting_input: Vec<egui::Event>,
     late_input: bool,
-    /// Space is down: egui marks auto-repeats only after the raw input hook, so `space_plays` tells them.
-    space_held: bool,
+    /// Space is down, and whether its press was taken for the transport: egui marks auto-repeats only
+    /// after the raw input hook, and a release must go where its press went.
+    space_press: Option<bool>,
     refresh_clip_hits: bool,
     /// Escape in the part of the input queue shown this frame, before key dispatch.
     gesture_escape: bool,
@@ -601,7 +602,7 @@ impl LoopcraftApp {
             playlist: playlist::View::default(),
             waiting_input: Vec::new(),
             late_input: false,
-            space_held: false,
+            space_press: None,
             refresh_clip_hits: false,
             gesture_escape: false,
             curves: autocurve::Picked::default(),
@@ -796,16 +797,16 @@ impl LoopcraftApp {
         let taken = !(overlay || recording || rebound || ctx.text_edit_focused());
         let mut toggles = 0;
         events.retain(|event| match event {
-            egui::Event::Key { key: egui::Key::Space, pressed, modifiers, .. } => {
-                // A release counts wherever it lands, so the next press is a new one.
-                let repeated = std::mem::replace(&mut self.space_held, *pressed) && *pressed;
-                if !taken || modifiers.any() {
-                    return true;
-                }
-                toggles += usize::from(*pressed && !repeated);
-                false
+            egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => !self.space_press.take().unwrap_or(false),
+            egui::Event::Key { key: egui::Key::Space, modifiers, .. } => {
+                // Only the first press decides; its repeats and release follow it.
+                !*self.space_press.get_or_insert_with(|| {
+                    let take = taken && !modifiers.any();
+                    toggles += usize::from(take);
+                    take
+                })
             }
-            egui::Event::Text(text) => !taken || text != " ",
+            egui::Event::Text(text) => !(taken && self.space_press == Some(true)) || text != " ",
             _ => true,
         });
         for _ in 0..toggles {
@@ -874,9 +875,11 @@ impl LoopcraftApp {
             raw.events.append(&mut self.waiting_input);
         }
         // An open menu, popup or dialog takes its own keys.
-        let overlay = self.dialogs.shows_modal() || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
+        let overlay = self.dialogs.shows_modal() || widgets::menu_or_modal_open(ctx);
         self.space_plays(ctx, &mut raw.events, overlay);
-        self.space_held &= raw.focused;
+        if !raw.focused {
+            self.space_press = None;
+        }
         self.piano.read_stretch_key(&raw.events);
         let recording = self.session.view.settings == Some(prefs::Tab::Keyboard) && self.settings.recording_shortcut();
         // Craft delivers a shared chord to the first capture. Over the roll its colour
@@ -2519,6 +2522,30 @@ mod tests {
         rig.h.key_down(egui::Key::Space);
         rig.frames(2);
         assert!(!rig.app().transport.playing);
+    }
+
+    #[test]
+    fn the_release_of_a_space_press_left_to_the_widgets_reaches_them_too() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        let space = |pressed, modifiers| egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers };
+        // Shift+Space, then Shift let go before Space.
+        rig.h.event(space(true, egui::Modifiers::SHIFT));
+        rig.frames(2);
+        rig.h.event(space(false, egui::Modifiers::NONE));
+        rig.frames(2);
+        assert!(!rig.h.ctx.input(|i| i.key_down(egui::Key::Space)), "egui still holds Space down");
+        assert!(!rig.app().transport.playing);
+    }
+
+    #[test]
+    fn space_still_plays_with_a_channels_window_floating_in_front() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.click("rack.0.name");
+        rig.frames(5);
+        rig.h.key_down(egui::Key::Space);
+        rig.h.key_up(egui::Key::Space);
+        rig.frames(3);
+        assert!(rig.app().transport.playing);
     }
 
     #[test]
