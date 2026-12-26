@@ -896,3 +896,152 @@ fn a_plugin_whose_controller_crashes_telling_its_parameters_does_not_load() {
     // The crashed copy is left as it is: nothing lets go of what it holds outside the guard.
     assert!(!BROKEN_RELEASED.load(Ordering::SeqCst));
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "fills tens of megabytes")]
+fn an_attribute_list_refuses_what_would_take_it_past_its_limits_and_keeps_what_it_had() {
+    use vst3::Steinberg::Vst::{IAttributeList, IAttributeListTrait, IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait};
+    use vst3::Steinberg::kOutOfMemory;
+    let host = ComWrapper::new(crate::vst3::Host);
+    let host = host.as_com_ref::<IHostApplication>().unwrap();
+    let id = |iid: &[u8; 16]| -> TUID { iid.map(|b| b as std::ffi::c_char) };
+    let (mut cid, mut iid, mut obj) = (id(&IMessage::IID), id(&IMessage::IID), std::ptr::null_mut());
+    // SAFETY: the host's own calls, as a plugin makes them, with buffers that outlive them.
+    unsafe {
+        assert_eq!(host.createInstance(&mut cid, &mut iid, &mut obj), kResultOk);
+        let message = ComPtr::from_raw(obj.cast::<IMessage>()).unwrap();
+        let list = ComRef::<IAttributeList>::from_raw(message.getAttributes()).unwrap();
+        let read = |key: &std::ffi::CStr| {
+            let mut text = [0_u16; 8];
+            (list.getString(key.as_ptr(), text.as_mut_ptr(), 16), text)
+        };
+        let before: Vec<u16> = "kept".encode_utf16().chain([0]).collect();
+
+        // Text with no end within the limit, whose last two units are a surrogate pair across it:
+        // refused whole, and the text before stays.
+        assert_eq!(list.setString(c"name".as_ptr(), before.as_ptr()), kResultOk);
+        let mut long: Vec<u16> = "a".repeat((1 << 19) - 1).encode_utf16().collect();
+        long.extend("😀".encode_utf16());
+        long.push(0);
+        assert_eq!(list.setString(c"name".as_ptr(), long.as_ptr()), kOutOfMemory);
+        assert_eq!(read(c"name"), (kResultOk, [107, 101, 112, 116, 0, 0, 0, 0]), "the text before is kept");
+
+        // An id longer than ids go is refused, by a list and by a message.
+        let long_id = std::ffi::CString::new("k".repeat(1025)).unwrap();
+        assert_eq!(list.setInt(long_id.as_ptr(), 1), kInvalidArgument);
+        message.setMessageID(c"Engine".as_ptr());
+        message.setMessageID(long_id.as_ptr());
+        assert_eq!(std::ffi::CStr::from_ptr(message.getMessageID()), c"Engine", "the id before is kept");
+
+        // A list holds 64 MiB in all: what would take it past is refused before it is read (this
+        // pointer has nothing behind it), and what it holds stays.
+        let big = vec![1_u8; 40 << 20];
+        assert_eq!(list.setBinary(c"a".as_ptr(), big.as_ptr().cast(), big.len() as u32), kResultOk);
+        let dangling = std::ptr::NonNull::<u8>::dangling().as_ptr().cast();
+        assert_eq!(list.setBinary(c"b".as_ptr(), dangling, 30 << 20), kOutOfMemory);
+        let (mut data, mut size) = (std::ptr::null(), 0_u32);
+        assert_eq!(list.getBinary(c"b".as_ptr(), &mut data, &mut size), kResultFalse);
+        assert_eq!(list.getBinary(c"a".as_ptr(), &mut data, &mut size), kResultOk);
+        assert_eq!(size as usize, big.len());
+        assert_eq!(read(c"name").0, kResultOk);
+        // Replacing a value counts the new one in place of the old.
+        let smaller = vec![2_u8; 50 << 20];
+        assert_eq!(list.setBinary(c"a".as_ptr(), smaller.as_ptr().cast(), smaller.len() as u32), kResultOk);
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "fills tens of megabytes")]
+fn an_attribute_list_counts_the_slots_it_grows_against_its_limit() {
+    use vst3::Steinberg::Vst::IAttributeListTrait;
+    use vst3::Steinberg::kOutOfMemory;
+    let list = ComWrapper::new(crate::vst3::Attributes::default());
+    // One value takes nearly all of the list's room; small ones then fill it, slots and all, until
+    // the next would not fit.
+    let big = vec![0_u8; crate::vst3::LIST_BUDGET - 4096];
+    // SAFETY: the list's own calls, with C strings and a buffer that outlive them.
+    unsafe {
+        assert_eq!(list.setBinary(c"big".as_ptr(), big.as_ptr().cast(), big.len() as u32), kResultOk);
+        let mut refused = 0;
+        for i in 0..400 {
+            let key = std::ffi::CString::new(format!("n{i}")).unwrap();
+            if list.setInt(key.as_ptr(), i) == kOutOfMemory {
+                refused += 1;
+            }
+            assert!(list.retained() <= crate::vst3::LIST_BUDGET, "the list holds {} after value {i}", list.retained());
+        }
+        assert!(refused > 0, "the room ran out");
+        // A value set again needs no new slot.
+        assert_eq!(list.setInt(c"n0".as_ptr(), 7), kResultOk);
+    }
+}
+
+#[test]
+fn a_plugin_makes_messages_through_the_host_and_reads_back_what_it_put_in_them() {
+    use std::mem::MaybeUninit;
+    use vst3::Steinberg::Vst::{IAttributeList, IAttributeListTrait, IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait};
+    use vst3::Steinberg::kOutOfMemory;
+    let host = ComWrapper::new(crate::vst3::Host);
+    let host = host.as_com_ref::<IHostApplication>().unwrap();
+    let id = |iid: &[u8; 16]| -> TUID { iid.map(|b| b as std::ffi::c_char) };
+    // Every place the host writes to is handed over uninitialised, as plugins do.
+    let make = |iid: &[u8; 16]| {
+        let (mut cid, mut iid, mut obj) = (id(iid), id(iid), MaybeUninit::<*mut c_void>::uninit());
+        // SAFETY: the host's own call, as a plugin makes it; `obj` is written whatever the answer.
+        unsafe {
+            let made = host.createInstance(&mut cid, &mut iid, obj.as_mut_ptr());
+            (made, obj.assume_init())
+        }
+    };
+    // As a separate controller tells its component something: a message, its id and its values.
+    let (made, obj) = make(&IMessage::IID);
+    assert_eq!(made, kResultOk, "the host made no message");
+    // SAFETY: a new reference to the message the host just made.
+    let message = unsafe { ComPtr::from_raw(obj.cast::<IMessage>()) }.unwrap();
+    let mut blob = [0_u8; 64];
+    blob[63] = 7;
+    // SAFETY: the message's and its list's own calls, with C strings and buffers that outlive them.
+    unsafe {
+        message.setMessageID(c"Engine".as_ptr());
+        let list = ComRef::from_raw(message.getAttributes()).unwrap();
+        assert_eq!(list.setInt(c"voices".as_ptr(), 16), kResultOk);
+        list.setInt(c"voices".as_ptr(), 32);
+        list.setFloat(c"rate".as_ptr(), 48000.0);
+        let name: Vec<u16> = "A😀".encode_utf16().chain([0]).collect();
+        list.setString(c"name".as_ptr(), name.as_ptr());
+        list.setBinary(c"shared".as_ptr(), blob.as_ptr().cast(), blob.len() as u32);
+        // Too many bytes for a list: refused before they are read (this pointer has none behind
+        // it), and what the id held is kept.
+        let past = u32::try_from(64_usize << 20).unwrap() + 1;
+        assert_eq!(list.setBinary(c"shared".as_ptr(), std::ptr::NonNull::<u8>::dangling().as_ptr().cast(), past), kOutOfMemory);
+    }
+    // ...and as the other half reads it.
+    // SAFETY: as above; each output is read only once the host said it wrote it.
+    unsafe {
+        assert_eq!(std::ffi::CStr::from_ptr(message.getMessageID()), c"Engine");
+        let list = ComRef::from_raw(message.getAttributes()).unwrap();
+        let (mut voices, mut rate) = (MaybeUninit::<i64>::uninit(), MaybeUninit::<f64>::uninit());
+        assert_eq!(list.getInt(c"voices".as_ptr(), voices.as_mut_ptr()), kResultOk);
+        assert_eq!(voices.assume_init(), 32, "a value set again replaces the one before");
+        assert_eq!(list.getFloat(c"rate".as_ptr(), rate.as_mut_ptr()), kResultOk);
+        assert_eq!(rate.assume_init(), 48000.0);
+        let mut other = MaybeUninit::<i64>::uninit();
+        assert_eq!(list.getInt(c"rate".as_ptr(), other.as_mut_ptr()), kResultFalse, "a float is not read as an int");
+        assert_eq!(list.getInt(c"missing".as_ptr(), other.as_mut_ptr()), kResultFalse);
+        // Room for two units and the nul: the emoji's two units do not fit, and half of it is not
+        // handed over.
+        let mut name = [MaybeUninit::<u16>::uninit(); 3];
+        assert_eq!(list.getString(c"name".as_ptr(), name.as_mut_ptr().cast(), 6), kResultOk);
+        assert_eq!([name[0].assume_init(), name[1].assume_init()], ['A' as u16, 0], "text that does not fit is cut whole, and still ends");
+        let (mut data, mut size) = (MaybeUninit::<*const c_void>::uninit(), MaybeUninit::<u32>::uninit());
+        assert_eq!(list.getBinary(c"shared".as_ptr(), data.as_mut_ptr(), size.as_mut_ptr()), kResultOk);
+        assert_eq!(std::slice::from_raw_parts(data.assume_init().cast::<u8>(), size.assume_init() as usize), &blob);
+    }
+    // A list on its own, which some plugins ask for; nothing else is made.
+    let (made, obj) = make(&IAttributeList::IID);
+    assert_eq!(made, kResultOk);
+    // SAFETY: a new reference to the list the host just made.
+    drop(unsafe { ComPtr::from_raw(obj.cast::<IAttributeList>()) }.unwrap());
+    let (made, obj) = make(&IComponent::IID);
+    assert!(made != kResultOk && obj.is_null());
+}

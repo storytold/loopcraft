@@ -7,8 +7,7 @@
 //! the last block. Every call into the plugin's code runs under the crash guard.
 //!
 //! shortcut: VST3 bundles load on Windows and Linux; macOS needs the bundle as a `CFBundleRef`.
-//! Add that when a user on macOS asks. The host makes no messages for a plugin whose component
-//! and controller talk through the host (`IHostApplication::createInstance`): most do not.
+//! Add that when a user on macOS asks.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -21,16 +20,17 @@ use std::time::{Duration, Instant};
 use loopcraft_audio::hosted::{Change, Note, Param, Plugin as Played, Saver, Touch, Transport};
 use vst3::Steinberg::Linux::{FileDescriptor, IEventHandler, IEventHandlerTrait, IRunLoop, IRunLoopTrait, ITimerHandler, ITimerHandlerTrait, TimerInterval};
 use vst3::Steinberg::Vst::{
-    AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, Chord, Event, Event_, Event__type0, FrameRate, IAudioProcessor, IAudioProcessorTrait,
-    IComponent, IComponentHandler, IComponentHandlerTrait, IComponentTrait, IConnectionPoint, IConnectionPointTrait, IEditController, IEditControllerTrait,
-    IEventList, IEventListTrait, IHostApplication, IHostApplicationTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait,
-    MediaTypes_, NoteOffEvent, NoteOnEvent, ParamID, ParamValue, ParameterInfo, ParameterInfo_, PolyPressureEvent, ProcessContext, ProcessContext_,
-    ProcessData, ProcessModes_, ProcessSetup, SpeakerArr, SpeakerArrangement, String128, SymbolicSampleSizes_, ViewType,
+    AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, Chord, Event, Event_, Event__type0, FrameRate, IAttributeList, IAttributeListTrait,
+    IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentHandler, IComponentHandlerTrait, IComponentTrait, IConnectionPoint, IConnectionPointTrait,
+    IEditController, IEditControllerTrait, IEventList, IEventListTrait, IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait, IParamValueQueue,
+    IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, MediaTypes_, NoteOffEvent, NoteOnEvent, ParamID, ParamValue, ParameterInfo,
+    ParameterInfo_, PolyPressureEvent, ProcessContext, ProcessContext_, ProcessData, ProcessModes_, ProcessSetup, SpeakerArr, SpeakerArrangement, String128,
+    SymbolicSampleSizes_, ViewType,
 };
 use vst3::Steinberg::{
     FIDString, FUnknown, IBStream, IBStream_, IBStreamTrait, IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewTrait, IPluginBaseTrait, IPluginFactory,
     IPluginFactory2, IPluginFactory2Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, TUID, ViewRect, int32, int64, kInvalidArgument, kNotImplemented,
-    kPlatformTypeHWND, kPlatformTypeX11EmbedWindowID, kResultFalse, kResultOk, kResultTrue, tresult,
+    kOutOfMemory, kPlatformTypeHWND, kPlatformTypeX11EmbedWindowID, kResultFalse, kResultOk, kResultTrue, tresult,
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
@@ -291,7 +291,7 @@ thread_local! {
 }
 
 /// The host as the plugin sees it.
-struct Host;
+pub(crate) struct Host;
 
 impl Class for Host {
     type Interfaces = (IHostApplication,);
@@ -308,12 +308,311 @@ impl IHostApplicationTrait for Host {
         kResultOk
     }
 
-    unsafe fn createInstance(&self, _cid: *mut TUID, _iid: *mut TUID, obj: *mut *mut c_void) -> tresult {
-        // SAFETY: the plugin hands where to put the object.
-        if let Some(obj) = unsafe { obj.as_mut() } {
-            *obj = ptr::null_mut();
+    unsafe fn createInstance(&self, cid: *mut TUID, iid: *mut TUID, obj: *mut *mut c_void) -> tresult {
+        if obj.is_null() {
+            return kInvalidArgument;
         }
-        kNotImplemented
+        // SAFETY: where the plugin wants the object, which may hold nothing yet: written, not read.
+        unsafe { obj.write(ptr::null_mut()) };
+        // The two objects a host makes for a plugin: a message (how a separate controller and its
+        // component talk) and an attribute list. The class and the interface asked for are the same.
+        // SAFETY: each id, when given, is 16 bytes of the plugin's.
+        let asks = |want: &TUID| [cid, iid].iter().all(|id| !id.is_null() && unsafe { **id } == *want);
+        let made = if asks(&interface_id::<IMessage>()) {
+            ComWrapper::new(Message::default()).to_com_ptr::<IMessage>().map(|p| p.into_raw().cast())
+        } else if asks(&interface_id::<IAttributeList>()) {
+            ComWrapper::new(Attributes::default()).to_com_ptr::<IAttributeList>().map(|p| p.into_raw().cast())
+        } else {
+            None
+        };
+        match made {
+            Some(made) => {
+                // SAFETY: as above.
+                unsafe { obj.write(made) };
+                kResultOk
+            }
+            None => kNotImplemented,
+        }
+    }
+}
+
+/// Interface `I`'s id, as a class id.
+fn interface_id<I: Interface>() -> TUID {
+    let mut id: TUID = [0; 16];
+    for (slot, byte) in id.iter_mut().zip(I::IID.iter()) {
+        *slot = *byte as std::ffi::c_char;
+    }
+    id
+}
+
+/// The most memory one attribute list keeps for a plugin: its ids, its values and the slots that hold
+/// them, as allocated. A value that would take it past this is refused before anything is read or
+/// allocated for it.
+pub(crate) const LIST_BUDGET: usize = 64 << 20;
+/// What each slot of a list costs besides its id and its contents.
+const SLOT: usize = std::mem::size_of::<(Vec<u8>, Attribute)>();
+/// The longest id of an attribute or a message, in bytes: a longer one is refused.
+const MAX_ID_BYTES: usize = 1024;
+/// The longest text a plugin may keep under one id, in UTF-16 units without the nul.
+const MAX_TEXT_UNITS: usize = 1 << 19;
+
+/// The bytes of the plugin's C string `id`, read no further than `MAX_ID_BYTES` and its nul; `None`
+/// when it is missing or longer.
+fn bounded_id<'a>(id: *const std::ffi::c_char) -> Option<&'a [u8]> {
+    if id.is_null() {
+        return None;
+    }
+    // SAFETY: the plugin's nul-ended id, read a byte at a time up to its nul or the limit, and lent
+    // only for the call it came with.
+    unsafe {
+        let len = (0..=MAX_ID_BYTES).find(|&i| *id.add(i) == 0)?;
+        Some(std::slice::from_raw_parts(id.cast::<u8>(), len))
+    }
+}
+
+/// A value in an attribute list.
+enum Attribute {
+    Int(i64),
+    Float(f64),
+    /// UTF-16, without its ending nul.
+    Text(Vec<u16>),
+    Bytes(Vec<u8>),
+}
+
+impl Attribute {
+    /// The memory its contents hold, as allocated.
+    fn size(&self) -> usize {
+        match self {
+            Attribute::Int(_) | Attribute::Float(_) => 0,
+            Attribute::Text(text) => text.capacity() * 2,
+            Attribute::Bytes(bytes) => bytes.capacity(),
+        }
+    }
+}
+
+/// An attribute list the host made for a plugin: values by id, kept as long as the list.
+#[derive(Default)]
+pub(crate) struct Attributes {
+    values: Mutex<Vec<(Vec<u8>, Attribute)>>,
+}
+
+/// The memory `values` holds, as allocated, leaving out the value in slot `skip`.
+fn retained(values: &[(Vec<u8>, Attribute)], capacity: usize, skip: Option<usize>) -> usize {
+    let held: usize = values.iter().enumerate().filter(|(i, _)| Some(*i) != skip).map(|(_, (k, v))| k.capacity() + v.size()).sum();
+    held.saturating_add(capacity.saturating_mul(SLOT))
+}
+
+impl Attributes {
+    /// The memory the list holds, as allocated.
+    #[cfg(test)]
+    pub(crate) fn retained(&self) -> usize {
+        let values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        retained(&values, values.capacity(), None)
+    }
+
+    /// Keeps under `id` the value `make` builds, whose contents take `size` bytes. A value that
+    /// would take the list past its budget, or that cannot be allocated, is refused, and the value
+    /// the id held is kept. `make` runs only once the value fits, and may refuse it too.
+    fn set(&self, id: *const std::ffi::c_char, size: usize, make: impl FnOnce() -> Result<Attribute, tresult>) -> tresult {
+        let Some(key) = bounded_id(id) else { return kInvalidArgument };
+        let mut values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = values.iter().position(|(k, _)| k.as_slice() == key);
+        // A new id takes a slot, and its bytes: the slots are grown by exactly one when full.
+        let (key_cost, slots) = match at {
+            Some(_) => (0, values.capacity()),
+            None => (key.len(), values.capacity().max(values.len() + 1)),
+        };
+        if retained(&values, slots, at).saturating_add(key_cost).saturating_add(size) > LIST_BUDGET {
+            return kOutOfMemory;
+        }
+        let value = match make() {
+            Ok(value) => value,
+            Err(refused) => return refused,
+        };
+        match at.and_then(|i| values.get_mut(i)) {
+            Some((_, slot)) => *slot = value,
+            None => {
+                let mut owned = Vec::new();
+                if owned.try_reserve_exact(key.len()).is_err() || values.try_reserve_exact(1).is_err() {
+                    return kOutOfMemory;
+                }
+                owned.extend_from_slice(key);
+                values.push((owned, value));
+                // The allocator may hand over more than was asked: what it holds past the budget is
+                // given back, with the new value.
+                if retained(&values, values.capacity(), None) > LIST_BUDGET {
+                    values.pop();
+                    values.shrink_to_fit();
+                    return kOutOfMemory;
+                }
+            }
+        }
+        kResultOk
+    }
+
+    /// What `read` makes of the value under `id`; `kResultFalse` when there is none it reads.
+    fn get(&self, id: *const std::ffi::c_char, read: impl FnOnce(&Attribute) -> bool) -> tresult {
+        let Some(key) = bounded_id(id) else { return kInvalidArgument };
+        let values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        match values.iter().find(|(k, _)| k.as_slice() == key) {
+            Some((_, value)) if read(value) => kResultOk,
+            _ => kResultFalse,
+        }
+    }
+}
+
+impl Class for Attributes {
+    type Interfaces = (IAttributeList,);
+}
+
+impl IAttributeListTrait for Attributes {
+    unsafe fn setInt(&self, id: *const std::ffi::c_char, value: int64) -> tresult {
+        self.set(id, 0, || Ok(Attribute::Int(value)))
+    }
+
+    unsafe fn getInt(&self, id: *const std::ffi::c_char, value: *mut int64) -> tresult {
+        if value.is_null() {
+            return kInvalidArgument;
+        }
+        self.get(id, |v| {
+            let Attribute::Int(n) = v else { return false };
+            // SAFETY: where the plugin wants the value, which may hold nothing yet: written, not read.
+            unsafe { value.write(*n) };
+            true
+        })
+    }
+
+    unsafe fn setFloat(&self, id: *const std::ffi::c_char, value: f64) -> tresult {
+        self.set(id, 0, || Ok(Attribute::Float(value)))
+    }
+
+    unsafe fn getFloat(&self, id: *const std::ffi::c_char, value: *mut f64) -> tresult {
+        if value.is_null() {
+            return kInvalidArgument;
+        }
+        self.get(id, |v| {
+            let Attribute::Float(x) = v else { return false };
+            // SAFETY: as in `getInt`.
+            unsafe { value.write(*x) };
+            true
+        })
+    }
+
+    unsafe fn setString(&self, id: *const std::ffi::c_char, string: *const u16) -> tresult {
+        if string.is_null() {
+            return kInvalidArgument;
+        }
+        // SAFETY: the plugin's nul-ended UTF-16 text, read a unit at a time up to its nul or one past
+        // the limit. Text with no nul within the limit is refused whole, never kept cut.
+        let Some(len) = (0..=MAX_TEXT_UNITS).find(|&i| unsafe { *string.add(i) } == 0) else { return kOutOfMemory };
+        self.set(id, len * 2, || {
+            let mut text = Vec::new();
+            text.try_reserve_exact(len).map_err(|_| kOutOfMemory)?;
+            // SAFETY: the `len` units before the nul just found.
+            text.extend_from_slice(unsafe { std::slice::from_raw_parts(string, len) });
+            Ok(Attribute::Text(text))
+        })
+    }
+
+    unsafe fn getString(&self, id: *const std::ffi::c_char, string: *mut u16, size_in_bytes: u32) -> tresult {
+        let room = size_in_bytes as usize / 2;
+        if string.is_null() || room == 0 {
+            return kInvalidArgument;
+        }
+        self.get(id, |v| {
+            let Attribute::Text(text) = v else { return false };
+            let mut n = text.len().min(room - 1);
+            // Cut text keeps its last character whole: never the first half of a surrogate pair.
+            if n < text.len() && n > 0 && (0xD800..0xDC00).contains(&text[n - 1]) {
+                n -= 1;
+            }
+            // SAFETY: `room` units are the plugin's to fill; `n` of them and the nul after fit.
+            unsafe {
+                ptr::copy_nonoverlapping(text.as_ptr(), string, n);
+                *string.add(n) = 0;
+            }
+            true
+        })
+    }
+
+    unsafe fn setBinary(&self, id: *const std::ffi::c_char, data: *const c_void, size_in_bytes: u32) -> tresult {
+        let size = size_in_bytes as usize;
+        if size > 0 && data.is_null() {
+            return kInvalidArgument;
+        }
+        self.set(id, size, || {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(|_| kOutOfMemory)?;
+            if size > 0 {
+                // SAFETY: the plugin's `size_in_bytes` bytes, copied once they fit the list.
+                bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) });
+            }
+            Ok(Attribute::Bytes(bytes))
+        })
+    }
+
+    unsafe fn getBinary(&self, id: *const std::ffi::c_char, data: *mut *const c_void, size_in_bytes: *mut u32) -> tresult {
+        if data.is_null() || size_in_bytes.is_null() {
+            return kInvalidArgument;
+        }
+        // The bytes stay where they are, in the list, until the value is set again or the list goes.
+        self.get(id, |v| {
+            let Attribute::Bytes(bytes) = v else { return false };
+            // SAFETY: where the plugin wants the bytes' place and size, which may hold nothing yet:
+            // written, not read. The list holds no more than `LIST_BUDGET`, so the size fits.
+            unsafe {
+                data.write(bytes.as_ptr().cast());
+                size_in_bytes.write(bytes.len() as u32);
+            }
+            true
+        })
+    }
+}
+
+/// A message the host made for a plugin: its id and its attribute list.
+struct Message {
+    id: Mutex<Option<std::ffi::CString>>,
+    attributes: ComWrapper<Attributes>,
+}
+
+impl Default for Message {
+    fn default() -> Message {
+        Message { id: Mutex::new(None), attributes: ComWrapper::new(Attributes::default()) }
+    }
+}
+
+impl Class for Message {
+    type Interfaces = (IMessage,);
+}
+
+impl IMessageTrait for Message {
+    unsafe fn getMessageID(&self) -> FIDString {
+        // The text stays where it is until the id is set again or the message goes.
+        self.id.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map_or(ptr::null(), |id| id.as_ptr())
+    }
+
+    unsafe fn setMessageID(&self, id: FIDString) {
+        // An id longer than `MAX_ID_BYTES` is not taken: the message keeps the one it had.
+        let id = if id.is_null() {
+            None
+        } else {
+            let Some(bytes) = bounded_id(id) else { return };
+            // Allocated fallibly; when that fails, the message keeps the id it had.
+            let mut owned = Vec::new();
+            if owned.try_reserve_exact(bytes.len() + 1).is_err() {
+                return;
+            }
+            owned.extend_from_slice(bytes);
+            owned.push(0);
+            // One nul, at the end: the bytes stop at the first one.
+            std::ffi::CString::from_vec_with_nul(owned).ok()
+        };
+        *self.id.lock().unwrap_or_else(PoisonError::into_inner) = id;
+    }
+
+    unsafe fn getAttributes(&self) -> *mut IAttributeList {
+        // Lent, as VST3 has it: the message keeps the list.
+        self.attributes.as_com_ref::<IAttributeList>().map_or(ptr::null_mut(), |list| list.as_ptr())
     }
 }
 
