@@ -20,8 +20,9 @@ use crate::{clap, vst3};
 /// How long one file may take to be looked at before it is given up on.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// The cache's own version: a cache of another is started again. 2: builds before it cached VST3
-/// bundles as crashed that only crashed as they were let go.
-const VERSION: u32 = 2;
+/// bundles as crashed that only crashed as they were let go. 3: builds before it never told a VST3
+/// factory about the host, and a bundle that waits for that offered nothing.
+const VERSION: u32 = 3;
 
 /// What one file held when it was last looked at.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
