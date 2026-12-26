@@ -13,7 +13,7 @@ use loopcraft_project::{
 };
 use serde_json::{Value, json};
 
-use crate::arrange::{Sound, clip_at, clip_list, clips_for_edit, cut, pieces, playhead};
+use crate::arrange::{Bound, Sound, clip_at, clip_list, clips_for_edit, cut, pieces, playhead};
 use crate::commands::{Command, cmd, fits_track, flag, missing, num, tick};
 use crate::{Error, Result, Session};
 
@@ -216,12 +216,13 @@ impl Session {
         let region = audio.ticks() * time;
         let ahead = self.start_drawn(clip) * region;
         let top = offset + (region - ahead - offset).min(len * rate);
-        Sound {
-            heard: ((top - offset) / rate).round().clamp(0.0, len) as Tick,
-            top,
-            rate,
-            loops: self.loops_reversed(clip, region, offset + ahead, top + ahead, rate),
-        }
+        // One that starts past the end of the region plays nothing, whatever its sampler does.
+        let bound = if self.loops_reversed(clip, &audio, region, offset + ahead, top + ahead, rate) {
+            Some(Bound::Loop)
+        } else {
+            (top > offset && self.pitch_moves(clip)).then_some(Bound::Pitch)
+        };
+        Sound { heard: ((top - offset) / rate).round().clamp(0.0, len) as Tick, top, rate, bound }
     }
 
     /// How far into its region (as a part of it) the sampler of an audio clip's channel starts it.
@@ -231,20 +232,24 @@ impl Session {
         plugin.map_or(0.0, |(_, p)| start_drawn(p))
     }
 
+    /// Whether the sampler of an audio clip's channel moves its pitch as it plays.
+    fn pitch_moves(&self, clip: &Clip) -> bool {
+        matches!(clip.source, ClipSource::Audio { channel } if self.project.channels.iter().any(|c| c.id == channel && loopcraft_audio::pitch_moves(&c.plugin)))
+    }
+
     /// Whether a reversed clip goes round its sampler's loop: played back from `top` (offset
     /// ticks, of the `ticks` its sampler's region lasts) at `rate` offset ticks a tick, it comes
     /// to the loop's start before its end, and not past its own offset first (there it falls
     /// silent). A sampler that plays its region backwards itself counts its offsets from the end
     /// of the region and turns the clip forwards: there it comes to the loop's end.
-    fn loops_reversed(&self, clip: &Clip, ticks: f64, offset: f64, top: f64, rate: f64) -> bool {
+    fn loops_reversed(&self, clip: &Clip, audio: &ClipAudio, ticks: f64, offset: f64, top: f64, rate: f64) -> bool {
         let ClipSource::Audio { channel } = clip.source else { return false };
         let Some(plugin) = self.project.channels.iter().find(|c| c.id == channel).map(|c| &c.plugin) else { return false };
-        let ((lo, hi), (a, b)) = sampler::regions(plugin);
-        if plugin.get(sampler::LOOP) < 0.5 || b <= a || hi <= lo {
-            return false;
-        }
+        let Some(round) = sampler_loop(&self.project, clip, audio.buf) else { return false };
+        let ((lo, hi), _) = sampler::regions(plugin);
+        let (lo, hi) = (f64::from(lo), f64::from(hi));
         // The edge of the loop it comes to, as an offset into the region.
-        let edge = f64::from(if plugin.get(sampler::REVERSE) >= 0.5 { hi - b } else { a - lo } / (hi - lo)) * ticks;
+        let edge = if plugin.get(sampler::REVERSE) >= 0.5 { hi - round.to } else { round.from - lo } / (hi - lo) * ticks;
         edge >= offset - 1e-6 && edge < top && (top - edge) / rate < f64::from(clip.len)
     }
 
@@ -263,6 +268,54 @@ pub fn start_drawn(p: &loopcraft_project::Plugin) -> f64 {
     if p.kind == PluginKind::Sampler { loopcraft_audio::clip_scatter(p).1 } else { 0.0 }
 }
 
+/// The loop an audio clip's sampler goes round, in parts of the whole sample.
+pub struct Round {
+    pub from: f64,
+    pub to: f64,
+    /// How much of its end crosses over into its start: each pass is that much shorter.
+    pub cross: f64,
+    /// It goes to and fro (ping-pong) instead of starting over.
+    pub bounce: bool,
+}
+
+/// The loop the sampler of an audio clip's channel goes round in the copy of its sample (`buf`)
+/// the clip plays, as the voice does: `None` with the loop off or too short to play.
+pub fn sampler_loop(project: &loopcraft_project::Project, clip: &Clip, buf: &AudioBuffer) -> Option<Round> {
+    let ClipSource::Audio { channel } = clip.source else { return None };
+    let p = &project.channels.iter().find(|c| c.id == channel)?.plugin;
+    // As the voice is given it: a frame more or less can make a loop long enough to play.
+    let (frames, rate) = Stretched::copy_size(p, &clip.audio, project.tempo, buf);
+    let frames = frames as f64;
+    let (a, b, bounce) = loopcraft_audio::loop_of(p, frames)?;
+    let cross = if bounce { 0.0 } else { loopcraft_audio::crossfade(p, (a, b), f64::from(rate)) };
+    Some(Round { from: a / frames, to: b / frames, cross: cross / frames, bounce })
+}
+
+/// How many times as long the stretched copy of its sample a clip plays is, over the clip's own
+/// stretch (the sample itself: 1).
+fn copy_time(project: &loopcraft_project::Project, clip: &Clip, p: &loopcraft_project::Plugin) -> f64 {
+    let stretching = p.get(sampler::STRETCH) >= 0.5;
+    // That copy is as long as the sample's beats at the song's tempo.
+    let (own, tempo) = (f64::from(p.get(sampler::TEMPO)), f64::from(project.tempo));
+    let time = if stretching && own > 0.0 && tempo > 0.0 { own / tempo } else { 1.0 };
+    let time = if time.is_finite() { time } else { 1.0 };
+    // A copy is made at most `MAX_RATIO` times as long (or short) before it is read at
+    // its pitch: one asked for more plays shorter (or longer) than its stretch says.
+    let pitch = if stretching { (f64::from(p.get(sampler::PITCH)) / 12.0).exp2() } else { 1.0 };
+    // (A resampled clip's stretch is the speed its copy is read at, not a part of the copy.)
+    let length = f64::from(clip.audio.stretch.clamp(CLIP_STRETCH.0, CLIP_STRETCH.1));
+    let stretch = if clip.audio.resample { 1.0 } else { length };
+    let own = clip.audio.stretched() && p.kind == PluginKind::Sampler;
+    let (asked, pitch) = match own {
+        true => (time * stretch * pitch * clip.audio.pitch(), pitch * clip.audio.pitch()),
+        false => (time * pitch, pitch),
+    };
+    if !((stretching || clip.audio.stretched()) && asked.is_finite() && pitch.is_finite() && asked > 0.0) {
+        return time;
+    }
+    time * asked.clamp(1.0 / MAX_RATIO, MAX_RATIO) / asked
+}
+
 /// How the sampler of an audio clip's channel in `project` plays its sample: [`Session::sampler_pace`].
 pub fn sampler_pace(project: &loopcraft_project::Project, clip: &Clip) -> (f64, f64) {
     match clip.source {
@@ -275,22 +328,7 @@ pub fn sampler_pace(project: &loopcraft_project::Project, clip: &Clip) -> (f64, 
             let semis = f64::from(f32::from(root as u8) - root + c.pitch + p.get(sampler::TUNE) / 100.0 + shift);
             // How far off its pitch DETUNE puts it is the same each time it plays.
             let drawn = if p.kind == PluginKind::Sampler { loopcraft_audio::clip_scatter(p).0 } else { 1.0 };
-            // That copy is as long as the sample's beats at the song's tempo.
-            let (own, tempo) = (f64::from(p.get(sampler::TEMPO)), f64::from(project.tempo));
-            let time = if stretching && own > 0.0 && tempo > 0.0 { own / tempo } else { 1.0 };
-            let time = if time.is_finite() { time } else { 1.0 };
-            // A copy is made at most `MAX_RATIO` times as long (or short) before it is read at
-            // its pitch: one asked for more plays shorter (or longer) than its stretch says.
-            let pitch = if stretching { (f64::from(p.get(sampler::PITCH)) / 12.0).exp2() } else { 1.0 };
-            // (A resampled clip's stretch is the speed its copy is read at, not a part of the copy.)
-            let stretch = if clip.audio.resample { 1.0 } else { f64::from(clip.audio.stretch.clamp(CLIP_STRETCH.0, CLIP_STRETCH.1)) };
-            let (asked, pitch) = match clip.audio.stretched() && p.kind == PluginKind::Sampler {
-                true => (time * stretch * pitch * clip.audio.pitch(), pitch * clip.audio.pitch()),
-                false => (time * pitch, pitch),
-            };
-            let made = asked.clamp(1.0 / MAX_RATIO, MAX_RATIO);
-            let time = if (stretching || clip.audio.stretched()) && asked.is_finite() && pitch.is_finite() && asked > 0.0 { time * made / asked } else { time };
-            (if semis.is_finite() { (semis / 12.0).exp2() * drawn } else { 1.0 }, time)
+            (if semis.is_finite() { (semis / 12.0).exp2() * drawn } else { 1.0 }, copy_time(project, clip, p))
         }),
         _ => (1.0, 1.0),
     }
@@ -798,6 +836,93 @@ mod tests {
         assert!(s.edit().channels[i].plugin.set(sampler::LOOP, 0.0));
         run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 48}));
         assert!(s.project.clips.len() > 1);
+    }
+
+    #[test]
+    fn a_reversed_clip_whose_sampler_moves_its_pitch_is_left_whole() {
+        let (env, decay, lfo) = (sampler::PITCH_ENV, sampler::PITCH_DECAY, sampler::LFO_PITCH);
+        let cases = [
+            (vec![(env, 12.0), (decay, 1.0)], true),
+            (vec![(env, -12.0), (decay, 1.0)], true),
+            (vec![(lfo, 2.0), (sampler::LFO_RATE, 1.0)], true),
+            // An envelope of no depth, or an LFO that leaves the pitch alone, moves nothing.
+            (vec![(decay, 1.0)], false),
+            (vec![(sampler::LFO_RATE, 1.0)], false),
+        ];
+        for (set, moves) in cases {
+            let (mut s, i) = session((0..4 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+            assert!(set.iter().all(|(p, v)| s.edit().channels[i].plugin.set(*p, *v)));
+            run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 192}));
+            run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+            let whole = wave(&s);
+            let cut = s.execute("playlist.sliceClip", &json!({"clip": 0, "tick": 96}));
+            let off = apart(&whole, &s);
+            assert!(cut.is_err() == moves && off < 0.02, "{set:?}: {off} off, {cut:?}");
+            assert!(cut.map_or_else(|e| format!("{e:?}").contains("pitch"), |_| true), "{set:?}: it says why");
+            // One that starts past the end of its sample is silent: it is cut as any other.
+            s.edit().clips = vec![Clip { offset: 960, len: 192, ..s.project.clips[0].clone() }];
+            run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 96}));
+        }
+    }
+
+    #[test]
+    fn a_reversed_clip_whose_loop_is_too_short_to_play_is_cut_as_any_other() {
+        // Under two frames of the sample, or two that a stretched copy makes four.
+        for (end, stretch, loops) in [(0.250_030_52, 1.0, false), (0.2501, 1.0, false), (0.2501, 2.0, true), (0.2502, 1.0, true)] {
+            let (mut s, i) = session((0..2 * RATE as usize).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+            let plugin = &mut s.edit().channels[i].plugin;
+            assert!(plugin.set(sampler::LOOP, 1.0) && plugin.set(sampler::LOOP_START, 0.25) && plugin.set(sampler::LOOP_END, end));
+            run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 288}));
+            run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true, "stretch": stretch}));
+            let whole = wave(&s);
+            let cut = s.execute("playlist.sliceClip", &json!({"clip": 0, "tick": 96}));
+            assert_eq!(cut.is_err(), loops, "a loop to {end} stretched {stretch}: {cut:?}");
+            if stretch == 1.0 {
+                let off = apart(&whole, &s);
+                assert!(off < 0.02, "a loop to {end}: {off} off");
+            }
+        }
+    }
+
+    #[test]
+    fn a_loop_is_measured_in_the_whole_frames_of_the_copy_the_clip_plays() {
+        // Half of 9,601 frames is a copy of 4,801: a loop of 2.0001 frames there, 1.9999 in 4,800.5.
+        let (mut s, i) = session((0..RATE as usize + 1).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        let plugin = &mut s.edit().channels[i].plugin;
+        assert!(plugin.set(sampler::LOOP, 1.0) && plugin.set(sampler::LOOP_START, 0.0) && plugin.set(sampler::LOOP_END, 0.000_416_6));
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 288}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true, "stretch": 0.5}));
+        let clip = s.project.clips[0].clone();
+        let audio = s.clip_audio(&clip).unwrap();
+        assert_eq!(loopcraft_dsp::stretch(audio.buf, 0.5, loopcraft_dsp::Quality::Tonal).frames(), 4801);
+        assert!(sampler_loop(&s.project, &clip, audio.buf).is_some(), "the voice plays this loop");
+    }
+
+    #[test]
+    fn a_loop_is_measured_in_the_frames_the_sampler_pitch_gives_the_copy() {
+        // A semitone up, 9,611 frames make 10,182.5 of them: the copy has 10,183, and there the loop has two.
+        let (mut s, i) = session((0..9611).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        let tempo = s.project.tempo;
+        let plugin = &mut s.edit().channels[i].plugin;
+        for (param, value) in [
+            (sampler::STRETCH, 1.0),
+            (sampler::TEMPO, tempo),
+            (sampler::PITCH, 1.0),
+            (sampler::LOOP, 1.0),
+            (sampler::LOOP_START, 0.0),
+            (sampler::LOOP_END, 0.000_196_405_79),
+        ] {
+            assert!(plugin.set(param, value));
+        }
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 960}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        let clip = s.project.clips[0].clone();
+        let audio = s.clip_audio(&clip).unwrap();
+        assert_eq!(Stretched::copy_size(&s.project.channels[i].plugin, &clip.audio, tempo, audio.buf).0, 10_183);
+        assert!(sampler_loop(&s.project, &clip, audio.buf).is_some(), "the voice plays this loop");
+        // Cut past its first pass, in the loop.
+        assert!(s.execute("playlist.sliceClip", &json!({"clip": 0, "tick": 768})).is_err());
+        assert_eq!(s.project.clips, [clip], "the clip stays whole");
     }
 
     #[test]
