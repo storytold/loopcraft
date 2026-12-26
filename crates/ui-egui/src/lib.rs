@@ -401,6 +401,9 @@ struct HeldKey(u8, HeldChannel, Option<f64>, Option<f32>, MidiSource, u64);
 pub struct LoopcraftApp {
     waiting_input: Vec<egui::Event>,
     late_input: bool,
+    /// Space is down, and whether its press was taken for the transport: egui marks auto-repeats only
+    /// after the raw input hook, and a release must go where its press went.
+    space_press: Option<bool>,
     refresh_clip_hits: bool,
     /// Escape in the part of the input queue shown this frame, before key dispatch.
     gesture_escape: bool,
@@ -599,6 +602,7 @@ impl LoopcraftApp {
             playlist: playlist::View::default(),
             waiting_input: Vec::new(),
             late_input: false,
+            space_press: None,
             refresh_clip_hits: false,
             gesture_escape: false,
             curves: autocurve::Picked::default(),
@@ -784,6 +788,43 @@ impl LoopcraftApp {
         self.late_input || self.input_waits()
     }
 
+    /// Space is Play / stop and nothing else: it is taken before the widgets see it, so it never
+    /// presses whatever was clicked or focused last (Enter still does). A field being typed in,
+    /// an open menu or dialog, the shortcut recorder, a rebound Play / stop and Space given to
+    /// another command keep the key as it was.
+    fn space_plays(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>, overlay: bool) {
+        let recording = self.session.view.settings == Some(prefs::Tab::Keyboard) && self.settings.recording_shortcut();
+        let rebound = self.session.prefs().shortcuts.get("transport.toggle").is_some_and(|keys| keys != "Space");
+        // A command or script of the user's own on Space: who reads it depends on focus and pointer.
+        let prefs = self.session.prefs();
+        let shared =
+            prefs.shortcuts.iter().any(|(id, keys)| id != "transport.toggle" && keys == "Space") || prefs.script_shortcuts.values().any(|keys| keys == "Space");
+        let taken = !(overlay || recording || rebound || shared || ctx.text_edit_focused());
+        let mut toggles = 0;
+        events.retain(|event| match event {
+            egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => !self.space_press.take().unwrap_or(false),
+            egui::Event::Key { key: egui::Key::Space, modifiers, .. } => {
+                // Only the first press decides; its repeats and release follow it.
+                !*self.space_press.get_or_insert_with(|| {
+                    let take = taken && !modifiers.any();
+                    toggles += usize::from(take);
+                    take
+                })
+            }
+            egui::Event::Text(text) => !(taken && self.space_press == Some(true)) || text != " ",
+            // In order with the keys: focus can be lost and regained within one frame, and the
+            // release then goes to the other window.
+            egui::Event::WindowFocused(false) => {
+                self.space_press = None;
+                true
+            }
+            _ => true,
+        });
+        for _ in 0..toggles {
+            self.invoke("transport.toggle");
+        }
+    }
+
     /// The one pre-input step: runs the commands the last frame fired, hands the runtime this
     /// frame's root env, command states, bindings and host, then queues the control channel's
     /// input requests. Both the window and the eframe harness use `raw_input_hook` once per
@@ -843,6 +884,12 @@ impl LoopcraftApp {
         // next frame can deliver it as a fresh press to a refocused window.
         if !raw.focused {
             raw.events.append(&mut self.waiting_input);
+        }
+        // An open menu, popup or dialog takes its own keys.
+        let overlay = self.dialogs.shows_modal() || widgets::menu_or_modal_open(ctx);
+        self.space_plays(ctx, &mut raw.events, overlay);
+        if !raw.focused {
+            self.space_press = None;
         }
         self.piano.read_stretch_key(&raw.events);
         let recording = self.session.view.settings == Some(prefs::Tab::Keyboard) && self.settings.recording_shortcut();
@@ -2455,6 +2502,88 @@ mod tests {
         rig.h.state_mut().session.typing_keyboard = false;
         assert!(strike(&mut rig, K::L, Some(K::U)).is_empty());
         assert_eq!(rig.app().session.song_mode, song);
+    }
+
+    #[test]
+    fn space_plays_and_stops_and_never_presses_what_was_clicked_last() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.click("rack.0.mute");
+        let muted = rig.app().session.project.channels[0].muted;
+        for playing in [true, false] {
+            // A keyboard's own events, which pass `before_input` as a person's do.
+            rig.h.key_down(egui::Key::Space);
+            rig.h.key_up(egui::Key::Space);
+            rig.frames(3);
+            assert_eq!(rig.app().transport.playing, playing);
+            assert_eq!(rig.app().session.project.channels[0].muted, muted, "Space left the clicked button alone");
+        }
+    }
+
+    #[test]
+    fn holding_space_toggles_the_transport_once() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        // Auto-repeat: more presses with no release between them.
+        for _ in 0..4 {
+            rig.h.key_down(egui::Key::Space);
+            rig.frames(2);
+            assert!(rig.app().transport.playing);
+        }
+        rig.h.key_up(egui::Key::Space);
+        rig.frames(2);
+        rig.h.key_down(egui::Key::Space);
+        rig.frames(2);
+        assert!(!rig.app().transport.playing);
+    }
+
+    #[test]
+    fn the_release_of_a_space_press_left_to_the_widgets_reaches_them_too() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        let space = |pressed, modifiers| egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers };
+        // Shift+Space, then Shift let go before Space.
+        rig.h.event(space(true, egui::Modifiers::SHIFT));
+        rig.frames(2);
+        rig.h.event(space(false, egui::Modifiers::NONE));
+        rig.frames(2);
+        assert!(!rig.h.ctx.input(|i| i.key_down(egui::Key::Space)), "egui still holds Space down");
+        assert!(!rig.app().transport.playing);
+    }
+
+    #[test]
+    fn a_space_release_lost_to_another_window_does_not_swallow_the_next_press() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.h.key_down(egui::Key::Space);
+        rig.frames(2);
+        assert!(rig.app().transport.playing);
+        // Away and back within one frame; the release went to the other window.
+        rig.h.event(egui::Event::WindowFocused(false));
+        rig.h.event(egui::Event::WindowFocused(true));
+        rig.frames(2);
+        rig.h.key_down(egui::Key::Space);
+        rig.h.key_up(egui::Key::Space);
+        rig.frames(3);
+        assert!(!rig.app().transport.playing, "the press after coming back was swallowed");
+    }
+
+    #[test]
+    fn space_still_plays_with_a_channels_window_floating_in_front() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.click("rack.0.name");
+        rig.frames(5);
+        rig.h.key_down(egui::Key::Space);
+        rig.h.key_up(egui::Key::Space);
+        rig.frames(3);
+        assert!(rig.app().transport.playing);
+    }
+
+    #[test]
+    fn space_in_an_open_menu_is_the_menus_and_starts_nothing() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        for key in [egui::Key::F10, egui::Key::ArrowDown, egui::Key::Space] {
+            rig.h.key_down(key);
+            rig.h.key_up(key);
+            rig.frames(3);
+        }
+        assert!(!rig.app().transport.playing);
     }
 
     #[test]

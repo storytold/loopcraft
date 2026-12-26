@@ -433,10 +433,10 @@ fn the_rack_and_the_mixer_are_grids_and_a_row_is_two_tab_stops() {
     assert_eq!(at(&rig), "rack.0.step5");
     // AccessKit's place in the set is zero-based: "Step 6" is at 5 of 16.
     assert_eq!(step(&rig, 6), (Some(5), Some(16), Some(Toggled::False)));
-    press(&mut rig, none, Key::Space);
+    press(&mut rig, none, Key::Enter);
     assert_eq!(toggled(&rig, 6), Some(Toggled::True));
     let project = rig.app().session.project.clone();
-    assert!(project.patterns[0].notes.get(&project.channels[0].id).into_iter().flatten().any(|n| n.start == 5 * TICKS), "Space wrote the step");
+    assert!(project.patterns[0].notes.get(&project.channels[0].id).into_iter().flatten().any(|n| n.start == 5 * TICKS), "Enter wrote the step");
     // The rows are a grid: Down is the same step of the next row, Ctrl+Left a beat back.
     press(&mut rig, none, Key::ArrowDown);
     assert_eq!(at(&rig), "rack.1.step5");
@@ -579,6 +579,26 @@ fn the_grid_keys_are_commands_one_undo_step_each_rebound_like_any_and_the_grids_
     press(&mut rig, alt, Key::ArrowLeft);
     assert_eq!(notes(&rig), before);
     assert!(rig.app().transport.tick < 768.0, "the song position went back to the marker");
+}
+
+/// Guards a command the user put on Space: the key is dispatched as it was before Space was taken
+/// from the widgets.
+#[test]
+fn space_given_to_another_command_is_left_to_it() {
+    let mut rig = rig();
+    let none = Modifiers::NONE;
+    rig.run("view.pianoRoll", json!({"open": true}));
+    rig.run("options.shortcut", json!({"command": "pianoRoll.addNote", "shortcut": "Space"}));
+    rig.send("ui.focus", json!({"id": "piano"}));
+    rig.frames(3);
+    press(&mut rig, none, Key::Space);
+    assert_eq!(notes(&rig).len(), 1, "Space wrote the note");
+    assert!(!rig.app().transport.playing);
+    press(&mut rig, none, Key::Tab);
+    assert_ne!(at(&rig), "piano");
+    press(&mut rig, none, Key::Space);
+    assert!(rig.app().transport.playing);
+    assert_eq!(notes(&rig).len(), 1);
 }
 
 /// The pattern picker lies beside the grid in the same playlist. Select All there acts on the

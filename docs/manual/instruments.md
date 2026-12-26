@@ -185,7 +185,7 @@ once, whatever the note's length.
 - **Play a pad**: press it. The higher on the pad you press, the harder the hit. It plays like a
   key of the typing keyboard, so with Record armed and a pattern playing the hit is recorded. A
   pad lights while a note of it plays. From the keyboard the pads are one <kbd>Tab</kbd> stop: the
-  arrows go from pad to pad, and <kbd>Enter</kbd> or <kbd>Space</kbd> strikes the one the keyboard
+  arrows go from pad to pad, and <kbd>Enter</kbd> strikes the one the keyboard
   is on, as hard as a press on its middle, for as long as the key is held.
 - **The selected pad** is the one you touched last: the display beside the pads shows its sample
   and the knobs under them are its settings. Drag the **S** and **E** lines on the display to set
