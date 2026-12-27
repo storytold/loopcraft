@@ -161,14 +161,18 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(io(&path))?;
     }
-    // One spelled otherwise is the same preset: where file names tell them apart, it goes first.
     let replaced = find(kind, name);
-    if let Some(old) = replaced.as_deref().filter(|old| *old != name) {
-        let _ = std::fs::remove_file(file(kind, old)?);
-    }
-    // Atomic: a failed save never truncates the preset that was there.
+    // On a case-insensitive volume the new spelling can already name the old file.
+    // There the atomic write replaces it, and deleting the old name would delete the new preset.
+    let retire = match replaced.as_deref() {
+        Some(old) if old != name && !path.try_exists().map_err(io(&path))? => Some(file(kind, old)?),
+        _ => None,
+    };
     craft_atomic::atomic_write(&path, &json).map_err(io(&path))?;
     changed();
+    if let Some(old) = retire {
+        std::fs::remove_file(&old).map_err(io(&old))?;
+    }
     Ok(json!({"kind": kind.id(), "name": name, "replaced": replaced.is_some()}))
 }
 
@@ -271,8 +275,19 @@ mod tests {
 
         // Saving again replaces, and says so; an effect's goes by its slot.
         s.execute("channel.param", &json!({"param": "decay", "value": 0.5})).unwrap();
+        // Where the spellings are distinct, a folder can block just the new one.
+        let original = pluck.join("My Harp.json");
+        let target = pluck.join("my harp.json");
+        let before = std::fs::read(&original).unwrap();
+        if !target.exists() {
+            std::fs::create_dir(&target).unwrap();
+            assert!(run(&mut s, "preset.save", json!({"name": "my harp"})).is_err());
+            assert_eq!(std::fs::read(&original).unwrap(), before);
+            std::fs::remove_dir(&target).unwrap();
+        }
         assert_eq!(run(&mut s, "preset.save", json!({"name": "my harp"})).unwrap()["replaced"], true);
         assert_eq!(of(PluginKind::Pluck), ["my harp"]);
+        assert_ne!(std::fs::read(&target).unwrap(), before);
         s.execute("mixer.addEffect", &json!({"insert": 1, "kind": "tuner"})).unwrap();
         run(&mut s, "preset.save", json!({"insert": 1, "slot": 0, "name": "Baroque"})).unwrap();
         assert_eq!(find(PluginKind::Tuner, "baroque").as_deref(), Some("Baroque"));
