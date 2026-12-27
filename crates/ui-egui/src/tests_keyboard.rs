@@ -648,6 +648,57 @@ fn clips_are_placed_selected_moved_and_removed_with_the_playlists_cursor() {
     assert!(!rig.app().transport.playing);
 }
 
+/// Guards the playlist's grid telling what each editing key did before where the cursor is, as the
+/// piano roll's does, until the cursor moves (for good: back again, it is not said again) or the
+/// project changes under it.
+#[test]
+fn the_playlists_grid_says_what_each_key_did_until_the_cursor_or_the_project_moves_on() {
+    let mut rig = rig();
+    let (none, alt) = (Modifiers::NONE, Modifiers::ALT);
+    to_tracks(&mut rig);
+    let grid = |rig: &Rig| rig.value("playlist.tracks").unwrap_or_default();
+    let name = rig.app().session.project.patterns[rig.app().session.pattern].name.clone();
+    press(&mut rig, none, Key::Enter);
+    assert_eq!(grid(&rig), format!("Clip added. {name}, track 1, bar 1 beat 1, 1 bar long. track 1, bar 1 beat 1"));
+    // The cursor moves on, and back: the words are gone for good.
+    press(&mut rig, none, Key::ArrowRight);
+    assert_eq!(grid(&rig), "track 1, bar 1 beat 2");
+    press(&mut rig, none, Key::ArrowLeft);
+    assert_eq!(grid(&rig), "track 1, bar 1 beat 1");
+    press(&mut rig, none, Key::Insert);
+    assert_eq!(grid(&rig), format!("Clip selected. {name}, track 1, bar 1 beat 1, 1 bar long. track 1, bar 1 beat 1"));
+    // A move takes the cursor along, and the words with it; at the top it cannot go up.
+    press(&mut rig, alt, Key::ArrowRight);
+    assert_eq!(grid(&rig), format!("Clip moved. {name}, track 1, bar 1 beat 2, 1 bar long. track 1, bar 1 beat 2"));
+    press(&mut rig, alt, Key::ArrowUp);
+    assert_eq!(grid(&rig), "Cannot move further. track 1, bar 1 beat 2");
+    press(&mut rig, none, Key::Plus);
+    assert_eq!(grid(&rig), format!("Clip lengthened. {name}, track 1, bar 1 beat 2, 20 steps long. track 1, bar 1 beat 2"));
+    press(&mut rig, none, Key::Minus);
+    assert_eq!(grid(&rig), format!("Clip shortened. {name}, track 1, bar 1 beat 2, 1 bar long. track 1, bar 1 beat 2"));
+    press(&mut rig, none, Key::Delete);
+    assert_eq!(grid(&rig), "Clip deleted. track 1, bar 1 beat 2");
+    press(&mut rig, none, Key::Delete);
+    assert_eq!(grid(&rig), "No clip here. track 1, bar 1 beat 2");
+    press(&mut rig, none, Key::Minus);
+    assert_eq!(grid(&rig), "Nothing shortened. track 1, bar 1 beat 2");
+    // An undo changes the project under the cursor: what was said no longer holds.
+    press(&mut rig, none, Key::Enter);
+    assert!(grid(&rig).starts_with("Clip added."));
+    rig.run("edit.undo", json!({}));
+    rig.frames(2);
+    assert_eq!(grid(&rig), "track 1, bar 1 beat 2");
+    // So does another arrangement in the playlist, and coming back to this one says nothing.
+    press(&mut rig, none, Key::Enter);
+    assert!(grid(&rig).starts_with("Clip added."));
+    rig.run("arrangement.add", json!({}));
+    rig.frames(2);
+    assert_eq!(grid(&rig), "track 1, bar 1 beat 2");
+    rig.run("arrangement.select", json!({"arrangement": 0}));
+    rig.frames(2);
+    assert_eq!(grid(&rig), "track 1, bar 1 beat 2");
+}
+
 /// Tabs to the playlist's track stack, the stop of its cell cursor.
 fn to_tracks(rig: &mut Rig) {
     for _ in 0..80 {
