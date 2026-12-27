@@ -21,11 +21,12 @@ use std::time::{Duration, Instant};
 use loopcraft_audio::hosted::{Change, Note, Param, Plugin as Played, Saver, Touch, Transport};
 use vst3::Steinberg::Linux::{FileDescriptor, IEventHandler, IEventHandlerTrait, IRunLoop, IRunLoopTrait, ITimerHandler, ITimerHandlerTrait, TimerInterval};
 use vst3::Steinberg::Vst::{
-    AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, Chord, Event, Event_, Event__type0, FrameRate, IAudioProcessor, IAudioProcessorTrait,
-    IComponent, IComponentHandler, IComponentHandlerTrait, IComponentTrait, IConnectionPoint, IConnectionPointTrait, IEditController, IEditControllerTrait,
-    IEventList, IEventListTrait, IHostApplication, IHostApplicationTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait,
-    MediaTypes_, NoteOffEvent, NoteOnEvent, ParamID, ParamValue, ParameterInfo, ParameterInfo_, PolyPressureEvent, ProcessContext, ProcessContext_,
-    ProcessData, ProcessModes_, ProcessSetup, SpeakerArr, SpeakerArrangement, String128, SymbolicSampleSizes_, ViewType,
+    AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, Chord, ControllerNumbers_, CtrlNumber, Event, Event_, Event__type0, FrameRate,
+    IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentHandler, IComponentHandlerTrait, IComponentTrait, IConnectionPoint, IConnectionPointTrait,
+    IEditController, IEditControllerTrait, IEventList, IEventListTrait, IHostApplication, IHostApplicationTrait, IMidiMapping, IMidiMappingTrait,
+    IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, MediaTypes_, NoteOffEvent, NoteOnEvent, ParamID, ParamValue,
+    ParameterInfo, ParameterInfo_, PolyPressureEvent, ProcessContext, ProcessContext_, ProcessData, ProcessModes_, ProcessSetup, SpeakerArr,
+    SpeakerArrangement, String128, SymbolicSampleSizes_, ViewType,
 };
 use vst3::Steinberg::{
     FIDString, FUnknown, IBStream, IBStream_, IBStreamTrait, IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewTrait, IPluginBaseTrait, IPluginFactory,
@@ -546,6 +547,16 @@ impl Queue {
             points.pop();
         }
     }
+
+    /// Adds a point as [`Queue::put`] does. With no room left, a point at or after the last takes
+    /// the last one's place, so that the value a block ends on is never lost.
+    fn put_newest(&self, at: int32, value: ParamValue) {
+        if self.put(at, value).is_none()
+            && let Some(last) = self.points.borrow_mut().last_mut().filter(|(o, _)| *o <= at)
+        {
+            *last = (at, value);
+        }
+    }
 }
 
 impl IParamValueQueueTrait for Queue {
@@ -844,6 +855,10 @@ pub struct Instance {
     ins: Vec<i32>,
     outs: Vec<i32>,
     events: bool,
+    /// The parameters its controller's MIDI mapping gives the pitch wheel and channel pressure,
+    /// where it names them: they reach the plugin only as those.
+    bend: Option<ParamID>,
+    pressure: Option<ParamID>,
     active: AtomicBool,
     crashed: AtomicU32,
     latency: AtomicU32,
@@ -930,6 +945,8 @@ impl Instance {
             ins: Vec::new(),
             outs: Vec::new(),
             events: false,
+            bend: None,
+            pressure: None,
             active: AtomicBool::new(false),
             crashed: AtomicU32::new(0),
             latency: AtomicU32::new(0),
@@ -949,8 +966,11 @@ impl Instance {
             made.sync_controller();
         }
         made.set_up(rate, max_block, instrument)?;
-        match made.read_params() {
-            Ok(params) => (made.params, made.values) = params.into_iter().unzip(),
+        match made.read_params().and_then(|params| Ok((params, made.midi_mapping()?))) {
+            Ok((params, mapped)) => {
+                (made.params, made.values) = params.into_iter().unzip();
+                (made.bend, made.pressure) = mapped;
+            }
             Err(error) => {
                 // It crashed: letting go of what it holds would call its code again, outside the
                 // guard. It is left as it is, its bundle loaded, as a crashed copy is.
@@ -959,6 +979,25 @@ impl Instance {
             }
         }
         Ok(made)
+    }
+
+    /// The parameters its controller's MIDI mapping gives the pitch wheel and channel pressure on
+    /// the first event bus and channel, where it has a mapping and names them. Asking for the
+    /// mapping, the asks and letting it go all run under the guard: a crash in any is an error.
+    /// Main thread.
+    fn midi_mapping(&self) -> Result<(Option<ParamID>, Option<ParamID>), String> {
+        let Some(controller) = self.controller.as_ref() else { return Ok((None, None)) };
+        self.call(|| {
+            let Some(mapping) = controller.cast::<IMidiMapping>() else { return (None, None) };
+            let named = |number: CtrlNumber| {
+                let mut id: ParamID = 0;
+                // SAFETY: the controller's own answer, into a plain number.
+                (unsafe { mapping.getMidiControllerAssignment(0, 0, number, &mut id) } == kResultTrue).then_some(id)
+            };
+            let found = (named(ControllerNumbers_::kPitchBend as CtrlNumber), named(ControllerNumbers_::kAfterTouch as CtrlNumber));
+            drop(mapping);
+            found
+        })
     }
 
     /// Its parameters, as its controller describes them: those it hides left out, in order of
@@ -1422,8 +1461,7 @@ impl Played for Vst3 {
         {
             let mut list = self.events.list.borrow_mut();
             list.clear();
-            // shortcut: channel pressure and the pitch wheel are not sent; they reach a VST3 plugin
-            // only as the parameters its IMidiMapping names, which are not asked for yet.
+            // Channel pressure and the pitch wheel are no events in VST3: they go as parameters, below.
             let sent = |n: &&Note| (n.at as usize) < frames && instance.events && matches!(n.touch, Touch::Key | Touch::Pressure);
             list.extend(notes.iter().filter(sent).map(|n| {
                 let pitch = i16::from(n.key.min(127));
@@ -1476,6 +1514,18 @@ impl Played for Vst3 {
             }
             if let Some(was) = self.last.get_mut(at) {
                 *was = value;
+            }
+        }
+        // The pitch wheel and channel pressure, at their frames, on the parameters its MIDI
+        // mapping gives them; a plugin without one is not handed them.
+        for n in notes.iter().filter(|n| (n.at as usize) < frames) {
+            let (id, value) = match n.touch {
+                Touch::Bend => (instance.bend, (f64::from(n.vel.clamp(-1.0, 1.0)) + 1.0) * 0.5),
+                Touch::ChannelPressure => (instance.pressure, f64::from(n.vel.clamp(0.0, 1.0))),
+                Touch::Key | Touch::Pressure => continue,
+            };
+            if let Some(queue) = id.and_then(|id| self.changes.queue(id)).and_then(|at| self.changes.queues.get(at)) {
+                queue.put_newest(n.at as int32, value);
             }
         }
         // Room for the changes it reports (its meters, say), which are not read yet.
