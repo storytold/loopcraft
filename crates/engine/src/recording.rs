@@ -41,6 +41,7 @@
 
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use loopcraft_audio::song_secs;
 use loopcraft_audiofile::{WavFormat, encode_wav, mark_wav, try_encode_wav};
@@ -140,7 +141,7 @@ fn kept_rate(frames: usize, from: u32, wanted: u32) -> u32 {
 enum TakePath {
     Exact,
     Numbered,
-    Created(Handle),
+    Created(Arc<std::fs::File>),
     Kept,
 }
 
@@ -172,7 +173,7 @@ fn numbered<T>(dir: &Path, name: impl Fn(u32) -> String, claim: impl Fn(PathBuf)
 #[derive(Debug)]
 pub struct TakeFile {
     path: PathBuf,
-    out: Option<std::io::BufWriter<std::fs::File>>,
+    out: Option<std::io::BufWriter<Arc<std::fs::File>>>,
     channels: u16,
     rate: u32,
     /// Samples written so far, and the most it takes (a whole number of frames).
@@ -245,7 +246,9 @@ impl TakeFile {
         let made = self.create().and_then(|file| {
             // The folder entry may move or be reused before Stop. Keep the file through readback,
             // including when recording stops at its limit and the writer is gone.
-            self.destination = TakePath::Created(Handle::from_file(file.try_clone()?)?);
+            // Claim cleanup before any fallible setup, even when this was the last free descriptor.
+            let file = Arc::new(file);
+            self.destination = TakePath::Created(Arc::clone(&file));
             let mut out = std::io::BufWriter::with_capacity(1 << 18, file);
             // (Sizes not known yet: the most there are, as a recorder that stops short leaves them.)
             out.write_all(&float_wav_head(self.channels, rate, u32::MAX - WAV_HEAD as u32))?;
@@ -319,7 +322,7 @@ impl TakeFile {
             return Ok(audio);
         }
         let TakePath::Created(captured) = &self.destination else { return Err(Error::Io(format!("{}: the take has no file", at.display()))) };
-        let mut file = std::io::BufReader::with_capacity(1 << 18, captured.as_file());
+        let mut file = std::io::BufReader::with_capacity(1 << 18, captured.as_ref());
         file.seek(std::io::SeekFrom::Start(WAV_HEAD)).map_err(io)?;
         let (mut left, mut chunk, mut n) = (frames.saturating_mul(channels).saturating_mul(4), vec![0u8; 1 << 16], 0usize);
         while left > 0 {
@@ -349,21 +352,31 @@ impl TakeFile {
         Ok(audio)
     }
 
-    /// Leaves the file on disk; its path.
+    /// Leave the take on disk and return the name it was recorded under.
     pub fn keep(mut self) -> String {
         self.destination = TakePath::Kept;
         self.path.to_string_lossy().into_owned()
     }
+
+    /// Leave the take on disk. Offer its name for recovery only if it still names this recording.
+    pub fn keep_for_recovery(mut self) -> Option<String> {
+        self.release().then(|| self.keep())
+    }
+
+    // Close the writer first. Only the file we opened can tell us whether the name is still ours.
+    fn release(&mut self) -> bool {
+        self.out = None;
+        let TakePath::Created(captured) = std::mem::replace(&mut self.destination, TakePath::Kept) else { return false };
+        let Some(file) = Arc::into_inner(captured) else { return false };
+        let Ok(held) = Handle::from_file(file) else { return false };
+        Handle::from_path(&self.path).is_ok_and(|current| current == held)
+    }
 }
 
 impl Drop for TakeFile {
-    /// A take that was let go (cancelled, or kept as a file of its own) leaves nothing behind.
+    /// A cancelled take leaves its name free, unless another file has taken it.
     fn drop(&mut self) {
-        self.out = None;
-        // Leave a replacement alone, including when the old name can no longer be checked.
-        if let TakePath::Created(held) = &self.destination
-            && Handle::from_path(&self.path).is_ok_and(|current| &current == held)
-        {
+        if self.release() {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -681,7 +694,7 @@ mod tests {
         assert_eq!(first.read().unwrap().channels, [vec![0.25, 0.5]]);
 
         // A fixed path cannot move to another name. Neither opening it nor cancelling it owns the earlier take.
-        let kept = first.keep();
+        let kept = first.keep_for_recovery().unwrap();
         let bytes = std::fs::read(&kept).unwrap();
         let mut late = TakeFile::new(PathBuf::from(&kept), 1.0);
         late.begin(1, 48000);
@@ -712,6 +725,23 @@ mod tests {
         drop(replacement);
         assert!(moved.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_never_offers_another_takes_name() {
+        let (s, dir) = session("take-recovery");
+        let mut take = s.take_file().unwrap();
+        take.begin(1, 48000);
+        take.write(&[0.125]);
+        let moved = dir.join("moved.wav");
+        std::fs::rename(take.path(), &moved).unwrap();
+        let path = take.path().to_owned();
+        std::fs::write(&path, b"another take").unwrap();
+        assert_eq!(take.read().unwrap().channels, [vec![0.125]]);
+        assert_eq!(take.keep_for_recovery(), None);
+        assert_eq!(std::fs::read(path).unwrap(), b"another take");
+        assert!(moved.is_file());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
