@@ -79,12 +79,15 @@ fn relocate(then: &Project, now: &Project, source: &ClipSource) -> Option<ClipSo
             ClipSource::Pattern { index: find(&then.patterns, &now.patterns, index, |a, b| a.name == b.name || a.notes == b.notes)? }
         }
         ClipSource::Automation { index } => ClipSource::Automation { index: find(&then.automation, &now.automation, index, |a, b| a.target == b.target)? },
-        // Removing the last sampler can give the next instrument its id.
-        ClipSource::Audio { channel } => match now.channels.iter().find(|c| c.id == channel) {
-            Some(c) if c.plugin.kind != loopcraft_project::PluginKind::Sampler => return None,
-            None if then.channels.iter().any(|c| c.id == channel) => return None,
-            _ => source.clone(),
-        },
+        // Removing the last sampler can give the next instrument its id. Check what changed:
+        // an existing audio clip can already point at a drum channel.
+        ClipSource::Audio { channel } => {
+            let kind = |project: &Project| project.channels.iter().find(|c| c.id == channel).map(|c| c.plugin.kind);
+            if kind(then).is_some_and(|was| kind(now) != Some(was)) {
+                return None;
+            }
+            source.clone()
+        }
     })
 }
 
@@ -2540,6 +2543,20 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "playlist.pasteClips", json!({"at": 768}));
         assert_eq!(s.project.clips[1].source, s.project.clips[0].source);
+
+        // Copy a pattern alongside the audio. A synth leaves just the pattern, another sampler takes both.
+        run(&mut s, "playlist.addClip", json!({"pattern": 0, "start": 0, "track": 1}));
+        run(&mut s, "playlist.copyClips", json!({"clips": [0, 2]}));
+        run(&mut s, "channel.remove", json!({"channel": sampler["channel"]}));
+        run(&mut s, "channel.add", json!({"kind": "fm"}));
+        assert_eq!(run(&mut s, "playlist.pasteClips", json!({"at": 768}))["clips"], json!([1]));
+        assert_eq!(s.project.clips[1].source, ClipSource::Pattern { index: 0 });
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        let replacement = run(&mut s, "channel.add", json!({"kind": "sampler"}));
+        assert_eq!(replacement["id"], sampler["id"]);
+        assert_eq!(run(&mut s, "playlist.pasteClips", json!({"at": 768}))["clips"], json!([1, 2]));
+        assert!(matches!(s.project.clips[1].source, ClipSource::Audio { .. }));
     }
 
     #[test]
