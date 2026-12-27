@@ -20,7 +20,7 @@ Open it with <kbd>F5</kbd>. The transport must read **SONG** (<kbd>L</kbd>) for 
   of a step, or zoom out for bars and groups of bars.
   In a narrow window the snap box moves below the title bar. The title says which arrangement the playlist shows.
 - **The list at the left**: the project's patterns, and under them its automation clips. Click one
-  to select it (<kbd>Space</kbd> from the keyboard); the draw and paint tools then place it.
+  to select it; the draw and paint tools then place it.
   Double-click a pattern, here or as a clip in the playlist, to open it for editing
   (<kbd>Enter</kbd> on a pattern in the list does the same, and so does the pencil key at the
   right end of its row, **Open for editing**). A pattern the channel rack can show as
