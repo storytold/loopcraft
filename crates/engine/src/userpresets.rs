@@ -149,10 +149,13 @@ fn previous(kind: PluginKind, name: &str) -> Result<Option<String>> {
     let dir = folder()?.join(kind.id());
     let mut found = None;
     for entry in std::fs::read_dir(&dir).map_err(io(&dir))? {
-        let path = entry.map_err(io(&dir))?.path();
+        let entry = entry.map_err(io(&dir))?;
+        let path = entry.path();
         if path.extension().is_some_and(|ext| ext == "json")
             && let Some(own) = path.file_stem().and_then(|stem| stem.to_str())
             && own.eq_ignore_ascii_case(name)
+            // A directory can block the write, but it is not a second preset.
+            && !entry.file_type().map_err(io(&path))?.is_dir()
         {
             if found.is_some() {
                 return Err(Error::BadParam(format!(
@@ -303,7 +306,8 @@ mod tests {
         let before = std::fs::read(&original).unwrap();
         if !target.exists() {
             std::fs::create_dir(&target).unwrap();
-            assert!(run(&mut s, "preset.save", json!({"name": "my harp"})).is_err());
+            assert_eq!(previous(PluginKind::Pluck, "my harp").unwrap().as_deref(), Some("My Harp"));
+            assert!(matches!(run(&mut s, "preset.save", json!({"name": "my harp"})), Err(Error::Io(_))));
             assert_eq!(std::fs::read(&original).unwrap(), before);
             std::fs::remove_dir(&target).unwrap();
 
@@ -311,7 +315,7 @@ mod tests {
             std::fs::write(&target, b"second version").unwrap();
             super::changed();
             assert_eq!(of(PluginKind::Pluck).len(), 2);
-            assert!(run(&mut s, "preset.save", json!({"name": "my harp"})).is_err());
+            assert!(matches!(run(&mut s, "preset.save", json!({"name": "my harp"})), Err(Error::BadParam(_))));
             assert_eq!(std::fs::read(&original).unwrap(), before);
             assert_eq!(std::fs::read(&target).unwrap(), b"second version");
             // Resolve it on disk while the browser still lists both, then retry without a refresh.
