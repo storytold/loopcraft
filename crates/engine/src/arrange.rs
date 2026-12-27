@@ -74,13 +74,17 @@ fn relocate(then: &Project, now: &Project, source: &ClipSource) -> Option<ClipSo
     if std::ptr::eq(then, now) {
         return Some(source.clone());
     }
-    let has = |project: &Project, id: u32| project.channels.iter().any(|c| c.id == id);
     Some(match *source {
         ClipSource::Pattern { index } => {
             ClipSource::Pattern { index: find(&then.patterns, &now.patterns, index, |a, b| a.name == b.name || a.notes == b.notes)? }
         }
         ClipSource::Automation { index } => ClipSource::Automation { index: find(&then.automation, &now.automation, index, |a, b| a.target == b.target)? },
-        ClipSource::Audio { channel } => (has(now, channel) || !has(then, channel)).then(|| source.clone())?,
+        // Removing the last sampler can give the next instrument its id.
+        ClipSource::Audio { channel } => match now.channels.iter().find(|c| c.id == channel) {
+            Some(c) if c.plugin.kind != loopcraft_project::PluginKind::Sampler => return None,
+            None if then.channels.iter().any(|c| c.id == channel) => return None,
+            _ => source.clone(),
+        },
     })
 }
 
@@ -2515,6 +2519,27 @@ mod tests {
         assert_eq!(s.project, before);
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(pasted(&mut s), [ClipSource::Pattern { index: 1 }]);
+    }
+
+    #[test]
+    fn pasting_skips_audio_when_a_synth_has_taken_the_sampler_id() {
+        let mut s = Session::default();
+        let sampler = run(&mut s, "channel.add", json!({"kind": "sampler"}));
+        run(&mut s, "playlist.addClip", json!({"audio": sampler["channel"], "start": 0}));
+        run(&mut s, "playlist.copyClips", json!({"clips": [0]}));
+        run(&mut s, "channel.remove", json!({"channel": sampler["channel"]}));
+        let synth = run(&mut s, "channel.add", json!({"kind": "fm"}));
+        assert_eq!(synth["id"], sampler["id"]);
+        let before = s.project.clone();
+        for command in ["playlist.pasteClips", "playlist.pasteTime"] {
+            assert!(matches!(s.execute(command, &json!({"at": 0})), Err(Error::NotFound(_))));
+        }
+        assert_eq!(s.project, before);
+
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "playlist.pasteClips", json!({"at": 768}));
+        assert_eq!(s.project.clips[1].source, s.project.clips[0].source);
     }
 
     #[test]
