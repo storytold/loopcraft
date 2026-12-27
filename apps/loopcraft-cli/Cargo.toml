@@ -29,6 +29,9 @@ craft-atomic = { workspace = true }
 # Whether two paths are one file, hard links included.
 same-file = "1.0.6"
 
+[build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 clap_complete = { workspace = true }
 clap_mangen = { workspace = true }
