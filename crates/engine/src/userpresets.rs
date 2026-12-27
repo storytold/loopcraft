@@ -161,7 +161,13 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(io(&path))?;
     }
-    let replaced = find(kind, name);
+    // A previous save may have written the new spelling but failed to remove the old one.
+    // Neither file is safe to discard, and a successful save must not leave the other one first in the list.
+    let mut matches = of(kind).into_iter().filter(|own| own.eq_ignore_ascii_case(name));
+    let replaced = matches.next();
+    if matches.next().is_some() {
+        return Err(Error::BadParam(format!("More than one preset is called '{name}'. Give the files distinct names in the presets folder before saving.")));
+    }
     // On a case-insensitive volume the new spelling can already name the old file.
     // There the atomic write replaces it, and deleting the old name would delete the new preset.
     let retire = match replaced.as_deref() {
@@ -284,6 +290,15 @@ mod tests {
             assert!(run(&mut s, "preset.save", json!({"name": "my harp"})).is_err());
             assert_eq!(std::fs::read(&original).unwrap(), before);
             std::fs::remove_dir(&target).unwrap();
+
+            // A retry after a failed cleanup sees both files. Leave the choice of which to keep to the user.
+            std::fs::write(&target, b"second version").unwrap();
+            super::changed();
+            assert!(run(&mut s, "preset.save", json!({"name": "my harp"})).is_err());
+            assert_eq!(std::fs::read(&original).unwrap(), before);
+            assert_eq!(std::fs::read(&target).unwrap(), b"second version");
+            std::fs::remove_file(&target).unwrap();
+            super::changed();
         }
         assert_eq!(run(&mut s, "preset.save", json!({"name": "my harp"})).unwrap()["replaced"], true);
         assert_eq!(of(PluginKind::Pluck), ["my harp"]);
