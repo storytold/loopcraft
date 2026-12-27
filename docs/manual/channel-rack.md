@@ -153,7 +153,8 @@ layer under or over the channel, more echoes than one note makes, swing that wou
 a Mono channel with Porta whose written step would glide into the next one instead of striking it, a
 Granular instrument or a Sampler whose random start, detune or random LFO draws each note's sound anew, an arpeggio
 whose written steps would play differently at a pattern loop, a playlist clip edge or a song loop,
-a Cut / Cut by group (the channel's own included) whose written notes could cut a different note, an audible audio clip on a channel in that group,
+a Drum Machine hat that would choke differently, a Cut / Cut by group (the channel's own included)
+whose written notes could change a cut involving another note or a playing Playlist audio clip, Shift or Swing automation that could move a peer into such a cut,
 notes of the channel in other patterns that would play differently without the arpeggiator, or audible tempo or channel-setting automation that overlaps the channel's notes.
 Linking a mixer Peak Controller or Envelope Controller to tempo or any setting of this channel
 also prevents the write, even in pattern mode.
