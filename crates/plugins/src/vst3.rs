@@ -29,8 +29,8 @@ use vst3::Steinberg::Vst::{
 };
 use vst3::Steinberg::{
     FIDString, FUnknown, IBStream, IBStream_, IBStreamTrait, IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewTrait, IPluginBaseTrait, IPluginFactory,
-    IPluginFactory2, IPluginFactory2Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, TUID, ViewRect, int32, int64, kInvalidArgument, kNotImplemented,
-    kPlatformTypeHWND, kPlatformTypeX11EmbedWindowID, kResultFalse, kResultOk, kResultTrue, tresult,
+    IPluginFactory2, IPluginFactory2Trait, IPluginFactory3, IPluginFactory3Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, TUID, ViewRect, int32, int64,
+    kInvalidArgument, kNotImplemented, kPlatformTypeHWND, kPlatformTypeX11EmbedWindowID, kResultFalse, kResultOk, kResultTrue, tresult,
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
@@ -51,11 +51,13 @@ pub struct Descriptor {
 pub struct Module {
     /// `None` only while the module is let go: released before the bundle is told so.
     factory: Option<ComPtr<IPluginFactory>>,
+    /// The host the factory was told of (`IPluginFactory3::setHostContext`), kept as long as the factory.
+    pub(crate) host: ComWrapper<Host>,
     pub path: PathBuf,
     pub plugins: Vec<Descriptor>,
     /// The bundle's binary, closed last; `None` for a module that is part of this program (a test's).
     library: Option<Box<dyn Binary>>,
-    crashed: AtomicU32,
+    pub(crate) crashed: AtomicU32,
 }
 
 /// A bundle's binary as it is loaded: told it is let go by [`Binary::exit`], closed as it is dropped.
@@ -83,6 +85,23 @@ unsafe impl Send for Module {}
 unsafe impl Sync for Module {}
 
 static MODULES: Mutex<Vec<(PathBuf, Weak<Module>)>> = Mutex::new(Vec::new());
+/// Bundles whose code crashed as they loaded, by path, and why. The crash left each loaded as it
+/// was, so none is loaded again in this process: its code would run again on top of it.
+static CRASHED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// The one name of the library that loads for the bundle at `path`, however the path is written:
+/// another case, a link or a `..` in it still names the same library. As written for a path that
+/// has none.
+fn named(path: &Path) -> PathBuf {
+    binary(path).ok().and_then(|file| std::fs::canonicalize(file).ok()).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Notes that the bundle at `path` crashed as it loaded, and says so.
+fn crashed_as_it_loaded(path: &Path, code: u32) -> String {
+    let why = format!("{} crashed as it loaded: {}", path.display(), guard::describe(code));
+    CRASHED.lock().unwrap_or_else(PoisonError::into_inner).push((named(path), why.clone()));
+    why
+}
 
 /// A C character as its byte. `c_char` is `i8` on some targets and `u8` on others, so this
 /// reinterprets the bits instead of casting (where it is `u8` already, a cast is a needless one).
@@ -132,38 +151,62 @@ fn binary(path: &Path) -> Result<PathBuf, String> {
 impl Module {
     /// The bundle at `path`, loaded now or shared with the copies that loaded it before.
     pub fn open(path: &Path) -> Result<Arc<Module>, String> {
+        Module::open_with(path, || {
+            let file = binary(path)?;
+            // SAFETY: loading a plugin runs its initialisers and its entry functions, by the names
+            // every VST3 binary exports them under; all of it under the guard.
+            guard::call(|| unsafe {
+                let library = libloading::Library::new(&file).map_err(|e| format!("{}: {e}", path.display()))?;
+                if cfg!(windows) {
+                    if let Ok(init) = library.get::<unsafe extern "system" fn() -> bool>(b"InitDll\0") {
+                        init();
+                    }
+                } else if let Ok(entry) = library.get::<unsafe extern "C" fn(*mut c_void) -> bool>(b"ModuleEntry\0")
+                    && !entry(ptr::null_mut())
+                {
+                    return Err(format!("{} would not start", path.display()));
+                }
+                let get = library
+                    .get::<unsafe extern "system" fn() -> *mut IPluginFactory>(b"GetPluginFactory\0")
+                    .map_err(|_| format!("{} is no VST3 plugin", path.display()))?;
+                let factory = ComPtr::from_raw(get()).ok_or_else(|| format!("{} offers no plugins", path.display()))?;
+                Module::with_factory(factory, path, Some(Box::new(library)))
+            })
+            .map_err(|code| crashed_as_it_loaded(path, code))?
+        })
+    }
+
+    /// The bundle at `path`, shared with the copies that loaded it before, else loaded by `load`,
+    /// unless it crashed as it loaded before.
+    pub(crate) fn open_with(path: &Path, load: impl FnOnce() -> Result<Arc<Module>, String>) -> Result<Arc<Module>, String> {
+        let name = named(path);
         let mut open = MODULES.lock().unwrap_or_else(PoisonError::into_inner);
         open.retain(|(_, module)| module.strong_count() > 0);
-        if let Some(module) = open.iter().find(|(at, _)| at == path).and_then(|(_, module)| module.upgrade()) {
+        if let Some(module) = open.iter().find(|(at, _)| *at == name).and_then(|(_, module)| module.upgrade()) {
             return Ok(module);
         }
-        let file = binary(path)?;
-        // SAFETY: loading a plugin runs its initialisers and its entry functions, by the names
-        // every VST3 binary exports them under; all of it under the guard.
-        let module = guard::call(|| unsafe {
-            let library = libloading::Library::new(&file).map_err(|e| format!("{}: {e}", path.display()))?;
-            if cfg!(windows) {
-                if let Ok(init) = library.get::<unsafe extern "system" fn() -> bool>(b"InitDll\0") {
-                    init();
-                }
-            } else if let Ok(entry) = library.get::<unsafe extern "C" fn(*mut c_void) -> bool>(b"ModuleEntry\0")
-                && !entry(ptr::null_mut())
-            {
-                return Err(format!("{} would not start", path.display()));
-            }
-            let get = library
-                .get::<unsafe extern "system" fn() -> *mut IPluginFactory>(b"GetPluginFactory\0")
-                .map_err(|_| format!("{} is no VST3 plugin", path.display()))?;
-            let factory = ComPtr::from_raw(get()).ok_or_else(|| format!("{} offers no plugins", path.display()))?;
-            Module::with_factory(factory, path, Some(Box::new(library)))
-        })
-        .map_err(|code| format!("{} crashed as it loaded: {}", path.display(), guard::describe(code)))??;
-        open.push((path.to_path_buf(), Arc::downgrade(&module)));
+        if let Some((_, why)) = CRASHED.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(at, _)| *at == name) {
+            return Err(why.clone());
+        }
+        let module = load()?;
+        open.push((name, Arc::downgrade(&module)));
         Ok(module)
     }
 
     /// The audio classes `factory` offers, as the bundle at `path` whose binary is `library`.
     pub fn with_factory(factory: ComPtr<IPluginFactory>, path: &Path, library: Option<Box<dyn Binary>>) -> Result<Arc<Module>, String> {
+        // A factory that takes a host context is told ours before anything else is asked of it.
+        let host = ComWrapper::new(Host);
+        if let (Some(third), Some(context)) = (factory.cast::<IPluginFactory3>(), host.as_com_ref::<IHostApplication>()) {
+            let context = context.as_ptr().cast::<FUnknown>();
+            // SAFETY: the factory's own call, with our host, which `Module` keeps alive as long as the
+            // factory. A factory that refuses it carries on as one without.
+            if let Err(code) = guard::call(|| unsafe { third.setHostContext(context) }) {
+                // A bundle that crashed is not called again: it stays loaded, as the crash left it.
+                let _ = std::mem::ManuallyDrop::new((third, factory, library, host));
+                return Err(crashed_as_it_loaded(path, code));
+            }
+        }
         let second = factory.cast::<IPluginFactory2>();
         // SAFETY: the factory's own listing, with plain structs it fills.
         let plugins = unsafe {
@@ -195,7 +238,7 @@ impl Module {
                 })
                 .collect()
         };
-        Ok(Arc::new(Module { factory: Some(factory), path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
+        Ok(Arc::new(Module { factory: Some(factory), host, path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
     }
 
     /// An object of class `cid` from the factory, as interface `I`.
@@ -226,7 +269,7 @@ impl Module {
     fn unload(&mut self) -> Result<(), u32> {
         let Some(library) = self.library.take() else { return Ok(()) };
         // Nothing here is let go but step by step below: what a crash stops short of stays as it is.
-        let mut held = std::mem::ManuallyDrop::new((self.factory.take(), library));
+        let mut held = std::mem::ManuallyDrop::new((self.factory.take(), library, self.host.clone()));
         let crashed = self.crashed.load(Ordering::Acquire);
         if crashed != 0 {
             return Err(crashed);
@@ -237,7 +280,7 @@ impl Module {
         // into code no longer there.)
         let factory = held.0.take();
         guard::call(move || drop(factory)).and_then(|()| guard::call(|| held.1.exit()))?;
-        let (_, library) = std::mem::ManuallyDrop::into_inner(held);
+        let (_, library, _host) = std::mem::ManuallyDrop::into_inner(held);
         // Closing it runs the bundle's own unloading code too.
         guard::call(move || drop(library))
     }
@@ -291,7 +334,7 @@ thread_local! {
 }
 
 /// The host as the plugin sees it.
-struct Host;
+pub(crate) struct Host;
 
 impl Class for Host {
     type Interfaces = (IHostApplication,);
