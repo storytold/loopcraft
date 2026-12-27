@@ -290,7 +290,8 @@ fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &
         crate::package::check_length(s, seconds + f64::from(tail(p)), sample_rate)?;
         let mut project = (*s.project).clone();
         // Only the chosen clips sound; automation plays on as it does in the song.
-        project.clips.retain(|clip| !sounds(clip) || chosen.contains(clip));
+        let mut selected = places(s, p, chosen).ok_or_else(|| Error::BadParam("the clips to render have changed".into()))?.into_iter();
+        project.clips.retain(|clip| selected.next().unwrap_or(false) || !sounds(clip));
         for (i, insert) in project.mixer.iter_mut().enumerate() {
             if i == 0 || !effects {
                 insert.effects.clear();
@@ -317,12 +318,31 @@ fn place(s: &mut Session, p: &Value, audio: loopcraft_dsp::AudioBuffer, name: &s
     Ok(placed)
 }
 
-/// Where each of `chosen` is in the playlist now; `None` when one is no longer what and where it was.
-fn places(s: &Session, chosen: &[Clip]) -> Option<Vec<usize>> {
-    let mut places = chosen.iter().map(|clip| s.project.clips.iter().position(|now| now == clip)).collect::<Option<Vec<usize>>>()?;
-    places.sort_unstable();
-    places.dedup();
-    Some(places)
+/// A mark for each playlist clip, one per chosen occurrence. The project can have been
+/// reordered during a background render, but one surviving copy cannot stand for two.
+fn places(s: &Session, p: &Value, chosen: &[Clip]) -> Option<Vec<bool>> {
+    let clips = &s.project.clips;
+    let mut used = vec![false; clips.len()];
+    // Prefer the exact slots picked by the user while they still hold the same clips.
+    if p.get("clips").is_some()
+        && let Ok(list) = crate::arrange::clip_list(s, p)
+    {
+        let originals = list.into_iter().filter(|&i| sounds(&clips[i]));
+        if originals.clone().map(|i| &clips[i]).eq(chosen) {
+            for i in originals {
+                used[i] = true;
+            }
+            return Some(used);
+        }
+    }
+    // Track and time selections come in playlist order. Wrap only when clips have moved in the list.
+    let mut from = 0;
+    for clip in chosen {
+        let at = (from..clips.len()).chain(0..from).find(|&i| !used[i] && clips[i] == *clip)?;
+        used[at] = true;
+        from = at + 1;
+    }
+    Some(used)
 }
 
 /// Bounce in place: renders clips of the playlist ([`bounce`]) to a file in the recordings folder
@@ -357,7 +377,7 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
     if audio.peak() < 1e-5 {
         return Err(Error::BadParam("the clips are silent: there is nothing to consolidate".into()));
     }
-    let Some(places) = places(s, &chosen) else {
+    let Some(places) = places(s, p, &chosen) else {
         let path = s.keep_wav(&audio, |n| format!("Consolidated {n}.wav"))?;
         let warning = format!("The clips changed while they were rendered: the playlist is left as it is, and the audio is kept in {path}");
         return Ok(json!({"path": path, "replaced": 0, "warning": warning}));
@@ -383,12 +403,9 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // The new clip is the last one, so the places of the old ones still hold.
-    let mut place = 0;
-    project.clips.retain(|_| {
-        place += 1;
-        !places.contains(&(place - 1))
-    });
-    Ok(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "replaced": places.len()}))
+    let mut remove = places.into_iter();
+    project.clips.retain(|_| !remove.next().unwrap_or(false));
+    Ok(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "replaced": chosen.len()}))
 }
 
 /// Freezes a playlist track: renders its clips as a bounce does, through their channels and the
@@ -409,7 +426,7 @@ fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
     if audio.peak() < 1e-5 {
         return Err(Error::BadParam(format!("track {} is silent: there is nothing to freeze", track + 1)));
     }
-    let Some(places) = places(s, &chosen) else {
+    let Some(places) = places(s, p, &chosen) else {
         return Err(Error::BadParam(format!("the clips of track {} changed while they were rendered: it is left as it is; freeze it again", track + 1)));
     };
     fits_track(&s.project, track, &ClipSource::Audio { channel: u32::MAX })?;
@@ -420,15 +437,15 @@ fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
     // The audio has the levels of what it was rendered from in it.
     (channel.volume, channel.pan) = (1.0, 0.0);
     let id = channel.id;
-    for (at, clip) in project.clips.iter_mut().enumerate() {
-        if places.contains(&at) {
+    for (clip, original) in project.clips.iter_mut().zip(places) {
+        if original {
             (clip.muted, clip.audio.frozen) = (true, id);
         }
     }
     if let Some(clip) = project.clips.last_mut() {
         clip.audio.frozen = id;
     }
-    Ok(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "frozen": places.len()}))
+    Ok(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "frozen": chosen.len()}))
 }
 
 /// Replaces the frozen render with its originals in this arrangement. Other arrangements
@@ -821,6 +838,42 @@ mod tests {
         assert_eq!(s.execute("playlist.removeClips", &json!({"clips": [1]})).unwrap()["removed"], 1);
         assert_eq!(s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap()["restored"], 1);
         assert_eq!(s.project.clips, [original]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stacked_clips_are_bounced_once_per_selected_original() {
+        let (mut s, dir) = saved_session("stacked-bounce");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+        let one = s.project.clips.clone();
+        let render = |s: &mut Session| bounce(s, &json!({}), "playlist.consolidate", "one".into(), &one, true).unwrap().audio.pop().unwrap();
+        let single = render(&mut s);
+        assert!(single.peak() > 1e-5);
+        for track in [1, 0] {
+            s.execute("playlist.addClip", &json!({"track": track, "start": 0})).unwrap();
+        }
+        let clips = s.project.clips.clone();
+        assert_eq!(clips[0], clips[2]);
+        assert_eq!(render(&mut s).channels, single.channels, "the unselected copy must not enter the render");
+        assert_eq!(places(&s, &json!({"clips": [2]}), &clips[2..]), Some(vec![false, false, true]));
+        let frozen = s.execute("playlist.freezeTrack", &json!({"track": 0})).unwrap();
+        assert_eq!(frozen["frozen"], 2);
+        assert!(s.project.clips[0].frozen_original() && s.project.clips[2].frozen_original());
+        assert_eq!(s.project.clips[1], clips[1]);
+        s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap();
+        assert_eq!(s.project.clips, clips);
+
+        // A render finishing after a reorder still has its originals. Losing one twin is different.
+        s.edit().clips.swap(0, 1);
+        assert_eq!(places(&s, &json!({}), &clips), Some(vec![true; 3]));
+        assert_eq!(s.edit().clips.pop(), Some(clips[2].clone()));
+        assert_eq!(places(&s, &json!({}), &clips), None);
+        s.edit().clips.push(clips[2].clone());
+        let made = s.execute("playlist.consolidate", &json!({"clips": [1, 2]})).unwrap();
+        assert_eq!(made["replaced"], 2);
+        assert_eq!(s.project.clips.len(), 2);
+        assert_eq!(s.project.clips[0], clips[1]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
