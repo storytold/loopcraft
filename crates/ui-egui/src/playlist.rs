@@ -503,7 +503,10 @@ impl LoopcraftApp {
 
     /// Keyboard and menu equivalent of dragging a sampler from the rack onto a lane.
     pub(crate) fn place_sample_at_cursor(&mut self, channel: usize) {
-        let Some(track) = self.playlist.visible_cursor_track(&self.session.project) else { return };
+        let Some(track) = self.playlist.visible_cursor_track(&self.session.project) else {
+            self.notice = "Unfold a Playlist track group to place the sample".into();
+            return;
+        };
         let start = ticks(self.playlist.cursor.0);
         if self.clip_command("playlist.addClip", json!({"audio": channel, "track": track, "start": start})).is_some() {
             self.notice = format!("Placed audio clip on Playlist track {} at tick {start}", track + 1);

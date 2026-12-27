@@ -9,6 +9,7 @@ const CLIP_TITLE: f32 = 15.;
 fn a_rack_sample_plays_from_its_own_channel_by_drag_or_keyboard() {
     let mut session = Session::default();
     session.view.browser = false;
+    session.view.arrange.snap = Some(Snap::Beat);
     session.add_sample("take.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.4; 8000]] });
     session.execute("channel.add", &json!({"kind": "sampler", "at": 0, "sample": "take.wav"})).unwrap();
     session.execute("channel.add", &json!({"kind": "sampler", "at": 1})).unwrap();
@@ -16,7 +17,7 @@ fn a_rack_sample_plays_from_its_own_channel_by_drag_or_keyboard() {
     let before = order(&session);
     let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
     let lane = rig.rect("playlist.track1.name").center().y;
-    let destination = pos2(rig.rect("playlist.grid").left() + 80.0, lane);
+    let destination = pos2(rig.rect("playlist.grid").left() + 111.0 * rig.app().playlist.px_per_tick(), lane);
     let steps = rig.app().session.history().0.len();
 
     // An empty sampler has no audio to place.
@@ -28,7 +29,8 @@ fn a_rack_sample_plays_from_its_own_channel_by_drag_or_keyboard() {
     assert_eq!(session.history().0.len(), steps + 1);
     let [clip] = session.project.clips.as_slice() else { panic!("expected one clip") };
     assert_eq!(clip.source, ClipSource::Audio { channel: before[0] });
-    assert!(clip.track == 1 && clip.start > 0 && clip.len > 0, "{clip:?}");
+    assert_eq!((clip.track, clip.start), (1, 96));
+    assert!(clip.len > 0);
     rig.run("edit.undo", json!({}));
     assert!(rig.app().session.project.clips.is_empty());
 
@@ -40,6 +42,14 @@ fn a_rack_sample_plays_from_its_own_channel_by_drag_or_keyboard() {
     rig.key(&shortcut);
     let [clip] = rig.app().session.project.clips.as_slice() else { panic!("expected one clip from the menu") };
     assert_eq!((&clip.source, clip.start, clip.track), (&ClipSource::Audio { channel: before[0] }, 384, 1));
+
+    // With every group folded there is no lane to place the next sample on.
+    let last = rig.app().session.project.tracks.len() - 1;
+    let group = rig.run("playlist.groupTracks", json!({"from": 0, "to": last}));
+    rig.run("playlist.trackGroup", json!({"group": group["group"], "folded": true}));
+    rig.h.state_mut().place_sample_at_cursor(0);
+    assert_eq!(rig.app().session.project.clips.len(), 1);
+    assert!(rig.app().notice.contains("Unfold"));
 }
 
 #[test]
