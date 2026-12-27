@@ -358,25 +358,30 @@ impl TakeFile {
         self.path.to_string_lossy().into_owned()
     }
 
-    /// Leave the take on disk. Offer its name for recovery only if it still names this recording.
-    pub fn keep_for_recovery(mut self) -> Option<String> {
-        self.release().then(|| self.keep())
+    /// Keep the take. Return its verified path, or no path if it moved or was replaced.
+    /// If identity cannot be checked, [`Self::path`] is only a possible location.
+    pub fn keep_for_recovery(mut self) -> io::Result<Option<String>> {
+        Ok(self.release()?.then(|| self.keep()))
     }
 
     // Close the writer first. Only the file we opened can tell us whether the name is still ours.
-    fn release(&mut self) -> bool {
+    fn release(&mut self) -> io::Result<bool> {
         self.out = None;
-        let TakePath::Created(captured) = std::mem::replace(&mut self.destination, TakePath::Kept) else { return false };
-        let Some(file) = Arc::into_inner(captured) else { return false };
-        let Ok(held) = Handle::from_file(file) else { return false };
-        Handle::from_path(&self.path).is_ok_and(|current| current == held)
+        let TakePath::Created(captured) = std::mem::replace(&mut self.destination, TakePath::Kept) else { return Ok(false) };
+        let file = Arc::into_inner(captured).ok_or_else(|| io::Error::other("the recording file is still in use"))?;
+        let held = Handle::from_file(file)?;
+        match Handle::from_path(&self.path) {
+            Ok(current) => Ok(current == held),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
 impl Drop for TakeFile {
     /// A cancelled take leaves its name free, unless another file has taken it.
     fn drop(&mut self) {
-        if self.release() {
+        if matches!(self.release(), Ok(true)) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -694,7 +699,7 @@ mod tests {
         assert_eq!(first.read().unwrap().channels, [vec![0.25, 0.5]]);
 
         // A fixed path cannot move to another name. Neither opening it nor cancelling it owns the earlier take.
-        let kept = first.keep_for_recovery().unwrap();
+        let kept = first.keep_for_recovery().unwrap().unwrap();
         let bytes = std::fs::read(&kept).unwrap();
         let mut late = TakeFile::new(PathBuf::from(&kept), 1.0);
         late.begin(1, 48000);
@@ -728,6 +733,22 @@ mod tests {
     }
 
     #[test]
+    fn an_unverified_take_is_kept_without_promising_its_location() {
+        let (s, dir) = session("take-unverified");
+        let mut take = s.take_file().unwrap();
+        take.begin(1, 48000);
+        take.write(&[0.25]);
+        let path = take.path().to_owned();
+        // Keep another writer reference so the identity check cannot acquire the file.
+        let TakePath::Created(file) = &take.destination else { panic!("no take") };
+        let held = Arc::clone(file);
+        assert!(take.keep_for_recovery().is_err());
+        drop(held);
+        assert!(path.is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn recovery_never_offers_another_takes_name() {
         let (s, dir) = session("take-recovery");
         let mut take = s.take_file().unwrap();
@@ -738,7 +759,7 @@ mod tests {
         let path = take.path().to_owned();
         std::fs::write(&path, b"another take").unwrap();
         assert_eq!(take.read().unwrap().channels, [vec![0.125]]);
-        assert_eq!(take.keep_for_recovery(), None);
+        assert_eq!(take.keep_for_recovery().unwrap(), None);
         assert_eq!(std::fs::read(path).unwrap(), b"another take");
         assert!(moved.is_file());
         let _ = std::fs::remove_dir_all(dir);
