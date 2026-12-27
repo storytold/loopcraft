@@ -143,6 +143,28 @@ fn io(path: &std::path::Path) -> impl Fn(std::io::Error) -> Error + '_ {
     move |e| Error::Io(format!("{}: {e}", path.display()))
 }
 
+/// The browser listing can outlive a second file being renamed outside the app. Check
+/// just this plugin on disk so a retry sees the repair and never chooses between two copies.
+fn previous(kind: PluginKind, name: &str) -> Result<Option<String>> {
+    let dir = folder()?.join(kind.id());
+    let mut found = None;
+    for entry in std::fs::read_dir(&dir).map_err(io(&dir))? {
+        let path = entry.map_err(io(&dir))?.path();
+        if path.extension().is_some_and(|ext| ext == "json")
+            && let Some(own) = path.file_stem().and_then(|stem| stem.to_str())
+            && own.eq_ignore_ascii_case(name)
+        {
+            if found.is_some() {
+                return Err(Error::BadParam(format!(
+                    "More than one preset is called '{name}'. Give the files distinct names in the presets folder before saving."
+                )));
+            }
+            found = Some(own.to_string());
+        }
+    }
+    Ok(found)
+}
+
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let plugin = if p.get("slot").is_some() {
         let (insert, slot) = (index(p, "insert", s.insert)?, index(p, "slot", 0)?);
@@ -161,13 +183,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(io(&path))?;
     }
-    // A previous save may have written the new spelling but failed to remove the old one.
-    // Neither file is safe to discard, and a successful save must not leave the other one first in the list.
-    let mut matches = of(kind).into_iter().filter(|own| own.eq_ignore_ascii_case(name));
-    let replaced = matches.next();
-    if matches.next().is_some() {
-        return Err(Error::BadParam(format!("More than one preset is called '{name}'. Give the files distinct names in the presets folder before saving.")));
-    }
+    let replaced = previous(kind, name)?;
     // On a case-insensitive volume the new spelling can already name the old file.
     // There the atomic write replaces it, and deleting the old name would delete the new preset.
     let retire = match replaced.as_deref() {
@@ -294,11 +310,12 @@ mod tests {
             // A retry after a failed cleanup sees both files. Leave the choice of which to keep to the user.
             std::fs::write(&target, b"second version").unwrap();
             super::changed();
+            assert_eq!(of(PluginKind::Pluck).len(), 2);
             assert!(run(&mut s, "preset.save", json!({"name": "my harp"})).is_err());
             assert_eq!(std::fs::read(&original).unwrap(), before);
             assert_eq!(std::fs::read(&target).unwrap(), b"second version");
+            // Resolve it on disk while the browser still lists both, then retry without a refresh.
             std::fs::remove_file(&target).unwrap();
-            super::changed();
         }
         assert_eq!(run(&mut s, "preset.save", json!({"name": "my harp"})).unwrap()["replaced"], true);
         assert_eq!(of(PluginKind::Pluck), ["my harp"]);
