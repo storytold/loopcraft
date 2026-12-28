@@ -6,6 +6,8 @@ use loopcraft_project::Section;
 const CLIP_TITLE: f32 = 15.;
 
 fn assert_notice(rig: &mut crate::rig::Rig, expected: &str) {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
     rig.frames(2);
     assert_eq!(rig.app().notice, expected);
     let keys = rig.tree().find_key("hint");
