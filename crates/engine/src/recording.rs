@@ -39,13 +39,15 @@
 //! not be kept for want of disk stays where it is, said so. A take is at most
 //! [`longest_take_secs`] long: what LoopCraft reads back of a file at the output's rate.
 
-use std::io::{Read, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use loopcraft_audio::song_secs;
 use loopcraft_audiofile::{WavFormat, encode_wav, mark_wav, try_encode_wav};
 use loopcraft_dsp::AudioBuffer;
 use loopcraft_project::{ClipSource, Project, Tick, sampler};
+use same_file::Handle;
 use serde_json::{Value, json};
 
 use crate::commands::{CORE, Command, cmd, flag, free_track, index, missing, no_history, num, path_of, tick};
@@ -133,6 +135,36 @@ fn kept_rate(frames: usize, from: u32, wanted: u32) -> u32 {
     rate
 }
 
+/// A free name seen before the input starts is only a suggestion. Only a file we made
+/// belongs to us to remove.
+#[derive(Debug)]
+enum TakePath {
+    Exact,
+    Numbered,
+    Created(Arc<std::fs::File>),
+    Kept,
+}
+
+fn unfinished(n: u32) -> String {
+    format!("Unfinished take {n}.wav")
+}
+
+/// Skip names already in use. Another session can claim a free one before we reach it,
+/// so the writer must also create the file exclusively.
+fn numbered<T>(dir: &Path, name: impl Fn(u32) -> String, claim: impl Fn(PathBuf) -> io::Result<T>) -> io::Result<T> {
+    for n in 1..=MAX_TAKES {
+        let path = dir.join(name(n));
+        if path.symlink_metadata().is_ok() {
+            continue;
+        }
+        match claim(path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => return result,
+        }
+    }
+    Err(io::Error::other("no free file name"))
+}
+
 /// A take on its way to disk as it is captured: a WAV file of 32-bit float frames, every channel
 /// of the device, made when the input begins to run ([`TakeFile::begin`]). The host writes what
 /// it captures ([`TakeFile::write`]) wherever it collects it (a thread of its own, away from the
@@ -141,7 +173,7 @@ fn kept_rate(frames: usize, from: u32, wanted: u32) -> u32 {
 #[derive(Debug)]
 pub struct TakeFile {
     path: PathBuf,
-    out: Option<std::io::BufWriter<std::fs::File>>,
+    out: Option<std::io::BufWriter<Arc<std::fs::File>>>,
     channels: u16,
     rate: u32,
     /// Samples written so far, and the most it takes (a whole number of frames).
@@ -151,7 +183,7 @@ pub struct TakeFile {
     longest: f64,
     /// What went wrong writing it, or that it reached its longest: what came before is kept.
     trouble: Option<String>,
-    kept: bool,
+    destination: TakePath,
     /// Frames [`TakeFile::read`] leaves out, in order, and the frames of silence put in their place.
     left_out: Vec<(std::ops::Range<u64>, u64)>,
 }
@@ -180,21 +212,43 @@ impl TakeFile {
     /// A take to be written to `path` once its input runs; the longest it is kept is `longest`
     /// seconds at the output's rate.
     pub fn new(path: PathBuf, longest: f64) -> TakeFile {
-        TakeFile { path, out: None, channels: 0, rate: 0, samples: 0, limit: 0, longest, trouble: None, kept: false, left_out: Vec::new() }
+        TakeFile { path, out: None, channels: 0, rate: 0, samples: 0, limit: 0, longest, trouble: None, destination: TakePath::Exact, left_out: Vec::new() }
     }
 
+    /// A session's suggested name until input starts, then the file it secured.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    fn create(&mut self) -> io::Result<std::fs::File> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let open = |path: &Path| std::fs::File::create_new(path);
+        if matches!(self.destination, TakePath::Numbered) {
+            let (path, file) = numbered(dir, unfinished, |path| open(&path).map(|file| (path, file)))?;
+            self.path = path;
+            Ok(file)
+        } else {
+            open(&self.path)
+        }
+    }
+
     /// The input runs, with `channels` channels at `rate`: the file is made, its folder too.
     pub fn begin(&mut self, channels: u16, rate: u32) {
+        if matches!(self.destination, TakePath::Created(_) | TakePath::Kept) {
+            return;
+        }
         (self.channels, self.rate) = (channels.max(1), rate);
         // A file a WAV header can measure, whose frames read back whole at the output's rate.
         let frames = (self.longest * f64::from(rate)) as u64;
         let samples = frames.saturating_mul(u64::from(self.channels)).min((u64::from(u32::MAX) - WAV_HEAD) / 4);
         self.limit = samples - samples % u64::from(self.channels);
-        let made = self.path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::File::create(&self.path)).and_then(|file| {
+        let made = self.create().and_then(|file| {
+            // The folder entry may move or be reused before Stop. Keep the file through readback,
+            // including when recording stops at its limit and the writer is gone.
+            // Claim cleanup before any fallible setup, even when this was the last free descriptor.
+            let file = Arc::new(file);
+            self.destination = TakePath::Created(Arc::clone(&file));
             let mut out = std::io::BufWriter::with_capacity(1 << 18, file);
             // (Sizes not known yet: the most there are, as a recorder that stops short leaves them.)
             out.write_all(&float_wav_head(self.channels, rate, u32::MAX - WAV_HEAD as u32))?;
@@ -267,7 +321,8 @@ impl TakeFile {
         if frames == 0 {
             return Ok(audio);
         }
-        let mut file = std::io::BufReader::with_capacity(1 << 18, std::fs::File::open(&self.path).map_err(io)?);
+        let TakePath::Created(captured) = &self.destination else { return Err(Error::Io(format!("{}: the take has no file", at.display()))) };
+        let mut file = std::io::BufReader::with_capacity(1 << 18, captured.as_ref());
         file.seek(std::io::SeekFrom::Start(WAV_HEAD)).map_err(io)?;
         let (mut left, mut chunk, mut n) = (frames.saturating_mul(channels).saturating_mul(4), vec![0u8; 1 << 16], 0usize);
         while left > 0 {
@@ -297,18 +352,36 @@ impl TakeFile {
         Ok(audio)
     }
 
-    /// Leaves the file on disk; its path.
+    /// Leave the take on disk and return the name it was recorded under.
     pub fn keep(mut self) -> String {
-        self.kept = true;
+        self.destination = TakePath::Kept;
         self.path.to_string_lossy().into_owned()
+    }
+
+    /// Keep the take. Return its verified path, or no path if it moved or was replaced.
+    /// If identity cannot be checked, [`Self::path`] is only a possible location.
+    pub fn keep_for_recovery(mut self) -> io::Result<Option<String>> {
+        Ok(self.release()?.then(|| self.keep()))
+    }
+
+    // Close the writer first. Only the file we opened can tell us whether the name is still ours.
+    fn release(&mut self) -> io::Result<bool> {
+        self.out = None;
+        let TakePath::Created(captured) = std::mem::replace(&mut self.destination, TakePath::Kept) else { return Ok(false) };
+        let file = Arc::into_inner(captured).ok_or_else(|| io::Error::other("the recording file is still in use"))?;
+        let held = Handle::from_file(file)?;
+        match Handle::from_path(&self.path) {
+            Ok(current) => Ok(current == held),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
 impl Drop for TakeFile {
-    /// A take that was let go (cancelled, or kept as a file of its own) leaves nothing behind.
+    /// A cancelled take leaves its name free, unless another file has taken it.
     fn drop(&mut self) {
-        self.out = None;
-        if !self.kept && self.rate != 0 {
+        if matches!(self.release(), Ok(true)) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -568,26 +641,23 @@ impl Session {
         let dir = self.recordings_dir()?;
         let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
         std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
-        let file = Self::free_file(&dir, name)?;
-        let path = file.to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", file.display())))?.to_string();
-        if let Err(e) = std::fs::write(&file, bytes) {
-            // A full disk leaves no half-written file behind.
-            let _ = std::fs::remove_file(&file);
-            return Err(io(&file, e));
-        }
-        Ok(path)
-    }
-
-    /// The first of `name(1)`, `name(2)`… in `dir` that is not there yet.
-    fn free_file(dir: &Path, name: impl Fn(u32) -> String) -> Result<PathBuf> {
-        (1..=MAX_TAKES).map(|n| dir.join(name(n))).find(|f| !f.exists()).ok_or_else(|| Error::Io(format!("{}: no free file name", dir.display())))
+        numbered(&dir, name, |file| {
+            let path = file.to_str().ok_or_else(|| io::Error::other("the path is not valid Unicode"))?;
+            craft_atomic::write_new(&file, bytes)?;
+            Ok(path.to_owned())
+        })
+        .map_err(|e| io(&dir, e))
     }
 
     /// A take to capture into ([`TakeFile`]): an unfinished one in the recordings folder, made
     /// when the input runs.
     pub fn take_file(&self) -> Result<TakeFile> {
         let longest = longest_take_secs(self.with_renderer(|r| r.sample_rate()));
-        Ok(TakeFile::new(Self::free_file(&self.recordings_dir()?, |n| format!("Unfinished take {n}.wav"))?, longest))
+        let dir = self.recordings_dir()?;
+        let path = numbered(&dir, unfinished, Ok).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
+        let mut file = TakeFile::new(path, longest);
+        file.destination = TakePath::Numbered;
+        Ok(file)
     }
 }
 
@@ -607,6 +677,115 @@ mod tests {
     fn sine(frames: usize) -> AudioBuffer {
         let wave = |phase: f32| (0..frames).map(|i| (i as f32 * 0.05 + phase).sin() * 0.5).collect();
         AudioBuffer { sample_rate: 48000, channels: vec![wave(0.0), wave(1.0)] }
+    }
+
+    #[test]
+    fn two_takes_prepared_before_input_starts_do_not_share_a_file() {
+        let (s, dir) = session("take-names");
+        let mut first = s.take_file().unwrap();
+        let mut other = s.take_file().unwrap();
+        assert_eq!(first.path(), other.path());
+        assert!(!first.path().exists());
+
+        first.begin(1, 48000);
+        first.write(&[0.25, 0.5]);
+        other.begin(1, 48000);
+        assert_ne!(first.path(), other.path());
+        other.write(&[0.75]);
+        assert_eq!(other.read().unwrap().channels, [vec![0.75]]);
+        let cancelled = other.path().to_owned();
+        drop(other);
+        assert!(!cancelled.exists());
+        assert_eq!(first.read().unwrap().channels, [vec![0.25, 0.5]]);
+
+        // A fixed path cannot move to another name. Neither opening it nor cancelling it owns the earlier take.
+        let kept = first.keep_for_recovery().unwrap().unwrap();
+        let bytes = std::fs::read(&kept).unwrap();
+        let mut late = TakeFile::new(PathBuf::from(&kept), 1.0);
+        late.begin(1, 48000);
+        assert!(late.trouble().is_some());
+        drop(late);
+        assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_take_moved_during_capture_reads_its_own_file_and_leaves_the_replacement() {
+        let (s, dir) = session("take-moved");
+        let mut original = s.take_file().unwrap();
+        original.begin(1, 48000);
+        original.write(&[0.125]);
+        let moved = dir.join("first.wav");
+        std::fs::rename(original.path(), &moved).unwrap();
+        let mut replacement = s.take_file().unwrap();
+        replacement.begin(1, 48000);
+        assert_eq!(replacement.path(), original.path());
+        replacement.write(&[0.75]);
+        assert_eq!(replacement.read().unwrap().channels, [vec![0.75]]);
+
+        assert_eq!(original.read().unwrap().channels, [vec![0.125]]);
+        drop(original);
+        assert!(replacement.path().exists());
+        assert_eq!(replacement.read().unwrap().channels, [vec![0.75]]);
+        drop(replacement);
+        assert!(moved.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unverified_take_is_kept_without_promising_its_location() {
+        let (s, dir) = session("take-unverified");
+        let mut take = s.take_file().unwrap();
+        take.begin(1, 48000);
+        take.write(&[0.25]);
+        let path = take.path().to_owned();
+        // Keep another writer reference so the identity check cannot acquire the file.
+        let TakePath::Created(file) = &take.destination else { panic!("no take") };
+        let held = Arc::clone(file);
+        assert!(take.keep_for_recovery().is_err());
+        drop(held);
+        assert!(path.is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recovery_never_offers_another_takes_name() {
+        let (s, dir) = session("take-recovery");
+        let mut take = s.take_file().unwrap();
+        take.begin(1, 48000);
+        take.write(&[0.125]);
+        let moved = dir.join("moved.wav");
+        std::fs::rename(take.path(), &moved).unwrap();
+        let path = take.path().to_owned();
+        std::fs::write(&path, b"another take").unwrap();
+        assert_eq!(take.read().unwrap().channels, [vec![0.125]]);
+        assert_eq!(take.keep_for_recovery().unwrap(), None);
+        assert_eq!(std::fs::read(path).unwrap(), b"another take");
+        assert!(moved.is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_name_taken_while_saving_goes_to_the_other_recording() {
+        let (_, dir) = session("take-race");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("Take 1.wav");
+        let saved = numbered(
+            &dir,
+            |n| format!("Take {n}.wav"),
+            |file| {
+                if file == first {
+                    std::fs::write(&file, b"earlier")?;
+                }
+                craft_atomic::write_new(&file, b"later")?;
+                Ok(file)
+            },
+        )
+        .unwrap();
+        assert_eq!(saved, dir.join("Take 2.wav"));
+        assert_eq!(std::fs::read(first).unwrap(), b"earlier");
+        assert_eq!(std::fs::read(saved).unwrap(), b"later");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

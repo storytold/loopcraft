@@ -1006,7 +1006,14 @@ impl LoopcraftApp {
             match committed {
                 Ok(_) => Ok(file.trouble().map(str::to_string)),
                 // Kept it could not be for want of disk: what was recorded stays where it is.
-                Err(loopcraft_engine::Error::Io(e)) if file.frames() > 0 => Err(format!("{e}. The take is kept as it was recorded, in {}", file.keep())),
+                Err(loopcraft_engine::Error::Io(e)) if file.frames() > 0 => {
+                    let original = file.path().display().to_string();
+                    Err(match file.keep_for_recovery() {
+                        Ok(Some(path)) => format!("{e}. The take is kept as it was recorded, in {path}"),
+                        Ok(None) => format!("{e}. The unfinished take could not be located. Check whether it was moved or renamed."),
+                        Err(why) => format!("{e}. The unfinished take may still be in {original}. Its location could not be verified: {why}"),
+                    })
+                }
                 Err(e) => Err(e.to_string()),
             }
         });
