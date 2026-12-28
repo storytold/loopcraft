@@ -5,6 +5,40 @@ use loopcraft_engine::Session;
 use loopcraft_project::Section;
 const CLIP_TITLE: f32 = 15.;
 
+fn assert_notice(rig: &mut crate::rig::Rig, expected: &str) {
+    rig.frames(2);
+    assert_eq!(rig.app().notice, expected);
+    let keys = rig.tree().find_key("hint");
+    assert_eq!(keys.len(), 1);
+    let id = egui::accesskit::NodeId::from(keys[0]);
+    let status = rig.h.get_by(move |node| node.locate().0 == id);
+    let node = status.accesskit_node();
+    assert_eq!(node.role(), egui::accesskit::Role::Status);
+    assert_eq!(node.live(), egui::accesskit::Live::Polite);
+    assert_eq!(node.label().as_deref(), Some(expected));
+}
+
+#[test]
+fn undo_after_accepting_a_rack_drop_cannot_substitute_another_sample() {
+    let mut s = Session::default();
+    for (at, file) in ["a.wav", "b.wav"].into_iter().enumerate() {
+        s.add_sample(file, loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.4; 8000]] });
+        s.execute("channel.add", &json!({"kind": "sampler", "at": at, "sample": file})).unwrap();
+    }
+    s.execute("channel.moveDown", &json!({"channel": 0})).unwrap();
+    let mut rig = crate::rig::Rig::with(s, 1.0 / 60.0);
+    let app = rig.h.state_mut();
+    let source = (app.desk.project_generation(), app.session.revision);
+    let payload = DragPayload::Channel { index: 0, sampler: Some(source) };
+    let picked = app.session.project.channels[0].id;
+    assert!(payload.on_playlist(1, 96).is_some());
+    app.exec("edit.undo", json!({})).unwrap();
+    assert_ne!(app.session.project.channels[0].id, picked);
+    assert_ne!(app.session.revision, source.1);
+    app.commit_playlist_drop(&payload, 1, 96, None);
+    assert!(app.session.project.clips.is_empty());
+}
+
 #[test]
 fn a_rack_sample_plays_from_its_own_channel_by_drag_or_keyboard() {
     let mut session = Session::default();
@@ -43,11 +77,19 @@ fn a_rack_sample_plays_from_its_own_channel_by_drag_or_keyboard() {
     let [clip] = rig.app().session.project.clips.as_slice() else { panic!("expected one clip from the menu") };
     assert_eq!((&clip.source, clip.start, clip.track), (&ClipSource::Audio { channel: before[0] }, 384, 1));
 
+    assert_notice(&mut rig, "Placed audio clip on Playlist track 2 at tick 384");
+
     // With every group folded there is no lane to place the next sample on.
     let last = rig.app().session.project.tracks.len() - 1;
     let group = rig.run("playlist.groupTracks", json!({"from": 0, "to": last}));
     rig.run("playlist.trackGroup", json!({"group": group["group"], "folded": true}));
-    rig.h.state_mut().place_sample_at_cursor(0);
+    rig.send("ui.focus", json!({"id": "rack.0.name"}));
+    crate::tests_journeys::chord(&mut rig, "shift", "F10");
+    let shortcut = crate::tests_journeys::letter_of(&rig, "rack.0.menu.placeSample");
+    rig.h.state_mut().status = "An earlier error".into();
+    rig.key(&shortcut);
+    assert!(rig.app().status.is_empty());
+    assert_notice(&mut rig, "Unfold a Playlist track group to place the sample");
     assert_eq!(rig.app().session.project.clips.len(), 1);
     assert!(rig.app().notice.contains("Unfold"));
 }

@@ -501,9 +501,23 @@ impl LoopcraftApp {
         Some(result)
     }
 
+    // Commands queued in this pass (including Undo) run after the drop preview.
+    // Do not resolve a rack index in a different version of the song.
+    fn commit_playlist_drop(&mut self, payload: &DragPayload, track: usize, start: u32, linked: Option<usize>) {
+        if let DragPayload::Channel { sampler: Some(source), .. } = payload
+            && *source != (self.desk.project_generation(), self.session.revision)
+        {
+            return;
+        }
+        if let Some((command, params)) = linked.map_or_else(|| payload.on_playlist(track, start), |insert| payload.on_mixer(insert)) {
+            self.exec(command, params);
+        }
+    }
+
     /// Keyboard and menu equivalent of dragging a sampler from the rack onto a lane.
     pub(crate) fn place_sample_at_cursor(&mut self, channel: usize) {
         let Some(track) = self.playlist.visible_cursor_track(&self.session.project) else {
+            self.status.clear();
             self.notice = "Unfold a Playlist track group to place the sample".into();
             return;
         };
@@ -1049,10 +1063,8 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     {
         reveal_cell(&mut app.playlist, ui, grid, &*divisions, &Tracks::new(&infos).groups(&groups));
     }
-    if let (Some(drop), Some((track, start, linked))) = (dropped, landing.get())
-        && let Some((command, params)) = linked.map_or_else(|| drop.payload.on_playlist(track, start), |insert| drop.payload.on_mixer(insert))
-    {
-        app.exec(command, params);
+    if let (Some(drop), Some((track, start, linked))) = (dropped, landing.get()) {
+        app.commit_playlist_drop(&drop.payload, track, start, linked);
     }
     if let Some((grid, stack)) = grid.zip(stack_response.as_ref()) {
         middle_drag(app, ui, &project, &rows, grid, stack.layer_id, end);
