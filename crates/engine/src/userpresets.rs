@@ -86,8 +86,12 @@ pub fn of(kind: PluginKind) -> Vec<String> {
     all().into_iter().filter(|(of, _)| *of == kind).map(|(_, name)| name).collect()
 }
 
-/// The user's preset of `kind` that `name` names, as it is spelled on disk.
+/// Check the disk when confirming a save. The browser may predate a file copied into the folder.
 pub fn find(kind: PluginKind, name: &str) -> Option<String> {
+    previous(kind, name.trim()).ok().flatten()
+}
+
+fn listed(kind: PluginKind, name: &str) -> Option<String> {
     of(kind).into_iter().find(|own| own.eq_ignore_ascii_case(name.trim()))
 }
 
@@ -136,7 +140,7 @@ fn name_of(kind: PluginKind, p: &Value) -> Result<&str> {
 }
 
 fn own(kind: PluginKind, name: &str) -> Result<String> {
-    find(kind, name).ok_or_else(|| Error::NotFound(format!("{} has no preset of yours called '{name}'", kind.label())))
+    listed(kind, name).ok_or_else(|| Error::NotFound(format!("{} has no preset of yours called '{name}'", kind.label())))
 }
 
 fn io(path: &std::path::Path) -> impl Fn(std::io::Error) -> Error + '_ {
@@ -170,11 +174,6 @@ fn previous(kind: PluginKind, name: &str) -> Result<Option<String>> {
         }
     }
     Ok(found)
-}
-
-/// Check on submission, since the browser may predate a preset copied into the folder.
-pub fn would_replace(kind: PluginKind, name: &str) -> Result<bool> {
-    Ok(previous(kind, name.trim())?.is_some())
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -229,7 +228,7 @@ fn rename(_: &mut Session, p: &Value) -> Result<Value> {
     let kind = kind_of(p)?;
     let from = own(kind, text(p, "from").unwrap_or_default())?;
     let name = name_of(kind, p)?;
-    if find(kind, name).is_some_and(|taken| taken != from) {
+    if listed(kind, name).is_some_and(|taken| taken != from) {
         return Err(Error::BadParam(format!("{} already has a preset of yours called '{name}'", kind.label())));
     }
     let (old, new) = (file(kind, &from)?, file(kind, name)?);
@@ -256,7 +255,7 @@ fn take_files(plugin: &mut Plugin, saved: &Saved) {
 /// before it is opened, and the files it plays before the plugin takes them.
 pub(crate) fn load(plugin: &mut Plugin, name: &str, roots: Option<&Roots>) -> Result<()> {
     let kind = plugin.kind;
-    let Some(own) = find(kind, name) else {
+    let Some(own) = listed(kind, name) else {
         let known: Vec<String> = presets::of(kind).map(|factory| factory.name.to_string()).chain(of(kind)).collect();
         return Err(Error::NotFound(format!("{} has no preset '{name}' (it has: {})", kind.label(), known.join(", "))));
     };

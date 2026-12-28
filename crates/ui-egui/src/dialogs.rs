@@ -378,13 +378,10 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
         if let (Some(text), Some((command, mut params))) = (result.ok(), prompt) {
             set_param(&mut params, "name", json!(text.trim()));
             // Saving over a preset of one's own is asked about first.
-            let replace = if command == "preset.save" { replaces_preset(app, &params) } else { Ok(false) };
-            match replace {
-                Ok(true) => ask_replace(app, params),
-                Ok(false) => {
-                    app.exec(command, params);
-                }
-                Err(err) => app.status = err.to_string(),
+            if command == "preset.save" && replaces_preset(app, &params) {
+                ask_replace(app, params);
+            } else {
+                app.exec(command, params);
             }
         }
     }
@@ -446,7 +443,7 @@ fn ask_replace(app: &mut LoopcraftApp, params: Value) {
 }
 
 /// Whether `preset.save` with these parameters would replace a preset the user has.
-fn replaces_preset(app: &LoopcraftApp, p: &Value) -> loopcraft_engine::Result<bool> {
+fn replaces_preset(app: &LoopcraftApp, p: &Value) -> bool {
     let (project, session) = (&app.session.project, &app.session);
     let at = |key: &str, selected: usize| p[key].as_u64().map_or(selected, |i| i as usize);
     let plugin = if p.get("slot").is_some() {
@@ -454,8 +451,7 @@ fn replaces_preset(app: &LoopcraftApp, p: &Value) -> loopcraft_engine::Result<bo
     } else {
         project.channels.get(at("channel", session.channel)).map(|channel| &channel.plugin)
     };
-    let Some((plugin, name)) = plugin.zip(p["name"].as_str()) else { return Ok(false) };
-    loopcraft_engine::userpresets::would_replace(plugin.kind, name)
+    plugin.zip(p["name"].as_str()).is_some_and(|(plugin, name)| loopcraft_engine::userpresets::find(plugin.kind, name).is_some())
 }
 
 /// Sets `params[key]`, making `params` an object first when it is none.
