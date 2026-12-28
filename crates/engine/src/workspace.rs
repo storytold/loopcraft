@@ -580,9 +580,10 @@ fn make_backup(
     std::fs::create_dir_all(&dir).map_err(io)?;
     // Written in full under a name nothing lists, then published: no backup is ever seen half-written.
     // shortcut: a part left by a process that stopped mid-write stays, unlisted, until removed by hand.
+    let short = backup_label(&project, 0);
     let mut part = None;
     for n in 0..MAX_BACKUPS {
-        let at = dir.join(format!("{project}.{n}.part"));
+        let at = dir.join(format!("{short}.{n}.part"));
         match std::fs::File::create_new(&at) {
             Ok(_) => {
                 part = Some(at);
@@ -670,12 +671,26 @@ fn take_back(kept: &Made) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// Leave the date and number intact on filesystems with a 255-byte name limit. A project
+/// can fit by itself and still leave too little room for the stamp, or for the second copy.
+fn backup_label(project: &str, seq: u64) -> &str {
+    // Two separators (the space and dot), and for a numbered copy another space and its digits.
+    let number = if seq == 0 { 0 } else { 2 + seq.ilog10() as usize };
+    &project[..project.floor_char_boundary(255 - STAMP - PROJECT_EXTENSION.len() - 2 - number)]
+}
+
 /// Gives the written `part` its backup name: `<project> <stamp>`, numbered after every version of
 /// the same second already there, so the newest always sorts first and none replaces another.
 fn publish(dir: &Path, project: &str, part: &Path, saved: Option<u64>) -> std::io::Result<String> {
     let saved = stamp(saved.unwrap_or_else(|| written(part)));
-    let after = backups().into_iter().filter(|b| b.project == project && b.saved == saved).map(|b| b.seq.saturating_add(1)).max().unwrap_or(0);
+    let after = backups()
+        .into_iter()
+        .filter(|b| b.saved == saved && (b.project == project || b.project == backup_label(project, b.seq)))
+        .map(|b| b.seq.saturating_add(1))
+        .max()
+        .unwrap_or(0);
     for seq in after..after.saturating_add(u64::from(MAX_BACKUPS)) {
+        let project = backup_label(project, seq);
         let name = if seq == 0 { format!("{project} {saved}.{PROJECT_EXTENSION}") } else { format!("{project} {saved} {seq}.{PROJECT_EXTENSION}") };
         let to = dir.join(&name);
         match std::fs::hard_link(part, &to) {
@@ -1417,6 +1432,29 @@ pub(crate) mod tests {
 
     /// Another LoopCraft with the same project may make and drop backups while a save is under way,
     /// and what a save keeps, drops or takes back is only what is still its own.
+    fn long_names_leave_room_for_the_time_and_number_of_each_backup() {
+        let dir = backup_folder().unwrap();
+        for count in [75, 80] {
+            // At 75 the first name fits but its numbered companion would not. At 80 neither would.
+            let title = "界".repeat(count);
+            let path = format!("{title}.{PROJECT_EXTENSION}");
+            let save = |version: &str| make_backup(&path, Some(0), |part| std::fs::write(part, version)).unwrap().unwrap().0;
+            let first = save("before");
+            let second = save("after");
+            for (kept, version, seq) in [(&first, "before", 0), (&second, "after", 1)] {
+                assert!(kept.name.len() <= 255);
+                let entry = parse(&kept.name).unwrap();
+                assert_eq!(entry.seq, seq);
+                assert!(!entry.project.is_empty() && title.starts_with(&entry.project));
+                if count == 75 && seq == 0 {
+                    assert_eq!(entry.project, title, "a name that fits stays whole");
+                }
+                assert_eq!(std::fs::read_to_string(dir.join(&kept.name)).unwrap(), version);
+                take_back(kept).unwrap();
+            }
+        }
+    }
+
     fn two_sessions_share_the_backups(s: &mut Session) {
         let folder = backup_folder().unwrap();
         let file = data_folder().unwrap().join("shared-test.loopproj");
@@ -1837,5 +1875,6 @@ pub(crate) mod tests {
         #[cfg(unix)]
         failed_save_leaves_the_backups(s);
         two_sessions_share_the_backups(s);
+        long_names_leave_room_for_the_time_and_number_of_each_backup();
     }
 }
