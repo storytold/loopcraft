@@ -148,7 +148,11 @@ fn io(path: &std::path::Path) -> impl Fn(std::io::Error) -> Error + '_ {
 fn previous(kind: PluginKind, name: &str) -> Result<Option<String>> {
     let dir = folder()?.join(kind.id());
     let mut found = None;
-    for entry in std::fs::read_dir(&dir).map_err(io(&dir))? {
+    let entries = match std::fs::read_dir(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other.map_err(io(&dir))?,
+    };
+    for entry in entries {
         let entry = entry.map_err(io(&dir))?;
         let path = entry.path();
         if path.extension().is_some_and(|ext| ext == "json")
@@ -168,7 +172,16 @@ fn previous(kind: PluginKind, name: &str) -> Result<Option<String>> {
     Ok(found)
 }
 
+/// Check on submission, since the browser may predate a preset copied into the folder.
+pub fn would_replace(kind: PluginKind, name: &str) -> Result<bool> {
+    Ok(previous(kind, name.trim())?.is_some())
+}
+
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
+    save_with(s, p, craft_atomic::atomic_write)
+}
+
+fn save_with(s: &mut Session, p: &Value, write: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>) -> Result<Value> {
     let plugin = if p.get("slot").is_some() {
         let (insert, slot) = (index(p, "insert", s.insert)?, index(p, "slot", 0)?);
         let track = s.project.mixer.get(insert).ok_or_else(|| missing("mixer track", insert))?;
@@ -193,8 +206,10 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         Some(old) if old != name && !path.try_exists().map_err(io(&path))? => Some(file(kind, old)?),
         _ => None,
     };
-    craft_atomic::atomic_write(&path, &json).map_err(io(&path))?;
+    // The rename may have succeeded even if flushing the directory failed.
+    let result = write(&path, &json);
     changed();
+    result.map_err(io(&path))?;
     if let Some(old) = retire {
         std::fs::remove_file(&old).map_err(io(&old))?;
     }
@@ -312,12 +327,18 @@ mod tests {
             std::fs::remove_dir(&target).unwrap();
 
             // A retry after a failed cleanup sees both files. Leave the choice of which to keep to the user.
-            std::fs::write(&target, b"second version").unwrap();
-            super::changed();
+            assert_eq!(of(PluginKind::Pluck), ["My Harp"]);
+            let result = save_with(&mut s, &json!({"name": "my harp"}), |path, bytes| {
+                craft_atomic::atomic_write(path, bytes)?;
+                Err(std::io::Error::other("directory flush failed"))
+            });
+            assert!(matches!(result, Err(Error::Io(_))));
+            let second = std::fs::read(&target).unwrap();
+            assert_ne!(second, before);
             assert_eq!(of(PluginKind::Pluck).len(), 2);
             assert!(matches!(run(&mut s, "preset.save", json!({"name": "my harp"})), Err(Error::BadParam(_))));
             assert_eq!(std::fs::read(&original).unwrap(), before);
-            assert_eq!(std::fs::read(&target).unwrap(), b"second version");
+            assert_eq!(std::fs::read(&target).unwrap(), second);
             // Resolve it on disk while the browser still lists both, then retry without a refresh.
             std::fs::remove_file(&target).unwrap();
         }
