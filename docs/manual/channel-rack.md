@@ -157,7 +157,9 @@ a Drum Machine hat that would choke differently, a Cut / Cut by group (the chann
 whose written notes could change a cut involving another note or a playing Playlist audio clip, Shift or Swing automation that could move a peer into such a cut,
 notes of the channel in other patterns that would play differently without the arpeggiator, or audible tempo or channel-setting automation that overlaps the channel's notes.
 Linking a mixer Peak Controller or Envelope Controller to tempo or any setting of this channel
-also prevents the write, even in pattern mode.
+also prevents the write, even in pattern mode. Controller links to another channel's Shift or Swing
+are checked when they could change a cut. If cut validation exceeds its budget of 16,384 attacks,
+the command leaves the project untouched.
 At an ordinary song end, delayed attacks can ring into the tail if all steps were scheduled inside the final clip.
 A transport action such as a Stop marker can cancel pending attacks and prevent the write.
 The check covers every arrangement, including the first pass into a song loop and each repeat.

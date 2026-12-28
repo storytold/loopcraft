@@ -671,34 +671,52 @@ struct Heard {
 fn heard<'a>(
     channels: &[Channel],
     ch: usize,
-    id: u32,
     placements: impl IntoIterator<Item = (&'a [Note], f64, std::ops::Range<f64>)>,
     swing: f64,
     ms: f64,
-) -> Heard {
-    let Some(live) = channels.get(ch) else { return Heard::default() };
+    cut_check: Option<(usize, bool)>,
+) -> Result<Heard> {
+    let Some(live) = channels.get(ch) else { return Ok(Heard::default()) };
+    let (limit, resume) = cut_check.unwrap_or((usize::MAX, false));
+    let too_many = || bad(format!("cut validation exceeds the limit of {MAX_NEW} notes or attacks"));
     let mut slides = Vec::new();
+    let mut resumed_chord = Vec::new();
     let (mut out, mut events) = (Vec::new(), Vec::with_capacity(channel::MAX_EVENTS));
     for (notes, origin, range) in placements {
+        if cut_check.is_some() && notes.len() > MAX_NEW {
+            return Err(too_many());
+        }
         let mut groups = (live.settings.arp() != 0).then(|| onsets(notes));
         for n in notes.iter().filter(|n| !n.muted) {
             let at = channel::start(live, n.start, swing, ms);
             let placement = channel::placement_tick(live, n.start, at);
-            if !range.contains(&placement) {
+            let entry = cut_check.is_some() && placement < range.start && at < range.end && !n.slide && (resume || at >= range.start);
+            if !entry && !range.contains(&placement) {
                 continue;
             }
             if n.slide {
                 slides.push(origin + at);
                 continue;
             }
-            let chord = if let Some(groups) = &mut groups {
-                let Some(group) = groups.remove(&n.start) else { continue };
-                chord_of(&group)
-            } else {
-                Vec::new()
-            };
             events.clear();
-            channel::expand(channels, ch, &played(n, id), &chord, &mut events);
+            if entry {
+                let into = (range.start - at).max(0.0);
+                channel::written(channels, ch, (notes, n), into, &mut resumed_chord, tone, |index, instrument, chord, remaining| {
+                    channel::own(instrument, index, &played(n, live.id), chord, remaining, &mut events);
+                });
+            } else {
+                let chord = if let Some(groups) = &mut groups {
+                    let Some(group) = groups.remove(&n.start) else { continue };
+                    chord_of(&group)
+                } else {
+                    Vec::new()
+                };
+                channel::expand(channels, ch, &played(n, live.id), &chord, &mut events);
+            }
+            if out.len() + events.len() > limit {
+                return Err(too_many());
+            }
+            let at = if entry { at.max(range.start) } else { at };
             events.sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
             for &e in &events {
                 let group = channels.get(e.channel).and_then(|c| competing_group(c, e.key));
@@ -722,7 +740,7 @@ fn heard<'a>(
             if a.channel == b.channel && at == bt && group_a == group_b && first > next)
     });
     slides.sort_by(f64::total_cmp);
-    Heard { attacks: out.into_iter().map(|(at, e, _, _)| (at, e)).collect(), slides, block_dependent_order }
+    Ok(Heard { attacks: out.into_iter().map(|(at, e, _, _)| (at, e)).collect(), slides, block_dependent_order })
 }
 
 fn gate_affects_attacks(c: &Channel) -> bool {
@@ -899,8 +917,9 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(format!("channel {ch} is layered under another channel, whose notes its arpeggiator also plays")));
     }
     // A mixer controller moves the tempo or the channel's settings in pattern mode too, as no curve shows.
+    let links = || project.mixer.iter().flat_map(|insert| &insert.effects).filter_map(|slot| slot.link.as_ref());
     let driven = |t: &Driven| matches!(*t, Driven::Tempo) || matches!(*t, Driven::ChannelSetting { channel, .. } if channel == live.id);
-    if project.mixer.iter().flat_map(|insert| &insert.effects).filter_map(|slot| slot.link.as_ref()).any(driven) {
+    if links().any(driven) {
         return Err(bad(format!("a mixer controller drives the tempo or channel {ch}'s settings, which would play its arpeggio differently")));
     }
     let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(STEP) / 3.0;
@@ -951,8 +970,8 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(format!("the arpeggio would make more than {MAX_NEW} notes")));
         }
     }
-    let pattern_attacks = |channels: &[Channel], notes: &[Note], ms| heard(channels, ch, live.id, [(notes, 0.0, 0.0..f64::INFINITY)], swing, ms);
-    let before = pattern_attacks(&project.channels, score, ms);
+    let pattern_attacks = |channels: &[Channel], notes: &[Note], ms| heard(channels, ch, [(notes, 0.0, 0.0..f64::INFINITY)], swing, ms, None);
+    let before = pattern_attacks(&project.channels, score, ms)?;
     if before.attacks.is_empty() {
         return Err(bad(format!("channel {ch} plays nothing in pattern {pattern} for its arpeggiator to write")));
     }
@@ -983,7 +1002,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
         }
         true
     };
-    if !same_pattern(&before, &pattern_attacks(&off, &written, ms), ms) {
+    if !same_pattern(&before, &pattern_attacks(&off, &written, ms)?, ms) {
         return Err(bad(format!(
             "channel {ch}'s arpeggio cannot be written as notes that play the same: its key range, layers, echoes, swing or attack order would play them differently"
         )));
@@ -1003,7 +1022,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let half_ms = (set.offset() != 0.0 || slides || competing_voices || !cut_channels.is_empty()).then_some(ms * 0.5);
     if let Some(ms) = half_ms
-        && !same_pattern(&pattern_attacks(&project.channels, score, ms), &pattern_attacks(&off, &written, ms), ms)
+        && !same_pattern(&pattern_attacks(&project.channels, score, ms)?, &pattern_attacks(&off, &written, ms)?, ms)
     {
         return Err(bad(format!("channel {ch}'s written arpeggio would play differently at half speed")));
     }
@@ -1031,7 +1050,22 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     let speeds = || std::iter::once(ms).chain(half_ms);
     // A cut applies only when its target started strictly earlier. Include notes from
     // other rack rows and pattern clips, whose triggers do not move with the written steps.
-    let check_cuts = |placements: &[(usize, f64, std::ops::Range<f64>)], audio: &[(usize, Tick, Tick)], timing: &[(u32, Tick, Tick)], ms| -> Result<()> {
+    let peer_timing = |target: &Driven| match *target {
+        Driven::ChannelSetting { channel, setting }
+            if channel != live.id && ChannelSettings::FIELDS.get(setting).is_some_and(|f| f.desc.id == "offset" || (f.desc.id == "swing" && swing > 0.0)) =>
+        {
+            Some(channel)
+        }
+        _ => None,
+    };
+    let linked: Vec<_> = links().filter_map(peer_timing).map(|id| (id, 0, Tick::MAX)).collect();
+    struct AudioVoice {
+        row: usize,
+        start: f64,
+        onset: f64,
+        end: f64,
+    }
+    let check_cuts = |placements: &[(usize, f64, std::ops::Range<f64>)], audio: &[AudioVoice], timing: &[(u32, Tick, Tick)], ms| -> Result<()> {
         let mut attacks = Vec::new();
         let mut automated = Vec::new();
         let tpf = ticks_per_frame(ms);
@@ -1044,13 +1078,13 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                 if !project.channel_audible(row) || (!cut_channels.contains(&row) && off[row].settings.layer.is_empty()) {
                     continue;
                 }
-                let placed = |channels: &[Channel], notes: &[Note]| heard(channels, row, id, [(notes, *origin, range.clone())], swing, ms);
                 // A peer's automated Shift or Swing can move an otherwise trimmed attack into the clip.
                 // Bound the scheduling tick and the resulting onset separately for delayed arp and echo steps.
                 if timing.iter().any(|&(channel, ..)| channel == id) {
                     let offset = ChannelSettings::FIELDS.iter().find(|f| f.desc.id == "offset").map_or(0.0, |f| f64::from(f.desc.max - f.desc.min));
                     let reach = offset * ms + swing;
-                    let all = heard(&off, row, id, [(notes.as_slice(), *origin, 0.0..f64::INFINITY)], swing, ms);
+                    let remaining = MAX_NEW - attacks.len() - automated.len();
+                    let all = heard(&off, row, [(notes.as_slice(), *origin, 0.0..f64::INFINITY)], swing, ms, Some((remaining, false)))?;
                     for (at, e) in all.attacks {
                         let trigger = at - e.at;
                         let lo = (trigger - reach).max(origin + range.start);
@@ -1060,8 +1094,12 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                         }
                     }
                 }
-                let original = placed(&project.channels, notes);
-                let changed = if *index == pattern && row == ch { Some(placed(&off, &written)) } else { None };
+                let remaining = MAX_NEW - attacks.len() - automated.len();
+                let placed = |channels: &[Channel], notes: &[Note]| {
+                    heard(channels, row, [(notes, *origin, range.clone())], swing, ms, Some((remaining, project.play_cut_notes)))
+                };
+                let original = placed(&project.channels, notes)?;
+                let changed = if *index == pattern && row == ch { Some(placed(&off, &written)?) } else { None };
                 let after = changed.as_ref().unwrap_or(&original);
                 if original.attacks.len() != after.attacks.len() {
                     return Err(split_error());
@@ -1092,12 +1130,11 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // Audio voices are queued by the clip, independently of pattern notes. A moved attack
             // can see a clip that was not queued at the chord, including one queued in its block.
-            let first = original.0.min(written.0) - f64::from(set.offset().max(0.0)) * ms - late;
+            let first = at.min(written.0 + written.1) - pad;
             let last = at.max(written.0 + written.1);
-            if audio.iter().any(|&(peer, start, end)| {
-                f64::from(end) >= first - pad
-                    && ((channel::cuts(&off, source, peer) && f64::from(start) <= last + pad)
-                        || (channel::cuts(&off, peer, source) && f64::from(start) <= last + block))
+            if audio.iter().any(|v| {
+                (v.end >= first && v.start <= last + pad && channel::cuts(&off, source, v.row))
+                    || (v.onset >= first && v.start <= last + block && channel::cuts(&off, v.row, source))
             }) {
                 return Err(bad(format!("writing channel {ch}'s arpeggio could change a cut involving an audio clip")));
             }
@@ -1115,7 +1152,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if !cut_channels.is_empty() {
         for ms in speeds() {
-            check_cuts(&[(pattern, 0.0, 0.0..f64::INFINITY)], &[], &[], ms)?;
+            check_cuts(&[(pattern, 0.0, 0.0..f64::INFINITY)], &[], &linked, ms)?;
         }
     }
     if speeds().any(|ms| split((0, old_len), Some(old_len), ms)) {
@@ -1164,7 +1201,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect();
             if placed.iter().any(|(index, ..)| *index == pattern) {
                 let mut audio = Vec::new();
-                let mut timing = Vec::new();
+                let mut timing = linked.clone();
                 for c in clips.iter().filter(audible).filter(|c| c.len > 0 && c.start < playback_end) {
                     match c.source {
                         ClipSource::Audio { channel } => {
@@ -1172,15 +1209,26 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                                 && cut_channels.contains(&row)
                                 && project.channel_audible(row)
                             {
-                                audio.push((row, c.start, c.end().min(playback_end)));
+                                let plugin = &off[row].plugin;
+                                let seconds = |param| {
+                                    let driven = |t: &Driven| matches!(*t, Driven::ChannelParam { channel: id, param: i } if id == channel && i == param);
+                                    if plugin.kind == PluginKind::Sampler && !links().chain(project.automation.iter().map(|a| &a.target)).any(driven) {
+                                        f64::from(plugin.get(param))
+                                    } else {
+                                        f64::INFINITY
+                                    }
+                                };
+                                let delay = seconds(sampler::ENV_DELAY) * 1000.0 * ms;
+                                // Both sampler amplitude envelopes end within twice the release time
+                                // (the exponential falls below 1e-4). Include its delayed attack too.
+                                let release = 2.0 * seconds(sampler::RELEASE).max(0.001) * 1000.0 * ms;
+                                let start = f64::from(c.start);
+                                audio.push(AudioVoice { row, start, onset: start + delay, end: f64::from(c.end()) + delay + release });
                             }
                         }
                         ClipSource::Automation { index } => {
-                            if let Some(Driven::ChannelSetting { channel, setting }) = project.automation.get(index).map(|a| &a.target)
-                                && *channel != live.id
-                                && ChannelSettings::FIELDS.get(*setting).is_some_and(|f| f.desc.id == "offset" || (f.desc.id == "swing" && swing > 0.0))
-                            {
-                                timing.push((*channel, c.start, c.end().min(playback_end)));
+                            if let Some(channel) = project.automation.get(index).and_then(|a| peer_timing(&a.target)) {
+                                timing.push((channel, c.start, c.end().min(playback_end)));
                             }
                         }
                         _ => {}
@@ -1230,10 +1278,10 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                     let range = f64::from(clip.offset)..f64::from(clip.end().min(playback_end)) - origin;
                     (if write && index == pattern { &written[..] } else { notes }, origin, range)
                 });
-                heard(channels, ch, live.id, placed, swing, ms)
+                heard(channels, ch, placed, swing, ms, None)
             };
             for ms in speeds() {
-                if !alike(&off, ch, &attacks(&project.channels, false, ms), &attacks(&off, true, ms), ticks_per_frame(ms)) {
+                if !alike(&off, ch, &attacks(&project.channels, false, ms)?, &attacks(&off, true, ms)?, ticks_per_frame(ms)) {
                     return Err(bad(format!("channel {ch}'s arpeggio would play differently across pattern clips")));
                 }
             }
@@ -2626,6 +2674,33 @@ mod tests {
     }
 
     #[test]
+    fn write_arpeggio_preserves_cuts_with_controller_driven_peer_shift() {
+        use loopcraft_project::peak_controller as pk;
+        let mut s = cut_peer();
+        let peer = s.channel + 1;
+        let id = s.project.channels[peer].id;
+        run(&mut s, "channel.settings", json!({"channel": peer, "offset": 100}));
+        run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "peak-controller"}));
+        let slot = s.project.mixer[1].effects.len() - 1;
+        for (param, value) in [(pk::BASE, 0.5), (pk::AMOUNT, 0.0)] {
+            s.edit().mixer[1].effects[slot].plugin.set(param, value);
+        }
+        run(&mut s, "mixer.linkEffect", json!({"insert": 1, "slot": slot, "target": {"type": "channel-setting", "channel": id, "setting": "offset"}}));
+        assert_pattern_write_refused(s, 6000);
+    }
+
+    #[test]
+    fn write_arpeggio_bounds_repeated_placement_cut_checks() {
+        let mut s = pitched(&[(0, 768, 60), (0, 768, 64)], json!({"arp": "up", "cut": 1, "cut_by": 1}));
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        let clip = s.project.clips[0].clone();
+        s.edit().clips.extend((1..1000).map(|i| loopcraft_project::Clip { start: i * 768, ..clip.clone() }));
+        let project = s.project.clone();
+        assert!(matches!(s.execute("pianoRoll.writeArpeggio", &json!({})), Err(Error::BadParam(msg)) if msg.contains("cut validation exceeds")));
+        assert_eq!(*s.project, *project);
+    }
+
+    #[test]
     fn write_arpeggio_preserves_drum_machine_hat_chokes() {
         let mut s = pitched(&[(0, 96, 60), (0, 96, 62), (0, 96, 64), (24, 24, 63)], json!({"arp": "up"}));
         let ch = s.channel;
@@ -2645,7 +2720,8 @@ mod tests {
         let mut s = pitched(&[(0, 96, 60), (0, 96, 64), (0, 96, 67)], json!({"arp": "up", "arp_gate": 0.5, "cut": 1, "offset": 1}));
         s.edit().tempo = 120.0;
         s.with_renderer(|r| r.set_sample_rate(48000.0));
-        let write = json!({"channel": s.channel, "pattern": s.pattern});
+        let arp = s.channel;
+        let write = json!({"channel": arp, "pattern": s.pattern});
         run(&mut s, "playlist.addClip", json!({"start": 0}));
         s.add_sample("held", loopcraft_dsp::AudioBuffer { sample_rate: 48000, channels: vec![vec![0.25; 48000]] });
         run(&mut s, "channel.add", json!({"kind": "sampler"}));
@@ -2667,6 +2743,25 @@ mod tests {
         run(&mut s, "pianoRoll.writeArpeggio", write.clone());
         run(&mut s, "edit.undo", json!({}));
         s.edit().channels[sampler].muted = false;
+        // The sample and its release finish between the unchanged C and the first moved E.
+        s.edit().channels[arp].settings.offset = 0.0;
+        s.edit().clips[1].start = 4;
+        s.edit().clips[1].len = 6;
+        s.edit().channels[sampler].plugin.set(sampler::RELEASE, 1.0);
+        let project = s.project.clone();
+        assert!(matches!(s.execute("pianoRoll.writeArpeggio", &write), Err(Error::BadParam(_))));
+        assert_eq!(*s.project, *project);
+        s.edit().channels[sampler].plugin.set(sampler::RELEASE, 0.03);
+        let between_attacks = |s: &Session| render_arpeggio_at(s, loopcraft_audio::PlayMode::Song, 128, 48000.0, 5900);
+        let before = between_attacks(&s);
+        s.edit().channels[sampler].muted = true;
+        assert_ne!(between_attacks(&s), before);
+        s.edit().channels[sampler].muted = false;
+        run(&mut s, "pianoRoll.writeArpeggio", write.clone());
+        assert_eq!(between_attacks(&s), before);
+        run(&mut s, "edit.undo", json!({}));
+        s.edit().channels[arp].settings.offset = 1.0;
+        s.edit().clips[1].len = 96;
         s.edit().clips[1].start = 768;
         let tail = |s: &Session| render_arpeggio_at(s, loopcraft_audio::PlayMode::Song, 128, 48000.0, 864 * 250).split_off(768 * 250 * 2);
         let before = tail(&s);
@@ -2688,12 +2783,16 @@ mod tests {
         run(&mut s, "note.add", json!({"key": 72, "start": 0, "len": 96}));
         run(&mut s, "playlist.addClip", json!({"start": 24, "track": 1}));
         let render = |s: &Session| render_arpeggio_at(s, loopcraft_audio::PlayMode::Song, 128, 48000.0, 7024);
-        let before = render(&s);
-        assert!(before[6000 * 2..].iter().any(|x| x.abs() > 0.001));
-        let project = s.project.clone();
-        assert!(matches!(s.execute("pianoRoll.writeArpeggio", &write), Err(Error::BadParam(_))));
-        assert_eq!(*s.project, *project);
-        assert_eq!(render(&s), before);
+        for (offset, resume) in [(0, false), (12, true)] {
+            s.edit().clips[1].offset = offset;
+            s.edit().play_cut_notes = resume;
+            let before = render(&s);
+            assert!(before[6000 * 2..].iter().any(|x| x.abs() > 0.001));
+            let project = s.project.clone();
+            assert!(matches!(s.execute("pianoRoll.writeArpeggio", &write), Err(Error::BadParam(_))));
+            assert_eq!(*s.project, *project);
+            assert_eq!(render(&s), before);
+        }
 
         // One tick earlier, the second Pluck is already sounding in either schedule.
         run(&mut s, "playlist.setClip", json!({"clip": 1, "start": 23}));
