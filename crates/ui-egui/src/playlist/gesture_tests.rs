@@ -42,6 +42,46 @@ fn undo_after_accepting_a_rack_drop_cannot_substitute_another_sample() {
 }
 
 #[test]
+fn a_desktop_audio_drop_lands_once_on_the_same_grid_as_a_browser_sample() {
+    let mut session = Session::default();
+    session.view.browser = false;
+    session.view.arrange.snap = Some(Snap::Beat);
+    session.add_sample("take.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.4; 8000]] });
+    let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+    let lane = rig.rect("playlist.track1.name").center().y;
+    let at = pos2(rig.rect("playlist.grid").left() + 111.0 * rig.app().playlist.px_per_tick(), lane);
+    let channels = rig.app().session.project.channels.len();
+    let steps = rig.app().session.history().0.len();
+    rig.send("ui.drop", json!({"paths": ["take.wav"], "x": at.x, "y": at.y}));
+    rig.frames(3);
+
+    let s = &rig.app().session;
+    let [clip] = s.project.clips.as_slice() else { panic!("expected one placed sample") };
+    assert_eq!((clip.track, clip.start), (1, 96));
+    assert_eq!(s.project.channels.len(), channels + 1, "the window must not import the same file again");
+    assert_eq!(s.history().0.len(), steps + 1);
+    rig.run("edit.undo", json!({}));
+    assert!(rig.app().session.project.clips.is_empty());
+    assert_eq!(rig.app().session.project.channels.len(), channels);
+}
+
+#[test]
+fn a_desktop_soundfont_over_a_lane_still_goes_to_the_window() {
+    let mut session = Session::default();
+    session.view.browser = false;
+    let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+    let lane = rig.rect("playlist.track1.name").center().y;
+    let at = pos2(rig.rect("playlist.grid").center().x, lane);
+    let channels = rig.app().session.project.channels.len();
+    rig.send("ui.drop", json!({"paths": ["Grand Piano.SF2"], "x": at.x, "y": at.y}));
+    rig.frames(3);
+    let project = &rig.app().session.project;
+    assert!(project.clips.is_empty());
+    assert_eq!(project.channels.len(), channels + 1);
+    assert_eq!(project.channels.last().unwrap().plugin.kind, loopcraft_project::PluginKind::SoundFont);
+}
+
+#[test]
 fn a_rack_sample_plays_from_its_own_channel_by_drag_or_keyboard() {
     let mut session = Session::default();
     session.view.browser = false;

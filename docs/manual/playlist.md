@@ -156,7 +156,7 @@ clips; `effects` and `tail` are the dialog's two settings.
 ## Audio clips
 
 An audio clip is drawn with its waveform. Make one by dragging a sound from the
-[browser](browser.md) onto the grid, by **File ▸ Import ▸ Audio file…**, by recording (see
+[browser](browser.md) or a single local audio file from your file manager onto the grid, by **File ▸ Import ▸ Audio file…**, by recording (see
 [Recording](recording.md)) or by rendering a pattern (**Patterns ▸ Quick render as audio clip**).
 Each one plays a sampler channel that is added to the rack.
 

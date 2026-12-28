@@ -48,6 +48,17 @@ pub(crate) fn open_file(app: &mut LoopcraftApp, path: &str, kind: &str) {
 
 /// What letting go of a drag does, by where: the command and its parameters, or nothing.
 impl DragPayload {
+    /// Take one local audio file. Other drops still belong to the window's file handler.
+    pub(crate) fn desktop_audio(files: &craft::ui::contract::OsFiles) -> Option<Self> {
+        let [file] = files.files.as_slice() else { return None };
+        let path = file.path.as_deref()?;
+        let kind = loopcraft_engine::library::kind_of(path);
+        if kind != "audio" {
+            return None;
+        }
+        Some(Self::File(path.to_str()?.to_owned(), kind.into()))
+    }
+
     /// The import of a MIDI file dropped where it adds channels (the rack, the playlist): the
     /// project keeps its tempo. Nothing for anything else.
     fn midi(&self, place: Value) -> Option<(&'static str, Value)> {
