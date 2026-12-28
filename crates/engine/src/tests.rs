@@ -411,6 +411,30 @@ fn save_open_export_round_trip() {
 }
 
 #[test]
+fn a_placed_sample_lasts_its_own_time_where_the_tempo_curve_plays() {
+    let mut s = Session::default();
+    s.add_sample("one.wav", AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 8000]] });
+    let ch = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": "one.wav"}))["channel"].clone();
+    let place = |s: &mut Session, start, len: Option<u32>| {
+        let out = run(s, "playlist.addClip", json!({"audio": ch, "track": 2, "start": start, "len": len}));
+        s.project.clips[out["clip"].as_u64().unwrap() as usize].len
+    };
+    assert_eq!(place(&mut s, 0, None), 208, "one second at the stored tempo");
+    let tempo = |s: &mut Session, start, len, bpm: f32| {
+        let level = (bpm - 10.0) / 512.0;
+        let curve = run(s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, level], [len, level]]}));
+        run(s, "playlist.addClip", json!({"automation": curve["automation"], "track": 0, "start": start, "len": len}));
+    };
+    tempo(&mut s, 384, 768, 260.0);
+    tempo(&mut s, 1536, 768, 65.0);
+    assert_eq!(place(&mut s, 384, None), 416, "the second half of the sound still plays");
+    assert_eq!(place(&mut s, 1536, None), 104, "no silence after the sound");
+    assert_eq!(place(&mut s, 944, None), 312, "half a second at 260, then half at 130");
+    assert_eq!(place(&mut s, 945, None), 312, "round 311.5 ticks up to keep the last frame");
+    assert_eq!(place(&mut s, 384, Some(21)), 21, "an explicit trim wins");
+}
+
+#[test]
 fn a_portamento_note_keeps_its_flag_through_save_and_open() {
     let dir = std::env::temp_dir().join(format!("loopcraft-engine-porta-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

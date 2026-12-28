@@ -1005,7 +1005,7 @@ impl Session {
     }
 
     /// The tick song time `secs` is at: the one at or before it, or `up`, at or after it.
-    fn tick_at(&self, secs: f64, up: bool) -> Tick {
+    pub(crate) fn tick_at(&self, secs: f64, up: bool) -> Tick {
         let at = |tick: Tick| song_secs(&self.project, f64::from(tick));
         let (mut lo, mut hi) = (0, 1);
         while at(hi) < secs && hi < Tick::MAX / 2 {

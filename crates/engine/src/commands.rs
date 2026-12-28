@@ -1,7 +1,7 @@
 //! The command registry. Each command takes a JSON object; indexes that are left out fall back to
 //! the current selection, so `channel.set {"volume": 0.5}` edits the selected channel.
 
-use loopcraft_audio::ticks_to_secs;
+use loopcraft_audio::{song_secs, ticks_to_secs};
 use loopcraft_project::{
     AudioProps, AutoPoint, AutomationClip, Channel, ChannelSettings, Clip, ClipSource, EffectSlot, Insert, MASTER_PITCH, MAX_TICK, NOTE_COLORS, Note, Pattern,
     Plugin, PluginKind, Project, ROOT_KEY, Rgb, STEP, TEMPO_RANGE, TRACK_HEIGHT, Target, Track, Untrimmed,
@@ -1049,7 +1049,13 @@ pub(crate) fn playlist_add_clip(s: &mut Session, p: &Value) -> Result<Value> {
         let i = index(p, "audio", 0)?;
         let ch = s.project.channels.get(i).filter(|c| c.plugin.kind == PluginKind::Sampler).ok_or_else(|| Error::NotFound(format!("sampler channel {i}")))?;
         let secs = s.sample(&ch.plugin.sample).map_or(0.0, |b| b.frames() as f64 / f64::from(b.sample_rate.max(1)));
-        let ticks = (secs / ticks_to_secs(&s.project, 1)).ceil() as u32;
+        let ticks = if requested.is_none() && secs > 0.0 && s.project.automation.iter().any(|a| a.target == Target::Tempo) {
+            // Round the sample's end up on the song clock, just as for a recorded take.
+            let end = song_secs(&s.project, f64::from(start)) + secs;
+            s.tick_at(end, true).saturating_sub(start).max(1)
+        } else {
+            (secs / ticks_to_secs(&s.project, 1)).ceil() as u32
+        };
         (ClipSource::Audio { channel: ch.id }, if ticks == 0 { bar } else { ticks })
     } else {
         let i = index(p, "pattern", s.pattern)?;
