@@ -5,6 +5,7 @@
 //! defaults. A preset of a plugin that plays a file keeps the file's path too.
 
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use craft_mcp::roots::{Access, Roots};
@@ -213,8 +214,51 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     save_with(s, p, write_preset)
 }
 
-fn write_preset(path: &Path, bytes: &[u8], replace: bool) -> std::io::Result<()> {
-    if replace { craft_atomic::atomic_write(path, bytes) } else { craft_atomic::write_new(path, bytes) }
+fn write_preset(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
+    if !replace {
+        return craft_atomic::write_new(path, bytes);
+    }
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "cannot replace a linked or moved preset");
+    let expected = path.parent().ok_or_else(invalid)?.canonicalize()?.join(path.file_name().ok_or_else(invalid)?);
+    craft_atomic::atomic_write_checked(
+        path,
+        |file| file.write_all(bytes),
+        |target| {
+            if target == expected && std::fs::symlink_metadata(target)?.is_file() { Ok(()) } else { Err(invalid()) }
+        },
+    )
+}
+
+/// On some volumes two spellings name one directory entry. A second file is a conflict,
+/// even if it is a hard link to the first. Only a confirmed alias may use replacement.
+fn retire_after_save(kind: PluginKind, name: &str, old: &str, path: &Path) -> Result<Option<(PathBuf, Vec<u8>)>> {
+    let old_path = file(kind, old)?;
+    let original = std::fs::symlink_metadata(&old_path).map_err(io(&old_path))?;
+    if !original.is_file() {
+        return Err(Error::BadParam(format!("'{old}' is not a regular preset file")));
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(target) if target.is_dir() => {}
+        Ok(target) => {
+            #[cfg(unix)]
+            let same = {
+                use std::os::unix::fs::MetadataExt;
+                original.dev() == target.dev() && original.ino() == target.ino()
+            };
+            #[cfg(not(unix))]
+            let same = target.is_file() && old_path.canonicalize().map_err(io(&old_path))? == path.canonicalize().map_err(io(path))?;
+            if target.is_file() && same && previous(kind, name)?.as_deref() == Some(old) {
+                return Ok(None);
+            }
+            return Err(Error::BadParam(format!("A different file already uses the preset name '{name}'.")));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(path)(e)),
+    }
+
+    let contents = crate::read_file(&old_path).map_err(io(&old_path))?;
+    Ok(Some((old_path, contents)))
 }
 
 fn save_with(s: &mut Session, p: &Value, write: impl FnOnce(&Path, &[u8], bool) -> std::io::Result<()>) -> Result<Value> {
@@ -240,14 +284,8 @@ fn save_with(s: &mut Session, p: &Value, write: impl FnOnce(&Path, &[u8], bool) 
     if flag(p, "replace")? == Some(false) && replaced.is_some() {
         return Err(Error::BadParam(format!("A preset called '{name}' now exists. Confirm replacement before saving.")));
     }
-    // On a case-insensitive volume the new spelling can already name the old file.
-    // There the atomic write replaces it, and deleting the old name would delete the new preset.
     let retire = match replaced.as_deref() {
-        Some(old) if old != name && !path.try_exists().map_err(io(&path))? => {
-            let old = file(kind, old)?;
-            let contents = crate::read_file(&old).map_err(io(&old))?;
-            Some((old, contents))
-        }
+        Some(old) if old != name => retire_after_save(kind, name, old, &path)?,
         _ => None,
     };
     // The rename may have succeeded even if flushing the directory failed.
@@ -382,6 +420,12 @@ mod tests {
         std::fs::remove_file(raced).unwrap();
         changed();
         if !target.exists() {
+            let found = previous(PluginKind::Pluck, "my harp").unwrap().unwrap();
+            std::fs::write(&target, b"another preset").unwrap();
+            assert!(matches!(retire_after_save(PluginKind::Pluck, "my harp", &found, &target), Err(Error::BadParam(_))));
+            assert_eq!(std::fs::read(&original).unwrap(), before);
+            assert_eq!(std::fs::read(&target).unwrap(), b"another preset");
+            std::fs::remove_file(&target).unwrap();
             std::fs::create_dir(&target).unwrap();
             assert_eq!(previous(PluginKind::Pluck, "my harp").unwrap().as_deref(), Some("My Harp"));
             assert!(matches!(run(&mut s, "preset.save", json!({"name": "my harp"})), Err(Error::Io(_))));
@@ -427,6 +471,24 @@ mod tests {
         assert_eq!(run(&mut s, "preset.save", json!({"name": "my harp"})).unwrap()["replaced"], true);
         assert_eq!(of(PluginKind::Pluck), ["my harp"]);
         assert_ne!(std::fs::read(&target).unwrap(), before);
+        #[cfg(unix)]
+        {
+            let referenced = folder().unwrap().join("preset-reference.txt");
+            std::fs::write(&referenced, b"unchanged").unwrap();
+            let linked = pluck.join("Linked.json");
+            std::os::unix::fs::symlink(&referenced, &linked).unwrap();
+            let lower = pluck.join("linked.json");
+            let alias = lower.exists();
+            assert!(run(&mut s, "preset.save", json!({"name": "linked"})).is_err());
+            assert!(run(&mut s, "preset.save", json!({"name": "Linked"})).is_err());
+            assert_eq!(std::fs::read(&referenced).unwrap(), b"unchanged");
+            assert!(std::fs::symlink_metadata(&linked).unwrap().is_symlink());
+            if !alias {
+                assert!(std::fs::symlink_metadata(&lower).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+            }
+            std::fs::remove_file(linked).unwrap();
+            std::fs::remove_file(referenced).unwrap();
+        }
         // Follow the filesystem for Unicode aliases outside our ASCII comparison.
         run(&mut s, "preset.save", json!({"name": "Écho"})).unwrap();
         let accented = pluck.join("Écho.json");
