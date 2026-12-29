@@ -91,10 +91,6 @@ pub fn find(kind: PluginKind, name: &str) -> Option<String> {
     previous(kind, name.trim()).ok().flatten()
 }
 
-fn listed(kind: PluginKind, name: &str) -> Option<String> {
-    of(kind).into_iter().find(|own| own.eq_ignore_ascii_case(name.trim()))
-}
-
 fn changed() {
     LISTED.with(|listed| {
         listed.presets = None;
@@ -140,7 +136,7 @@ fn name_of(kind: PluginKind, p: &Value) -> Result<&str> {
 }
 
 fn own(kind: PluginKind, name: &str) -> Result<String> {
-    listed(kind, name).ok_or_else(|| Error::NotFound(format!("{} has no preset of yours called '{name}'", kind.label())))
+    existing(kind, name, true)?.ok_or_else(|| Error::NotFound(format!("{} has no preset of yours called '{name}'", kind.label())))
 }
 
 fn io(path: &std::path::Path) -> impl Fn(std::io::Error) -> Error + '_ {
@@ -150,8 +146,16 @@ fn io(path: &std::path::Path) -> impl Fn(std::io::Error) -> Error + '_ {
 /// The browser listing can outlive a second file being renamed outside the app. Check
 /// just this plugin on disk so a retry sees the repair and never chooses between two copies.
 fn previous(kind: PluginKind, name: &str) -> Result<Option<String>> {
+    existing(kind, name, false)
+}
+
+/// Operations on an existing preset can use its exact spelling to distinguish two files.
+/// A replacement still needs one unambiguous file, even if one spelling matches exactly.
+fn existing(kind: PluginKind, name: &str, prefer_exact: bool) -> Result<Option<String>> {
+    let name = name.trim();
     let dir = folder()?.join(kind.id());
     let mut found = None;
+    let mut ambiguous = false;
     let entries = match std::fs::read_dir(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         other => other.map_err(io(&dir))?,
@@ -165,13 +169,14 @@ fn previous(kind: PluginKind, name: &str) -> Result<Option<String>> {
             // A directory can block the write, but it is not a second preset.
             && !entry.file_type().map_err(io(&path))?.is_dir()
         {
-            if found.is_some() {
-                return Err(Error::BadParam(format!(
-                    "More than one preset is called '{name}'. Give the files distinct names in the presets folder before saving."
-                )));
+            if prefer_exact && own == name {
+                return Ok(Some(own.to_string()));
             }
-            found = Some(own.to_string());
+            ambiguous |= found.replace(own.to_string()).is_some();
         }
+    }
+    if ambiguous {
+        return Err(Error::BadParam(format!("More than one preset is called '{name}'. Give the files distinct names in the presets folder.")));
     }
     Ok(found)
 }
@@ -228,7 +233,7 @@ fn rename(_: &mut Session, p: &Value) -> Result<Value> {
     let kind = kind_of(p)?;
     let from = own(kind, text(p, "from").unwrap_or_default())?;
     let name = name_of(kind, p)?;
-    if listed(kind, name).is_some_and(|taken| taken != from) {
+    if previous(kind, name)?.is_some_and(|taken| taken != from) {
         return Err(Error::BadParam(format!("{} already has a preset of yours called '{name}'", kind.label())));
     }
     let (old, new) = (file(kind, &from)?, file(kind, name)?);
@@ -255,7 +260,7 @@ fn take_files(plugin: &mut Plugin, saved: &Saved) {
 /// before it is opened, and the files it plays before the plugin takes them.
 pub(crate) fn load(plugin: &mut Plugin, name: &str, roots: Option<&Roots>) -> Result<()> {
     let kind = plugin.kind;
-    let Some(own) = listed(kind, name) else {
+    let Some(own) = existing(kind, name, true)? else {
         let known: Vec<String> = presets::of(kind).map(|factory| factory.name.to_string()).chain(of(kind)).collect();
         return Err(Error::NotFound(format!("{} has no preset '{name}' (it has: {})", kind.label(), known.join(", "))));
     };
@@ -335,6 +340,14 @@ mod tests {
             let second = std::fs::read(&target).unwrap();
             assert_ne!(second, before);
             assert_eq!(of(PluginKind::Pluck).len(), 2);
+            let mut chosen = Plugin::new(PluginKind::Pluck);
+            load(&mut chosen, "My Harp", None).unwrap();
+            assert_eq!(chosen.get(decay), 0.33);
+            load(&mut chosen, "my harp", None).unwrap();
+            assert_eq!(chosen.get(decay), 0.5);
+            assert!(matches!(load(&mut chosen, "MY HARP", None), Err(Error::BadParam(_))));
+            assert!(matches!(run(&mut s, "preset.delete", json!({"kind": "pluck", "name": "MY HARP"})), Err(Error::BadParam(_))));
+            assert!(matches!(run(&mut s, "preset.rename", json!({"kind": "pluck", "from": "My Harp", "name": "my harp"})), Err(Error::BadParam(_))));
             assert!(matches!(run(&mut s, "preset.save", json!({"name": "my harp"})), Err(Error::BadParam(_))));
             assert_eq!(std::fs::read(&original).unwrap(), before);
             assert_eq!(std::fs::read(&target).unwrap(), second);
