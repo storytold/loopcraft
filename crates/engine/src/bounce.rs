@@ -1,6 +1,7 @@
 //! Turning what plays into audio that can be arranged: rendering a pattern to a file and placing
 //! it as an audio clip. Also project templates and the project's own notes.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use loopcraft_audio::PlayMode;
@@ -282,9 +283,6 @@ fn tail(p: &Value) -> f32 {
 fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &[Clip], effects: bool) -> Result<jobs::Output> {
     let span = chosen.iter().map(|c| c.start).min().zip(chosen.iter().map(Clip::end).max());
     let (start, end) = span.ok_or_else(|| Error::BadParam("there are no pattern or audio clips there to render".into()))?;
-    if p.get("job").and_then(Value::as_u64).is_some() && p.get("playlist_revision").and_then(Value::as_u64) != Some(s.jobs.playlist_revision) {
-        return Err(Error::BadParam("the arrangement changed while the clips were rendered: the playlist is left as it is".into()));
-    }
     let mut params = p.clone();
     params["expect"] = json!(chosen);
     params["playlist_revision"] = json!(s.jobs.playlist_revision);
@@ -322,31 +320,43 @@ fn place(s: &mut Session, p: &Value, audio: loopcraft_dsp::AudioBuffer, name: &s
     Ok(placed)
 }
 
-/// Count the copies of each distinct selected clip, including twins outside the selection.
-/// Clips have no persistent identity. A changed count makes replacing a twin ambiguous.
-fn copies(s: &Session, chosen: &[Clip]) -> Vec<usize> {
-    // Only compare clips that start in the same place, and count a stack of twins just once.
-    let mut stacks: std::collections::BTreeMap<_, Vec<(&Clip, usize)>> = std::collections::BTreeMap::new();
+fn arrangement_changed(s: &Session, p: &Value) -> bool {
+    p.get("job").and_then(Value::as_u64).is_some() && p.get("playlist_revision").and_then(Value::as_u64) != Some(s.jobs.playlist_revision)
+}
+
+struct ClipCopies<'a> {
+    clip: &'a Clip,
+    selected: usize,
+    slots: Vec<usize>,
+}
+
+/// Remember a stack's slots if only some of its twins were selected, or its count otherwise.
+fn copies(s: &Session, chosen: &[Clip]) -> Vec<Value> {
+    let mut stacks = BTreeMap::<_, Vec<ClipCopies<'_>>>::new();
     for clip in chosen {
         let stack = stacks.entry((clip.track, clip.start)).or_default();
-        if !stack.iter().any(|(seen, _)| *seen == clip) {
-            stack.push((clip, 0));
+        if let Some(count) = stack.iter_mut().find(|count| count.clip == clip) {
+            count.selected += 1;
+        } else {
+            stack.push(ClipCopies { clip, selected: 1, slots: Vec::new() });
         }
     }
-    for clip in &s.project.clips {
+    for (slot, clip) in s.project.clips.iter().enumerate() {
         if let Some(stack) = stacks.get_mut(&(clip.track, clip.start))
-            && let Some((_, count)) = stack.iter_mut().find(|(seen, _)| *seen == clip)
+            && let Some(count) = stack.iter_mut().find(|count| count.clip == clip)
         {
-            *count += 1;
+            count.slots.push(slot);
         }
     }
-    stacks.into_values().flatten().map(|(_, count)| count).collect()
+    stacks.into_values().flatten().map(|count| if count.selected < count.slots.len() { json!(count.slots) } else { json!(count.slots.len()) }).collect()
 }
 
 /// A mark for each playlist clip, one per chosen occurrence. The project can have been
 /// reordered during a background render, but one surviving copy cannot stand for two.
 fn places(s: &Session, p: &Value, chosen: &[Clip]) -> Option<Vec<bool>> {
     let clips = &s.project.clips;
+    // A changed set of slots makes a partial stack ambiguous, even if a twin now
+    // sits at a selected index. Keep the render without replacing any clips.
     if let Some(before) = p.get("copies")
         && *before != json!(copies(s, chosen))
     {
@@ -422,9 +432,11 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
     if audio.peak() < 1e-5 {
         return Err(Error::BadParam("the clips are silent: there is nothing to consolidate".into()));
     }
-    let Some(places) = places(s, p, &chosen) else {
+    let switched = arrangement_changed(s, p);
+    let Some(places) = (!switched).then(|| places(s, p, &chosen)).flatten() else {
         let path = s.keep_wav(&audio, |n| format!("Consolidated {n}.wav"))?;
-        let warning = format!("The clips changed while they were rendered: the playlist is left as it is, and the audio is kept in {path}");
+        let changed = if switched { "The arrangement" } else { "The clips" };
+        let warning = format!("{changed} changed while the clips were rendered: the playlist is left as it is, and the audio is kept in {path}");
         return Ok(json!({"path": path, "replaced": 0, "warning": warning}));
     };
     fits_track(&s.project, track, &ClipSource::Audio { channel: u32::MAX })?;
@@ -458,6 +470,9 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
 /// muted and tagged with the id of the channel that plays the audio ([`Clip::frozen_original`]),
 /// so that [`unfreeze`] has them back as they were whatever became of the undo history.
 fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
+    if arrangement_changed(s, p) {
+        return Err(Error::BadParam("the arrangement changed while the clips were rendered: the playlist is left as it is".into()));
+    }
     let track = crate::arrange::track_at(s, p)?;
     let on_track = |c: &&Clip| c.track == track && sounds(c) && !c.muted && c.audio.frozen == 0;
     let chosen = match expected(p)? {
@@ -938,9 +953,34 @@ mod tests {
     }
 
     #[test]
+    fn background_consolidation_keeps_the_playlist_when_a_selected_twin_shifts() {
+        let (mut s, dir) = saved_session("consolidate-shifted-twin");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        for start in [0, 24, 48, 0] {
+            s.execute("playlist.addClip", &json!({"track": 0, "start": start, "len": 192})).unwrap();
+        }
+        assert_eq!(s.project.clips[0], s.project.clips[3]);
+        s.jobs.sliced = true;
+        s.execute("playlist.consolidate", &json!({"clips": [3], "background": true, "sample_rate": 8000})).unwrap();
+        s.execute("playlist.removeClip", &json!({"clip": 2})).unwrap();
+        let edited = s.project.clone();
+        let history = s.history().0.len();
+        while s.jobs.busy() {
+            s.advance_jobs(1 << 20);
+        }
+        let done = s.jobs.finished.last().unwrap().result.as_ref().unwrap();
+        assert_eq!(done["replaced"], 0, "{done}");
+        assert!(done["warning"].is_string() && Path::new(done["path"].as_str().unwrap()).is_file(), "{done}");
+        assert_eq!(s.project, edited);
+        assert_eq!(s.history().0.len(), history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_background_bounce_does_not_replace_clips_in_another_arrangement() {
         let cases = [
             ("playlist.consolidate", "arrangement.select", json!({"arrangement": 1})),
+            ("playlist.consolidate", "arrangement.add", json!({"name": "Empty"})),
             ("playlist.freezeTrack", "arrangement.remove", json!({"arrangement": 0})),
             ("playlist.consolidate", "edit.undo", json!({})),
             ("playlist.freezeTrack", "arrangement.clone", json!({})),
@@ -958,7 +998,11 @@ mod tests {
             let start = s.execute(command, &json!({"track": 0, "clips": [0], "sample_rate": 8000, "background": true})).unwrap();
             let id = start["job"].as_u64().unwrap();
             s.execute(change, &params).unwrap();
-            assert_eq!(s.project.clips, clips, "{change} leaves identical clips in view");
+            if change == "arrangement.add" {
+                assert!(s.project.clips.is_empty());
+            } else {
+                assert_eq!(s.project.clips, clips, "{change} leaves identical clips in view");
+            }
             if change == "arrangement.remove" {
                 assert_eq!(s.project.arrangement, 0, "the other arrangement took the same slot");
             }
@@ -968,10 +1012,18 @@ mod tests {
                 s.advance_jobs(1 << 20);
             }
             let finished = s.jobs.finished.iter().find(|j| j.id == id).unwrap();
-            assert!(matches!(&finished.result, Err(reason) if reason.contains("arrangement changed")), "{change}: {:?}", finished.result);
+            if command == "playlist.consolidate" {
+                let kept = finished.result.as_ref().unwrap();
+                assert_eq!(kept["replaced"], 0, "{change}: {kept}");
+                assert!(kept["warning"].as_str().unwrap().contains("arrangement changed"), "{change}: {kept}");
+                assert!(Path::new(kept["path"].as_str().unwrap()).is_file(), "{change}: {kept}");
+                std::fs::remove_dir_all(&dir).unwrap();
+            } else {
+                assert!(matches!(&finished.result, Err(reason) if reason.contains("arrangement changed")), "{change}: {:?}", finished.result);
+                assert!(!dir.exists(), "the refused freeze should not leave a file");
+            }
             assert_eq!(s.project, before, "{change}");
             assert_eq!(s.history().0.len(), history, "{change}");
-            assert!(!dir.exists(), "the refused bounce should not leave a file");
         }
     }
 
