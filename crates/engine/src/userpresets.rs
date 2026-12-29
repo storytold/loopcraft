@@ -12,7 +12,7 @@ use loopcraft_project::{Plugin, PluginKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, index, missing, text};
+use crate::commands::{Command, cmd, flag, index, missing, text};
 use crate::scope::Scoped;
 use crate::{Error, Result, Session, autosave, presets};
 
@@ -89,6 +89,11 @@ pub fn of(kind: PluginKind) -> Vec<String> {
 /// Check the disk when confirming a save. The browser may predate a file copied into the folder.
 pub fn find(kind: PluginKind, name: &str) -> Option<String> {
     previous(kind, name.trim()).ok().flatten()
+}
+
+/// Checks the destination for the save dialog. Only a successful scan can verify a new name.
+pub fn would_replace(kind: PluginKind, name: &str) -> Result<bool> {
+    previous(kind, name).map(|old| old.is_some())
 }
 
 fn changed() {
@@ -181,11 +186,26 @@ fn existing(kind: PluginKind, name: &str, prefer_exact: bool) -> Result<Option<S
     Ok(found)
 }
 
-fn save(s: &mut Session, p: &Value) -> Result<Value> {
-    save_with(s, p, craft_atomic::atomic_write)
+/// Serialize mutations of a plugin's presets, including names that only differ by case.
+fn mutation_lock(kind: PluginKind) -> Result<Option<craft_atomic::WriteLock>> {
+    let folder = folder()?;
+    let at = folder.join(kind.id());
+    match craft_atomic::WriteLock::hold(&folder.join(".locks"), &at) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+        Err(e) => Err(io(&at)(e)),
+    }
 }
 
-fn save_with(s: &mut Session, p: &Value, write: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>) -> Result<Value> {
+fn save(s: &mut Session, p: &Value) -> Result<Value> {
+    save_with(s, p, write_preset)
+}
+
+fn write_preset(path: &Path, bytes: &[u8], replace: bool) -> std::io::Result<()> {
+    if replace { craft_atomic::atomic_write(path, bytes) } else { craft_atomic::write_new(path, bytes) }
+}
+
+fn save_with(s: &mut Session, p: &Value, write: impl FnOnce(&Path, &[u8], bool) -> std::io::Result<()>) -> Result<Value> {
     let plugin = if p.get("slot").is_some() {
         let (insert, slot) = (index(p, "insert", s.insert)?, index(p, "slot", 0)?);
         let track = s.project.mixer.get(insert).ok_or_else(|| missing("mixer track", insert))?;
@@ -203,25 +223,40 @@ fn save_with(s: &mut Session, p: &Value, write: impl FnOnce(&Path, &[u8]) -> std
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(io(&path))?;
     }
+    let _lock = mutation_lock(kind)?;
     let replaced = previous(kind, name)?;
+    if flag(p, "replace")? == Some(false) && replaced.is_some() {
+        return Err(Error::BadParam(format!("A preset called '{name}' now exists. Confirm replacement before saving.")));
+    }
     // On a case-insensitive volume the new spelling can already name the old file.
     // There the atomic write replaces it, and deleting the old name would delete the new preset.
     let retire = match replaced.as_deref() {
-        Some(old) if old != name && !path.try_exists().map_err(io(&path))? => Some(file(kind, old)?),
+        Some(old) if old != name && !path.try_exists().map_err(io(&path))? => {
+            let old = file(kind, old)?;
+            let contents = crate::read_file(&old).map_err(io(&old))?;
+            Some((old, contents))
+        }
         _ => None,
     };
     // The rename may have succeeded even if flushing the directory failed.
-    let result = write(&path, &json);
+    let result = write(&path, &json, replaced.is_some() && retire.is_none());
     changed();
     result.map_err(io(&path))?;
-    if let Some(old) = retire {
-        std::fs::remove_file(&old).map_err(io(&old))?;
+    if let Some((old, contents)) = retire {
+        // A program outside this lock could have saved over the old spelling meanwhile.
+        match crate::read_file(&old) {
+            Ok(current) if current == contents => std::fs::remove_file(&old).map_err(io(&old))?,
+            Ok(_) => return Err(Error::Io(format!("{} changed during the save. Both presets were kept.", old.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(&old)(e)),
+        }
     }
     Ok(json!({"kind": kind.id(), "name": name, "replaced": replaced.is_some()}))
 }
 
 fn delete(_: &mut Session, p: &Value) -> Result<Value> {
     let kind = kind_of(p)?;
+    let _lock = mutation_lock(kind)?;
     let name = own(kind, text(p, "name").unwrap_or_default())?;
     let path = file(kind, &name)?;
     std::fs::remove_file(&path).map_err(io(&path))?;
@@ -231,6 +266,7 @@ fn delete(_: &mut Session, p: &Value) -> Result<Value> {
 
 fn rename(_: &mut Session, p: &Value) -> Result<Value> {
     let kind = kind_of(p)?;
+    let _lock = mutation_lock(kind)?;
     let from = own(kind, text(p, "from").unwrap_or_default())?;
     let name = name_of(kind, p)?;
     if previous(kind, name)?.is_some_and(|taken| taken != from) {
@@ -323,6 +359,16 @@ mod tests {
         let original = pluck.join("My Harp.json");
         let target = pluck.join("my harp.json");
         let before = std::fs::read(&original).unwrap();
+        assert!(matches!(run(&mut s, "preset.save", json!({"name": "My Harp", "replace": false})), Err(Error::BadParam(_))));
+        let raced = pluck.join("Unconfirmed.json");
+        let result = save_with(&mut s, &json!({"name": "Unconfirmed", "replace": false}), |path, bytes, replace| {
+            std::fs::write(path, &before)?;
+            write_preset(path, bytes, replace)
+        });
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert_eq!(std::fs::read(&raced).unwrap(), before);
+        std::fs::remove_file(raced).unwrap();
+        changed();
         if !target.exists() {
             std::fs::create_dir(&target).unwrap();
             assert_eq!(previous(PluginKind::Pluck, "my harp").unwrap().as_deref(), Some("My Harp"));
@@ -332,8 +378,8 @@ mod tests {
 
             // A retry after a failed cleanup sees both files. Leave the choice of which to keep to the user.
             assert_eq!(of(PluginKind::Pluck), ["My Harp"]);
-            let result = save_with(&mut s, &json!({"name": "my harp"}), |path, bytes| {
-                craft_atomic::atomic_write(path, bytes)?;
+            let result = save_with(&mut s, &json!({"name": "my harp"}), |path, bytes, replace| {
+                write_preset(path, bytes, replace)?;
                 Err(std::io::Error::other("directory flush failed"))
             });
             assert!(matches!(result, Err(Error::Io(_))));
@@ -351,7 +397,19 @@ mod tests {
             assert!(matches!(run(&mut s, "preset.save", json!({"name": "my harp"})), Err(Error::BadParam(_))));
             assert_eq!(std::fs::read(&original).unwrap(), before);
             assert_eq!(std::fs::read(&target).unwrap(), second);
+            std::fs::remove_file(&target).unwrap();
+            let mut newer: Value = serde_json::from_slice(&before).unwrap();
+            newer["params"]["decay"] = json!(0.7);
+            let newer = serde_json::to_vec(&newer).unwrap();
+            let result = save_with(&mut s, &json!({"name": "my harp"}), |path, bytes, replace| {
+                write_preset(path, bytes, replace)?;
+                craft_atomic::atomic_write(&original, &newer)
+            });
+            assert!(matches!(result, Err(Error::Io(reason)) if reason.contains("Both presets were kept")));
+            assert_eq!(std::fs::read(&original).unwrap(), newer);
+            assert_eq!(std::fs::read(&target).unwrap(), second);
             // Resolve it on disk while the browser still lists both, then retry without a refresh.
+            assert_eq!(of(PluginKind::Pluck).len(), 2);
             std::fs::remove_file(&target).unwrap();
         }
         assert_eq!(run(&mut s, "preset.save", json!({"name": "my harp"})).unwrap()["replaced"], true);
