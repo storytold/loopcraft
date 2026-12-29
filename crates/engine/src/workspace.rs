@@ -700,7 +700,7 @@ fn backup_label(project: &str, seq: u64) -> Cow<'_, str> {
 fn publish(dir: &Path, project: &str, identity: &str, part: &Path, saved: Option<u64>) -> std::io::Result<String> {
     let saved = stamp(saved.unwrap_or_else(|| written(part)));
     let owners = OnceCell::new();
-    let after = backups()
+    let latest = backups()
         .into_iter()
         .filter(|b| {
             if b.saved != saved {
@@ -718,9 +718,12 @@ fn publish(dir: &Path, project: &str, identity: &str, part: &Path, saved: Option
             }
         })
         .map(|b| b.seq)
-        .max()
-        .and_then(|last| last.checked_add(1))
-        .unwrap_or(0);
+        .max();
+    let exhausted = || std::io::Error::other("too many backups in one second");
+    let after = match latest {
+        Some(last) => last.checked_add(1).ok_or_else(exhausted)?,
+        None => 0,
+    };
     for seq in after..=after.saturating_add(u64::from(MAX_BACKUPS - 1)) {
         let project = backup_label(project, seq);
         let name = if seq == 0 { format!("{project} {saved}.{PROJECT_EXTENSION}") } else { format!("{project} {saved} {seq}.{PROJECT_EXTENSION}") };
@@ -734,7 +737,7 @@ fn publish(dir: &Path, project: &str, identity: &str, part: &Path, saved: Option
             Err(e) => return Err(e),
         }
     }
-    Err(std::io::Error::other("too many backups in one second"))
+    Err(exhausted())
 }
 
 /// The file system a project is written with. It tells whether the new file took the old one's place,
@@ -1574,8 +1577,15 @@ pub(crate) mod tests {
             assert!(kept.name.len() <= 255);
             assert_eq!(std::fs::read(backups.join(&kept.name)).unwrap(), contents);
         }
+        let last = u64::MAX;
+        let exhausted = backups.join(format!("{} {} {last}.{PROJECT_EXTENSION}", backup_label(&title, last), stamp(saved)));
+        std::fs::write(&exhausted, "last possible version").unwrap();
+        let refused = make_backup(path.to_str().unwrap(), Some(saved), |part| std::fs::write(part, "too late"));
+        assert!(matches!(refused, Err(error) if error.contains("too many backups in one second")));
+        assert_eq!(std::fs::read_to_string(&exhausted).unwrap(), "last possible version");
+
         run(s, "options.set", json!({"backup_folder": setting}));
-        for path in [file, backups.join(second.name), backups.join(third.name), ledger, backups.join(TURN), alias, path] {
+        for path in [file, backups.join(second.name), backups.join(third.name), exhausted, ledger, backups.join(TURN), alias, path] {
             std::fs::remove_file(path).unwrap();
         }
         std::fs::remove_dir(backups).unwrap();
