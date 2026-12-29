@@ -580,12 +580,12 @@ fn make_backup(
         return Ok(None);
     }
     let dir = backup_folder().ok_or("no user data folder to keep backups in")?;
-    let project: String = Path::new(path).file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_default().chars().take(MAX_STEM).collect();
+    let project_id = identity(path);
+    let project: String = Path::new(&project_id).file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_default().chars().take(MAX_STEM).collect();
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(&dir).map_err(io)?;
     // Written in full under a name nothing lists, then published: no backup is ever seen half-written.
     // shortcut: a part left by a process that stopped mid-write stays, unlisted, until removed by hand.
-    let project_id = identity(path);
     let short = backup_label(&project, 0);
     let mut part = None;
     for n in 0..MAX_BACKUPS {
@@ -699,7 +699,7 @@ fn backup_label(project: &str, seq: u64) -> Cow<'_, str> {
 /// the same second already there, so the newest always sorts first and none replaces another.
 fn publish(dir: &Path, project: &str, identity: &str, part: &Path, saved: Option<u64>) -> std::io::Result<String> {
     let saved = stamp(saved.unwrap_or_else(|| written(part)));
-    let legacy = OnceCell::new();
+    let owned = OnceCell::new();
     let after = backups()
         .into_iter()
         .filter(|b| {
@@ -709,13 +709,11 @@ fn publish(dir: &Path, project: &str, identity: &str, part: &Path, saved: Option
             if b.project == project || b.project == backup_label(project, b.seq).as_ref() {
                 return true;
             }
-            let old = &project[..project.floor_char_boundary(backup_label_room(b.seq))];
-            // A shortened old label may be another project's whole name. Only the
-            // backup ledger can tell which one it is.
-            b.project == old
-                && legacy
-                    .get_or_init(|| made_in(dir).unwrap_or_default().into_iter().filter(|m| m.project == identity).map(|m| m.name).collect::<BTreeSet<_>>())
-                    .contains(&b.name)
+            // Earlier versions may use the spelling of an alias or a shortened
+            // legacy label. The ledger distinguishes them from other projects.
+            owned
+                .get_or_init(|| made_in(dir).unwrap_or_default().into_iter().filter(|m| m.project == identity).map(|m| m.name).collect::<BTreeSet<_>>())
+                .contains(&b.name)
         })
         .map(|b| b.seq.saturating_add(1))
         .max()
@@ -1536,6 +1534,48 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn backups_of_a_long_name_keep_their_order_through_an_alias() {
+        let source = data_folder().unwrap();
+        let backups = backup_folder().unwrap();
+        let title = format!("A{}", "界".repeat(80));
+        let alias_title = format!("a{}", "界".repeat(80));
+        let path = source.join(format!("{title}.{PROJECT_EXTENSION}"));
+        let alias = source.join(format!("{alias_title}.{PROJECT_EXTENSION}"));
+        std::fs::write(&path, b"project").unwrap();
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let project = identity(path.to_str().unwrap());
+        assert_eq!(identity(alias.to_str().unwrap()), project);
+
+        // An earlier backup used the alias to choose its label, although it recorded the right project.
+        let saved = 31;
+        let name = format!("{} {} 3.{PROJECT_EXTENSION}", backup_label(&alias_title, 3), stamp(saved));
+        let file = backups.join(&name);
+        std::fs::write(&file, "earlier").unwrap();
+        let previous = Made { project, name, print: print(&file).unwrap(), pending: false };
+        change_made(&backups, true, |made| {
+            made.push(previous.clone());
+            Ok(())
+        })
+        .unwrap();
+
+        let save = |path: &Path, bytes: &[u8]| make_backup(path.to_str().unwrap(), Some(saved), |part| std::fs::write(part, bytes)).unwrap().unwrap().0;
+        let second = save(&path, b"second");
+        let third = save(&alias, b"third");
+        for (kept, seq, contents) in [(&second, 4, b"second".as_slice()), (&third, 5, b"third".as_slice())] {
+            let listed = parse(&kept.name).unwrap();
+            assert_eq!(listed.seq, seq);
+            assert_eq!(listed.project, backup_label(&title, seq).as_ref());
+            assert!(kept.name.len() <= 255);
+            assert_eq!(std::fs::read(backups.join(&kept.name)).unwrap(), contents);
+        }
+        for kept in [&previous, &second, &third] {
+            take_back(kept).unwrap();
+        }
+        std::fs::remove_file(alias).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// Another LoopCraft with the same project may make and drop backups while a save is under way,
     /// and what a save keeps, drops or takes back is only what is still its own.
     fn two_sessions_share_the_backups(s: &mut Session) {
@@ -1961,5 +2001,7 @@ pub(crate) mod tests {
         long_names_leave_room_for_the_time_and_number_of_each_backup();
         long_backup_labels_distinguish_projects_with_the_same_prefix();
         a_legacy_backup_prefix_only_counts_for_its_project();
+        #[cfg(unix)]
+        backups_of_a_long_name_keep_their_order_through_an_alias();
     }
 }
