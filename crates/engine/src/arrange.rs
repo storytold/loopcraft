@@ -2560,6 +2560,38 @@ mod tests {
     }
 
     #[test]
+    fn paste_time_keeps_visible_clips_when_folded_audio_goes_stale() {
+        let mut s = Session::default();
+        let sampler = run(&mut s, "channel.add", json!({"kind": "sampler"}));
+        run(&mut s, "playlist.addClip", json!({"pattern": 0, "start": 0, "track": 0}));
+        run(&mut s, "playlist.addClip", json!({"audio": sampler["channel"], "start": 0, "track": 1}));
+        run(&mut s, "playlist.copyClips", json!({"clips": [0, 1]}));
+        let span = s.clips.len;
+        let group = run(&mut s, "playlist.groupTracks", json!({"from": 1, "to": 1}));
+        run(&mut s, "playlist.trackGroup", json!({"group": group["group"], "folded": true}));
+
+        let paste = json!({"at": 0, "inSight": true});
+        let before = s.project.clone();
+        assert!(matches!(s.execute("playlist.pasteTime", &paste), Err(Error::BadParam(reason)) if reason.contains("folded away")));
+        assert_eq!(s.project, before);
+
+        run(&mut s, "channel.remove", json!({"channel": sampler["channel"]}));
+        let synth = run(&mut s, "channel.add", json!({"kind": "fm"}));
+        assert_eq!(synth["id"], sampler["id"]);
+        let before = s.project.clone();
+        let result = run(&mut s, "playlist.pasteTime", paste);
+        assert_eq!(result["end"], json!(span));
+        assert_eq!(result["clips"], json!([1]));
+        assert_eq!(s.project.clips.len(), 2);
+        assert_eq!(s.project.clips[0].start, span);
+        let added = &s.project.clips[1];
+        assert_eq!((added.source.clone(), added.track, added.start), (ClipSource::Pattern { index: 0 }, 0, 0));
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, before);
+    }
+
+    #[test]
     fn the_armed_track_follows_its_track_and_a_track_step_undone_disarms() {
         let mut s = Session::default();
         let armed = |s: &Session| s.view.arrange.armed;
