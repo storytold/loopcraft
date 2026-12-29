@@ -890,6 +890,7 @@ impl Session {
             r.stop();
         });
         self.cancel_placing_jobs();
+        self.jobs.playlist_changed();
         self.metronome_insert = None;
         self.monitor_insert = None;
         self.project = Arc::new(project);

@@ -492,6 +492,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let pattern_ids = s.pattern_ids.clone();
     let (program, pending) = (s.controllers.program, s.controllers.outbox.len());
     let (armed, track_edits, mixer_edits) = (s.view.arrange.armed, s.track_edits, s.mixer_edits);
+    let playlist_revision = s.jobs.playlist_revision;
     let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
     if s.scripts.depth == 0 {
         s.scripts.left = MAX_STEPS;
@@ -519,6 +520,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             s.view.arrange.armed = armed;
             s.controllers.program = program;
             s.controllers.outbox.truncate(pending);
+            // Restoring the playlist can leave renders started in another arrangement.
+            if s.jobs.playlist_revision != playlist_revision {
+                s.jobs.playlist_changed();
+            }
             // Putting back mixer tracks the script renumbered renumbers them again: the meters'
             // peaks gathered meanwhile, and those selected together, are by the script's order.
             if s.mixer_edits != mixer_edits {

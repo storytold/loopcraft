@@ -1028,6 +1028,56 @@ mod tests {
     }
 
     #[test]
+    fn background_consolidation_respects_a_failed_scripts_arrangement_rollback() {
+        for change in ["arrangement.select", "file.open", "playlist.addClip"] {
+            let (mut s, dir) = saved_session("bounce-script-rollback");
+            s.jobs.sliced = true;
+            s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+            s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+            s.execute("arrangement.clone", &json!({})).unwrap();
+            s.execute("arrangement.select", &json!({"arrangement": 0})).unwrap();
+            let before = s.project.clone();
+            let history = s.history().0.len();
+            let params = match change {
+                "arrangement.select" => json!({"arrangement": 1}),
+                "file.open" => {
+                    // A second project with identical clips and the same active arrangement slot.
+                    let second = dir.join("second.loopproj");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(&second, serde_json::to_vec(&*before).unwrap()).unwrap();
+                    json!({"path": second})
+                }
+                _ => json!({"track": 1, "start": 384}),
+            };
+            let script = format!(
+                "{change} {params}\nplaylist.consolidate {{\"clips\": [0], \"sample_rate\": 8000, \"background\": true}}\nplaylist.moveTrack {{\"track\": 9999, \"to\": 0}}"
+            );
+            assert!(matches!(s.execute("script.run", &json!({"text": script})), Err(Error::Io(reason)) if reason.starts_with("line 3:")));
+            assert_eq!(s.project, before);
+            assert_eq!(s.history().0.len(), history);
+            assert!(s.jobs.busy(), "the render survived the failed script");
+
+            while s.jobs.busy() {
+                s.advance_jobs(1 << 20);
+            }
+            let done = s.jobs.finished.last().unwrap().result.as_ref().unwrap();
+            assert!(Path::new(done["path"].as_str().unwrap()).is_file(), "{done}");
+            if change != "playlist.addClip" {
+                assert_eq!(done["replaced"], 0, "{change}: {done}");
+                assert!(done["warning"].as_str().unwrap().contains("arrangement changed"), "{done}");
+                assert_eq!(s.project, before);
+                assert_eq!(s.history().0.len(), history);
+            } else {
+                assert_eq!(done["replaced"], 1, "{done}");
+                assert_eq!(s.project.clips.len(), 1);
+                assert!(matches!(s.project.clips[0].source, ClipSource::Audio { .. }));
+                assert_eq!(s.history().0.len(), history + 1);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn a_background_consolidation_survives_undoing_an_unrelated_clip() {
         let (mut s, dir) = saved_session("bounce-ordinary-undo");
         s.jobs.sliced = true;
