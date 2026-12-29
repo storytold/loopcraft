@@ -323,21 +323,22 @@ fn place(s: &mut Session, p: &Value, audio: loopcraft_dsp::AudioBuffer, name: &s
 fn places(s: &Session, p: &Value, chosen: &[Clip]) -> Option<Vec<bool>> {
     let clips = &s.project.clips;
     let mut used = vec![false; clips.len()];
-    // Prefer the exact slots picked by the user while they still hold the same clips.
-    if p.get("clips").is_some()
-        && let Ok(list) = crate::arrange::clip_list(s, p)
-    {
-        let originals = list.into_iter().filter(|&i| sounds(&clips[i]));
-        if originals.clone().map(|i| &clips[i]).eq(chosen) {
-            for i in originals {
-                used[i] = true;
-            }
-            return Some(used);
+    // Reserve every still-matching slot first. A moved clip must not take a twin's place.
+    let slots = p.get("clips").and_then(Value::as_array);
+    let mut moved = Vec::new();
+    for (n, clip) in chosen.iter().enumerate() {
+        if let Some(i) = slots.and_then(|list| list.get(n)).and_then(crate::commands::whole)
+            && clips.get(i) == Some(clip)
+            && !used[i]
+        {
+            used[i] = true;
+        } else {
+            moved.push(clip);
         }
     }
-    // Track and time selections come in playlist order. Wrap only when clips have moved in the list.
+    // Search once per remaining occurrence, wrapping when the playlist was reordered.
     let mut from = 0;
-    for clip in chosen {
+    for clip in moved {
         let at = (from..clips.len()).chain(0..from).find(|&i| !used[i] && clips[i] == *clip)?;
         used[at] = true;
         from = at + 1;
@@ -352,10 +353,18 @@ fn places(s: &Session, p: &Value, chosen: &[Clip]) -> Option<Vec<bool>> {
 /// In the background the clips are replaced when the render is done. Were they moved, changed or
 /// removed in the meantime, the audio is kept and the playlist left as it is.
 fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
+    let mut request;
+    let mut p = p;
     let chosen: Vec<Clip> = match expected(p)? {
         Some(expect) => expect,
         None if p.get("clips").is_some() => {
-            crate::arrange::clip_list(s, p)?.into_iter().filter_map(|i| s.project.clips.get(i)).filter(|c| sounds(c)).cloned().collect()
+            // Save the expanded, sounding selection alongside the clips. After an edit even one
+            // stale index can invalidate the whole list, and the groups may have changed too.
+            let slots: Vec<_> = crate::arrange::clip_list(s, p)?.into_iter().filter(|&i| sounds(&s.project.clips[i])).collect();
+            request = p.clone();
+            request["clips"] = json!(slots);
+            p = &request;
+            slots.into_iter().map(|i| s.project.clips[i].clone()).collect()
         }
         None => {
             let (track, span) = (index(p, "track", 0)?, tick(p, "start").zip(tick(p, "end")).filter(|(start, end)| end > start));
@@ -838,6 +847,33 @@ mod tests {
         assert_eq!(s.execute("playlist.removeClips", &json!({"clips": [1]})).unwrap()["removed"], 1);
         assert_eq!(s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap()["restored"], 1);
         assert_eq!(s.project.clips, [original]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn background_consolidation_keeps_the_unselected_twin_in_its_layer() {
+        let (mut s, dir) = saved_session("consolidate-shift");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        for start in [0, 24, 0, 48, 96] {
+            s.execute("playlist.addClip", &json!({"track": 0, "start": start, "len": 192})).unwrap();
+        }
+        assert_eq!(s.project.clips[0], s.project.clips[2]);
+        s.jobs.sliced = true;
+        let job = s.execute("playlist.consolidate", &json!({"clips": [2, 4], "background": true, "sample_rate": 8000, "effects": false})).unwrap();
+        assert!(job["job"].is_u64());
+
+        // Only the last chosen clip shifts. Slot 2 still belongs to the render, not its twin at 0.
+        s.execute("playlist.removeClip", &json!({"clip": 3})).unwrap();
+        let edited = s.project.clips.clone();
+        while s.jobs.busy() {
+            s.advance_jobs(1 << 20);
+        }
+        let done = s.jobs.finished.last().unwrap().result.clone().unwrap();
+        assert_eq!(done["replaced"], 2, "{done}");
+        assert_eq!(s.project.clips.len(), 3);
+        assert_eq!(s.project.clips[..2], edited[..2], "the unselected twin must stay before the distinct clip");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project.clips, edited);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
