@@ -559,9 +559,15 @@ pub struct Jobs {
     pub sliced: bool,
     /// Workers told to stop that may still be at it.
     stopping: Vec<JoinHandle<()>>,
+    /// Changes when the playlist may be a different arrangement, even if its clips are equal.
+    pub(crate) playlist_revision: u64,
 }
 
 impl Jobs {
+    pub(crate) fn playlist_changed(&mut self) {
+        self.playlist_revision = self.playlist_revision.wrapping_add(1);
+    }
+
     /// Whether a job is running.
     pub fn busy(&self) -> bool {
         !self.running.is_empty()

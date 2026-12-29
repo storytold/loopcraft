@@ -282,8 +282,12 @@ fn tail(p: &Value) -> f32 {
 fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &[Clip], effects: bool) -> Result<jobs::Output> {
     let span = chosen.iter().map(|c| c.start).min().zip(chosen.iter().map(Clip::end).max());
     let (start, end) = span.ok_or_else(|| Error::BadParam("there are no pattern or audio clips there to render".into()))?;
+    if p.get("job").and_then(Value::as_u64).is_some() && p.get("playlist_revision").and_then(Value::as_u64) != Some(s.jobs.playlist_revision) {
+        return Err(Error::BadParam("the arrangement changed while the clips were rendered: the playlist is left as it is".into()));
+    }
     let mut params = p.clone();
     params["expect"] = json!(chosen);
+    params["playlist_revision"] = json!(s.jobs.playlist_revision);
     jobs::run(s, &params, label, Some(id), |s| {
         let sample_rate = rate(p);
         let seconds = loopcraft_audio::song_secs(&s.project, f64::from(end)) - loopcraft_audio::song_secs(&s.project, f64::from(start));
@@ -930,6 +934,64 @@ mod tests {
         assert_eq!(s.project.clips[..2], edited[..2], "the unselected twin must stay before the distinct clip");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.project.clips, edited);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_background_bounce_does_not_replace_clips_in_another_arrangement() {
+        let cases = [
+            ("playlist.consolidate", "arrangement.select", json!({"arrangement": 1})),
+            ("playlist.freezeTrack", "arrangement.remove", json!({"arrangement": 0})),
+            ("playlist.consolidate", "edit.undo", json!({})),
+            ("playlist.freezeTrack", "arrangement.clone", json!({})),
+        ];
+        for (command, change, params) in cases {
+            let (mut s, dir) = saved_session("bounce-arrangement");
+            s.jobs.sliced = true;
+            s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+            for _ in 0..2 {
+                s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+            }
+            s.execute("arrangement.clone", &json!({})).unwrap();
+            s.execute("arrangement.select", &json!({"arrangement": 0})).unwrap();
+            let clips = s.project.clips.clone();
+            let start = s.execute(command, &json!({"track": 0, "clips": [0], "sample_rate": 8000, "background": true})).unwrap();
+            let id = start["job"].as_u64().unwrap();
+            s.execute(change, &params).unwrap();
+            assert_eq!(s.project.clips, clips, "{change} leaves identical clips in view");
+            if change == "arrangement.remove" {
+                assert_eq!(s.project.arrangement, 0, "the other arrangement took the same slot");
+            }
+            let before = s.project.clone();
+            let history = s.history().0.len();
+            while !s.jobs().is_empty() {
+                s.advance_jobs(1 << 20);
+            }
+            let finished = s.jobs.finished.iter().find(|j| j.id == id).unwrap();
+            assert!(matches!(&finished.result, Err(reason) if reason.contains("arrangement changed")), "{change}: {:?}", finished.result);
+            assert_eq!(s.project, before, "{change}");
+            assert_eq!(s.history().0.len(), history, "{change}");
+            assert!(!dir.exists(), "the refused bounce should not leave a file");
+        }
+    }
+
+    #[test]
+    fn a_background_consolidation_survives_undoing_an_unrelated_clip() {
+        let (mut s, dir) = saved_session("bounce-ordinary-undo");
+        s.jobs.sliced = true;
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+        s.execute("playlist.addClip", &json!({"track": 1, "start": 384})).unwrap();
+        let start = s.execute("playlist.consolidate", &json!({"clips": [0], "sample_rate": 8000, "background": true})).unwrap();
+        let id = start["job"].as_u64().unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        while !s.jobs().is_empty() {
+            s.advance_jobs(1 << 20);
+        }
+        let finished = s.jobs.finished.iter().find(|j| j.id == id).unwrap();
+        assert!(finished.result.is_ok(), "{:?}", finished.result);
+        assert_eq!(s.project.clips.len(), 1);
+        assert!(matches!(s.project.clips[0].source, ClipSource::Audio { .. }));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

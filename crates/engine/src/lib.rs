@@ -854,6 +854,10 @@ impl Session {
             self.view.arrange.armed = None;
             self.track_edits = self.track_edits.wrapping_add(1);
         }
+        // A script step can change which arrangement is current while keeping the same index and count.
+        if self.project.arrangement != p.arrangement || self.project.arrangements.len() != p.arrangements.len() || label == scripts::LABEL {
+            self.jobs.playlist_changed();
+        }
         self.controllers.retain_waiting(|target| routing::same_target(&self.project, &p, target));
         to.push((std::mem::replace(&mut self.project, p), label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids)));
         self.last_drag = None;

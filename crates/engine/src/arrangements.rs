@@ -50,6 +50,7 @@ fn insert(s: &mut Session, arrangement: Arrangement) -> Result<Value> {
     if s.project.arrangements.len() >= MAX_ARRANGEMENTS {
         return Err(Error::BadParam(format!("a project holds {MAX_ARRANGEMENTS} arrangements at most")));
     }
+    s.jobs.playlist_changed();
     let project = s.edit();
     let at = project.arrangement + 1;
     project.arrangements.insert(at, arrangement);
@@ -75,6 +76,7 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let i = place(s, p)?;
     if i != s.project.arrangement {
+        s.jobs.playlist_changed();
         s.edit().switch_arrangement(i);
     }
     Ok(json!({"arrangement": i}))
@@ -95,11 +97,12 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     if count < 2 {
         return Err(Error::BadParam("a project keeps one arrangement at least".into()));
     }
-    let project = s.edit();
     // The current one goes after the playlist has moved on to its neighbour.
-    if i == project.arrangement {
-        project.switch_arrangement(if i + 1 < count { i + 1 } else { i - 1 });
+    if i == s.project.arrangement {
+        s.jobs.playlist_changed();
+        s.edit().switch_arrangement(if i + 1 < count { i + 1 } else { i - 1 });
     }
+    let project = s.edit();
     project.arrangements.remove(i);
     if project.arrangement > i {
         project.arrangement -= 1;
