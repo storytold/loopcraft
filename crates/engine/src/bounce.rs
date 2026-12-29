@@ -286,7 +286,7 @@ fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &
     let mut params = p.clone();
     params["expect"] = json!(chosen);
     params["playlist_revision"] = json!(s.jobs.playlist_revision);
-    jobs::run(s, &params, label, Some(id), |s| {
+    let output = jobs::run(s, &params, label, Some(id), |s| {
         let sample_rate = rate(p);
         let seconds = loopcraft_audio::song_secs(&s.project, f64::from(end)) - loopcraft_audio::song_secs(&s.project, f64::from(start));
         crate::package::check_length(s, seconds + f64::from(tail(p)), sample_rate)?;
@@ -301,7 +301,11 @@ fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &
             }
         }
         Ok(RenderJob::audio(Source { project, bank: s.bank(), sample_rate, mode: PlayMode::Song, span: Some(Some((start, end))), tail: tail(p), seconds }))
-    })
+    })?;
+    if let Some(job) = output.value.get("job").and_then(Value::as_u64) {
+        s.jobs.watch_clips(job, ClipWatch::new(&s.project.clips, chosen));
+    }
+    Ok(output)
 }
 
 /// Keeps bounced `audio` as a file (`name`) and puts an audio clip of it at `start` on `track`,
@@ -330,8 +334,7 @@ struct ClipCopies<'a> {
     slots: Vec<usize>,
 }
 
-/// Remember a stack's slots if only some of its twins were selected, or its count otherwise.
-fn copies(s: &Session, chosen: &[Clip]) -> Vec<Value> {
+fn clip_copies<'a>(clips: &[Clip], chosen: &'a [Clip]) -> impl Iterator<Item = ClipCopies<'a>> {
     let mut stacks = BTreeMap::<_, Vec<ClipCopies<'_>>>::new();
     for clip in chosen {
         let stack = stacks.entry((clip.track, clip.start)).or_default();
@@ -341,20 +344,47 @@ fn copies(s: &Session, chosen: &[Clip]) -> Vec<Value> {
             stack.push(ClipCopies { clip, selected: 1, slots: Vec::new() });
         }
     }
-    for (slot, clip) in s.project.clips.iter().enumerate() {
+    for (slot, clip) in clips.iter().enumerate() {
         if let Some(stack) = stacks.get_mut(&(clip.track, clip.start))
             && let Some(count) = stack.iter_mut().find(|count| count.clip == clip)
         {
             count.slots.push(slot);
         }
     }
-    stacks.into_values().flatten().map(|count| if count.selected < count.slots.len() { json!(count.slots) } else { json!(count.slots.len()) }).collect()
+    stacks.into_values().flatten()
+}
+
+/// Remember a stack's slots if only some of its twins were selected, or its count otherwise.
+fn copies(s: &Session, chosen: &[Clip]) -> Vec<Value> {
+    clip_copies(&s.project.clips, chosen).map(|count| if count.selected < count.slots.len() { json!(count.slots) } else { json!(count.slots.len()) }).collect()
+}
+
+/// Follow matching occurrences between edits, even if the final playlist looks the same.
+pub(crate) struct ClipWatch {
+    chosen: Vec<Clip>,
+    counts: Vec<usize>,
+}
+
+impl ClipWatch {
+    fn new(clips: &[Clip], chosen: &[Clip]) -> Self {
+        Self { chosen: chosen.to_vec(), counts: clip_copies(clips, chosen).map(|count| count.slots.len()).collect() }
+    }
+
+    pub(crate) fn lost_copy(&mut self, clips: &[Clip]) -> bool {
+        let counts: Vec<_> = clip_copies(clips, &self.chosen).map(|count| count.slots.len()).collect();
+        let lost = self.counts.iter().zip(&counts).any(|(before, after)| after < before);
+        self.counts = counts;
+        lost
+    }
 }
 
 /// A mark for each playlist clip, one per chosen occurrence. The project can have been
 /// reordered during a background render, but one surviving copy cannot stand for two.
 fn places(s: &Session, p: &Value, chosen: &[Clip]) -> Option<Vec<bool>> {
     let clips = &s.project.clips;
+    if p.get("job").and_then(Value::as_u64).is_some() && p.get("clips_lost").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     // A changed set of slots makes a partial stack ambiguous, even if a twin now
     // sits at a selected index. Keep the render without replacing any clips.
     if let Some(before) = p.get("copies")
@@ -923,6 +953,46 @@ mod tests {
         assert!(done["warning"].is_string() && Path::new(done["path"].as_str().unwrap()).is_file(), "{done}");
         assert_eq!(*s.project, *edited);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recreating_a_selected_twin_during_consolidation_keeps_the_playlist() {
+        let add = || ("playlist.addClip", json!({"track": 0, "start": 0}));
+        let remove = || ("playlist.removeClip", json!({"clip": 0}));
+        let other = ("playlist.addClip", json!({"track": 1, "start": 384}));
+        for (edits, replaced) in [([remove(), add()], 0), ([add(), remove()], 0), ([other, ("playlist.removeClip", json!({"clip": 2}))], 1)] {
+            let (mut s, dir) = saved_session("bounce-recreated-twin");
+            s.jobs.sliced = true;
+            s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+            for _ in 0..2 {
+                s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+            }
+            let before = s.project.clone();
+            assert_eq!(before.clips[0], before.clips[1]);
+            let start = s.execute("playlist.consolidate", &json!({"clips": [0], "background": true, "sample_rate": 8000, "effects": false})).unwrap();
+            assert!(start["job"].is_u64());
+            for (id, params) in edits {
+                s.execute(id, &params).unwrap();
+            }
+            assert_eq!(s.project.clips, before.clips, "same clip values in the same slots");
+            let history = s.history().0.len();
+            while s.jobs.busy() {
+                s.advance_jobs(1 << 20);
+            }
+            let done = s.jobs.finished.last().unwrap().result.as_ref().unwrap();
+            assert_eq!(done["replaced"], replaced, "{done}");
+            assert!(Path::new(done["path"].as_str().unwrap()).is_file(), "{done}");
+            if replaced == 0 {
+                assert!(done["warning"].is_string(), "{done}");
+                assert_eq!(s.project, before);
+                assert_eq!(s.history().0.len(), history);
+            } else {
+                assert_eq!(s.project.clips[0], before.clips[1]);
+                assert!(matches!(s.project.clips[1].source, ClipSource::Audio { .. }));
+                assert_eq!(s.history().0.len(), history + 1);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

@@ -1003,6 +1003,7 @@ impl Session {
             self.project = before.clone();
         }
         if !Arc::ptr_eq(&before, &self.project) {
+            self.jobs.clips_changed(&before.clips, &self.project.clips);
             let (rack, mixer) = shown_in_panels(&before, &self.project);
             self.revision += 1;
             if rack {
