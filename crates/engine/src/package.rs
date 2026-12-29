@@ -13,7 +13,7 @@ use loopcraft_project::{ClipSource, Plugin, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, flag, no_history, num, path_of};
+use crate::commands::{Command, cmd, flag, no_history, path_of};
 use crate::jobs::{self, Part, RenderJob, Source};
 use crate::unpack::Unpack;
 use crate::{Error, Result, Session};
@@ -206,12 +206,19 @@ impl RenderOptions {
         self.tail_mode = choice(p, "tail_mode", self.tail_mode)?;
         self.split = choice(p, "split", self.split)?;
         self.channels = choice(p, "channels", self.channels)?;
-        self.sample_rate = num(p, "sample_rate").map_or(self.sample_rate, |r| r.clamp(8000.0, 384_000.0) as u32);
-        self.tail = num(p, "tail").map_or(self.tail, |t| t.clamp(0.0, 60.0) as f32);
-        self.bits = num(p, "bits").map_or(self.bits, |b| b as u8);
-        self.bitrate = num(p, "bitrate").map_or(self.bitrate, |b| b as u32);
+        // A number given as anything else is refused rather than exported at the default.
+        let number = |key: &str| match p.get(key).filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(v) => v.as_f64().map(Some).ok_or_else(|| Error::BadParam(format!("'{key}' must be a number, not {v}"))),
+        };
+        self.sample_rate = number("sample_rate")?.map_or(self.sample_rate, |r| r.clamp(8000.0, 384_000.0) as u32);
+        self.tail = number("tail")?.map_or(self.tail, |t| t.clamp(0.0, 60.0) as f32);
+        self.bits = number("bits")?.map_or(self.bits, |b| b as u8);
+        self.bitrate = number("bitrate")?.map_or(self.bitrate, |b| b as u32);
         self.dither = flag(p, "dither")?.unwrap_or(self.dither);
-        self.include_master = choice(p, "include_master", self.include_master)?;
+        if p.get("include_master").is_some_and(|v| !v.is_null()) {
+            self.include_master = flag(p, "include_master")?.unwrap_or(self.include_master);
+        }
         self.master_fx = flag(p, "master_fx")?.unwrap_or(self.master_fx);
         self.insert_fx = flag(p, "insert_fx")?.unwrap_or(self.insert_fx);
         self.expand = flag(p, "expand")?.unwrap_or(self.expand);
@@ -468,11 +475,15 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     if Path::new(&path).extension().is_none() {
         path += ".zip";
     }
+    // What the plugins' own editors changed since they loaded, as Save keeps it, in a copy: the
+    // open project is not edited (no undo step, no unsaved work).
     let mut project = (*s.project).clone();
+    let (_, too_large) = s.with_renderer(|r| r.hosts()).store_or_name(&mut project);
     let mut entries: Vec<(String, Vec<u8>)> = vec![(PROJECT_ENTRY.to_string(), Vec::new())];
     // original path → packaged name: a sample several channels share is packed once.
     let mut packed = std::collections::HashMap::<String, String>::new();
-    let mut warnings = Vec::new();
+    // A plugin whose state is more than a project keeps goes with the one it kept last.
+    let mut warnings = crate::hosting::too_large_warnings(&project, &too_large, "package");
     for sample in samplers(&mut project) {
         if let Some(name) = packed.get(sample.as_str()) {
             sample.clone_from(name);
@@ -552,7 +563,7 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
     let bytes = read_package(Path::new(path), limit).map_err(|e| io(&e))?;
     let mut archive = zip::open_validated(&bytes).map_err(|e| io(&e))?;
     let json = archive.read(PROJECT_ENTRY).map_err(|e| io(&e))?.ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?;
-    let mut project: Project = serde_json::from_slice(&json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
+    let mut project = Project::from_json(&json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
     drop(json);
     let stem = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("package");
     let mut unpack: Option<Unpack> = None;
@@ -1990,6 +2001,15 @@ mod tests {
     }
 
     #[test]
+    fn the_full_mix_beside_the_stems_is_switched_like_the_other_options() {
+        for (given, on) in [(json!(0), false), (json!("false"), false), (json!(1), true), (json!("true"), true), (json!(null), true)] {
+            let options = RenderOptions::default().with(&json!({"include_master": given})).unwrap();
+            assert_eq!(options.include_master, on, "{given}");
+        }
+        assert!(RenderOptions::default().with(&json!({"include_master": "no thanks"})).is_err());
+    }
+
+    #[test]
     fn bad_options_are_refused_and_write_nothing() {
         let (mut s, dir) = demo();
         let path = dir.join("bad").to_str().unwrap().to_string();
@@ -2016,6 +2036,11 @@ mod tests {
             ("file.export", json!({"normalize": "loud"})),
             ("file.export", json!({"channels": "surround"})),
             ("file.export", json!({"format": "midi", "mode": "loop"})),
+            // A number given as anything else is refused, not exported at the default.
+            ("file.export", json!({"bits": "16"})),
+            ("file.export", json!({"sample_rate": "32000"})),
+            ("file.exportMp3", json!({"bitrate": "320"})),
+            ("file.export", json!({"tail": true})),
         ] {
             let mut p = options.clone();
             p["path"] = json!(path);
@@ -2049,5 +2074,100 @@ mod tests {
         run(&mut s, "file.export", json!({"path": mid, "format": "midi", "mode": "pattern"}));
         assert!(std::fs::read(&mid).unwrap().starts_with(b"MThd"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_layered_channel_is_heard_in_a_channel_stem_export() {
+        let mut s = Session::default();
+        let dir = temp("layer-stems");
+        // A layer parent that makes no sound itself (a sampler with no sample), playing a synth under it.
+        run(&mut s, "channel.add", json!({"kind": "sampler", "name": "Layer"}));
+        let parent = s.project.channels.len() - 1;
+        run(&mut s, "channel.add", json!({"kind": "triple-osc", "name": "Pad"}));
+        let child = s.project.channels.len() - 1;
+        run(&mut s, "channel.layer", json!({"channel": parent, "children": [child]}));
+        run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 60, "len": 96}));
+        let options = json!({"mode": "pattern", "tail_mode": "cut", "sample_rate": 22050});
+        let mix = export(&mut s, "file.export", &dir.join("mix.wav"), std::slice::from_ref(&options));
+        assert!(mix["peak"].as_f64().unwrap() > 0.01, "the mix has the pad: {mix}");
+        let stems = export(&mut s, "file.export", &dir.join("stems"), &[options, json!({"split": "channels"})]);
+        let files = stems["files"].as_array().unwrap();
+        assert!(!files.is_empty(), "the pad heard in the mix is in no stem: {stems}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Channel stems add up to the mix when layers play channels: each sound is in one file, once.
+    #[test]
+    fn channel_stems_of_layers_add_up_to_the_mix() {
+        let synth = |s: &mut Session, name: &str| {
+            run(s, "channel.add", json!({"kind": "triple-osc", "name": name}));
+            s.project.channels.len() - 1
+        };
+        let holder = |s: &mut Session, name: &str| {
+            run(s, "channel.add", json!({"kind": "sampler", "name": name}));
+            s.project.channels.len() - 1
+        };
+        let note = |s: &mut Session, channel: usize, start: u32, key: u8| {
+            run(s, "note.add", json!({"channel": channel, "start": start, "key": key, "len": 96}));
+        };
+        let layer = |s: &mut Session, parent: usize, children: &[usize]| {
+            run(s, "channel.layer", json!({"channel": parent, "children": children}));
+        };
+        // A child with notes of its own: its notes in its file, the parent's through it in the parent's.
+        let own_notes = |s: &mut Session| {
+            let (parent, child) = (holder(s, "Layer"), synth(s, "Pad"));
+            layer(s, parent, &[child]);
+            note(s, parent, 0, 60);
+            note(s, child, 192, 67);
+        };
+        // A layer inside a layer: the top channel's notes reach the synth two levels down.
+        let nested = |s: &mut Session| {
+            let (top, middle, child) = (holder(s, "Top"), holder(s, "Middle"), synth(s, "Pad"));
+            layer(s, top, &[middle]);
+            layer(s, middle, &[child]);
+            note(s, top, 0, 60);
+        };
+        // A child the user muted stays silent in every file; its unmuted sibling sounds.
+        let muted = |s: &mut Session| {
+            let (parent, quiet, loud) = (holder(s, "Layer"), synth(s, "Quiet"), synth(s, "Loud"));
+            layer(s, parent, &[quiet, loud]);
+            note(s, parent, 0, 60);
+            run(s, "channel.set", json!({"channel": quiet, "muted": true}));
+        };
+        // A child whose own notes make the pattern longer: the parent's stem keeps that length, so the
+        // release of the parent's long note through the child is not cut at the end of the first bar.
+        let longer = |s: &mut Session| {
+            let (parent, child) = (holder(s, "Layer"), synth(s, "Pad"));
+            layer(s, parent, &[child]);
+            run(s, "note.add", json!({"channel": parent, "start": 0, "key": 60, "len": 372}));
+            note(s, child, 768, 67);
+        };
+        let cases: [(&str, &dyn Fn(&mut Session)); 4] = [("own-notes", &own_notes), ("nested", &nested), ("muted", &muted), ("longer", &longer)];
+        for (name, build) in cases {
+            let mut s = Session::default();
+            build(&mut s);
+            // Without effects mixing is a sum, so the stems add up to the mix exactly.
+            let mut project = (*s.project).clone();
+            project.mixer.iter_mut().for_each(|insert| insert.effects.clear());
+            s.replace_project(project, None);
+            let dir = temp(&format!("layer-sum-{name}"));
+            let options = json!({"mode": "pattern", "tail_mode": "cut", "sample_rate": 22050, "bits": 32});
+            export(&mut s, "file.export", &dir.join("mix.wav"), std::slice::from_ref(&options));
+            let mix = read(dir.join("mix.wav").to_str().unwrap());
+            let stems = export(&mut s, "file.export", &dir.join("stems"), &[options, json!({"split": "channels"})]);
+            let mut sum = mix.channels.iter().map(|c| vec![0.0f32; c.len()]).collect::<Vec<_>>();
+            for file in stems["files"].as_array().unwrap() {
+                let stem = read(file.as_str().unwrap());
+                let lengths = (stem.channels.first().map(Vec::len), mix.channels.first().map(Vec::len));
+                assert_eq!(lengths.0, lengths.1, "{name}: {file} is not as long as the mix");
+                for (total, side) in sum.iter_mut().zip(&stem.channels) {
+                    total.iter_mut().zip(side).for_each(|(t, x)| *t += x);
+                }
+            }
+            let peak = mix.channels.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+            let off = sum.iter().flatten().zip(mix.channels.iter().flatten()).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(peak > 0.01 && off < peak * 1e-3, "{name}: the stems differ from the mix by {off} (peak {peak}): {stems}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

@@ -8,6 +8,7 @@
 //! clips paint their audio with [`waveform_from`] over [`peak_columns`], kept by [`kept_peaks`].
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -48,20 +49,33 @@ const Q_WHEEL_OCTAVE: f32 = 120.0;
 /// A 96th of an octave: the spectrum shows the loudest bin this near each frequency where the bins crowd.
 const NEAR: f64 = 1.007_246;
 
-/// The lowest and highest sample of `buf`'s first channel in each of `columns` equal columns: the min/max picture of a
-/// waveform, one column a point.
-pub(crate) fn peak_columns(buf: &AudioBuffer, columns: usize) -> Vec<(f32, f32)> {
-    let samples = buf.channels.first().map_or(&[][..], Vec::as_slice);
-    let per = (samples.len() / columns.max(1)).max(1);
+/// The lowest and highest sample of `buf`'s `channel`, over its `frames`, in each of `columns` equal columns: the
+/// min/max picture of a waveform, one column a point.
+pub(crate) fn peak_columns(buf: &AudioBuffer, (channel, frames): (usize, Range<usize>), columns: usize) -> Vec<(f32, f32)> {
+    let samples = buf.channels.get(channel).and_then(|c| c.get(frames)).unwrap_or_default();
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let columns = columns.max(1);
+    // The columns share the whole sample out: of one with fewer samples than columns, each shows the sample it lies on.
+    let edge = |i: usize| (i as u64 * samples.len() as u64 / columns as u64) as usize;
     let column = |chunk: &[f32]| chunk.iter().fold((0.0f32, 0.0f32), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
-    samples.chunks(per).take(columns.max(1)).map(column).collect()
+    (0..columns).map(|i| column(samples.get(edge(i)..edge(i + 1).max(edge(i) + 1)).unwrap_or_default())).collect()
 }
 
-/// The [`peak_columns`] of the sample the project names `name` (`buf`, at the session's `revision` of it), kept in the
-/// framework's derived store under `id`: made when the sample is first shown at a width, then again only when the
-/// sample or the width changes. A sample is known by its name and its revision, never by its address.
-pub(crate) fn kept_peaks(ctx: &egui::Context, id: egui::Id, (name, revision): (&str, u64), buf: &AudioBuffer, columns: usize) -> Arc<Vec<(f32, f32)>> {
-    derived(ctx, id, &(name, revision, columns), || peak_columns(buf, columns))
+/// The [`peak_columns`] of the `part` (channel and frames) of the sample the project names `name` (`buf`, at the
+/// session's `revision` of it), kept in the framework's derived store under `id`: made when the sample is first shown
+/// at a width, then again only when the sample, the part or the width changes. A sample is known by its name and its
+/// revision, never by its address.
+pub(crate) fn kept_peaks(
+    ctx: &egui::Context,
+    id: egui::Id,
+    (name, revision): (&str, u64),
+    part: (usize, Range<usize>),
+    buf: &AudioBuffer,
+    columns: usize,
+) -> Arc<Vec<(f32, f32)>> {
+    derived(ctx, id, &(name, revision, part.clone(), columns), || peak_columns(buf, part, columns))
 }
 
 /// Paints `peaks` as a waveform across `rect`, a column a point from the left edge, or from the right edge back when
@@ -69,12 +83,41 @@ pub(crate) fn kept_peaks(ctx: &egui::Context, id: egui::Id, (name, revision): (&
 /// painter's clip are skipped.
 pub(crate) fn waveform_from(cx: &ContentPainterCx<'_>, rect: Rect, peaks: &[(f32, f32)], mirrored: bool) {
     let seen = cx.painter.clip_rect().x_range().expand(1.0);
-    let y = |v: f32| rect.center().y - v.clamp(-1.0, 1.0) * rect.height() / 2.0;
-    let stroke = Stroke::new(cx.stroke_width(StrokeWidth::Thin), cx.ink());
-    cx.painter.extend(peaks.iter().enumerate().filter_map(|(x, (lo, hi))| {
+    let line = column(cx, rect);
+    cx.painter.extend(peaks.iter().enumerate().filter_map(|(x, peak)| {
         let px = if mirrored { rect.right() - 1.0 - x as f32 } else { rect.left() + x as f32 };
-        seen.contains(px).then(|| Shape::line_segment([pos2(px, y(*hi) - 0.5), pos2(px, y(*lo) + 0.5)], stroke))
+        seen.contains(px).then(|| line(px, *peak))
     }));
+}
+
+/// Paints across `rect` what a player that does not go straight through a sample plays of it, whose [`waveform_from`]
+/// has `peaks`: `at` says where in the sample (0 to 1) it is so many points from the left edge, and at what level (two
+/// places where it crosses from one to the other), or that it is silent there. Only what the painter's clip shows is
+/// asked for.
+pub(crate) fn waveform_along(cx: &ContentPainterCx<'_>, rect: Rect, peaks: &[(f32, f32)], at: impl Fn(f32) -> Option<[(f32, f32); 2]>) {
+    let seen = cx.painter.clip_rect().x_range().intersection(rect.x_range());
+    let (from, to) = ((seen.min - rect.left()).floor() as usize, (seen.max - rect.left()).ceil() as usize);
+    let line = column(cx, rect);
+    cx.painter.extend((from..to).filter_map(|x| Some(line(rect.left() + x as f32, heard_peak(peaks, at(x as f32 + 0.5)?)?))));
+}
+
+/// The lowest and highest level of the two places of a sample `heard` together (each where it is, 0 to 1, and at what
+/// level), of which `peaks` are the columns; `None` for no sample.
+pub(crate) fn heard_peak(peaks: &[(f32, f32)], heard: [(f32, f32); 2]) -> Option<(f32, f32)> {
+    let last = peaks.len().checked_sub(1)?;
+    let mut sum = (0.0, 0.0);
+    for (at, level) in heard {
+        let (low, high) = peaks.get(((at * peaks.len() as f32) as usize).min(last))?;
+        sum = (sum.0 + low * level, sum.1 + high * level);
+    }
+    Some(sum)
+}
+
+/// One column of a waveform across `rect`: its x and its lowest and highest level.
+fn column(cx: &ContentPainterCx<'_>, rect: Rect) -> impl Fn(f32, (f32, f32)) -> Shape {
+    let y = move |v: f32| rect.center().y - v.clamp(-1.0, 1.0) * rect.height() / 2.0;
+    let stroke = Stroke::new(cx.stroke_width(StrokeWidth::Thin), cx.ink());
+    move |px, (lo, hi)| Shape::line_segment([pos2(px, y(hi) - 0.5), pos2(px, y(lo) + 0.5)], stroke)
 }
 
 /// The sample well of an instrument that plays a file: the sampler's waveform with its trim, loop and crossfade and
@@ -414,7 +457,7 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, plugin: &Plugin, buf
     let secs = seconds(buf).max(1e-3);
     let width = ui.available_width().max(1.0);
     let sample = (well.file, app.session.sample_revision(well.file));
-    let peaks = kept_peaks(ui.ctx(), ui.scope_id().with((well.key.as_str(), "peaks")), sample, buf, width as usize);
+    let peaks = kept_peaks(ui.ctx(), ui.scope_id().with((well.key.as_str(), "peaks")), sample, (0, 0..buf.frames()), buf, width as usize);
     let at = |share: f64| Tick::from_seconds_f64(share.clamp(0.0, 1.0) * secs);
     // What the trim leaves out is shaded at either end; what plays shows clear.
     let trimmed = well.trim.into_iter().flat_map(|(from, to)| [(0.0, f64::from(from)), (f64::from(to), 1.0)]).filter(|(from, to)| from < to);
