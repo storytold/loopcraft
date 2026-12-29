@@ -581,7 +581,7 @@ fn make_backup(
     }
     let dir = backup_folder().ok_or("no user data folder to keep backups in")?;
     let project_id = identity(path);
-    let project: String = Path::new(&project_id).file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_default().chars().take(MAX_STEM).collect();
+    let project: String = Path::new(path).file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_default().chars().take(MAX_STEM).collect();
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(&dir).map_err(io)?;
     // Written in full under a name nothing lists, then published: no backup is ever seen half-written.
@@ -603,6 +603,10 @@ fn make_backup(
     // Known by what it is before it is published: anyone may save over it from then on.
     let published = write(&part).and_then(|()| {
         let made = print(&part).ok_or_else(|| std::io::Error::other("the file system does not tell when a file was written"))?;
+        // Two aliases can use different labels at once. Reserve their next sequence
+        // by project identity and release the lock before updating the ownership list.
+        let key = filename_hash(&project_id.to_lowercase());
+        let _turn = lock_in(&own_saving_folder()?, &format!("{SAVING}backup-{key:016x}{LOCK}"), 25, "another LoopCraft is naming this project's backup")?;
         publish(&dir, &project, &project_id, &part, saved).map(|name| (name, made))
     });
     let _ = std::fs::remove_file(&part);
@@ -1570,10 +1574,10 @@ pub(crate) mod tests {
         let third = save(&alias, b"third");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "earlier");
         assert!(made_in(&backups).unwrap().iter().any(|kept| kept.name == third.name));
-        for (kept, seq, contents) in [(&second, 4, b"second".as_slice()), (&third, 5, b"third".as_slice())] {
+        for (kept, label, seq, contents) in [(&second, &title, 4, b"second".as_slice()), (&third, &alias_title, 5, b"third".as_slice())] {
             let listed = parse(&kept.name).unwrap();
             assert_eq!(listed.seq, seq);
-            assert_eq!(listed.project, backup_label(&title, seq).as_ref());
+            assert_eq!(listed.project, backup_label(label, seq).as_ref());
             assert!(kept.name.len() <= 255);
             assert_eq!(std::fs::read(backups.join(&kept.name)).unwrap(), contents);
         }
@@ -1589,6 +1593,44 @@ pub(crate) mod tests {
             std::fs::remove_file(path).unwrap();
         }
         std::fs::remove_dir(backups).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn backups_keep_the_opened_short_name_through_an_alias(s: &mut Session) {
+        let source = data_folder().unwrap();
+        let (folder, keep) = prefs::with(|p| (p.workspace.backup_folder.clone(), p.workspace.backups_keep));
+        let dir = source.join("backup-short-alias");
+        std::fs::create_dir(&dir).unwrap();
+        run(s, "options.set", json!({"backup_folder": dir, "backups_keep": 2}));
+        let file = source.join("Master.loopproj");
+        let alias = source.join("Session.loopproj");
+        std::fs::write(&file, b"project").unwrap();
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        let save = |path: &Path, bytes: &[u8]| {
+            let kept = make_backup(path.to_str().unwrap(), Some(36), |part| std::fs::write(part, bytes)).unwrap().unwrap().0;
+            assert!(drop_old_backups(&kept).unwrap());
+            kept
+        };
+
+        let first = save(&alias, b"first");
+        let direct = save(&file, b"second");
+        let reopened = save(&alias, b"third");
+        let project = identity(file.to_str().unwrap());
+        for (kept, label, seq) in [(&first, "Session", 0), (&direct, "Master", 1), (&reopened, "Session", 2)] {
+            let entry = parse(&kept.name).unwrap();
+            assert_eq!((entry.project.as_str(), entry.seq), (label, seq));
+            assert_eq!(kept.project, project);
+        }
+        assert!(!dir.join(&first.name).exists());
+        assert_eq!(std::fs::read(dir.join(&direct.name)).unwrap(), b"second");
+        assert_eq!(std::fs::read(dir.join(&reopened.name)).unwrap(), b"third");
+        assert_eq!(made_in(&dir).unwrap().len(), 2);
+
+        run(s, "options.set", json!({"backup_folder": folder, "backups_keep": keep}));
+        for item in [dir.join(direct.name), dir.join(reopened.name), dir.join(MADE), dir.join(TURN), alias, file] {
+            std::fs::remove_file(item).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// Another LoopCraft with the same project may make and drop backups while a save is under way,
@@ -2017,6 +2059,9 @@ pub(crate) mod tests {
         long_backup_labels_distinguish_projects_with_the_same_prefix();
         a_legacy_backup_prefix_only_counts_for_its_project();
         #[cfg(unix)]
-        backups_of_a_long_name_keep_their_order_through_an_alias(s);
+        {
+            backups_of_a_long_name_keep_their_order_through_an_alias(s);
+            backups_keep_the_opened_short_name_through_an_alias(s);
+        }
     }
 }
