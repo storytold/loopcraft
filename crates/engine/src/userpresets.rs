@@ -86,14 +86,14 @@ pub fn of(kind: PluginKind) -> Vec<String> {
     all().into_iter().filter(|(of, _)| *of == kind).map(|(_, name)| name).collect()
 }
 
-/// Check the disk when confirming a save. The browser may predate a file copied into the folder.
+/// Finds an unambiguous preset by name on disk, even if the browser listing is older.
 pub fn find(kind: PluginKind, name: &str) -> Option<String> {
     previous(kind, name.trim()).ok().flatten()
 }
 
 /// Checks the destination for the save dialog. Only a successful scan can verify a new name.
 pub fn would_replace(kind: PluginKind, name: &str) -> Result<bool> {
-    previous(kind, name).map(|old| old.is_some())
+    save_target(kind, name, &file(kind, name)?).map(|old| old.is_some())
 }
 
 fn changed() {
@@ -152,6 +152,18 @@ fn io(path: &std::path::Path) -> impl Fn(std::io::Error) -> Error + '_ {
 /// just this plugin on disk so a retry sees the repair and never chooses between two copies.
 fn previous(kind: PluginKind, name: &str) -> Result<Option<String>> {
     existing(kind, name, false)
+}
+
+/// A volume may treat names as aliases even when our ASCII comparison does not.
+fn save_target(kind: PluginKind, name: &str, path: &Path) -> Result<Option<String>> {
+    if let Some(previous) = previous(kind, name)? {
+        return Ok(Some(previous));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok((!meta.is_dir()).then(|| name.trim().to_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io(path)(e)),
+    }
 }
 
 /// Operations on an existing preset can use its exact spelling to distinguish two files.
@@ -224,7 +236,7 @@ fn save_with(s: &mut Session, p: &Value, write: impl FnOnce(&Path, &[u8], bool) 
         std::fs::create_dir_all(dir).map_err(io(&path))?;
     }
     let _lock = mutation_lock(kind)?;
-    let replaced = previous(kind, name)?;
+    let replaced = save_target(kind, name, &path)?;
     if flag(p, "replace")? == Some(false) && replaced.is_some() {
         return Err(Error::BadParam(format!("A preset called '{name}' now exists. Confirm replacement before saving.")));
     }
@@ -415,6 +427,26 @@ mod tests {
         assert_eq!(run(&mut s, "preset.save", json!({"name": "my harp"})).unwrap()["replaced"], true);
         assert_eq!(of(PluginKind::Pluck), ["my harp"]);
         assert_ne!(std::fs::read(&target).unwrap(), before);
+        // Follow the filesystem for Unicode aliases outside our ASCII comparison.
+        run(&mut s, "preset.save", json!({"name": "Écho"})).unwrap();
+        let accented = pluck.join("Écho.json");
+        let lower = pluck.join("écho.json");
+        let before = std::fs::read(&accented).unwrap();
+        let aliases = lower.exists();
+        assert_eq!(would_replace(PluginKind::Pluck, "écho").unwrap(), aliases);
+        s.execute("channel.param", &json!({"param": "decay", "value": 0.75})).unwrap();
+        let unconfirmed = run(&mut s, "preset.save", json!({"name": "écho", "replace": false}));
+        if aliases {
+            assert!(matches!(unconfirmed, Err(Error::BadParam(_))));
+            assert_eq!(std::fs::read(&accented).unwrap(), before);
+            assert_eq!(run(&mut s, "preset.save", json!({"name": "écho", "replace": true})).unwrap()["replaced"], true);
+            assert_eq!(std::fs::read(&accented).unwrap(), std::fs::read(&lower).unwrap());
+        } else {
+            assert_eq!(unconfirmed.unwrap()["replaced"], false);
+            assert_eq!(std::fs::read(&accented).unwrap(), before);
+        }
+        assert_ne!(std::fs::read(&lower).unwrap(), before);
+
         s.execute("mixer.addEffect", &json!({"insert": 1, "kind": "tuner"})).unwrap();
         run(&mut s, "preset.save", json!({"insert": 1, "slot": 0, "name": "Baroque"})).unwrap();
         assert_eq!(find(PluginKind::Tuner, "baroque").as_deref(), Some("Baroque"));
