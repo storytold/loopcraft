@@ -446,6 +446,12 @@ mod tests {
             assert_eq!(std::fs::read(&accented).unwrap(), before);
         }
         assert_ne!(std::fs::read(&lower).unwrap(), before);
+        // Leave the original fixture for the listing and rename checks below.
+        std::fs::remove_file(lower).unwrap();
+        if !aliases {
+            std::fs::remove_file(accented).unwrap();
+        }
+        changed();
 
         s.execute("mixer.addEffect", &json!({"insert": 1, "kind": "tuner"})).unwrap();
         run(&mut s, "preset.save", json!({"insert": 1, "slot": 0, "name": "Baroque"})).unwrap();
