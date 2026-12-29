@@ -9,6 +9,7 @@
 //! modification time, as the file system reports it. Only the backups LoopCraft lists as made for a
 //! project file ([`MADE`]) count against its limit, so nothing else is ever removed.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -460,8 +461,12 @@ const LOCK: &str = ".lock";
 /// case folded (FNV-1a, the same in every build).
 fn saving_lock(file: &Path) -> String {
     let key = real(file).to_string_lossy().to_lowercase();
-    let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let hash = filename_hash(&key);
     format!("{SAVING}{hash:016x}{LOCK}")
+}
+
+fn filename_hash(name: &str) -> u64 {
+    name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// The turn to save a project over `file`, backups kept or not, or why there is none; waited for a few
@@ -671,12 +676,22 @@ fn take_back(kept: &Made) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Leave the date and number intact on filesystems with a 255-byte name limit. A project
-/// can fit by itself and still leave too little room for the stamp, or for the second copy.
-fn backup_label(project: &str, seq: u64) -> &str {
-    // Two separators (the space and dot), and for a numbered copy another space and its digits.
+/// Room for the label after the date, extension, optional number and their separators.
+fn backup_label_room(seq: u64) -> usize {
     let number = if seq == 0 { 0 } else { 2 + seq.ilog10() as usize };
-    &project[..project.floor_char_boundary(255 - STAMP - PROJECT_EXTENSION.len() - 2 - number)]
+    255 - STAMP - PROJECT_EXTENSION.len() - 2 - number
+}
+
+/// Keep a short identifier when cutting the title so two long projects with the same
+/// prefix can still be told apart in the restore list.
+fn backup_label(project: &str, seq: u64) -> Cow<'_, str> {
+    let room = backup_label_room(seq);
+    if project.len() <= room {
+        return Cow::Borrowed(project);
+    }
+    let tag = format!("-{:016x}", filename_hash(project));
+    let end = project.floor_char_boundary(room - tag.len());
+    Cow::Owned(format!("{}{tag}", &project[..end]))
 }
 
 /// Gives the written `part` its backup name: `<project> <stamp>`, numbered after every version of
@@ -685,7 +700,13 @@ fn publish(dir: &Path, project: &str, part: &Path, saved: Option<u64>) -> std::i
     let saved = stamp(saved.unwrap_or_else(|| written(part)));
     let after = backups()
         .into_iter()
-        .filter(|b| b.saved == saved && (b.project == project || b.project == backup_label(project, b.seq)))
+        .filter(|b| {
+            if b.saved != saved {
+                return false;
+            }
+            let old = &project[..project.floor_char_boundary(backup_label_room(b.seq))];
+            b.project == project || b.project == old || b.project == backup_label(project, b.seq).as_ref()
+        })
         .map(|b| b.seq.saturating_add(1))
         .max()
         .unwrap_or(0);
@@ -1430,8 +1451,6 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Another LoopCraft with the same project may make and drop backups while a save is under way,
-    /// and what a save keeps, drops or takes back is only what is still its own.
     fn long_names_leave_room_for_the_time_and_number_of_each_backup() {
         let dir = backup_folder().unwrap();
         for count in [75, 80] {
@@ -1445,7 +1464,7 @@ pub(crate) mod tests {
                 assert!(kept.name.len() <= 255);
                 let entry = parse(&kept.name).unwrap();
                 assert_eq!(entry.seq, seq);
-                assert!(!entry.project.is_empty() && title.starts_with(&entry.project));
+                assert_eq!(entry.project, backup_label(&title, seq).as_ref());
                 if count == 75 && seq == 0 {
                     assert_eq!(entry.project, title, "a name that fits stays whole");
                 }
@@ -1455,6 +1474,30 @@ pub(crate) mod tests {
         }
     }
 
+    fn long_backup_labels_distinguish_projects_with_the_same_prefix() {
+        let common = "界".repeat(76);
+        let dir = backup_folder().unwrap();
+        let a = format!("{common}-one");
+        let b = format!("{common}-two");
+        let save = |name: &str, bytes: &[u8]| {
+            let path = format!("{name}.{PROJECT_EXTENSION}");
+            assert!(path.len() <= 255);
+            make_backup(&path, Some(0), |part| std::fs::write(part, bytes)).unwrap().unwrap().0
+        };
+        let first = save(&a, b"one");
+        let second = save(&b, b"two");
+        let before = parse(&first.name).unwrap();
+        let after = parse(&second.name).unwrap();
+        assert_eq!(before.saved, after.saved);
+        assert_ne!(before.project, after.project);
+        for (kept, contents) in [(&first, b"one"), (&second, b"two")] {
+            assert_eq!(std::fs::read(dir.join(&kept.name)).unwrap().as_slice(), contents);
+            take_back(kept).unwrap();
+        }
+    }
+
+    /// Another LoopCraft with the same project may make and drop backups while a save is under way,
+    /// and what a save keeps, drops or takes back is only what is still its own.
     fn two_sessions_share_the_backups(s: &mut Session) {
         let folder = backup_folder().unwrap();
         let file = data_folder().unwrap().join("shared-test.loopproj");
@@ -1876,5 +1919,6 @@ pub(crate) mod tests {
         failed_save_leaves_the_backups(s);
         two_sessions_share_the_backups(s);
         long_names_leave_room_for_the_time_and_number_of_each_backup();
+        long_backup_labels_distinguish_projects_with_the_same_prefix();
     }
 }
