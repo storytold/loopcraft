@@ -318,10 +318,36 @@ fn place(s: &mut Session, p: &Value, audio: loopcraft_dsp::AudioBuffer, name: &s
     Ok(placed)
 }
 
+/// Count the copies of each distinct selected clip, including twins outside the selection.
+/// Clips have no persistent identity. A changed count makes replacing a twin ambiguous.
+fn copies(s: &Session, chosen: &[Clip]) -> Vec<usize> {
+    // Only compare clips that start in the same place, and count a stack of twins just once.
+    let mut stacks: std::collections::BTreeMap<_, Vec<(&Clip, usize)>> = std::collections::BTreeMap::new();
+    for clip in chosen {
+        let stack = stacks.entry((clip.track, clip.start)).or_default();
+        if !stack.iter().any(|(seen, _)| *seen == clip) {
+            stack.push((clip, 0));
+        }
+    }
+    for clip in &s.project.clips {
+        if let Some(stack) = stacks.get_mut(&(clip.track, clip.start))
+            && let Some((_, count)) = stack.iter_mut().find(|(seen, _)| *seen == clip)
+        {
+            *count += 1;
+        }
+    }
+    stacks.into_values().flatten().map(|(_, count)| count).collect()
+}
+
 /// A mark for each playlist clip, one per chosen occurrence. The project can have been
 /// reordered during a background render, but one surviving copy cannot stand for two.
 fn places(s: &Session, p: &Value, chosen: &[Clip]) -> Option<Vec<bool>> {
     let clips = &s.project.clips;
+    if let Some(before) = p.get("copies")
+        && *before != json!(copies(s, chosen))
+    {
+        return None;
+    }
     let mut used = vec![false; clips.len()];
     // Reserve every still-matching slot first. A moved clip must not take a twin's place.
     let slots = p.get("clips").and_then(Value::as_array);
@@ -363,8 +389,14 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
             let slots: Vec<_> = crate::arrange::clip_list(s, p)?.into_iter().filter(|&i| sounds(&s.project.clips[i])).collect();
             request = p.clone();
             request["clips"] = json!(slots);
+            let selected: Vec<_> = slots.into_iter().map(|i| s.project.clips[i].clone()).collect();
+            // A track or span includes all identical clips. Only an explicit list can leave a
+            // spare twin behind that might stand in for a deleted selection at job completion.
+            if flag(p, "background")? == Some(true) && selected.len() < s.project.clips.len() {
+                request["copies"] = json!(copies(s, &selected));
+            }
             p = &request;
-            slots.into_iter().map(|i| s.project.clips[i].clone()).collect()
+            selected
         }
         None => {
             let (track, span) = (index(p, "track", 0)?, tick(p, "start").zip(tick(p, "end")).filter(|(start, end)| end > start));
@@ -847,6 +879,30 @@ mod tests {
         assert_eq!(s.execute("playlist.removeClips", &json!({"clips": [1]})).unwrap()["removed"], 1);
         assert_eq!(s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap()["restored"], 1);
         assert_eq!(s.project.clips, [original]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn losing_a_selected_twin_during_consolidation_keeps_the_audio_and_leaves_the_playlist_alone() {
+        let (mut s, dir) = saved_session("consolidate-missing-twin");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        for _ in 0..3 {
+            s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+        }
+        assert_eq!(s.project.clips[0], s.project.clips[1]);
+        assert_eq!(s.project.clips[1], s.project.clips[2]);
+        s.jobs.sliced = true;
+        let job = s.execute("playlist.consolidate", &json!({"clips": [0, 2], "background": true, "sample_rate": 8000, "effects": false})).unwrap();
+        assert!(job["job"].is_u64());
+        s.execute("playlist.removeClip", &json!({"clip": 2})).unwrap();
+        let edited = s.project.clone();
+        while s.jobs.busy() {
+            s.advance_jobs(1 << 20);
+        }
+        let done = s.jobs.finished.last().unwrap().result.clone().unwrap();
+        assert_eq!(done["replaced"], 0, "{done}");
+        assert!(done["warning"].is_string() && Path::new(done["path"].as_str().unwrap()).is_file(), "{done}");
+        assert_eq!(*s.project, *edited);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
