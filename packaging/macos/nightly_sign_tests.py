@@ -48,6 +48,13 @@ name = Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open(os.environ["SHIM_LOG"], "a") as log:
     log.write(json.dumps([name] + args) + "\n")
+def fail_first(setting, prefix):
+    limit = int(os.environ.get(setting, "0"))
+    if not limit:
+        return False
+    with open(os.environ["SHIM_LOG"]) as history:
+        return sum(json.loads(line)[:len(prefix)] == prefix for line in history) <= limit
+
 team = os.environ.get("SHIM_TEAM", "")
 if name == "uname":
     print({"-s": "Darwin", "-m": "arm64"}.get(args[0], "Darwin"))
@@ -108,13 +115,23 @@ elif name == "codesign":
                          "Authority=Developer ID Application: Generated Fixture (%s)\n"
                          "Timestamp=23 Nov 2026 at 17:00:00\nTeamIdentifier=%s\n" % (target, team, team))
 elif name == "xcrun":
-    if args[:2] == ["notarytool", "submit"]:
-        print(json.dumps({"id": "generated-id", "status": os.environ.get("SHIM_NOTARY", "Accepted")}))
+    if args[:2] in (["notarytool", "submit"], ["notarytool", "wait"]):
+        status = os.environ.get("SHIM_NOTARY", "Accepted") if args[1] == "submit" else "Accepted"
+        if status == "no-response" or (args[1] == "wait" and fail_first("SHIM_EMPTY_WAITS", [name, *args[:2]])):
+            sys.exit(1)
+        answer = {"id": "generated-id"}
+        if status != "no-status":
+            answer["status"] = status
+        print(json.dumps(answer))
     elif args[:2] == ["stapler", "staple"]:
+        if fail_first("SHIM_STAPLE_FAILURES", [name, *args[:2]]):
+            sys.exit(1)
         (Path(args[2]) / "Contents/CodeResources").write_bytes(b"ticket")
     elif args[:2] == ["stapler", "validate"]:
         sys.exit(0 if (Path(args[2]) / "Contents/CodeResources").is_file() else 1)
 elif name == "spctl":
+    if fail_first("SHIM_ASSESS_FAILURES", [name]):
+        sys.exit(1)
     sys.stderr.write("%s: accepted\nsource=Notarized Developer ID\n" % args[-1])
 elif name == "cargo":
     sys.exit(1)
@@ -430,11 +447,57 @@ class Sign(unittest.TestCase):
                 self.assert_refused_untouched(result)
                 self.assertNotIn("ditto", [call[0] for call in self.f.calls()], "refused before unpacking")
 
+    def test_recovery_waits_twice_for_the_same_submission(self):
+        result = self.f.sign(SHIM_NOTARY="no-status", SHIM_EMPTY_WAITS="1")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(self.f.output.is_file())
+        calls = [call for call in self.f.calls() if call[:2] == ["xcrun", "notarytool"]]
+        self.assertEqual([call[2] for call in calls], ["submit", "wait", "wait"])
+        self.assertEqual([call[3] for call in calls[1:]], ["generated-id", "generated-id"])
+
+    def test_empty_notarization_replies_publish_nothing(self):
+        result = self.f.sign(SHIM_NOTARY="no-response")
+        self.assert_refused_untouched(result, signed=True)
+        calls = [call[:3] for call in self.f.calls()]
+        self.assertEqual(calls.count(["xcrun", "notarytool", "submit"]), 3)
+        self.assertNotIn(["xcrun", "stapler", "staple"], calls)
+
     def test_a_rejected_notarization_publishes_nothing_and_removes_the_keychain(self):
         result = self.f.sign(SHIM_NOTARY="Invalid")
         self.assert_refused_untouched(result, signed=True)
-        self.assertIn(["xcrun", "notarytool", "log"], [call[:3] for call in self.f.calls()])
-        self.assertNotIn(["xcrun", "stapler", "staple"], [call[:3] for call in self.f.calls()])
+        calls = [call[:3] for call in self.f.calls()]
+        self.assertEqual(calls.count(["xcrun", "notarytool", "submit"]), 1)
+        self.assertNotIn(["xcrun", "notarytool", "wait"], calls)
+        self.assertIn(["xcrun", "notarytool", "log"], calls)
+        self.assertNotIn(["xcrun", "stapler", "staple"], calls)
+
+    def test_stapling_can_recover_on_the_eighth_attempt(self):
+        result = self.f.sign(SHIM_STAPLE_FAILURES="7")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(self.f.output.is_file())
+        self.assertEqual([call[:3] for call in self.f.calls()].count(["xcrun", "stapler", "staple"]), 8)
+
+    def test_eight_failed_staples_publish_nothing(self):
+        result = self.f.sign(SHIM_STAPLE_FAILURES="8")
+        self.assert_refused_untouched(result, signed=True)
+        calls = self.f.calls()
+        self.assertEqual([call[:3] for call in calls].count(["xcrun", "stapler", "staple"]), 8)
+        self.assertNotIn("spctl", [call[0] for call in calls])
+
+    def test_gatekeeper_can_recover_on_the_tenth_attempt(self):
+        result = self.f.sign(SHIM_ASSESS_FAILURES="9")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(self.f.output.is_file())
+        calls = self.f.calls()
+        self.assertEqual(sum(call[:2] == ["spctl", "--assess"] for call in calls), 10)
+        self.assertEqual(calls.count(["sleep", "30"]), 9)
+
+    def test_ten_failed_assessments_publish_nothing(self):
+        result = self.f.sign(SHIM_ASSESS_FAILURES="10")
+        self.assert_refused_untouched(result, signed=True)
+        calls = self.f.calls()
+        self.assertEqual(sum(call[:2] == ["spctl", "--assess"] for call in calls), 10)
+        self.assertEqual(calls.count(["sleep", "30"]), 9)
 
 
 class Verify(unittest.TestCase):
