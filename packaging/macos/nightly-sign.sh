@@ -139,10 +139,10 @@ codesign --verify --strict --deep --verbose=2 "$CHECK"
 mac_nightly_check_signature "$(codesign -d --verbose=2 "$CHECK" 2>&1)" "$APPLE_TEAM_ID" \
   || mac_nightly_die 'the signed bundle is not the required Developer ID signature'
 mac_nightly_validate_staple "$CHECK" || mac_nightly_die 'no notarization ticket is stapled into the bundle'
-for attempt in 1 2 3 4 5; do
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
   assessment="$(spctl --assess --type execute -vv "$CHECK" 2>&1)" || true
   mac_nightly_check_assessment "$assessment" && break
-  [[ "$attempt" = 5 ]] || sleep 10
+  [[ "$attempt" = 10 ]] || sleep 30
 done
 printf '%s\n' "$assessment"
 mac_nightly_check_assessment "$assessment" || mac_nightly_die 'Gatekeeper does not accept the bundle as notarized'
