@@ -1024,15 +1024,15 @@ mod tests {
             assert!(result["warning"].is_string() && Arc::ptr_eq(&s.project, &changed), "{n}: {result}");
             assert_eq!(recordings(&dir).len(), 16 + 4 * n);
         }
-        // Two short steps of the tempo inside the first stretch the curve is read along, swapped:
-        // the song's time is the same where the stretch starts and ends, but not in the middle of
-        // it, which the copy is made by.
+        // Two short steps of the tempo in the first two stretches the curve is read along, swapped:
+        // the song's time is the same where the second ends, but not where the first does, which
+        // the copy is made by too.
         let steps = |s: &mut Session, from: Tick, tempos: [f32; 2]| {
             for (k, tempo) in tempos.into_iter().enumerate() {
                 let value = (tempo - 10.0) / 512.0;
                 let points = json!([[0, value], [4, value]]);
                 let index = s.execute("automation.add", &json!({"target": {"type": "tempo"}, "points": points})).unwrap()["automation"].as_u64().unwrap();
-                let placed = s.execute("playlist.addClip", &json!({"automation": index, "track": 7, "start": from + 4 * k as Tick})).unwrap();
+                let placed = s.execute("playlist.addClip", &json!({"automation": index, "track": 7, "start": from + 12 * k as Tick})).unwrap();
                 let placed = placed["clip"].as_u64().unwrap() as usize;
                 s.edit().clips[placed].len = 4;
             }
@@ -1040,12 +1040,12 @@ mod tests {
         let start = s.project.clips[i].start;
         steps(&mut s, start + 4, [100.0, 200.0]);
         s.edit().channels[at].plugin.set(sampler::STRETCH, 1.0);
-        let was = (loopcraft_audio::song_secs(&s.project, f64::from(start + 12)), baked(&s.project, &s.bank(), &s.project.clips[i]));
+        let was = (loopcraft_audio::song_secs(&s.project, f64::from(start + 24)), baked(&s.project, &s.bank(), &s.project.clips[i]));
         s.execute("tools.stems", &json!({"clip": i})).unwrap();
         let steps_at: Vec<usize> = (0..s.project.clips.len()).filter(|k| s.project.clips[*k].track == 7).collect();
-        s.edit().clips[steps_at[0]].start = start + 8;
+        s.edit().clips[steps_at[0]].start = start + 16;
         s.edit().clips[steps_at[1]].start = start + 4;
-        let now = (loopcraft_audio::song_secs(&s.project, f64::from(start + 12)), baked(&s.project, &s.bank(), &s.project.clips[i]));
+        let now = (loopcraft_audio::song_secs(&s.project, f64::from(start + 24)), baked(&s.project, &s.bank(), &s.project.clips[i]));
         assert!((was.0 - now.0).abs() < 1e-12 && was.1 != now.1, "{was:?} {now:?}");
         let changed = s.project.clone();
         while s.jobs.busy() {

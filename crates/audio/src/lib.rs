@@ -2086,8 +2086,17 @@ const MAX_TEMPO_STEPS: usize = 4096;
 /// Seconds from the start of the song to `tick` in song mode: the project tempo, and under a
 /// tempo automation clip the tempo of its curve.
 pub fn song_secs(project: &Project, tick: f64) -> f64 {
-    // Between these ticks the tempo is a straight line: where clips start and end and where their curves bend.
-    let mut edges = vec![0.0, tick.max(0.0)];
+    let mut edges = tempo_edges(project);
+    edges.extend([0.0, tick.max(0.0)]);
+    edges.retain(|e| (0.0..=tick).contains(e));
+    edges.sort_by(f64::total_cmp);
+    edges.windows(2).map(|w| span_time(project, w[0], w[1])).sum::<f64>() * 60.0 / f64::from(PPQ)
+}
+
+/// The ticks between which the tempo is a straight line (unsorted): where tempo clips start and
+/// end and where their curves bend.
+fn tempo_edges(project: &Project) -> Vec<f64> {
+    let mut edges = Vec::new();
     // (Only tempo clips bend time: other automation, however dense, adds no edges.)
     for clip in &project.clips {
         let ClipSource::Automation { index } = clip.source else { continue };
@@ -2100,9 +2109,7 @@ pub fn song_secs(project: &Project, tick: f64) -> f64 {
             edges.extend((clip.start..clip.end()).step_by(STEP as usize).take(MAX_TEMPO_STEPS).map(f64::from));
         }
     }
-    edges.retain(|e| (0.0..=tick).contains(e));
-    edges.sort_by(f64::total_cmp);
-    edges.windows(2).map(|w| span_time(project, w[0], w[1])).sum::<f64>() * 60.0 / f64::from(PPQ)
+    edges
 }
 
 /// The time the song takes from tick `a` to tick `b` where the tempo is a straight line between
