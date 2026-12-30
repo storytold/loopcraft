@@ -79,13 +79,20 @@ fn relocate(then: &Project, now: &Project, source: &ClipSource) -> Option<ClipSo
     if std::ptr::eq(then, now) {
         return Some(source.clone());
     }
-    let has = |project: &Project, id: u32| project.channels.iter().any(|c| c.id == id);
     Some(match *source {
         ClipSource::Pattern { index } => {
             ClipSource::Pattern { index: find(&then.patterns, &now.patterns, index, |a, b| a.name == b.name || a.notes == b.notes)? }
         }
         ClipSource::Automation { index } => ClipSource::Automation { index: find(&then.automation, &now.automation, index, |a, b| a.target == b.target)? },
-        ClipSource::Audio { channel } => (has(now, channel) || !has(then, channel)).then(|| source.clone())?,
+        // Removing the last sampler can give the next instrument its id. Check what changed:
+        // an existing audio clip can already point at a drum channel.
+        ClipSource::Audio { channel } => {
+            let kind = |project: &Project| project.channels.iter().find(|c| c.id == channel).map(|c| c.plugin.kind);
+            if kind(then).is_some_and(|was| kind(now) != Some(was)) {
+                return None;
+            }
+            source.clone()
+        }
     })
 }
 
@@ -2802,6 +2809,73 @@ mod tests {
         assert_eq!(s.project, before);
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(pasted(&mut s), [ClipSource::Pattern { index: 1 }]);
+    }
+
+    #[test]
+    fn pasting_skips_audio_when_a_synth_has_taken_the_sampler_id() {
+        let mut s = Session::default();
+        let sampler = run(&mut s, "channel.add", json!({"kind": "sampler"}));
+        run(&mut s, "playlist.addClip", json!({"audio": sampler["channel"], "start": 0}));
+        run(&mut s, "playlist.copyClips", json!({"clips": [0]}));
+        run(&mut s, "channel.remove", json!({"channel": sampler["channel"]}));
+        let synth = run(&mut s, "channel.add", json!({"kind": "fm"}));
+        assert_eq!(synth["id"], sampler["id"]);
+        let before = s.project.clone();
+        for command in ["playlist.pasteClips", "playlist.pasteTime"] {
+            assert!(matches!(s.execute(command, &json!({"at": 0})), Err(Error::NotFound(_))));
+        }
+        assert_eq!(s.project, before);
+
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "playlist.pasteClips", json!({"at": 768}));
+        assert_eq!(s.project.clips[1].source, s.project.clips[0].source);
+
+        // Copy a pattern alongside the audio. A synth leaves just the pattern, another sampler takes both.
+        run(&mut s, "playlist.addClip", json!({"pattern": 0, "start": 0, "track": 1}));
+        run(&mut s, "playlist.copyClips", json!({"clips": [0, 2]}));
+        run(&mut s, "channel.remove", json!({"channel": sampler["channel"]}));
+        run(&mut s, "channel.add", json!({"kind": "fm"}));
+        assert_eq!(run(&mut s, "playlist.pasteClips", json!({"at": 768}))["clips"], json!([1]));
+        assert_eq!(s.project.clips[1].source, ClipSource::Pattern { index: 0 });
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        let replacement = run(&mut s, "channel.add", json!({"kind": "sampler"}));
+        assert_eq!(replacement["id"], sampler["id"]);
+        assert_eq!(run(&mut s, "playlist.pasteClips", json!({"at": 768}))["clips"], json!([1, 2]));
+        assert!(matches!(s.project.clips[1].source, ClipSource::Audio { .. }));
+    }
+
+    #[test]
+    fn paste_time_keeps_visible_clips_when_folded_audio_goes_stale() {
+        let mut s = Session::default();
+        let sampler = run(&mut s, "channel.add", json!({"kind": "sampler"}));
+        run(&mut s, "playlist.addClip", json!({"pattern": 0, "start": 0, "track": 0}));
+        run(&mut s, "playlist.addClip", json!({"audio": sampler["channel"], "start": 0, "track": 1}));
+        run(&mut s, "playlist.copyClips", json!({"clips": [0, 1]}));
+        let span = s.clips.len;
+        let group = run(&mut s, "playlist.groupTracks", json!({"from": 1, "to": 1}));
+        run(&mut s, "playlist.trackGroup", json!({"group": group["group"], "folded": true}));
+
+        let paste = json!({"at": 0, "inSight": true});
+        let before = s.project.clone();
+        assert!(matches!(s.execute("playlist.pasteTime", &paste), Err(Error::BadParam(reason)) if reason.contains("folded away")));
+        assert_eq!(s.project, before);
+
+        run(&mut s, "channel.remove", json!({"channel": sampler["channel"]}));
+        let synth = run(&mut s, "channel.add", json!({"kind": "fm"}));
+        assert_eq!(synth["id"], sampler["id"]);
+        let before = s.project.clone();
+        let result = run(&mut s, "playlist.pasteTime", paste);
+        assert_eq!(result["end"], json!(span));
+        assert_eq!(result["clips"], json!([1]));
+        assert_eq!(s.project.clips.len(), 2);
+        assert_eq!(s.project.clips[0].start, span);
+        let added = &s.project.clips[1];
+        assert_eq!((added.source.clone(), added.track, added.start), (ClipSource::Pattern { index: 0 }, 0, 0));
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project, before);
     }
 
     #[test]
