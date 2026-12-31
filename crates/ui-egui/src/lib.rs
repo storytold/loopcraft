@@ -891,6 +891,10 @@ impl LoopcraftApp {
                     typing::typing_note(key, physical).is_some() && !Key::from_egui(key).is_some_and(|key| binds_scoped(&ctx, &Chord::plain(key)))
                 }));
             }
+            // An idle window draws nothing: wake it to see a new wallpaper's colours.
+            if prefs.theme == loopcraft_engine::Theme::Wallpaper {
+                ctx.request_repaint_after(theme::WALLPAPER_POLL);
+            }
             FrameInput::new(theme::root_env(&prefs, RootEnv::new())).commands(commands).host(self.host.clone())
         });
         // A hidden window's `logic` finds the last pass's time in the context, not this one.

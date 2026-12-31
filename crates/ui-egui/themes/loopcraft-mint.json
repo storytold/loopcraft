@@ -1,0 +1,80 @@
+{
+  "schema": "craft-design-theme",
+  "schema_version": 1,
+  "id": "loopcraft.mint",
+  "name": "Mint",
+  "version": 1,
+  "variants": "light",
+  "contrast_intent": "standard",
+  "seeds": {
+    "accent": "#13ab78",
+    "neutral": "#131d18",
+    "status": {
+      "bad": "#f05260",
+      "good": "#6ed6be",
+      "info": "#94bcff",
+      "warn": "#f6c07a"
+    }
+  },
+  "shape": {
+    "edge": "flat",
+    "radius": {
+      "button": 3.0,
+      "control": 3.0,
+      "panel": 6.0,
+      "surface": 2.0,
+      "window": 6.0
+    }
+  },
+  "light": {
+    "seeds": {
+      "accent": "#108f65",
+      "neutral": "#eff4f1",
+      "status": {
+        "bad": "#c8283a",
+        "good": "#00796b",
+        "info": "#245cb4",
+        "warn": "#a0600a"
+      }
+    },
+    "accent.indicator": "#108f65",
+    "line.border": "#a7c4b6",
+    "line.divider": "#b7cfc3",
+    "line.focus": "#095139",
+    "surface.background": "#cadcd3",
+    "surface.canvas": "#f6f9f7",
+    "surface.chrome": "#dde8e3",
+    "surface.control": "#d5e3dc",
+    "surface.knob": "#c1d5cb",
+    "surface.lane": "#d3e2db",
+    "surface.panel": "#eff4f1",
+    "surface.raised": "#e1ebe6",
+    "surface.sunken": "#d8e5de",
+    "surface.title": "#e1ebe6",
+    "text.on_accent_fill": "#010b08",
+    "data.key_white": "#fcfcfd",
+    "data.key_black": "#2e4539",
+    "data.playhead": "#bc4e12",
+    "text.muted": "#426252",
+    "text.normal": "#16211c",
+    "line.control_edge": "#a7c4b6",
+    "line.button_edge": "#a7c4b6",
+    "overlay.grid": "#aac6b8"
+  },
+  "high_contrast": {
+    "light": {
+      "accent.indicator": "#0f875f",
+      "line.border": "#476b59",
+      "surface.background": "#e4ede8",
+      "surface.chrome": "#edf3f0",
+      "surface.control": "#e7efeb",
+      "surface.lane": "#e9f0ed",
+      "surface.raised": "#ecf2ef",
+      "text.muted": "#324b3e",
+      "text.normal": "#000000",
+      "line.control_edge": "#476b59",
+      "line.button_edge": "#476b59",
+      "overlay.grid": "#476b59"
+    }
+  }
+}

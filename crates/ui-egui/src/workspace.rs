@@ -252,7 +252,7 @@ mod tests {
             let mode = if dark { Mode::Dark } else { Mode::Light };
             for contrast in [Contrast::Standard, Contrast::High] {
                 let appearance = Appearance { mode, contrast, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
-                let colors = craft::theme::resolve(def, appearance, None).tokens.color;
+                let colors = craft::theme::resolve(&def, appearance, None).tokens.color;
                 let brightness = |tone| relative_luminance(tone_color(&colors, tone).into());
                 assert!(brightness(Tone::Deep) < brightness(Tone::Well), "{theme:?} {contrast:?}");
             }

@@ -1,0 +1,70 @@
+{
+  "schema": "craft-design-theme",
+  "schema_version": 1,
+  "id": "loopcraft.ember",
+  "name": "Ember",
+  "version": 1,
+  "variants": "dark",
+  "contrast_intent": "standard",
+  "seeds": {
+    "accent": "#f56e06",
+    "neutral": "#332a26",
+    "status": {
+      "bad": "#f05260",
+      "good": "#6ed6be",
+      "info": "#94bcff",
+      "warn": "#f6c07a"
+    }
+  },
+  "shape": {
+    "edge": "flat",
+    "radius": {
+      "button": 3.0,
+      "control": 3.0,
+      "panel": 6.0,
+      "surface": 2.0,
+      "window": 6.0
+    }
+  },
+  "dark": {
+    "accent.indicator": "#f56e06",
+    "line.border": "#171311",
+    "line.divider": "#251f1c",
+    "line.focus": "#fba767",
+    "surface.background": "#27201e",
+    "surface.canvas": "#2b2320",
+    "surface.chrome": "#372e2a",
+    "surface.control": "#4a3d38",
+    "surface.knob": "#4d403a",
+    "surface.lane": "#3f3530",
+    "surface.panel": "#332a26",
+    "surface.raised": "#3c322d",
+    "surface.sunken": "#231d1a",
+    "surface.title": "#3c322d",
+    "text.on_accent_fill": "#1f0e01",
+    "data.key_white": "#e8ecf1",
+    "data.key_black": "#3a302b",
+    "data.playhead": "#ff9654",
+    "text.muted": "#b8a8a1",
+    "text.normal": "#ece8e6",
+    "line.control_edge": "#1b1614",
+    "line.button_edge": "#5c4c46",
+    "overlay.grid": "#151110"
+  },
+  "high_contrast": {
+    "dark": {
+      "accent.indicator": "#fa9242",
+      "line.border": "#ab988f",
+      "surface.background": "#1d1816",
+      "surface.chrome": "#231d1a",
+      "surface.control": "#251f1c",
+      "surface.lane": "#251f1c",
+      "surface.raised": "#251f1c",
+      "text.muted": "#dad2ce",
+      "text.normal": "#ffffff",
+      "line.control_edge": "#ab988f",
+      "line.button_edge": "#ab988f",
+      "overlay.grid": "#ab988f"
+    }
+  }
+}

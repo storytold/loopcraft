@@ -1,0 +1,80 @@
+{
+  "schema": "craft-design-theme",
+  "schema_version": 1,
+  "id": "loopcraft.sand",
+  "name": "Sand",
+  "version": 1,
+  "variants": "light",
+  "contrast_intent": "standard",
+  "seeds": {
+    "accent": "#e47943",
+    "neutral": "#1f1a11",
+    "status": {
+      "bad": "#f05260",
+      "good": "#6ed6be",
+      "info": "#94bcff",
+      "warn": "#f6c07a"
+    }
+  },
+  "shape": {
+    "edge": "flat",
+    "radius": {
+      "button": 3.0,
+      "control": 3.0,
+      "panel": 6.0,
+      "surface": 2.0,
+      "window": 6.0
+    }
+  },
+  "light": {
+    "seeds": {
+      "accent": "#d0591e",
+      "neutral": "#f5f3ed",
+      "status": {
+        "bad": "#c8283a",
+        "good": "#00796b",
+        "info": "#245cb4",
+        "warn": "#a0600a"
+      }
+    },
+    "accent.indicator": "#d0591e",
+    "line.border": "#cbbc9e",
+    "line.divider": "#d5c8b0",
+    "line.focus": "#773311",
+    "surface.background": "#e0d7c5",
+    "surface.canvas": "#f9f8f5",
+    "surface.chrome": "#ebe5da",
+    "surface.control": "#e6dfd1",
+    "surface.knob": "#dad0ba",
+    "surface.lane": "#e5decf",
+    "surface.panel": "#f5f3ed",
+    "surface.raised": "#ede8de",
+    "surface.sunken": "#e8e1d4",
+    "surface.title": "#ede8de",
+    "text.on_accent_fill": "#110702",
+    "data.key_white": "#fcfcfd",
+    "data.key_black": "#4a3e28",
+    "data.playhead": "#bc4e12",
+    "text.muted": "#6a5a39",
+    "text.normal": "#241e13",
+    "line.control_edge": "#cbbc9e",
+    "line.button_edge": "#cbbc9e",
+    "overlay.grid": "#cdbea1"
+  },
+  "high_contrast": {
+    "light": {
+      "accent.indicator": "#c5541c",
+      "line.border": "#73613e",
+      "surface.background": "#efeae1",
+      "surface.chrome": "#f5f2ec",
+      "surface.control": "#f1ece4",
+      "surface.lane": "#f2eee7",
+      "surface.raised": "#f4f0ea",
+      "text.muted": "#50442b",
+      "text.normal": "#000000",
+      "line.control_edge": "#73613e",
+      "line.button_edge": "#73613e",
+      "overlay.grid": "#73613e"
+    }
+  }
+}
