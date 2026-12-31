@@ -37,7 +37,7 @@ use craft::ui::style::{StyleCx, TypeRole};
 use egui::{Pos2, Rect, Response, Ui, Vec2};
 use loopcraft_engine::views::Snap;
 use loopcraft_engine::{Held, prefs};
-use loopcraft_project::{AudioProps, Channel, ClipSource, MAX_TICK, Project};
+use loopcraft_project::{AudioProps, Bars, Channel, ClipSource, MAX_TICK, Project};
 use serde_json::{Value, json};
 
 use crate::grid::{self, MusicGrid, at};
@@ -424,7 +424,13 @@ pub(crate) struct View {
     pub clip_menu: Option<ClipMenuAt>,
     /// Where the selected time's menu hangs while it is open.
     time_menu: Option<Pos2>,
+    /// What the last grid key did ("Clip added. Drums, …"), told before the cursor's place while
+    /// the project and the cursor are as that key left them ([`LoopcraftApp::said_of`]).
+    said: Option<(String, Said)>,
 }
+
+/// The project (its generation and revision) and the cursor a grid key's words were said at.
+type Said = ((u64, u64), (Tick, TrackId));
 
 impl Default for View {
     fn default() -> Self {
@@ -461,6 +467,7 @@ impl Default for View {
             group_menu: None,
             clip_menu: None,
             time_menu: None,
+            said: None,
         }
     }
 }
@@ -547,11 +554,18 @@ impl LoopcraftApp {
         self.clip_command(command, json!({"inSight": true}));
     }
 
+    /// Where the playlist stands now, to tell whether what a grid key said still holds.
+    fn said_of(&self) -> Said {
+        ((self.desk.project_generation(), self.session.revision), self.playlist.cursor)
+    }
+
     /// Runs the grid command `id` at the cursor, a grid step being `step`: on the selection, if
     /// there is one, else on what is under the cursor. What it selects (or moves) is the selection
     /// after it, and the cursor goes where it says (with the clip it trims, or the clips it moves).
+    /// What it did is the grid's to say ([`View::said`]).
     fn grid_command(&mut self, id: &str, step: u32) {
         let Some(track) = self.playlist.visible_cursor_track(&self.session.project) else { return };
+        let revision = self.session.revision;
         let tick = ticks(self.playlist.cursor.0);
         let mut params = json!({"tick": tick, "track": track, "step": step, "inSight": true});
         match id {
@@ -565,19 +579,75 @@ impl LoopcraftApp {
             _ if !self.playlist.selected.is_empty() => params["clips"] = json!(self.playlist.selected),
             _ => {}
         }
-        if id == "playlist.cursorDelete" {
+        let done = if id == "playlist.cursorDelete" {
             self.playlist.selected.clear();
-            self.exec(id, params);
-            return;
-        }
+            self.exec(id, params)
+        } else {
+            self.clip_command(id, params)
+        };
         // (Clips that cannot go where they are asked stay, and the cursor with them.)
-        let cursor = self.clip_command(id, params).map(|done| done["cursor"].clone());
-        if let Some([tick, track]) = cursor.as_ref().and_then(Value::as_array).map(Vec::as_slice)
+        if let Some([tick, track]) = done.as_ref().and_then(|done| done["cursor"].as_array()).map(Vec::as_slice)
             && let (Some(tick), Some(track)) = (tick.as_u64(), track.as_u64())
         {
             self.playlist.cursor = (at(u32::try_from(tick).unwrap_or(MAX_TICK)), TrackId(track));
         }
+        let said = done.and_then(|done| said(&self.session.project, id, &done, self.session.revision != revision));
+        if let Some(said) = said {
+            self.playlist.said = Some((said, self.said_of()));
+        }
     }
+}
+
+/// What the grid key that ran `id` did, from what the command returned (`done`) and whether it
+/// `changed` the project: the clip it added, selected, moved or trimmed by name and place (or how
+/// many it did), or that it could not. `None` when only the cursor went.
+fn said(project: &Project, id: &str, done: &Value, changed: bool) -> Option<String> {
+    let listed = |key: &str| done[key].as_array().map_or_else(Vec::new, |list| list.iter().filter_map(Value::as_u64).map(|i| i as usize).collect());
+    let tell = |clips: &[usize], what: &str| match clips {
+        [one] => told(project, *one).map_or_else(|| format!("Clip {what}"), |clip| format!("Clip {what}. {clip}")),
+        many => format!("{} clips {what}", many.len()),
+    };
+    Some(match id {
+        "playlist.cursorPlace" => match done["clip"].as_u64() {
+            Some(added) => tell(&[added as usize], "added"),
+            None => tell(&listed("clips"), "selected"),
+        },
+        "playlist.cursorDelete" => match done["removed"].as_u64().unwrap_or(0) {
+            0 => "No clip here".to_string(),
+            1 => "Clip deleted".to_string(),
+            n => format!("{n} clips deleted"),
+        },
+        "playlist.cursorEndLater" | "playlist.cursorEndEarlier" | "playlist.cursorStartEarlier" | "playlist.cursorStartLater" => {
+            let what = if matches!(id, "playlist.cursorEndLater" | "playlist.cursorStartEarlier") { "lengthened" } else { "shortened" };
+            match listed("trimmed").as_slice() {
+                [] => format!("Nothing {what}"),
+                trimmed => tell(trimmed, what),
+            }
+        }
+        // A move: with no clip there, the cursor went alone.
+        _ => match listed("clips").as_slice() {
+            [] => return None,
+            _ if !changed => "Cannot move further".to_string(),
+            moved => tell(moved, "moved"),
+        },
+    })
+}
+
+/// A clip as the grid's keys tell it: its name, track, place and length ("Drums, track 2, bar 5
+/// beat 1, 4 bars long").
+fn told(project: &Project, clip: usize) -> Option<String> {
+    let clip = project.clips.get(clip)?;
+    let bars = project.bars();
+    let (name, _) = clip_name(project, &clip.source);
+    let length = crate::readout::length(clip.len, bars.at(clip.start).len);
+    Some(format!("{name}, track {}, {}, {length} long", clip.track + 1, beat_words(&bars, clip.start)))
+}
+
+/// Where `tick` is, in the bars and beats of the signature in force there.
+fn beat_words(bars: &Bars, tick: u32) -> String {
+    let section = bars.at(tick);
+    let place = section.bar_of(tick).saturating_mul(section.len).saturating_add(section.offset(tick));
+    crate::readout::beat_place(place, section.beat, section.len)
 }
 
 /// What `playlist.crossfade` is asked to cross over: one clip with its neighbours, or several with each other.
@@ -750,6 +820,11 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // The desk notices a replacement project even at the same revision. Arming a track
     // changes its header without touching the project or the lanes' clip membership.
     let song = (app.desk.project_generation(), revision);
+    // What the grid's last key said holds until the project or the cursor moves on, for good:
+    // the cursor back where it was does not bring it back.
+    if app.playlist.said.as_ref().is_some_and(|(_, then)| *then != app.said_of()) {
+        app.playlist.said = None;
+    }
     let armed = app.session.view.arrange.armed;
     let track_rows = derived(ui.ctx(), egui::Id::unique("playlist.trackRows"), &(song, armed), || tracks::rows(&project, armed));
     let clip_indices = derived(ui.ctx(), egui::Id::unique("playlist.clipIndices"), &song, || clips::by_track(&project, project.tracks.len()));
@@ -918,11 +993,15 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                             let hints: Vec<_> = datas.iter().map(|data| move |id| data.hint_of(id)).collect();
                             let source = Tracks::new(&infos).groups(&groups);
                             let columns = header.for_tracks(&infos);
-                            // The place in the bars and beats of the signature in force there.
+                            // The place in the bars and beats of the signature in force there, after
+                            // what the last grid key did while the cursor is where that key left it.
+                            let said = app.playlist.said.as_ref().map(|(said, (_, cursor))| (said.as_str(), *cursor));
                             let spoken = |at: Tick, track: TrackId| {
-                                let (tick, section) = (ticks(at), bars.at(ticks(at)));
-                                let place = section.bar_of(tick).saturating_mul(section.len).saturating_add(section.offset(tick));
-                                format!("track {}, {}", track.0 + 1, crate::readout::beat_place(place, section.beat, section.len))
+                                let place = format!("track {}, {}", track.0 + 1, beat_words(&bars, ticks(at)));
+                                match said {
+                                    Some((said, cursor)) if cursor == (at, track) => format!("{said}. {place}"),
+                                    _ => place,
+                                }
                             };
                             let stack = built_apart(|| {
                                 TrackStack::new("Tracks", &columns, &words)
