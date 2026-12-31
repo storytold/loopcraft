@@ -97,6 +97,10 @@ fn located(project: &Project, target: PluginTarget) -> Option<(Place, &Plugin)> 
     }
 }
 
+pub(crate) fn installed_at(project: &Project, target: PluginTarget) -> Option<&Hosted> {
+    located(project, target)?.1.hosted.as_deref()
+}
+
 /// Runs the follow and retain step of the open plugin windows without drawing, once per frame
 /// before the desk and again in each pass of the desk (`dock::follow_view`), which a command run in
 /// an earlier pass of the frame may have changed: when the project changed, by whatever path, every window follows its plugin
@@ -741,35 +745,101 @@ fn installed(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, tag: &str, hoste
     };
     // Those of the copy of this very plugin: until it is loaded, none (not the parameters of one the channel or slot
     // had before under the same uid).
-    let (ids, names): (Vec<u32>, Vec<String>) =
-        hosts.params_of(hosted).unwrap_or_default().iter().filter(|param| param.automatable).map(|param| (param.id, param.name.clone())).unzip();
-    let automate = format!("{tag}.automate");
+    let params = hosts.params_of(hosted).unwrap_or_default();
+    let can_link = hosts.control(hosted).is_some();
     let _ = widgets::built_apart(|| Stack::new().pad(Pad::Regular)).show(ui, |ui, _| {
         Text::new(hosted.name.clone()).role(TypeRole::Title).show(ui);
         Text::new(made.clone()).shade(Shade::Muted).show(ui);
         Text::new(status.clone()).shade(Shade::Muted).show(ui);
-        if names.is_empty() {
+        if !params.iter().any(|p| p.automatable) {
             Text::new("No parameters to automate").shade(Shade::Muted).show(ui);
         } else {
-            let list = Button::new("Automate a parameter…")
-                .trailing_icon(Icon::Down.id())
-                .popup(PopupKind::Menu)
-                .automation_key(automate.clone())
-                .sizing(Sizing::FillWidth)
-                .tooltip("Make an automation clip of one of the plugin's parameters")
-                .show(ui);
-            // However many it lists, each can be reached: the menu scrolls.
-            let mut picked = None;
-            let _ = Menu::new("Automate a parameter").opened_by(&list.response, Trigger::Press).show(ui, |ui, _| {
-                for (n, name) in names.iter().enumerate() {
-                    if MenuItem::new(name.clone()).automation_key(format!("{automate}.{n}")).show(ui).ran {
-                        picked = Some(n);
+            let selected = ui.id().with((hosted.uid, "parameter"));
+            for (key, label, hint) in [
+                ("adjust", "Adjust a parameter", "Choose a control to edit without opening the plugin's own editor"),
+                ("automate", "Automate a parameter", "Make an automation clip of one of the plugin's parameters"),
+                ("learn", "Link to controller", "Choose a parameter, then move the MIDI control to link it"),
+            ] {
+                if key != "automate" && !can_link {
+                    continue;
+                }
+                let prefix = format!("{tag}.{key}");
+                let list = Button::new(format!("{label}…"))
+                    .trailing_icon(Icon::Down.id())
+                    .popup(PopupKind::Menu)
+                    .automation_key(prefix.clone())
+                    .sizing(Sizing::FillWidth)
+                    .tooltip(hint)
+                    .show(ui);
+                let mut picked = None;
+                let _ = Menu::new(label).opened_by(&list.response, Trigger::Press).show(ui, |ui, _| {
+                    for (n, param) in params.iter().filter(|p| p.automatable).enumerate() {
+                        if MenuItem::new(param.name.clone()).automation_key(format!("{prefix}.{n}")).show(ui).ran {
+                            picked = Some(param.id);
+                        }
+                    }
+                });
+                if let Some(param) = picked {
+                    let target = plugin_param_target(&app.session.project, place, param);
+                    if key == "adjust" {
+                        ui.data_mut(|data| data.insert_temp(selected, param));
+                    } else if key == "learn" {
+                        app.exec("controller.learn", json!({"target": target}));
+                    } else {
+                        app.exec("automation.add", json!({"target": target, "place": true}));
+                    }
+                }
+            }
+            if let Some(handle) = handle
+                && let Some(param) = ui.data(|data| data.get_temp::<u32>(selected))
+                && let Some(meta) = params.iter().find(|p| p.id == param && p.automatable)
+                && let Some((value, label)) = app.plugin_host.as_ref().and_then(|host| host.parameter(handle, param))
+            {
+                let units = if meta.steps == 0 { TURN_UNITS } else { f64::from(meta.steps) };
+                let turn = Bind::given(value * units).reset(meta.normal_default * units);
+                let id = format!("{tag}.adjust.value");
+                let edit = ParamCell::new(meta.name.clone(), ParamControl::Dial(turn, 0.0..=units))
+                    .dial_fill(DialFill::FromStart)
+                    .shift_fine_arrows(true)
+                    .gap(Gap::Tight)
+                    .layout(ParamLayout::CaptionBelow)
+                    .value_text(label)
+                    .tooltip(format!("{}: drag, double-click to reset", meta.name))
+                    .automation_key(id.as_str())
+                    .show(ui);
+                for (position, drag) in gesture::steps::<f64>(&edit.events, &id) {
+                    let target = plugin_param_target(&app.session.project, place, param);
+                    app.exec("plugin.parameter", json!({"target":target,"value":(position/units).clamp(0.0,1.0),"drag":drag}));
+                }
+            }
+        }
+        if let Place::Channel(channel) = place {
+            let count = hosts.output_count(hosted.uid).max(hosted.outputs.len() + 1).min(64);
+            if count > 1 {
+                output_menu(app, ui, channel, tag, hosted, count);
+            }
+        }
+        if hosted.format == loopcraft_project::Format::Vst3 {
+            use crate::dialogs::{FileDialog, Then};
+            let _ = widgets::built_apart(|| Row::new().fill_width().align(RowAlign::SpaceBetween)).show(ui, |ui, _| {
+                for (caption, key, dialog, command) in [
+                    ("Load preset…", "loadPreset", FileDialog::OpenVstPreset, "plugin.loadPreset"),
+                    ("Save preset…", "savePreset", FileDialog::SaveVstPreset, "plugin.savePreset"),
+                ] {
+                    if Button::new(caption).automation_key(format!("{tag}.{key}")).tooltip(format!("{caption} (.vstpreset)")).show(ui).clicked() {
+                        app.pick(dialog, Then::Run(command, json!({"uid":hosted.uid}), false));
                     }
                 }
             });
-            if let Some(&param) = picked.and_then(|n| ids.get(n)) {
-                let target = plugin_param_target(&app.session.project, place, param);
-                app.exec("automation.add", json!({"target": target, "place": true}));
+        }
+        if hosted.midi_output || (hosts.plays(hosted) && hosts.emits_midi(hosted.uid)) {
+            let midi = Button::new(if hosted.midi_output { "Stop sending plugin MIDI" } else { "Send plugin MIDI" })
+                .automation_key(format!("{tag}.midiOutput"))
+                .sizing(Sizing::FillWidth)
+                .tooltip("Send generated events to the MIDI notes output. On instruments these replace the rack notes.")
+                .show(ui);
+            if midi.clicked() {
+                app.exec("plugin.midiOutput", json!({"uid": hosted.uid, "enabled": !hosted.midi_output}));
             }
         }
         let button = Button::new(if open { "Editor shown" } else { "Show editor" })
@@ -788,6 +858,48 @@ fn installed(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, tag: &str, hoste
             }
         }
     });
+}
+
+/// Only construct the list of mixer destinations for the output the user picked.
+fn output_menu(app: &mut LoopcraftApp, ui: &mut Ui, channel: usize, tag: &str, hosted: &Hosted, count: usize) {
+    let selected = ui.id().with((tag, hosted.uid, "output"));
+    let previous = ui.data(|d| d.get_temp::<usize>(selected)).unwrap_or(1);
+    let mut bus = previous.clamp(1, count - 1);
+    let list = Button::new(format!("Output {}", bus + 1))
+        .trailing_icon(Icon::Down.id())
+        .popup(PopupKind::Menu)
+        .automation_key(format!("{tag}.output"))
+        .sizing(Sizing::FillWidth)
+        .show(ui);
+    let _ = Menu::new("Instrument output").opened_by(&list.response, Trigger::Press).show(ui, |ui, _| {
+        for n in 1..count {
+            if MenuItem::new(format!("Output {}", n + 1)).automation_key(format!("{tag}.output.{n}")).show(ui).ran {
+                bus = n;
+            }
+        }
+    });
+    if bus != previous {
+        ui.data_mut(|d| d.insert_temp(selected, bus));
+    }
+    let current = hosted.outputs.get(bus - 1).copied().flatten();
+    let name = |i: Option<usize>| i.map_or_else(|| "Disconnected".to_string(), |i| mixer::insert_name(&app.session, i));
+    let button = Button::new(format!("Route to · {}", name(current)))
+        .trailing_icon(Icon::Down.id())
+        .popup(PopupKind::Menu)
+        .automation_key(format!("{tag}.route"))
+        .sizing(Sizing::FillWidth)
+        .show(ui);
+    let mut picked = None;
+    let _ = Menu::new("Mixer destination").opened_by(&button.response, Trigger::Press).show(ui, |ui, _| {
+        for (n, i) in std::iter::once(None).chain((0..app.session.project.mixer.len()).map(Some)).enumerate() {
+            if MenuItem::new(name(i)).automation_key(format!("{tag}.route.{n}")).show(ui).ran {
+                picked = Some(i);
+            }
+        }
+    });
+    if let Some(insert) = picked.filter(|i| *i != current) {
+        app.exec("plugin.output", json!({"channel": channel, "bus": bus, "insert": insert}));
+    }
 }
 
 /// What the measuring effect in a slot of a mixer track measured, as it came with the frame's

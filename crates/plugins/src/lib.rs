@@ -34,7 +34,14 @@ impl Loader for Host {
     fn load(&self, entry: &Hosted, state: &[u8], rate: f32, max_block: usize) -> Result<Box<dyn Plugin>, String> {
         match entry.format {
             Format::Clap => clap::load(Path::new(&entry.path), &entry.id, state, rate, max_block),
-            Format::Vst3 => vst3::load(Path::new(&entry.path), &entry.id, state, rate, max_block),
+            Format::Vst3 => vst3::load_routed(Path::new(&entry.path), &entry.id, state, rate, max_block, entry.output_mask(), false),
+        }
+    }
+
+    fn load_offline(&self, entry: &Hosted, state: &[u8], rate: f32, max_block: usize) -> Result<Box<dyn Plugin>, String> {
+        match entry.format {
+            Format::Vst3 => vst3::load_routed(Path::new(&entry.path), &entry.id, state, rate, max_block, entry.output_mask(), true),
+            Format::Clap => self.load(entry, state, rate, max_block),
         }
     }
 }
@@ -118,3 +125,5 @@ pub fn stopped(handle: u64) -> Option<String> {
 mod tests;
 #[cfg(test)]
 mod tests_vst3;
+#[cfg(all(test, target_os = "macos"))]
+mod tests_vst3_mac;

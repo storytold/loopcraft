@@ -2,7 +2,9 @@
 //! note's velocity as a level and keeps a gain as its state, and an effect that halves its input
 //! and reports a delay. Each is a component and processor in one, with no controller of its own.
 //! A third is the effect again with its processor apart from its component, to show the order the
-//! two go in. The synth's parameters are told by an edit controller of its own.
+//! two go in. The synth's parameters are told by an edit controller of its own. A fourth is the
+//! instrument with a controller whose MIDI mapping names parameters for the pitch wheel and
+//! channel pressure.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -12,15 +14,18 @@ use std::sync::{Arc, Mutex};
 
 use loopcraft_audio::hosted::{Change, Cycle, Note, Param, Plugin as Played, Touch, Transport};
 use vst3::Steinberg::Vst::{
-    AudioBusBuffers, BusDirection, BusDirections, BusDirections_, BusInfo, Event, Event_, IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentHandler,
-    IComponentTrait, IComponentVtbl, IEditController, IEditControllerTrait, IEventListTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges,
+    AudioBusBuffers, BusDirection, BusDirections, BusDirections_, BusInfo, ControllerNumbers_, CtrlNumber, Event, Event_, IAudioProcessor,
+    IAudioProcessorTrait, IComponent, IComponentHandler, IComponentTrait, IComponentVtbl, IEditController, IEditControllerTrait, IEventListTrait,
+    IHostApplication, IHostApplicationTrait, IMidiMapping, IMidiMappingTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges,
     IParameterChangesTrait, IoMode, MediaType, MediaTypes, MediaTypes_, ParamID, ParamValue, ParameterInfo, ParameterInfo_, ProcessContext, ProcessContext_,
-    ProcessData, ProcessSetup, RoutingInfo, SpeakerArr, SpeakerArrangement, String128, TChar,
+    ProcessData, ProcessModes_, ProcessSetup, RoutingInfo, SpeakerArr, SpeakerArrangement, String128, SymbolicSampleSizes_, TChar,
 };
 use vst3::Steinberg::{
-    FIDString, FUnknown, FUnknownVtbl, IBStream, IBStreamTrait, IPlugView, IPluginBase, IPluginBaseTrait, IPluginBaseVtbl, IPluginFactory, IPluginFactoryTrait,
-    PClassInfo, PFactoryInfo, TBool, TUID, int32, kInvalidArgument, kNoInterface, kNotImplemented, kResultFalse, kResultOk, tresult, uint32,
+    FIDString, FUnknown, FUnknownVtbl, IBStream, IBStreamTrait, IPlugView, IPluginBase, IPluginBaseTrait, IPluginBaseVtbl, IPluginFactory,
+    IPluginFactory2Trait, IPluginFactory3, IPluginFactory3Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, PClassInfoW, PFactoryInfo, TBool, TUID, int16,
+    int32, kInvalidArgument, kNoInterface, kNotImplemented, kResultFalse, kResultOk, kResultTrue, tresult, uint32,
 };
+use vst3::com_scrape_types::Unknown;
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
 use crate::vst3::{Binary, Module, byte, hex, load, remember};
@@ -28,7 +33,23 @@ use crate::vst3::{Binary, Module, byte, hex, load, remember};
 const SYNTH: TUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 const HALF: TUID = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
 const SPLIT: TUID = [9; 16];
+const MAPPED: TUID = [5; 16];
+/// The mapped instrument's controller class.
+const MAPPING: TUID = [6; 16];
+/// The instrument again, whose controller crashes when asked for its MIDI mapping, and that controller.
+const BROKEN: TUID = [3; 16];
+const BROKEN_MAPPING: TUID = [4; 16];
+/// An instrument with an output for each of sixteen pads and one more, and an effect with a
+/// sidechain input: each plays nothing in a block that does not hand over every bus it has, or
+/// whose sidechain is not silent. Not listed: made by their ids.
+const KIT: TUID = [13; 16];
+const SIDECHAINED: TUID = [14; 16];
+const MONITOR: TUID = [15; 16];
+
 const LATE: u32 = 64;
+/// The parameters the mapped instrument's controller gives the pitch wheel and channel pressure.
+const BEND: ParamID = 100;
+const PRESSURE: ParamID = 101;
 /// The synth's edit controller.
 const CONTROLLER: TUID = [7; 16];
 /// An effect whose controller crashes when asked for its parameters, and that controller. Not
@@ -56,6 +77,9 @@ fn write_too_much(state: *mut IBStream) -> tresult {
 }
 
 thread_local! {
+    static WIDE_ONLY: Cell<bool> = const { Cell::new(false) };
+    static REALTIME_ONLY: Cell<bool> = const { Cell::new(false) };
+    static SETUP: Cell<Option<(i32,i32)>> = const {Cell::new(None)};
     /// The process context the last block played on this thread was handed, `None` for none.
     static TOLD: Cell<Option<ProcessContext>> = const { Cell::new(None) };
     /// The parameter changes the last block played on this thread was handed: id, frame, value.
@@ -70,6 +94,9 @@ struct Stand {
     noted: bool,
     /// The controller class it names, when not the synth's.
     controller: Option<TUID>,
+    /// Its audio input and output buses, the first of each the one played; past those, it writes
+    /// over its inputs, as a plugin may.
+    buses: (i32, i32),
 }
 
 impl Stand {
@@ -78,12 +105,12 @@ impl Stand {
     }
 
     fn naming(instrument: bool, noted: bool, controller: Option<TUID>) -> Stand {
-        Stand { instrument, held: Default::default(), gain: Cell::new(0.5), noted, controller }
+        Stand { instrument, held: Default::default(), gain: Cell::new(0.5), noted, controller, buses: (i32::from(!instrument), 1) }
     }
 }
 
-/// The effect with the crashing controller was let go: its code was called again, outside the
-/// guard, after it crashed.
+/// A plugin whose controller crashed (telling its parameters or its MIDI mapping) was let go: its
+/// code was called again, outside the guard, after it crashed.
 #[cfg_attr(not(guarded), allow(dead_code))]
 static BROKEN_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -92,7 +119,7 @@ impl Drop for Stand {
         if self.noted {
             RELEASED.lock().unwrap().push("processor");
         }
-        if self.controller == Some(CRASHING_CONTROLLER) {
+        if self.controller == Some(CRASHING_CONTROLLER) || self.controller == Some(BROKEN_MAPPING) {
             BROKEN_RELEASED.store(true, Ordering::SeqCst);
         }
     }
@@ -129,9 +156,9 @@ impl IComponentTrait for Stand {
         // alike everywhere, with no cast that one platform needs and the other finds redundant.
         let is = |media: MediaTypes, direction: BusDirections| i64::from(kind) == i64::from(media) && i64::from(dir) == i64::from(direction);
         if is(MediaTypes_::kAudio, BusDirections_::kOutput) {
-            1
+            self.buses.1
         } else if is(MediaTypes_::kAudio, BusDirections_::kInput) {
-            i32::from(!self.instrument)
+            self.buses.0
         } else if is(MediaTypes_::kEvent, BusDirections_::kInput) {
             i32::from(self.instrument)
         } else {
@@ -184,13 +211,19 @@ impl IAudioProcessorTrait for Stand {
         }
         kResultOk
     }
-    unsafe fn canProcessSampleSize(&self, _size: int32) -> tresult {
-        kResultOk
+    unsafe fn canProcessSampleSize(&self, size: int32) -> tresult {
+        if WIDE_ONLY.get() && i64::from(size) != i64::from(SymbolicSampleSizes_::kSample64) { kResultFalse } else { kResultOk }
     }
     unsafe fn getLatencySamples(&self) -> uint32 {
         if self.instrument { 0 } else { LATE }
     }
-    unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+    unsafe fn setupProcessing(&self, setup: *mut ProcessSetup) -> tresult {
+        // SAFETY: the host provides a live process setup.
+        let Some(setup) = (unsafe { setup.as_ref() }) else { return kInvalidArgument };
+        if REALTIME_ONLY.get() && i64::from(setup.processMode) != i64::from(ProcessModes_::kRealtime) {
+            return kResultFalse;
+        }
+        SETUP.set(Some((setup.processMode, setup.symbolicSampleSize)));
         kResultOk
     }
     unsafe fn setProcessing(&self, _state: TBool) -> tresult {
@@ -201,6 +234,52 @@ impl IAudioProcessorTrait for Stand {
             let data = &*data;
             TOLD.with(|told| told.set(data.processContext.as_ref().copied()));
             let frames = data.numSamples as usize;
+            if i64::from(data.symbolicSampleSize) == i64::from(SymbolicSampleSizes_::kSample64) {
+                if self.buses != (1, 1) || data.numInputs != 1 || data.numOutputs != 1 || SETUP.get() != Some((data.processMode, data.symbolicSampleSize)) {
+                    return kResultFalse;
+                }
+                // SAFETY: for this setup the host supplies one double-precision stereo pair on each side.
+                for c in 0..2 {
+                    let src = std::slice::from_raw_parts(*(*data.inputs).__field0.channelBuffers64.add(c), frames);
+                    let dst = std::slice::from_raw_parts_mut(*(*data.outputs).__field0.channelBuffers64.add(c), frames);
+                    for (out, sample) in dst.iter_mut().zip(src) {
+                        *out = sample * 0.5;
+                    }
+                }
+                return kResultOk;
+            }
+            // Every bus it has, each with its two channels to read or write.
+            let whole = |list: *mut AudioBusBuffers, count: int32, wanted: i32| {
+                count == wanted
+                    && (0..count as usize).all(|b| {
+                        let bus = &*list.add(b);
+                        bus.numChannels == 2 && !bus.__field0.channelBuffers32.is_null() && (0..2).all(|c| !(*bus.__field0.channelBuffers32.add(c)).is_null())
+                    })
+            };
+            let (ins, outs) = self.buses;
+            let extra = || (usize::from(!self.instrument)..ins as usize).flat_map(|b| (0..2).map(move |c| (b, c)));
+            let side = |b: usize, c: usize| std::slice::from_raw_parts_mut(*(*data.inputs.add(b)).__field0.channelBuffers32.add(c), frames);
+            // The monitor copies the key to the main bus and swaps it on its second output.
+            if (ins, outs) == (2, 2) {
+                if !whole(data.inputs, data.numInputs, ins) || !whole(data.outputs, data.numOutputs, outs) {
+                    return kResultFalse;
+                }
+                for bus in 0..2 {
+                    for c in 0..2 {
+                        let dst = *(*data.outputs.add(bus)).__field0.channelBuffers32.add(c);
+                        std::slice::from_raw_parts_mut(dst, frames).copy_from_slice(side(1, c ^ bus));
+                    }
+                }
+                return kResultOk;
+            }
+            if ins + outs > 2 {
+                if !(whole(data.inputs, data.numInputs, ins) && whole(data.outputs, data.numOutputs, outs))
+                    || extra().any(|(b, c)| side(b, c).iter().any(|x| *x != 0.0))
+                {
+                    return kResultFalse;
+                }
+                extra().for_each(|(b, c)| side(b, c).fill(1.0));
+            }
             let out: &AudioBusBuffers = &*data.outputs;
             let (l, r) = (*out.__field0.channelBuffers32, *out.__field0.channelBuffers32.add(1));
             if !self.instrument {
@@ -397,6 +476,89 @@ unsafe fn report(changes: *mut IParameterChanges, level: f64, at: int32) -> bool
     }
 }
 
+/// The mapped instrument's controller: no parameters of its own to show, only a MIDI mapping that
+/// gives the pitch wheel [`BEND`] and channel pressure [`PRESSURE`]. A broken one crashes when
+/// asked for an assignment, as a plugin with a bug does.
+struct Mapping {
+    broken: bool,
+}
+
+impl Class for Mapping {
+    type Interfaces = (IEditController, IMidiMapping);
+}
+
+impl IPluginBaseTrait for Mapping {
+    unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        kResultOk
+    }
+    unsafe fn terminate(&self) -> tresult {
+        kResultOk
+    }
+}
+
+impl IEditControllerTrait for Mapping {
+    unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn getParameterCount(&self) -> int32 {
+        0
+    }
+    unsafe fn getParameterInfo(&self, _index: int32, _info: *mut ParameterInfo) -> tresult {
+        kInvalidArgument
+    }
+    unsafe fn getParamStringByValue(&self, _id: ParamID, _value: ParamValue, _string: *mut String128) -> tresult {
+        kResultFalse
+    }
+    unsafe fn getParamValueByString(&self, _id: ParamID, _string: *mut TChar, _value: *mut ParamValue) -> tresult {
+        kResultFalse
+    }
+    unsafe fn normalizedParamToPlain(&self, _id: ParamID, value: ParamValue) -> ParamValue {
+        value
+    }
+    unsafe fn plainParamToNormalized(&self, _id: ParamID, value: ParamValue) -> ParamValue {
+        value
+    }
+    unsafe fn getParamNormalized(&self, _id: ParamID) -> ParamValue {
+        0.0
+    }
+    unsafe fn setParamNormalized(&self, _id: ParamID, _value: ParamValue) -> tresult {
+        kResultOk
+    }
+    unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+        kResultOk
+    }
+    unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+        std::ptr::null_mut()
+    }
+}
+
+impl IMidiMappingTrait for Mapping {
+    unsafe fn getMidiControllerAssignment(&self, bus: int32, channel: int16, number: CtrlNumber, id: *mut ParamID) -> tresult {
+        if self.broken {
+            // SAFETY: none, on purpose: an access violation, as a plugin with a bug makes one, for
+            // the guard to catch. Only the test that loads the broken controller asks for it.
+            unsafe { (16 as *mut u8).write_volatile(1) };
+        }
+        // SAFETY: the host passes where it wants the id, valid for the call or null; null is
+        // refused here.
+        let Some(id) = (unsafe { id.as_mut() }) else { return kInvalidArgument };
+        // The constants are `i32` on Windows and `u32` elsewhere: compared as `i64` on both.
+        let (number, bend, pressure) = (i64::from(number), ControllerNumbers_::kPitchBend as i64, ControllerNumbers_::kAfterTouch as i64);
+        *id = match (bus, channel) {
+            (0, 0) if number == bend => BEND,
+            (0, 0) if number == pressure => PRESSURE,
+            _ => return kResultFalse,
+        };
+        kResultTrue
+    }
+}
+
 /// What the split stand-in and a noting factory let go, in the order it went.
 static RELEASED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 /// Held by a test that reads [`RELEASED`], so that no other notes in it meanwhile.
@@ -573,18 +735,22 @@ impl IPluginFactoryTrait for Factory {
         kResultFalse
     }
     unsafe fn countClasses(&self) -> int32 {
-        3
+        7
     }
     unsafe fn getClassInfo(&self, index: int32, info: *mut PClassInfo) -> tresult {
         let Some(info) = (unsafe { info.as_mut() }) else { return kInvalidArgument };
-        let (cid, title) = match index {
-            0 => (SYNTH, "Synth"),
-            1 => (HALF, "Half"),
-            2 => (SPLIT, "Split"),
+        let (cid, title, category) = match index {
+            0 => (SYNTH, "Synth", "Audio Module Class"),
+            1 => (HALF, "Half", "Audio Module Class"),
+            2 => (SPLIT, "Split", "Audio Module Class"),
+            3 => (MAPPED, "Mapped", "Audio Module Class"),
+            4 => (MAPPING, "Mapped Controller", "Component Controller Class"),
+            5 => (BROKEN, "Broken", "Audio Module Class"),
+            6 => (BROKEN_MAPPING, "Broken Controller", "Component Controller Class"),
             _ => return kInvalidArgument,
         };
         info.cid = cid.map(|b| b as std::ffi::c_char);
-        name("Audio Module Class", &mut info.category);
+        name(category, &mut info.category);
         name(title, &mut info.name);
         kResultOk
     }
@@ -616,6 +782,16 @@ impl IPluginFactoryTrait for Factory {
             unsafe { *obj = Component::make() };
             return kResultOk;
         }
+        if wanted == MAPPING.map(byte) || wanted == BROKEN_MAPPING.map(byte) {
+            if iid != IEditController::IID {
+                return kResultFalse;
+            }
+            let mapping = Mapping { broken: wanted == BROKEN_MAPPING.map(byte) };
+            // SAFETY: the host passes a slot for the object, valid for the call; the one reference
+            // `into_raw` hands over is the host's, which its release gives back.
+            unsafe { *obj = ComWrapper::new(mapping).to_com_ptr::<IEditController>().map_or(std::ptr::null_mut(), |p| p.into_raw().cast()) };
+            return kResultOk;
+        }
         let (instrument, controller) = match wanted {
             w if w == SYNTH.map(byte) => (true, Some(CONTROLLER)),
             w if w == HALF.map(byte) => (false, None),
@@ -623,9 +799,20 @@ impl IPluginFactoryTrait for Factory {
             w if w == FAILING.map(byte) => (true, Some(FAILING_CONTROLLER)),
             w if w == STATELESS.map(byte) => (true, Some(STATELESS_CONTROLLER)),
             w if w == BROKEN_PARAMS.map(byte) => (false, Some(CRASHING_CONTROLLER)),
+            w if w == MAPPED.map(byte) => (true, Some(MAPPING)),
+            w if w == BROKEN.map(byte) => (true, Some(BROKEN_MAPPING)),
+            w if w == KIT.map(byte) => (true, None),
+            w if w == SIDECHAINED.map(byte) || w == MONITOR.map(byte) => (false, None),
             _ => return kInvalidArgument,
         };
-        let stand = ComWrapper::new(Stand::naming(instrument, false, controller));
+        let mut stand = Stand::naming(instrument, false, controller);
+        match wanted {
+            w if w == KIT.map(byte) => stand.buses = (0, 17),
+            w if w == SIDECHAINED.map(byte) => stand.buses = (2, 1),
+            w if w == MONITOR.map(byte) => stand.buses = (2, 2),
+            _ => {}
+        }
+        let stand = ComWrapper::new(stand);
         let made: Option<*mut c_void> = if iid == IComponent::IID {
             stand.to_com_ptr::<IComponent>().map(|p| p.into_raw().cast())
         } else if iid == IPluginBase::IID {
@@ -640,6 +827,65 @@ impl IPluginFactoryTrait for Factory {
             }
             None => kResultFalse,
         }
+    }
+}
+
+/// A factory that takes a host context, noting what it is asked and in which order. One that
+/// crashes does so as it is told the host.
+struct Factory3 {
+    inner: Factory,
+    log: Arc<Mutex<Vec<String>>>,
+    crash: bool,
+}
+
+impl Class for Factory3 {
+    type Interfaces = (IPluginFactory3,);
+}
+
+impl IPluginFactoryTrait for Factory3 {
+    unsafe fn getFactoryInfo(&self, info: *mut PFactoryInfo) -> tresult {
+        // SAFETY: the host's pointer, handed on as it came to the factory this one wraps.
+        unsafe { self.inner.getFactoryInfo(info) }
+    }
+    unsafe fn countClasses(&self) -> int32 {
+        self.log.lock().unwrap().push("classes".into());
+        // SAFETY: a call with no arguments to the factory this one wraps.
+        unsafe { self.inner.countClasses() }
+    }
+    unsafe fn getClassInfo(&self, index: int32, info: *mut PClassInfo) -> tresult {
+        // SAFETY: the host's arguments, handed on as they came to the factory this one wraps.
+        unsafe { self.inner.getClassInfo(index, info) }
+    }
+    unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
+        // SAFETY: the host's arguments, handed on as they came to the factory this one wraps.
+        unsafe { self.inner.createInstance(cid, iid, obj) }
+    }
+}
+
+impl IPluginFactory2Trait for Factory3 {
+    unsafe fn getClassInfo2(&self, _index: int32, _info: *mut PClassInfo2) -> tresult {
+        kResultFalse
+    }
+}
+
+impl IPluginFactory3Trait for Factory3 {
+    unsafe fn getClassInfoUnicode(&self, _index: int32, _info: *mut PClassInfoW) -> tresult {
+        kResultFalse
+    }
+    unsafe fn setHostContext(&self, context: *mut FUnknown) -> tresult {
+        if self.crash {
+            // SAFETY: none, on purpose: an access violation, as a plugin with a bug makes one, for
+            // the guard to catch. Only the test that runs where calls are guarded asks for it.
+            unsafe { (16 as *mut u8).write_volatile(1) };
+        }
+        let mut name = [0u16; 128];
+        // SAFETY: `context` is null or the host's object, alive for this call; `getName` fills the
+        // 128 characters of `name` it is handed.
+        let asked =
+            unsafe { ComRef::from_raw(context) }.and_then(|c| c.cast::<IHostApplication>()).is_some_and(|host| unsafe { host.getName(&mut name) } == kResultOk);
+        let name = String::from_utf16_lossy(&name[..name.iter().position(|u| *u == 0).unwrap_or(0)]);
+        self.log.lock().unwrap().push(if asked { format!("host {name}") } else { "no host".into() });
+        kResultOk
     }
 }
 
@@ -659,7 +905,73 @@ fn copy(cid: &TUID, state: &[u8]) -> Box<dyn Played> {
 fn the_audio_classes_are_listed_by_their_ids() {
     let module = module();
     let ids: Vec<&str> = module.plugins.iter().map(|d| d.id.as_str()).collect();
-    assert_eq!(ids, ["0102030405060708090A0B0C0D0E0F10", "100F0E0D0C0B0A090807060504030201", "09090909090909090909090909090909"]);
+    assert_eq!(
+        ids,
+        [
+            "0102030405060708090A0B0C0D0E0F10",
+            "100F0E0D0C0B0A090807060504030201",
+            "09090909090909090909090909090909",
+            "05050505050505050505050505050505",
+            "03030303030303030303030303030303"
+        ]
+    );
+}
+
+#[test]
+#[cfg(guarded)]
+fn an_instrument_whose_midi_mapping_crashes_does_not_load() {
+    let _module = module();
+    let made = load(Path::new("stand.vst3"), &hex(&BROKEN.map(|b| b as std::ffi::c_char)), &[], 48000.0, 512);
+    let error = made.err().unwrap();
+    assert!(error.contains("was stopped after"), "{error}");
+    // The crashed copy is left as it is: nothing lets go of what it holds outside the guard.
+    assert!(!BROKEN_RELEASED.load(Ordering::SeqCst));
+}
+
+#[test]
+fn the_pitch_wheel_and_channel_pressure_reach_the_parameters_its_midi_mapping_names() {
+    let _module = module();
+    let mut mapped = copy(&MAPPED, &[]);
+    let (mut l, mut r) = (vec![0.0; 32], vec![0.0; 32]);
+    let touch = |at, vel, touch| Note { at, key: 0, vel, note_id: -1, touch };
+    let notes = [
+        Note { at: 0, key: 60, vel: 1.0, note_id: 0, touch: Touch::Key },
+        touch(8, 0.5, Touch::Bend),
+        touch(16, 0.25, Touch::ChannelPressure),
+        touch(24, -1.0, Touch::Bend),
+        // Past the block: not handed over.
+        touch(40, 1.0, Touch::Bend),
+    ];
+    mapped.process(&notes, &Transport::default(), &mut l, &mut r);
+    assert_eq!(CHANGED.with_borrow(Clone::clone), [(BEND, 8, 0.75), (BEND, 24, 0.0), (PRESSURE, 16, 0.25)]);
+    // The notes still play beside them.
+    assert!(l.iter().all(|x| *x == 0.5));
+    // More wheel moves than a block holds points for: it still ends where the wheel did.
+    let moves: Vec<Note> = (0..32).map(|i| touch(i, if i == 31 { 1.0 } else { 0.0 }, Touch::Bend)).collect();
+    mapped.process(&moves, &Transport::default(), &mut l, &mut r);
+    let points = CHANGED.with_borrow(Clone::clone);
+    assert_eq!((points.len(), points.last()), (16, Some(&(BEND, 31, 1.0))));
+    assert!(points.iter().all(|(id, ..)| *id == BEND));
+    assert!(points.windows(2).all(|w| w[0].1 < w[1].1));
+}
+
+#[test]
+fn an_instrument_without_a_midi_mapping_plays_its_notes_and_is_not_handed_the_wheel() {
+    let _module = module();
+    // The synth's controller has parameters, but no MIDI mapping.
+    let mut synth = copy(&SYNTH, &[]);
+    let (mut l, mut r) = (vec![1.0; 64], vec![1.0; 64]);
+    let notes = [
+        Note { at: 5, key: 0, vel: 1.0, note_id: -1, touch: Touch::Bend },
+        Note { at: 10, key: 60, vel: 1.0, note_id: 0, touch: Touch::Key },
+        Note { at: 20, key: 0, vel: 0.8, note_id: -1, touch: Touch::ChannelPressure },
+        Note { at: 30, key: 60, vel: 0.0, note_id: 0, touch: Touch::Key },
+    ];
+    // Something to be replaced, so that an empty list is what the block handed it.
+    CHANGED.with_borrow_mut(|changed| *changed = vec![(0, 0, 0.0)]);
+    synth.process(&notes, &Transport::default(), &mut l, &mut r);
+    assert_eq!((l[9], l[10], l[29], l[30]), (0.0, 0.5, 0.5, 0.0));
+    assert_eq!(CHANGED.with_borrow(Clone::clone), []);
 }
 
 /// A bundle's binary, as a stand-in: notes in [`RELEASED`] when it is told it goes and when it is
@@ -805,6 +1117,24 @@ fn a_state_its_controller_fails_to_give_is_not_saved_in_part() {
 }
 
 #[test]
+fn export_negotiates_double_precision_and_retries_a_realtime_only_effect() {
+    let _module = module();
+    let id = hex(&HALF.map(|b| b as std::ffi::c_char));
+    WIDE_ONLY.set(true);
+    for (realtime, mode) in [(false, ProcessModes_::kOffline), (true, ProcessModes_::kRealtime)] {
+        REALTIME_ONLY.set(realtime);
+        let mut plugin = crate::vst3::load_routed(Path::new("stand.vst3"), &id, &[], 48000.0, 512, 1, true).unwrap();
+        assert_eq!(SETUP.get(), Some((i64::from(mode) as i32, i64::from(SymbolicSampleSizes_::kSample64) as i32)));
+        let (mut l, mut r) = ([0.75; 7], [-0.5; 7]);
+        plugin.process(&[], &Transport::default(), &mut l, &mut r);
+        assert_eq!(l, [0.375; 7]);
+        assert_eq!(r, [-0.25; 7]);
+    }
+    WIDE_ONLY.set(false);
+    REALTIME_ONLY.set(false);
+}
+
+#[test]
 fn an_effect_works_on_what_it_is_handed_and_says_how_late_it_is() {
     let _module = module();
     let mut half = copy(&HALF, &[]);
@@ -815,6 +1145,56 @@ fn an_effect_works_on_what_it_is_handed_and_says_how_late_it_is() {
         assert!(l.iter().all(|x| (*x - 0.4).abs() < 1e-6) && r.iter().all(|x| (*x + 0.2).abs() < 1e-6));
     }
     assert_eq!(half.latency(), LATE as usize);
+}
+
+#[test]
+fn key_and_extra_output_are_independent_and_last_one_block() {
+    let _module = module();
+    let mut monitor = copy(&MONITOR, &[]);
+    let (mut l, mut r) = ([0.0; 4], [0.0; 4]);
+    let key = [[0.25, 0.0, -0.5, 0.0], [0.0, 0.5, 0.0, -0.25]];
+    assert!(monitor.output(1).is_none());
+    monitor.process_effect(&Transport::default(), &mut l, &mut r, [&key[0], &key[1]]);
+    assert_eq!([l, r], key);
+    assert_eq!(monitor.output(1).unwrap(), [key[1].as_slice(), key[0].as_slice()]);
+    assert!(monitor.output(0).is_none() && monitor.output(2).is_none());
+    monitor.process(&[], &Transport::default(), &mut l[..2], &mut r[..2]);
+    assert_eq!(monitor.output(1).unwrap(), [&[0.0; 2][..], &[0.0; 2][..]]);
+}
+
+#[test]
+fn a_linked_parameter_accepts_only_live_automatable_edits() {
+    let _module = module();
+    let mut synth = copy(&SYNTH, &[]);
+    let send = synth.control().unwrap();
+    assert!(send(LEVEL, 0.5).is_err());
+    assert!(send(GAIN, f32::NAN).is_err());
+    send(GAIN, 0.1).unwrap();
+    send(GAIN, 0.75).unwrap();
+    let (mut l, mut r) = ([0.0; 8], [0.0; 8]);
+    synth.process(&[], &Transport::default(), &mut l, &mut r);
+    CHANGED.with_borrow(|changes| assert_eq!(changes.as_slice(), &[(GAIN, 0, 0.75)]));
+    synth.process(&[], &Transport::default(), &mut l, &mut r);
+    CHANGED.with_borrow(|changes| assert!(changes.is_empty()));
+    drop(synth);
+    assert!(send(GAIN, 0.2).is_err());
+}
+
+#[test]
+fn a_plugin_with_more_buses_than_are_played_is_handed_every_one() {
+    let _module = module();
+    // Seventeen outputs, more than the host once read.
+    let mut kit = copy(&KIT, &[]);
+    let (mut l, mut r) = (vec![0.0f32; 32], vec![0.0f32; 32]);
+    kit.process(&[Note { at: 0, key: 60, vel: 1.0, note_id: 0, touch: Touch::Key }], &Transport::default(), &mut l, &mut r);
+    assert!(l.iter().chain(&r).all(|x| *x > 0.0), "the kit played its note");
+    // A sidechain nobody feeds: silence each block, though the effect wrote over it in the last.
+    let mut ducked = copy(&SIDECHAINED, &[]);
+    for block in 0..2 {
+        let (mut l, mut r) = (vec![0.8f32; 32], vec![-0.4f32; 32]);
+        ducked.process(&[], &Transport::default(), &mut l, &mut r);
+        assert!(l.iter().zip(&r).all(|(a, b)| a.abs() < 0.8 && b.abs() < 0.4), "the effect worked on its input in block {block}");
+    }
 }
 
 #[test]
@@ -955,4 +1335,259 @@ fn a_plugin_whose_controller_crashes_telling_its_parameters_does_not_load() {
     assert!(error.contains("was stopped after"), "{error}");
     // The crashed copy is left as it is: nothing lets go of what it holds outside the guard.
     assert!(!BROKEN_RELEASED.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_factory_is_told_the_host_before_it_is_asked_for_its_classes() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let factory: ComPtr<IPluginFactory> =
+        ComWrapper::new(Factory3 { inner: Factory { noted: false, crashes: false }, log: log.clone(), crash: false }).to_com_ptr().unwrap();
+    let module = Module::with_factory(factory, Path::new("told.vst3"), None).unwrap();
+    assert!(module.plugins.iter().any(|class| class.name == "Synth"), "the older class info is still available");
+    assert_eq!(log.lock().unwrap().as_slice(), ["host LoopCraft", "classes"]);
+}
+
+#[test]
+#[cfg(guarded)]
+fn a_factory_that_crashes_as_it_is_told_the_host_is_left_as_it_is() {
+    let _noting = NOTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    RELEASED.lock().unwrap().clear();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let factory: ComPtr<IPluginFactory> = ComWrapper::new(Factory3 { inner: Factory { noted: true, crashes: false }, log, crash: true }).to_com_ptr().unwrap();
+    let error = Module::with_factory(factory, Path::new("crashing.vst3"), Some(Box::new(Closing))).err().unwrap();
+    assert!(error.contains("crashed as it loaded"), "{error}");
+    // Nothing of it is called again: its factory is not released, nor is it told it goes or closed.
+    assert!(RELEASED.lock().unwrap().is_empty());
+}
+
+/// A file standing for a bundle in a folder of its own, and the same file by another path: through
+/// a folder beside it and back.
+fn two_ways_to(name: &str) -> (std::path::PathBuf, [std::path::PathBuf; 2]) {
+    let dir = std::env::temp_dir().join(format!("loopcraft-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("beside")).unwrap();
+    std::fs::write(dir.join("one.vst3"), b"stands for the bundle").unwrap();
+    let paths = [dir.join("one.vst3"), dir.join("beside").join("..").join("one.vst3")];
+    assert_ne!(paths[0], paths[1]);
+    (dir, paths)
+}
+
+#[test]
+fn a_bundle_is_shared_however_its_path_is_written() {
+    let (dir, [path, other]) = two_ways_to("shared");
+    let load = || Module::with_factory(ComWrapper::new(Factory { noted: false, crashes: false }).to_com_ptr().unwrap(), &path, None);
+    let module = Module::open_with(&path, load).unwrap();
+    let again = Module::open_with(&other, || panic!("loaded again")).unwrap();
+    assert!(Arc::ptr_eq(&module, &again));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn two_names_for_a_folder_are_one_bundle_only_when_the_same_library_loads() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-names-{}", std::process::id()));
+    let inside = dir.join("one.vst3").join("Contents").join(format!("{}-linux", std::env::consts::ARCH));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(dir.join("beside")).unwrap();
+    // The folder has a library for each of two of its names: a bundle's is the one named as it is.
+    for name in ["one", "two"] {
+        std::fs::write(inside.join(name).with_extension("so"), b"stands for the library").unwrap();
+    }
+    let (one, two, beside) = (dir.join("one.vst3"), dir.join("two.vst3"), dir.join("beside").join("one.vst3"));
+    for link in [&two, &beside] {
+        std::os::unix::fs::symlink(&one, link).unwrap();
+    }
+    let load = |path: &Path| Module::with_factory(ComWrapper::new(Factory { noted: false, crashes: false }).to_com_ptr().unwrap(), path, None);
+    let first = Module::open_with(&one, || load(&one)).unwrap();
+    assert!(Arc::ptr_eq(&first, &Module::open_with(&beside, || panic!("loaded again")).unwrap()));
+    assert!(!Arc::ptr_eq(&first, &Module::open_with(&two, || load(&two)).unwrap()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_crashed_bundle_keeps_the_host_its_factory_was_told_of() {
+    let _noting = NOTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // How many hold the host once the bundle is let go, this test being one.
+    let holding = |crashed: u32| {
+        let factory: ComPtr<IPluginFactory> = ComWrapper::new(Factory { noted: false, crashes: false }).to_com_ptr().unwrap();
+        let module = Module::with_factory(factory, Path::new("keeping.vst3"), Some(Box::new(Closing))).unwrap();
+        let host = module.host.to_com_ptr::<IHostApplication>().unwrap();
+        module.crashed.store(crashed, Ordering::Release);
+        assert_eq!(Module::close(module).is_err(), crashed != 0);
+        let host = host.as_ptr().cast::<FUnknown>();
+        // SAFETY: a reference of the test's own, taken and given back.
+        unsafe {
+            FUnknown::add_ref(host);
+            FUnknown::release(host)
+        }
+    };
+    assert!(holding(1) > holding(0), "a factory left loaded may still call its host");
+}
+
+#[test]
+#[cfg(guarded)]
+fn a_bundle_that_crashed_as_it_loaded_is_not_loaded_again() {
+    let (dir, [path, other]) = two_ways_to("twice");
+    let loads = Cell::new(0);
+    let load = || {
+        loads.set(loads.get() + 1);
+        let crashing = Factory3 { inner: Factory { noted: false, crashes: false }, log: Arc::default(), crash: true };
+        Module::with_factory(ComWrapper::new(crashing).to_com_ptr().unwrap(), &path, None)
+    };
+    let first = Module::open_with(&path, load).err().unwrap();
+    assert!(first.contains("crashed as it loaded"), "{first}");
+    // By the same path or another to the same file, it says why the first load failed.
+    for path in [&path, &other] {
+        assert_eq!(Module::open_with(path, load).err().as_ref(), Some(&first));
+    }
+    assert_eq!(loads.get(), 1, "the bundle's code runs only the once");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "fills tens of megabytes")]
+fn an_attribute_list_refuses_what_would_take_it_past_its_limits_and_keeps_what_it_had() {
+    use vst3::Steinberg::Vst::{IAttributeList, IAttributeListTrait, IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait};
+    use vst3::Steinberg::kOutOfMemory;
+    let host = ComWrapper::new(crate::vst3::Host);
+    let host = host.as_com_ref::<IHostApplication>().unwrap();
+    let id = |iid: &[u8; 16]| -> TUID { iid.map(|b| b as std::ffi::c_char) };
+    let (mut cid, mut iid, mut obj) = (id(&IMessage::IID), id(&IMessage::IID), std::ptr::null_mut());
+    // SAFETY: the host's own calls, as a plugin makes them, with buffers that outlive them.
+    unsafe {
+        assert_eq!(host.createInstance(&mut cid, &mut iid, &mut obj), kResultOk);
+        let message = ComPtr::from_raw(obj.cast::<IMessage>()).unwrap();
+        let list = ComRef::<IAttributeList>::from_raw(message.getAttributes()).unwrap();
+        let read = |key: &std::ffi::CStr| {
+            let mut text = [0_u16; 8];
+            (list.getString(key.as_ptr(), text.as_mut_ptr(), 16), text)
+        };
+        let before: Vec<u16> = "kept".encode_utf16().chain([0]).collect();
+
+        // Text with no end within the limit, whose last two units are a surrogate pair across it:
+        // refused whole, and the text before stays.
+        assert_eq!(list.setString(c"name".as_ptr(), before.as_ptr()), kResultOk);
+        let mut long: Vec<u16> = "a".repeat((1 << 19) - 1).encode_utf16().collect();
+        long.extend("😀".encode_utf16());
+        long.push(0);
+        assert_eq!(list.setString(c"name".as_ptr(), long.as_ptr()), kOutOfMemory);
+        assert_eq!(read(c"name"), (kResultOk, [107, 101, 112, 116, 0, 0, 0, 0]), "the text before is kept");
+
+        // An id longer than ids go is refused, by a list and by a message.
+        let long_id = std::ffi::CString::new("k".repeat(1025)).unwrap();
+        assert_eq!(list.setInt(long_id.as_ptr(), 1), kInvalidArgument);
+        message.setMessageID(c"Engine".as_ptr());
+        message.setMessageID(long_id.as_ptr());
+        assert_eq!(std::ffi::CStr::from_ptr(message.getMessageID()), c"Engine", "the id before is kept");
+
+        // A list holds 64 MiB in all: what would take it past is refused before it is read (this
+        // pointer has nothing behind it), and what it holds stays.
+        let big = vec![1_u8; 40 << 20];
+        assert_eq!(list.setBinary(c"a".as_ptr(), big.as_ptr().cast(), big.len() as u32), kResultOk);
+        let dangling = std::ptr::NonNull::<u8>::dangling().as_ptr().cast();
+        assert_eq!(list.setBinary(c"b".as_ptr(), dangling, 30 << 20), kOutOfMemory);
+        let (mut data, mut size) = (std::ptr::null(), 0_u32);
+        assert_eq!(list.getBinary(c"b".as_ptr(), &mut data, &mut size), kResultFalse);
+        assert_eq!(list.getBinary(c"a".as_ptr(), &mut data, &mut size), kResultOk);
+        assert_eq!(size as usize, big.len());
+        assert_eq!(read(c"name").0, kResultOk);
+        // Replacing a value counts the new one in place of the old.
+        let smaller = vec![2_u8; 50 << 20];
+        assert_eq!(list.setBinary(c"a".as_ptr(), smaller.as_ptr().cast(), smaller.len() as u32), kResultOk);
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "fills tens of megabytes")]
+fn an_attribute_list_counts_the_slots_it_grows_against_its_limit() {
+    use vst3::Steinberg::Vst::IAttributeListTrait;
+    use vst3::Steinberg::kOutOfMemory;
+    let list = ComWrapper::new(crate::vst3::Attributes::default());
+    // One value takes nearly all of the list's room; small ones then fill it, slots and all, until
+    // the next would not fit.
+    let big = vec![0_u8; crate::vst3::LIST_BUDGET - 4096];
+    // SAFETY: the list's own calls, with C strings and a buffer that outlive them.
+    unsafe {
+        assert_eq!(list.setBinary(c"big".as_ptr(), big.as_ptr().cast(), big.len() as u32), kResultOk);
+        let mut refused = 0;
+        for i in 0..400 {
+            let key = std::ffi::CString::new(format!("n{i}")).unwrap();
+            if list.setInt(key.as_ptr(), i) == kOutOfMemory {
+                refused += 1;
+            }
+            assert!(list.retained() <= crate::vst3::LIST_BUDGET, "the list holds {} after value {i}", list.retained());
+        }
+        assert!(refused > 0, "the room ran out");
+        // A value set again needs no new slot.
+        assert_eq!(list.setInt(c"n0".as_ptr(), 7), kResultOk);
+    }
+}
+
+#[test]
+fn a_plugin_makes_messages_through_the_host_and_reads_back_what_it_put_in_them() {
+    use std::mem::MaybeUninit;
+    use vst3::Steinberg::Vst::{IAttributeList, IAttributeListTrait, IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait};
+    use vst3::Steinberg::kOutOfMemory;
+    let host = ComWrapper::new(crate::vst3::Host);
+    let host = host.as_com_ref::<IHostApplication>().unwrap();
+    let id = |iid: &[u8; 16]| -> TUID { iid.map(|b| b as std::ffi::c_char) };
+    // Every place the host writes to is handed over uninitialised, as plugins do.
+    let make = |iid: &[u8; 16]| {
+        let (mut cid, mut iid, mut obj) = (id(iid), id(iid), MaybeUninit::<*mut c_void>::uninit());
+        // SAFETY: the host's own call, as a plugin makes it; `obj` is written whatever the answer.
+        unsafe {
+            let made = host.createInstance(&mut cid, &mut iid, obj.as_mut_ptr());
+            (made, obj.assume_init())
+        }
+    };
+    // As a separate controller tells its component something: a message, its id and its values.
+    let (made, obj) = make(&IMessage::IID);
+    assert_eq!(made, kResultOk, "the host made no message");
+    // SAFETY: a new reference to the message the host just made.
+    let message = unsafe { ComPtr::from_raw(obj.cast::<IMessage>()) }.unwrap();
+    let mut blob = [0_u8; 64];
+    blob[63] = 7;
+    // SAFETY: the message's and its list's own calls, with C strings and buffers that outlive them.
+    unsafe {
+        message.setMessageID(c"Engine".as_ptr());
+        let list = ComRef::from_raw(message.getAttributes()).unwrap();
+        assert_eq!(list.setInt(c"voices".as_ptr(), 16), kResultOk);
+        list.setInt(c"voices".as_ptr(), 32);
+        list.setFloat(c"rate".as_ptr(), 48000.0);
+        let name: Vec<u16> = "A😀".encode_utf16().chain([0]).collect();
+        list.setString(c"name".as_ptr(), name.as_ptr());
+        list.setBinary(c"shared".as_ptr(), blob.as_ptr().cast(), blob.len() as u32);
+        // Too many bytes for a list: refused before they are read (this pointer has none behind
+        // it), and what the id held is kept.
+        let past = u32::try_from(64_usize << 20).unwrap() + 1;
+        assert_eq!(list.setBinary(c"shared".as_ptr(), std::ptr::NonNull::<u8>::dangling().as_ptr().cast(), past), kOutOfMemory);
+    }
+    // ...and as the other half reads it.
+    // SAFETY: as above; each output is read only once the host said it wrote it.
+    unsafe {
+        assert_eq!(std::ffi::CStr::from_ptr(message.getMessageID()), c"Engine");
+        let list = ComRef::from_raw(message.getAttributes()).unwrap();
+        let (mut voices, mut rate) = (MaybeUninit::<i64>::uninit(), MaybeUninit::<f64>::uninit());
+        assert_eq!(list.getInt(c"voices".as_ptr(), voices.as_mut_ptr()), kResultOk);
+        assert_eq!(voices.assume_init(), 32, "a value set again replaces the one before");
+        assert_eq!(list.getFloat(c"rate".as_ptr(), rate.as_mut_ptr()), kResultOk);
+        assert_eq!(rate.assume_init(), 48000.0);
+        let mut other = MaybeUninit::<i64>::uninit();
+        assert_eq!(list.getInt(c"rate".as_ptr(), other.as_mut_ptr()), kResultFalse, "a float is not read as an int");
+        assert_eq!(list.getInt(c"missing".as_ptr(), other.as_mut_ptr()), kResultFalse);
+        // Room for two units and the nul: the emoji's two units do not fit, and half of it is not
+        // handed over.
+        let mut name = [MaybeUninit::<u16>::uninit(); 3];
+        assert_eq!(list.getString(c"name".as_ptr(), name.as_mut_ptr().cast(), 6), kResultOk);
+        assert_eq!([name[0].assume_init(), name[1].assume_init()], ['A' as u16, 0], "text that does not fit is cut whole, and still ends");
+        let (mut data, mut size) = (MaybeUninit::<*const c_void>::uninit(), MaybeUninit::<u32>::uninit());
+        assert_eq!(list.getBinary(c"shared".as_ptr(), data.as_mut_ptr(), size.as_mut_ptr()), kResultOk);
+        assert_eq!(std::slice::from_raw_parts(data.assume_init().cast::<u8>(), size.assume_init() as usize), &blob);
+    }
+    // A list on its own, which some plugins ask for; nothing else is made.
+    let (made, obj) = make(&IAttributeList::IID);
+    assert_eq!(made, kResultOk);
+    // SAFETY: a new reference to the list the host just made.
+    drop(unsafe { ComPtr::from_raw(obj.cast::<IAttributeList>()) }.unwrap());
+    let (made, obj) = make(&IComponent::IID);
+    assert!(made != kResultOk && obj.is_null());
 }

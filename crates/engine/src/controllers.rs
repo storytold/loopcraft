@@ -48,6 +48,7 @@ const OPEN: &str = "open? (toggles when omitted)";
 pub use loopcraft_project::MAX_LINKS;
 
 pub const COMMANDS: &[Command] = &[
+    cmd("plugin.parameter", "Adjust installed plugin", "", "", "target (installed plugin parameter), value (0 to 1)", adjust_plugin),
     cmd("tools.lastTweaked", "Last tweaked", "Tools/Last tweaked", "", "", |s, _| Ok(json!(s.controllers.last_tweaked))),
     cmd("automation.addForLastTweaked", "Automation for last tweaked parameter", "Add/Automation for last tweaked parameter", "", "", |s, _| {
         let target = last_tweaked(s)?;
@@ -366,6 +367,7 @@ pub(crate) fn target_of(s: &Session, id: &str, p: &Value) -> Option<Target> {
     let channel = || s.project.channels.get(index(p, "channel", s.channel).ok()?);
     let insert = || index(p, "insert", s.insert).ok();
     Some(match id {
+        "plugin.parameter" => parse_target(p).ok()?,
         "transport.tempo" => Target::Tempo,
         "surface.move" => s.project.surface.get(index(p, "control", usize::MAX).ok()?)?.target.clone()?,
         "channel.set" if set("volume") => Target::ChannelVolume { channel: channel()?.id },
@@ -416,6 +418,17 @@ pub(crate) fn moved(s: &Session, id: &str, p: &Value) -> Option<Target> {
     linked(&s.project, source).map(|l| l.target)
 }
 
+/// Unlike a built-in control, a plugin knob has no independent value in the project.
+pub(crate) fn plugin_level(s: &Session, p: &Value, target: &Target) -> Option<f32> {
+    s.project.plugin_param(target)?;
+    let value = need(p, "value").ok()? as f32;
+    if parse_target(p).ok().as_ref() == Some(target) {
+        return value.is_finite().then_some(value.clamp(0.0, 1.0));
+    }
+    let link = linked(&s.project, source(p).ok()?)?;
+    (link.target == *target && value.is_finite()).then(|| link.mapping.apply(value))
+}
+
 /// A preference link remembers which built-in plugin parameter occupied its target index.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GlobalLink {
@@ -442,6 +455,9 @@ impl GlobalLink {
 
     pub fn target(&self, project: &Project) -> Option<&Target> {
         let target = &self.link.target;
+        if project.plugin_param(target).is_some() {
+            return None;
+        }
         if matches!(target, Target::ChannelParam { .. } | Target::EffectParam { .. }) {
             let (kind, id) = self.parameter.as_ref()?;
             (parameter(project, target)? == (kind.as_str(), id.as_str())).then_some(target)
@@ -610,20 +626,41 @@ fn multilink(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// The target a command names, checked against the project. A MIDI controller does not drive an
-/// installed plugin's parameter: its moves are written into the project, which keeps no value
-/// for one ([`loopcraft_project::Project::plugin_param`]).
+/// A project link to an installed plugin follows its copy. A global link could hit a
+/// different plugin occupying that slot in another song.
 fn target(s: &Session, p: &Value) -> Result<(Target, String)> {
     let target = parse_target(p)?;
     let label = midi_target_label(s, &target)?;
+    if s.project.plugin_param(&target).is_some() && flag(p, "global")? == Some(true) {
+        return Err(Error::BadParam("link an installed plugin in this project only".into()));
+    }
     Ok((target, label))
+}
+
+fn adjust_plugin(s: &mut Session, p: &Value) -> Result<Value> {
+    let target = parse_target(p)?;
+    let value = need(p, "value")? as f32;
+    if !(0.0..=1.0).contains(&value) {
+        return Err(Error::BadParam("plugin value must be between 0 and 1".into()));
+    }
+    let (control, id) = plugin_control(s, &target)?;
+    control(id, value).map_err(Error::BadParam)?;
+    s.dirty = true;
+    Ok(json!({"target":target,"value":value}))
+}
+
+fn plugin_control(s: &Session, target: &Target) -> Result<(loopcraft_audio::hosted::Control, u32)> {
+    let missing = || Error::BadParam("a MIDI controller cannot drive this parameter until its plugin is loaded and accepts controller links".into());
+    let (uid, id) = s.project.plugin_param(target).ok_or_else(missing)?;
+    let entry = s.project.hosted().find(|h| h.uid == uid).ok_or_else(missing)?;
+    let hosts = s.with_renderer(|r| r.hosts());
+    let control = hosts.control(entry).ok_or_else(missing)?;
+    Ok((control.clone(), id))
 }
 
 fn midi_target_label(s: &Session, target: &Target) -> Result<String> {
     if matches!(target, Target::ChannelPluginParam { .. } | Target::EffectPluginParam { .. }) {
-        return Err(Error::BadParam(
-            "a MIDI controller cannot drive an installed plugin's parameter: use an automation clip, or a Peak or Envelope Controller".into(),
-        ));
+        plugin_control(s, target)?;
     }
     Ok(describe(s, target)?.0)
 }
@@ -674,6 +711,9 @@ fn learn(s: &mut Session, p: &Value) -> Result<Value> {
 /// not saved (null when they were, or are untouched).
 fn connect(s: &mut Session, link: ControllerLink, global: bool) -> Result<(usize, Value)> {
     if global {
+        if s.project.plugin_param(&link.target).is_some() {
+            return Err(Error::BadParam("link an installed plugin in this project only".into()));
+        }
         let global = GlobalLink::new(&s.project, link);
         crate::prefs::edit_global_links(|links| relink_global(links, global))
     } else {
@@ -783,7 +823,12 @@ fn input(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(warned(json!({"linked": false}), warning));
     };
     let (target, level) = (link.target, link.mapping.apply(value));
-    s.edit().apply_automation(&target, level);
+    if matches!(target, Target::ChannelPluginParam { .. } | Target::EffectPluginParam { .. }) {
+        let (control, id) = plugin_control(s, &target)?;
+        control(id, level).map_err(Error::BadParam)?;
+    } else {
+        s.edit().apply_automation(&target, level);
+    }
     // Not an undo step (see the module notes) unless automation records it, but still a change worth saving.
     s.dirty = true;
     Ok(warned(json!({"linked": true, "target": target}), warning))

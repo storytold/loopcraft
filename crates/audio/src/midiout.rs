@@ -49,6 +49,9 @@ struct Held {
     /// Which note it is, counted from 1 as the renderer starts them: of two at one frame, the
     /// later ends the earlier.
     seq: u64,
+    /// Native instance that owns this key, or zero for song notes.
+    plugin: u64,
+    visited: bool,
     /// The performance lane that started it (0 for the song's own): a lane that stops ends it.
     lane: usize,
     /// The [`loopcraft_project::Channel::id`] of the channel that plays it, wherever it moves in
@@ -96,6 +99,7 @@ pub(crate) struct MidiOut {
     held: Vec<Held>,
     /// The [`Held::seq`] of the note noted last, while it is started; 0 for one that is not sent.
     newest: u64,
+    plugin_seq: u64,
     /// Frames into the render call the block being rendered starts at; 0 between calls.
     pub base: usize,
     /// A render call is under way.
@@ -145,6 +149,7 @@ impl MidiOut {
             out: Vec::with_capacity(MAX_OUTGOING),
             held: Vec::with_capacity(MAX_HELD),
             newest: 0,
+            plugin_seq: 0,
             base: 0,
             rendering: false,
             kept: 0,
@@ -211,6 +216,61 @@ impl MidiOut {
         true
     }
 
+    /// Plugin events use the same bounded queue and note-off reservation as song keys.
+    pub(crate) fn plugin(&mut self, plugin: &dyn crate::hosted::Plugin, start: usize) {
+        if !self.notes {
+            return;
+        }
+        let handle = plugin.handle();
+        if handle == 0 {
+            return;
+        }
+        for key in self.held.iter_mut().filter(|h| h.plugin == handle) {
+            key.visited = true;
+        }
+        plugin.visit_midi(&mut |offset, bytes| self.plugin_event(handle, start.saturating_add(offset), bytes));
+    }
+
+    fn plugin_event(&mut self, handle: u64, at: usize, bytes: [u8; 3]) {
+        let [status, key, vel] = bytes;
+        let channel = status & 15;
+        let at = at as f64;
+        match status & 0xf0 {
+            0x90 if vel > 0 => {
+                if self.held.len() >= MAX_HELD {
+                    return;
+                }
+                // Keep the high bit for generated keys so renderer voice stealing cannot end them.
+                self.plugin_seq = self.plugin_seq.wrapping_add(1) | (1 << 63);
+                self.held.push(Held {
+                    seq: self.plugin_seq,
+                    plugin: handle,
+                    visited: true,
+                    lane: 0,
+                    id: 0,
+                    channel,
+                    key,
+                    vel,
+                    on: at,
+                    off: f64::INFINITY,
+                    cut: f64::INFINITY,
+                    sent: false,
+                });
+            }
+            0x80 | 0x90 => {
+                let held = self.held.iter().enumerate().filter(|(_, h)| h.plugin == handle && h.channel == channel && h.key == key && h.cut.is_infinite());
+                if let Some((i, _)) = held.min_by_key(|(_, h)| h.seq) {
+                    self.end_at(i, at);
+                }
+            }
+            0xa0..=0xe0 => {
+                let len = if matches!(status & 0xf0, 0xc0 | 0xd0) { 2 } else { 3 };
+                self.push(at, &bytes[..len], SPARE + self.held.len());
+            }
+            _ => {}
+        }
+    }
+
     /// A note the song starts at frame `at` of the block, held for `gate` frames: on MIDI channel
     /// `channel` (its place in the rack, round 16), velocity 0..1.
     #[cfg(test)]
@@ -231,7 +291,7 @@ impl MidiOut {
         let vel = if vel.is_finite() { (vel * 127.0).round().clamp(1.0, 127.0) as u8 } else { 100 };
         let gate = if gate.is_finite() { gate.max(0.0) } else { f64::INFINITY };
         let on = at as f64;
-        let mut new = Held { seq, lane, id, channel, key, vel, on, off: on + gate, cut: f64::INFINITY, sent: false };
+        let mut new = Held { seq, plugin: 0, visited: false, lane, id, channel, key, vel, on, off: on + gate, cut: f64::INFINITY, sent: false };
         // A gate that ends inside the frame the same key starts again in, or on the frame after it
         // (the next note's frame worked out from a playhead a hair short), is let go there, first.
         for held in self.held.iter_mut().filter(|h| h.channel == channel && h.key == key) {
@@ -252,7 +312,7 @@ impl MidiOut {
     /// the renderer choked its voice (a cut group, the polyphony limit).
     pub fn cut(&mut self, id: u32, key: u8, at: f64) {
         let newest = self.newest;
-        let sounding = self.held.iter().enumerate().filter(|(_, h)| h.id == id && h.key == key && h.sounds(at, newest));
+        let sounding = self.held.iter().enumerate().filter(|(_, h)| h.plugin == 0 && h.id == id && h.key == key && h.sounds(at, newest));
         if let Some((i, _)) = sounding.min_by(|(_, a), (_, b)| a.on.total_cmp(&b.on).then(a.seq.cmp(&b.seq))) {
             self.end_at(i, at);
         }
@@ -263,7 +323,7 @@ impl MidiOut {
     pub fn cut_channel(&mut self, id: u32, at: f64) {
         let newest = self.newest;
         for i in (0..self.held.len()).rev() {
-            if self.held.get(i).is_some_and(|h| h.id == id && h.sounds(at, newest)) {
+            if self.held.get(i).is_some_and(|h| h.plugin == 0 && h.id == id && h.sounds(at, newest)) {
                 self.end_at(i, at);
             }
         }
@@ -365,6 +425,13 @@ impl MidiOut {
     /// The notes that start inside a block of `frames` go out, and those that end inside it; the
     /// rest are moved on by it. At a frame where one note ends and another starts, the end goes first.
     pub fn ended(&mut self, frames: usize) {
+        // An unplugged, bypassed or replaced instance can no longer send its note offs.
+        for key in self.held.iter_mut().filter(|h| h.plugin != 0) {
+            if !key.visited {
+                key.cut = 0.0;
+            }
+            key.visited = false;
+        }
         let block = frames as f64;
         let mut i = 0;
         while let Some(&held) = self.held.get(i) {
@@ -569,6 +636,37 @@ fn song_position(sixteenths: u16) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_keys_keep_their_offsets_and_end_if_their_plugin_disappears() {
+        let mut m = MidiOut::new(96);
+        m.rendering = true;
+        m.notes = true;
+        m.base = 4;
+        m.plugin_event(1, 2, [0x92, 60, 96]);
+        m.plugin_event(2, 3, [0x82, 60, 0]);
+        m.plugin_event(1, 4, [0xc2, 7, 0]);
+        m.ended(8);
+        let sent: Vec<_> = m.out.iter().map(|o| (o.at, o.message().to_vec())).collect();
+        assert_eq!(sent, [(6, vec![0x92, 60, 96]), (8, vec![0xc2, 7])]);
+        m.base = 12;
+        m.ended(8);
+        assert_eq!(m.out.last().map(|o| (o.at, o.message())), Some((12, &[0x82, 60, 0][..])));
+        assert!(m.held.is_empty());
+    }
+
+    #[test]
+    fn generated_notes_are_released_by_their_own_source_within_the_block() {
+        let mut m = MidiOut::new(96);
+        m.rendering = true;
+        m.notes = true;
+        m.plugin_event(3, 1, [0x91, 72, 81]);
+        m.plugin_event(3, 6, [0x81, 72, 0]);
+        m.ended(8);
+        let sent: Vec<_> = m.out.iter().map(|o| (o.at, o.message().to_vec())).collect();
+        assert_eq!(sent, [(1, vec![0x91, 72, 81]), (6, vec![0x81, 72, 0])]);
+        assert!(m.held.is_empty());
+    }
 
     #[test]
     fn messages_keep_their_frame_and_order_and_the_list_never_grows() {

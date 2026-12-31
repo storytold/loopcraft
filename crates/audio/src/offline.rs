@@ -48,7 +48,7 @@ impl FxRender {
         if let Some(insert) = project.mixer.first_mut() {
             insert.effects = slots.clone();
         }
-        let hosts = Hosts::build(&project, sr, &Hosts::default());
+        let hosts = Hosts::offline(&project, sr);
         let late: usize = slots.iter().map(|slot| latency(slot, sr, &hosts)).sum();
         let tail = (tail_secs.clamp(0.0, 60.0) * sr) as usize;
         FxRender {
@@ -157,7 +157,7 @@ pub struct Offline {
 
 impl Offline {
     fn new(project: Arc<Project>, bank: Arc<SampleBank>, sample_rate: u32, mode: PlayMode, max_tail_secs: f32) -> Self {
-        let mut r = Renderer::new(project, bank, sample_rate as f32);
+        let mut r = Renderer::with_mode(project, bank, sample_rate as f32, true);
         r.mode = mode;
         r.looping = false;
         r.unloaded = Some(Unloaded::default());

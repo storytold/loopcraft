@@ -944,6 +944,10 @@ struct LiveKey {
 
 impl Renderer {
     pub fn new(project: Arc<Project>, bank: Arc<SampleBank>, sample_rate: f32) -> Self {
+        Self::with_mode(project, bank, sample_rate, false)
+    }
+
+    fn with_mode(project: Arc<Project>, bank: Arc<SampleBank>, sample_rate: f32, offline: bool) -> Self {
         // Build the wavetables here, on the caller's thread, rather than on the first note in the audio callback.
         let _ = wavetable::level(0, 0.0);
         let stretched = Arc::new(Stretched::build(&project, &bank, &Stretched::default()));
@@ -1017,10 +1021,10 @@ impl Renderer {
             lane: 0,
             note_lane: 0,
             pitch: project.master_ratio(),
-            hosts: Arc::new(Hosts::build(&project, sample_rate, &Hosts::default())),
+            hosts: Arc::new(if offline { Hosts::offline(&project, sample_rate) } else { Hosts::build(&project, sample_rate, &Hosts::default()) }),
             unloaded: None,
             pending: Vec::with_capacity(MAX_VOICES),
-            notes: Vec::with_capacity(MAX_VOICES),
+            notes: Vec::with_capacity(2 * MAX_VOICES + MAX_TOUCHES),
             hosted_out: [Vec::new(), Vec::new()],
             bends: Vec::new(),
             written: Vec::new(),
@@ -2089,7 +2093,7 @@ impl Renderer {
         let Some(ch) = channels.get(e.channel) else { return };
         self.gate_seq = self.gate_seq.wrapping_add(1);
         // The song's notes go to the MIDI output too; one a player holds is theirs, not the song's.
-        if played.is_none() {
+        if played.is_none() && !ch.plugin.hosted.as_deref().is_some_and(|h| h.midi_output && self.hosts.plays(h) && self.hosts.emits_midi(h.uid)) {
             self.midi_out.note_in(self.gate_seq, self.note_lane, e.channel, ch.id, e.key, e.vel, at, gate);
         } else {
             self.midi_out.not_sent();
@@ -3107,6 +3111,17 @@ impl Renderer {
             {
                 unloaded.starved.push(index);
             }
+            let (pl, pr) = pan_gains(ch.pan);
+            let gain = ch.volume.clamp(0.0, 2.0);
+            let add = |dest: &mut [Vec<f32>; 2], offset: usize, source: [&[f32]; 2]| {
+                for ((side, samples), g) in dest.iter_mut().zip(source).zip([gain * pl, gain * pr]) {
+                    for (x, y) in side.iter_mut().skip(offset).zip(samples) {
+                        if y.is_finite() {
+                            *x += y * g;
+                        }
+                    }
+                }
+            };
             let played = match shared.map(|shared| shared.try_lock()) {
                 Some(Ok(mut plugin)) => {
                     // (Only for the plugin they were meant for: not to one the channel named before
@@ -3133,6 +3148,18 @@ impl Renderer {
                             break;
                         };
                         plugin.process(notes, transport, bl, br);
+                        if ch.plugin.hosted.as_deref().is_some_and(|h| h.midi_output && self.hosts.plays(h)) {
+                            self.midi_out.plugin(&**plugin, start);
+                        }
+                        if let Some(host) = ch.plugin.hosted.as_deref().filter(|h| !h.outputs.is_empty() && self.hosts.plays(h)) {
+                            for (n, dest) in host.outputs.iter().take(63).enumerate() {
+                                if let Some(track) = dest.and_then(|i| self.mix.bufs.get_mut(i))
+                                    && let Some(samples) = plugin.output(n + 1)
+                                {
+                                    add(track, start, samples);
+                                }
+                            }
+                        }
                     }
                     true
                 }
@@ -3143,18 +3170,11 @@ impl Renderer {
                 p.started |= played && p.on < span;
                 p.ended = played && p.started && p.on + p.gate < span;
             }
-            if played {
-                let (pl, pr) = pan_gains(ch.pan);
-                let gain = ch.volume.clamp(0.0, 2.0);
-                if shared.is_some()
-                    && let Some([l, r]) = self.mix.bufs.get_mut(if ch.insert < inserts { ch.insert } else { 0 })
-                {
-                    for (side, out, g) in [(l, &self.hosted_out[0], gain * pl), (r, &self.hosted_out[1], gain * pr)] {
-                        for (x, y) in side.iter_mut().zip(out) {
-                            *x += if y.is_finite() { y * g } else { 0.0 };
-                        }
-                    }
-                }
+            if played
+                && shared.is_some()
+                && let Some(track) = self.mix.bufs.get_mut(if ch.insert < inserts { ch.insert } else { 0 })
+            {
+                add(track, 0, [&self.hosted_out[0], &self.hosted_out[1]]);
             }
         }
         // Ended notes are let go (and those of a channel that is no longer a hosted instrument);
@@ -3190,7 +3210,14 @@ impl Renderer {
         }
         reach(project, mixer, self.output_insert, &mut unloaded.heard);
         for (place, insert, uid) in found {
-            if unloaded.heard.get(insert) == Some(&true) && !unloaded.places.iter().any(|(p, _)| *p == place) {
+            let heard = |i| unloaded.heard.get(i) == Some(&true);
+            let extra = match place {
+                Place::Channel(i) => {
+                    channels.get(i).and_then(|c| c.plugin.hosted.as_deref()).is_some_and(|host| host.outputs.iter().flatten().copied().any(heard))
+                }
+                Place::Effect { .. } => false,
+            };
+            if (heard(insert) || extra) && !unloaded.places.iter().any(|(p, _)| *p == place) {
                 unloaded.places.push((place, uid));
             }
         }
@@ -3572,7 +3599,20 @@ impl Renderer {
             let [l, r] = buf;
             // A bypassed chain is passed over whole: its effects keep their memory for when it is back.
             if !ins.bypass {
-                unstaged += u32::from(fx.process_at(&ins.effects, l, r, key, impulses, hosts, sent, transports, self.sample_rate, tempo, song));
+                unstaged += u32::from(fx.process_with_midi(
+                    &ins.effects,
+                    l,
+                    r,
+                    key,
+                    impulses,
+                    hosts,
+                    sent,
+                    transports,
+                    self.sample_rate,
+                    tempo,
+                    song,
+                    Some(&mut self.midi_out),
+                ));
             }
             // Before the pan, so pan still means the left and right of the screen.
             if ins.swap {

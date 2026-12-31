@@ -43,6 +43,22 @@ impl Hosted for Held {
     }
 }
 
+/// The main output is silent. The extra bus has opposite polarities on the two channels.
+struct Separate(Vec<f32>, Vec<f32>);
+
+impl Hosted for Separate {
+    fn process(&mut self, _: &[Note], _: &Transport, l: &mut [f32], _: &mut [f32]) {
+        self.0.resize(l.len(), 0.25);
+        self.1.resize(l.len(), -0.25);
+    }
+    fn output_count(&self) -> usize {
+        2
+    }
+    fn output(&self, bus: usize) -> Option<[&[f32]; 2]> {
+        (bus == 1).then_some([&self.0, &self.1])
+    }
+}
+
 struct Half;
 
 impl Hosted for Half {
@@ -172,6 +188,19 @@ impl Hosted for Knobs {
 static LOADS: AtomicUsize = AtomicUsize::new(0);
 const COUNTED: u64 = 77;
 
+#[derive(Default)]
+struct Reload(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl Hosted for Reload {
+    fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
+    fn live_latency(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU32>> {
+        Some(self.1.clone())
+    }
+    fn restart_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.0.clone())
+    }
+}
+
 struct Stand;
 
 impl Loader for Stand {
@@ -183,7 +212,9 @@ impl Loader for Stand {
         match entry.id.as_str() {
             "held" => Ok(Box::new(Held(Vec::new()))),
             "pulse" => Ok(Box::new(Pulse)),
+            "reload" => Ok(Box::new(Reload::default())),
             "half" => Ok(Box::new(Half)),
+            "separate" => Ok(Box::new(Separate(Vec::new(), Vec::new()))),
             "touched" => Ok(Box::new(Touched)),
             "clock" => Ok(Box::new(Clock(entry.uid, rate))),
             "saving" => Ok(Box::new(Saving)),
@@ -207,6 +238,50 @@ fn project() -> Project {
     p.channels[0].plugin = Plugin::of_hosted(entry("held", 1), true);
     p.channels[0].volume = 1.0;
     p
+}
+
+#[test]
+fn a_restart_replaces_only_the_requesting_copy() {
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("reload", 94723), true);
+    p.channels[1].plugin = Plugin::of_hosted(entry("pulse", 94724), true);
+    let old = hosted::Hosts::build(&p, 48000.0, &Default::default());
+    assert!(old.fits(&p, 48000.0));
+    let before = old.get(94723).unwrap();
+    before.lock().unwrap().live_latency().unwrap().store(64, Ordering::Release);
+    assert!(!old.fits(&p, 48000.0));
+    let updated = hosted::Hosts::build(&p, 48000.0, &old);
+    assert!(updated.fits(&p, 48000.0));
+    assert_eq!(updated.delay(94723), 64);
+    assert!(std::sync::Arc::ptr_eq(before, updated.get(94723).unwrap()));
+    let flag = before.lock().unwrap().restart_flag().unwrap();
+    flag.store(true, Ordering::Release);
+    assert!(!old.fits(&p, 48000.0));
+    let next = hosted::Hosts::build(&p, 48000.0, &old);
+    assert!(!std::sync::Arc::ptr_eq(before, next.get(94723).unwrap()));
+    assert!(std::sync::Arc::ptr_eq(old.get(94724).unwrap(), next.get(94724).unwrap()));
+    assert!(next.fits(&p, 48000.0));
+}
+
+#[test]
+fn extra_outputs_pass_through_their_destination_effects_only() {
+    let mut p = project();
+    let mut extra = entry("separate", 210);
+    extra.format = loopcraft_project::Format::Vst3;
+    extra.outputs = vec![Some(1)];
+    p.channels[0].plugin = Plugin::of_hosted(extra, true);
+    p.channels[0].insert = 0;
+    p.mixer[1].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("half", 211), false), ..EffectSlot::default() });
+    let render = |p: &Project| render_offline(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000, PlayMode::Pattern(0), 0.0);
+    let routed = render(&p);
+    p.channels[0].plugin.hosted.as_mut().unwrap().outputs = vec![Some(0)];
+    let direct = render(&p);
+    assert!(direct.channels[0][0] > 0.0 && direct.channels[1][0] < 0.0);
+    for (a, b) in routed.channels.iter().zip(&direct.channels) {
+        assert!((a[0] - b[0] * 0.5).abs() < 1e-5);
+    }
+    p.channels[0].plugin.hosted.as_mut().unwrap().outputs.clear();
+    assert!(render(&p).channels[0].iter().all(|x| *x == 0.0));
 }
 
 #[test]

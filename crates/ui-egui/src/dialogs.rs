@@ -66,6 +66,8 @@ pub enum FileDialog {
     SaveChannelState,
     /// A channel state to read.
     OpenChannelState,
+    SaveVstPreset,
+    OpenVstPreset,
 }
 
 impl FileDialog {
@@ -103,6 +105,8 @@ impl FileDialog {
             FileDialog::OpenZip => open("package", "Zipped loop package", &["zip"]),
             FileDialog::SaveMixerState => save("mixerState", "Mixer track state", MIXER_STATE_EXTENSION, format!("track.{MIXER_STATE_EXTENSION}")),
             FileDialog::OpenMixerState => open("mixerState", "Mixer track state", &[MIXER_STATE_EXTENSION]),
+            FileDialog::SaveVstPreset => save("vstPreset", "VST3 preset", "vstpreset", "sound.vstpreset".into()),
+            FileDialog::OpenVstPreset => open("vstPreset", "VST3 preset", &["vstpreset"]),
             FileDialog::SaveChannelState => save("channelState", "Channel state", CHANNEL_STATE_EXTENSION, format!("channel.{CHANNEL_STATE_EXTENSION}")),
             FileDialog::OpenChannelState => open("channelState", "Channel state", &[CHANNEL_STATE_EXTENSION]),
         }

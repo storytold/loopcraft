@@ -286,12 +286,31 @@ Each preset is a small file, `presets/<plugin id>/<name>.json` in the
 an older or newer LoopCraft still loads: values are brought into range and settings this version
 does not know are passed over.
 
-## Known limits
+## Installed instruments
 
-- This page describes the built-in instruments only. In the desktop app, instruments installed on
-  your computer are added from the Add menu, under **Installed**, or from the plugin picker
-  (<kbd>F8</kbd>), under **Installed instruments**: CLAP instruments, and VST3 ones on Windows,
-  Linux and FreeBSD (a VST3 bundle does not load on macOS).
+In the desktop app, choose **Add ▸ Installed** or open the plugin picker
+(<kbd>F8</kbd>) and choose **Installed instruments**. The host supports CLAP and VST3.
+
+Opening an installed instrument or effect also requests its own editor. If you close
+the editor, select **Show editor** to reopen it. For a VST3 plugin without an editor,
+choose **Adjust a parameter…** and pick an automatable control. Drag the dial or
+double-click to reset it. The plugin supplies the display value when available.
+
+**Save preset…** writes the current VST3 settings to a `.vstpreset` file.
+**Load preset…** opens a file for that plugin class and reloads the instrument or
+effect. Mixer routing and controller links stay with the channel or slot.
+
+For a VST3 instrument with multiple outputs, the first output follows the channel's mixer
+assignment. Select **Output 2** or another extra output in the instrument window, then use
+**Route to** to choose a mixer track. Choose **Disconnected** to turn off that output.
+Each bus uses its first two channels. A mono bus feeds both sides. Connecting or
+disconnecting a bus reloads the instrument, so set up the routes before recording.
+
+The host negotiates 32-bit or 64-bit processing. A plugin that requires double
+precision gets 64-bit buffers, converted at the mixer boundary. Export requests
+offline processing and retries in real-time mode if the plugin declines it.
+
+## Known limits
 - The Drum Pads have no samples of their own: LoopCraft ships none. A pad's attack and decay are
   left behind when a kit is split into Sampler channels, and every pad plays through the kit's
   mixer track.

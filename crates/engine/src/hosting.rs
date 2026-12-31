@@ -10,7 +10,7 @@ use loopcraft_project::{Channel, EffectSlot, Format, Hosted, MAX_EFFECTS, Plugin
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, index, insert_mut, missing};
+use crate::commands::{Command, cmd, index, insert_mut, missing, need_index, no_history, path_of};
 use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
@@ -29,6 +29,17 @@ pub const COMMANDS: &[Command] = &[
         "",
         "path (a folder to look through for installed plugins; they are looked for again once it is added)",
         add_folder,
+    ),
+    no_history(cmd("plugin.savePreset", "Save VST3 preset…", "", "", "uid, path (.vstpreset)", save_preset)),
+    cmd("plugin.loadPreset", "Load VST3 preset…", "", "", "uid, path (.vstpreset)", load_preset),
+    cmd("plugin.midiOutput", "Send plugin MIDI", "", "", "uid (installed plugin), enabled (boolean)", midi_output),
+    cmd(
+        "plugin.output",
+        "Route instrument output",
+        "",
+        "",
+        "channel (rack index), bus (1–63, after the main output), insert (mixer track or null to disconnect)",
+        output,
     ),
     cmd("plugin.installed", "Installed plugins", "", "", "", installed),
     cmd("plugin.rescan", "Look for installed plugins", "", "", "", rescan),
@@ -223,6 +234,98 @@ fn found(p: &Value) -> Result<Found> {
     }
 }
 
+fn installed_copy<'a>(s: &'a Session, p: &Value) -> Result<&'a Hosted> {
+    let uid = p["uid"].as_u64().filter(|u| *u != 0).ok_or_else(|| Error::BadParam("missing plugin uid".into()))?;
+    s.project.hosted().find(|h| h.uid == uid && h.format == Format::Vst3).ok_or_else(|| Error::BadParam("select an installed VST3 plugin".into()))
+}
+
+fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    let mut path = std::path::PathBuf::from(path_of(p)?);
+    if path.extension().is_none() {
+        path.set_extension("vstpreset");
+    }
+    let mut entry = installed_copy(s, p)?.clone();
+    // Require a fresh snapshot. Never silently save the project's previous state.
+    entry.state.clear();
+    let hosts = s.with_renderer(|r| r.hosts());
+    if !matches!(hosts.keep(&mut entry), Ok(true)) {
+        return Err(Error::Io("the plugin could not provide its current state".into()));
+    }
+    let file = loopcraft_project::hosted::vstpreset::write(&entry.id, &entry.state_bytes()).ok_or_else(|| Error::Io("invalid VST3 state".into()))?;
+    craft_atomic::atomic_write(&path, &file).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    Ok(json!({"path":path}))
+}
+
+fn load_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    let path = path_of(p)?;
+    let entry = installed_copy(s, p)?;
+    let uid = entry.uid;
+    if crate::regular_file(path).map_err(|e| Error::Io(e.to_string()))? > loopcraft_project::hosted::MAX_STATE as u64 {
+        return Err(Error::Io("VST3 preset too large".into()));
+    }
+    let file = crate::read_file(path).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let state = loopcraft_project::hosted::vstpreset::read(&entry.id, &file)
+        .ok_or_else(|| Error::BadParam(format!("invalid preset or different plugin, expected {}", entry.name)))?;
+    let mut next = entry.clone();
+    if !next.set_state(&state) {
+        return Err(Error::Io("VST3 preset too large for a project".into()));
+    }
+    // A new identity forces a fresh instance. Otherwise the live copy's state wins.
+    next.uid = crate::new_uid();
+    let result = json!({"path":path,"uid":next.uid});
+    let dest = s.edit().hosted_mut().find(|h| h.uid == uid).ok_or_else(|| Error::BadParam("the plugin was removed".into()))?;
+    *dest = next;
+    Ok(result)
+}
+
+fn midi_output(s: &mut Session, p: &Value) -> Result<Value> {
+    let enabled = p["enabled"].as_bool().ok_or_else(|| Error::BadParam("enabled must be a boolean".into()))?;
+    let entry = installed_copy(s, p)?;
+    let uid = entry.uid;
+    let hosts = s.with_renderer(|r| r.hosts());
+    if enabled && (!hosts.plays(entry) || !hosts.emits_midi(uid)) {
+        return Err(Error::BadParam("this plugin has no active MIDI output".into()));
+    }
+    if let Some(entry) = s.edit().hosted_mut().find(|entry| entry.uid == uid) {
+        entry.midi_output = enabled;
+    }
+    Ok(json!({"uid":uid,"enabled":enabled}))
+}
+
+fn output(s: &mut Session, p: &Value) -> Result<Value> {
+    let channel = need_index(p, "channel")?;
+    let bus = need_index(p, "bus")?;
+    let dest = match p.get("insert") {
+        Some(Value::Null) => None,
+        _ => Some(need_index(p, "insert")?),
+    };
+    if let Some(i) = dest
+        && i >= s.project.mixer.len()
+    {
+        return Err(missing("mixer track", i));
+    }
+    let entry = s
+        .project
+        .channels
+        .get(channel)
+        .and_then(|ch| ch.plugin.hosted.as_deref())
+        .filter(|h| h.format == Format::Vst3)
+        .ok_or_else(|| Error::BadParam("select a VST3 instrument channel".into()))?;
+    let hosts = s.with_renderer(|r| r.hosts());
+    if !(1..=63).contains(&bus) || (dest.is_some() && (!hosts.plays(entry) || bus >= hosts.output_count(entry.uid))) {
+        return Err(missing("instrument output", bus));
+    }
+    let entry = s.edit().channels.get_mut(channel).and_then(|ch| ch.plugin.hosted.as_deref_mut()).ok_or_else(|| missing("channel", channel))?;
+    if entry.outputs.len() < bus {
+        entry.outputs.resize(bus, None);
+    }
+    if let Some(route) = entry.outputs.get_mut(bus - 1) {
+        *route = dest;
+    }
+    entry.trim_outputs();
+    Ok(json!({"channel": channel, "bus": bus, "insert": dest}))
+}
+
 /// Adds the installed plugin `plugin` names: an instrument as a new channel (selected), an
 /// effect on the mixer track `insert`.
 fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
@@ -231,7 +334,17 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
         crate::commands::room_in_rack(s, 1)?;
     }
     let uid = crate::new_uid();
-    let hosted = Hosted { format: found.format, path: found.path, id: found.id, name: found.name.clone(), vendor: found.vendor, state: String::new(), uid };
+    let hosted = Hosted {
+        format: found.format,
+        path: found.path,
+        id: found.id,
+        name: found.name.clone(),
+        vendor: found.vendor,
+        state: String::new(),
+        uid,
+        outputs: Vec::new(),
+        midi_output: false,
+    };
     let plugin = Plugin::of_hosted(hosted, found.instrument);
     if found.instrument {
         let name = found.name.chars().take(64).collect();

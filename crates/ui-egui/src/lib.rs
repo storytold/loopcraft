@@ -213,6 +213,13 @@ pub trait PluginHost {
     /// Does what the plugins left for the interface's thread. Called every frame, and when woken
     /// while the window is hidden and nothing is drawn.
     fn idle(&mut self);
+    fn take_restart(&self) -> bool {
+        false
+    }
+    /// Normalized value and display text for the selected host dial.
+    fn parameter(&self, _handle: u64, _id: u32) -> Option<(f64, String)> {
+        None
+    }
     /// Shows the editor of the copy `handle`, its window titled `title`.
     fn open_editor(&mut self, handle: u64, title: &str) -> Result<(), String>;
     fn editor_open(&self, handle: u64) -> bool;
@@ -516,6 +523,7 @@ pub struct LoopcraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     file_panels: Option<craft::dialogs::service::FilePanels>,
     recorder: Option<Box<dyn AudioRecorder>>,
+    pending_editors: Vec<u64>,
     pub(crate) plugin_host: Option<Box<dyn PluginHost>>,
     /// Last frame's answer to "should the audio input be captured now?".
     capture_wanted: bool,
@@ -663,6 +671,7 @@ impl LoopcraftApp {
             file_panels: None,
             recorder: None,
             plugin_host: None,
+            pending_editors: Vec::new(),
             capture_wanted: false,
             take: None,
             rec: recording::State::default(),
@@ -1429,6 +1438,12 @@ impl LoopcraftApp {
         if !self.plugin_windows.contains(&target) {
             self.plugin_windows.push(target);
         }
+        if self.plugin_host.is_some()
+            && let Some(entry) = plugin::installed_at(&self.session.project, target)
+            && !self.pending_editors.contains(&entry.uid)
+        {
+            self.pending_editors.push(entry.uid);
+        }
         self.desk.reveal(Panel::Plugin(target));
     }
 
@@ -1975,6 +1990,29 @@ impl LoopcraftApp {
         }
         if let Some(host) = self.plugin_host.as_mut() {
             host.idle();
+            if host.take_restart() {
+                self.session.refresh_plugins();
+            }
+            if !self.pending_editors.is_empty() {
+                let hosts = self.session.with_renderer(|r| r.hosts());
+                self.pending_editors.retain(|&uid| {
+                    // The window can move or close while its plugin is loading.
+                    let Some(entry) =
+                        self.plugin_windows.iter().filter_map(|&target| plugin::installed_at(&self.session.project, target)).find(|h| h.uid == uid)
+                    else {
+                        return false;
+                    };
+                    if !hosts.plays(entry) {
+                        return hosts.failure(uid).is_none();
+                    }
+                    let Some(handle) = hosts.get(uid).and_then(|p| p.try_lock().ok().map(|p| p.handle())) else { return true };
+                    // Leave the wrapper available for plugins with no native editor.
+                    if handle != 0 && host.stopped(handle).is_none() {
+                        let _ = host.open_editor(handle, &entry.name);
+                    }
+                    false
+                });
+            }
         }
     }
 
