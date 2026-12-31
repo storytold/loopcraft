@@ -463,6 +463,12 @@ fn renumber(s: &mut Session, order: &[Option<usize>]) {
     project.mixer = order.iter().map(|o| o.and_then(|i| old.get(i).cloned()).unwrap_or_default()).collect();
     for ch in &mut project.channels {
         ch.insert = to(ch.insert).unwrap_or(0);
+        if let Some(host) = ch.plugin.hosted.as_deref_mut() {
+            for dest in &mut host.outputs {
+                *dest = dest.and_then(to);
+            }
+            host.trim_outputs();
+        }
     }
     // A playlist track linked to a mixer track that goes is unlinked.
     for track in project.tracks.iter_mut().chain(project.arrangements.iter_mut().flat_map(|a| &mut a.tracks)) {
@@ -599,7 +605,8 @@ fn trim_unused(s: &mut Session, p: &Value) -> Result<Value> {
     let surface = project.surface.iter().filter_map(|control| control.target.as_ref());
     let targets = project.automation.iter().map(|a| &a.target).chain(project.controllers.iter().map(|link| &link.target)).chain(slots).chain(surface);
     let named = targets.filter_map(|t| target_insert(&mut t.clone()).copied());
-    for i in project.channels.iter().map(|ch| ch.insert).chain(fed_from_outside(s)).chain(named) {
+    let outputs = project.channels.iter().filter_map(|ch| ch.plugin.hosted.as_deref()).flat_map(|h| h.outputs.iter().flatten().copied());
+    for i in project.channels.iter().map(|ch| ch.insert).chain(outputs).chain(fed_from_outside(s)).chain(named) {
         if let Some(k) = kept.get_mut(i) {
             *k = true;
         }
@@ -1511,6 +1518,29 @@ mod tests {
         let kinds = |effects: &[EffectSlot]| effects.iter().map(|fx| (fx.plugin.clone(), fx.mix, fx.enabled)).collect::<Vec<_>>();
         assert_eq!(kinds(&opened.project.mixer[5].effects), kinds(&full));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn instrument_outputs_follow_a_moved_track_and_clear_when_it_goes() {
+        let mut s = Session::default();
+        let host = loopcraft_project::Hosted {
+            format: loopcraft_project::Format::Vst3,
+            uid: 9456,
+            id: "kit".into(),
+            outputs: vec![None, Some(2)],
+            ..Default::default()
+        };
+        s.edit().channels[0].plugin = loopcraft_project::Plugin::of_hosted(host, true);
+        let outputs = |s: &Session| s.project.channels[0].plugin.hosted.as_ref().unwrap().outputs.clone();
+        s.execute("mixer.moveInsert", &json!({"insert":2,"to":3})).unwrap();
+        assert_eq!(outputs(&s), vec![None, Some(3)]);
+        s.execute("mixer.removeInsert", &json!({"insert":3})).unwrap();
+        assert!(outputs(&s).is_empty());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(outputs(&s), vec![None, Some(3)]);
+        assert!(s.execute("plugin.output", &json!({"channel":0,"bus":0,"insert":null})).is_err());
+        s.execute("plugin.output", &json!({"channel":0,"bus":2,"insert":null})).unwrap();
+        assert!(outputs(&s).is_empty());
     }
 
     #[test]

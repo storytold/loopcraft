@@ -505,6 +505,9 @@ pub(crate) mod tests {
     struct Knobs;
     impl loopcraft_audio::hosted::Plugin for Knobs {
         fn process(&mut self, _: &[loopcraft_audio::hosted::Note], _: &loopcraft_audio::hosted::Transport, _: &mut [f32], _: &mut [f32]) {}
+        fn control(&self) -> Option<loopcraft_audio::hosted::Control> {
+            Some(std::sync::Arc::new(|id, value| if id == 12 && value == 0.5 { Ok(()) } else { Err("unexpected controller edit".into()) }))
+        }
         fn too_large(&self) -> bool {
             true
         }
@@ -515,6 +518,35 @@ pub(crate) mod tests {
             let more = (100..160).map(|id| param(id, "Knob", true));
             [param(3, "Cutoff", true), param(8, "Meter", false), param(12, "Drive", true)].into_iter().chain(more).collect()
         }
+    }
+
+    #[test]
+    fn the_parameter_menu_links_the_selected_plugin_id_and_rejects_global_links() {
+        load_knobs();
+        installed();
+        let mut rig = rig();
+        rig.run("plugin.addInstalled", json!({"plugin": 0}));
+        let channel = rig.app().session.project.channels.len() - 1;
+        let id = rig.app().session.project.channels[channel].id;
+        rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
+        let key = format!("plugin.Channel({channel}).learn");
+        for _ in 0..500 {
+            rig.frames(1);
+            if rig.has(&key) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        rig.click(&key);
+        rig.click(&format!("{key}.1"));
+        let target = loopcraft_project::Target::ChannelPluginParam { channel: id, id: 12 };
+        let session = &mut rig.h.state_mut().session;
+        assert!(session.controllers.learning.iter().any(|w| w.target == target));
+        assert!(session.execute("controller.link", &json!({"cc":74,"target":target,"global":true})).is_err());
+        session.execute("controller.learn", &json!({"cancel":true})).unwrap();
+        session.execute("controller.link", &json!({"cc":74,"target":target})).unwrap();
+        let moved = session.execute("controller.input", &json!({"cc":74,"value":0.5})).unwrap();
+        assert_eq!(moved["target"], json!(target));
     }
 
     #[test]

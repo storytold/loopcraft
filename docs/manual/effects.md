@@ -262,6 +262,9 @@ change it, and its beat follows. While the transport is stopped or counting in, 
 stands still. While song playback loops over a loop region, it is told the region too, so a looper,
 a sequencer or an arpeggiator can go round with it.
 
+For VST3 effects, the track's sidechain feeds the first auxiliary input bus. Use a sidechain
+send from another mixer track to feed it. Additional auxiliary inputs receive silence.
+
 ## Known limits
 
 - A Peak or Envelope Controller drives one control, and not the tempo. Its target follows the level

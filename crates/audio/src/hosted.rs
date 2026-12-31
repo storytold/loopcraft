@@ -11,6 +11,7 @@
 //! state, say) sits out that block.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use loopcraft_project::{Format, Hosted as Entry, Project};
@@ -121,14 +122,44 @@ pub enum Unkept {
     Failed,
 }
 
+/// Sends one normalized controller move without taking the render lock.
+pub type Control = Arc<dyn Fn(u32, f32) -> Result<(), String> + Send + Sync>;
+
 /// One loaded copy of an installed plugin, as the render plays it.
 pub trait Plugin: Send {
     /// One block. An instrument plays `notes` into `l` and `r`, which come in as silence; an
     /// effect works on `l` and `r` in place and is handed no notes. `transport` is where the song
     /// is at the block's first frame.
     fn process(&mut self, notes: &[Note], transport: &Transport, l: &mut [f32], r: &mut [f32]);
+    /// The mixer key signal for this block. Other formats can ignore the extra input.
+    fn process_effect(&mut self, transport: &Transport, l: &mut [f32], r: &mut [f32], _key: [&[f32]; 2]) {
+        self.process(&[], transport, l, r);
+    }
+    fn output_count(&self) -> usize {
+        1
+    }
+    /// Audio for an extra instrument output, valid only until the next block.
+    fn output(&self, _bus: usize) -> Option<[&[f32]; 2]> {
+        None
+    }
+    fn emits_midi(&self) -> bool {
+        false
+    }
+    /// Short MIDI messages from the most recently processed block, at frame offsets.
+    fn visit_midi(&self, _send: &mut dyn FnMut(usize, [u8; 3])) {}
+    /// A plugin can ask for a new copy, for example after changing its bus layout.
+    fn restart_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+    fn control(&self) -> Option<Control> {
+        None
+    }
     /// Every note it holds ends at once (the transport stopped).
     fn silence(&mut self) {}
+    /// Updated on the app thread when a processor changes its latency in place.
+    fn live_latency(&self) -> Option<Arc<AtomicU32>> {
+        None
+    }
     /// How many frames late what comes out is.
     fn latency(&self) -> usize {
         0
@@ -225,6 +256,10 @@ pub trait Loader: Send + Sync {
     /// A copy of `entry`, running at `sample_rate` in blocks of at most `max_block` frames, its
     /// state set to `state` (its defaults for none).
     fn load(&self, entry: &Entry, state: &[u8], sample_rate: f32, max_block: usize) -> Result<Box<dyn Plugin>, String>;
+    /// Export copies can opt into a processor's higher-quality offline mode.
+    fn load_offline(&self, entry: &Entry, state: &[u8], sample_rate: f32, max_block: usize) -> Result<Box<dyn Plugin>, String> {
+        self.load(entry, state, sample_rate, max_block)
+    }
 }
 
 static LOADER: OnceLock<Box<dyn Loader>> = OnceLock::new();
@@ -280,11 +315,12 @@ struct Identity {
     format: Format,
     path: String,
     id: String,
+    outputs: u64,
 }
 
 impl Identity {
     fn of(entry: &Entry) -> Self {
-        Identity { format: entry.format, path: entry.path.clone(), id: entry.id.clone() }
+        Identity { format: entry.format, path: entry.path.clone(), id: entry.id.clone(), outputs: entry.output_mask() }
     }
 
     /// It is `entry`'s plugin; asked without making one (on the audio thread too).
@@ -313,6 +349,11 @@ pub struct Hosts {
     /// The parameters each loaded copy said it has when it was loaded ([`Plugin::params`]), read
     /// without its lock.
     params: HashMap<u64, Arc<[Param]>>,
+    outputs: HashMap<u64, usize>,
+    controls: HashMap<u64, Control>,
+    emitters: Vec<u64>,
+    restarts: HashMap<u64, Arc<AtomicBool>>,
+    latencies: HashMap<u64, Arc<AtomicU32>>,
 }
 
 impl Hosts {
@@ -320,13 +361,37 @@ impl Hosts {
     /// the same rate are kept as they are; the rest are loaded, in the state they had in `old` (a
     /// new rate) or else in the state the project keeps. Never call it from the audio callback.
     pub fn build(project: &Project, rate: f32, old: &Hosts) -> Hosts {
+        Self::prepare(project, rate, old, false)
+    }
+
+    pub(crate) fn offline(project: &Project, rate: f32) -> Hosts {
+        Self::prepare(project, rate, &Hosts::default(), true)
+    }
+
+    fn prepare(project: &Project, rate: f32, old: &Hosts, offline: bool) -> Hosts {
         let mut hosts = Hosts { rate, ..Hosts::default() };
         for entry in project.hosted() {
             let identity = Identity::of(entry);
-            let kept = old.live.get(&entry.uid).filter(|(was, _)| *was == identity);
-            if let Some((_, shared)) = kept.filter(|_| old.rate == rate) {
+            let kept = old.live.get(&entry.uid).filter(|(was, _)| was.is(entry));
+            if let Some((_, shared)) = kept.filter(|(was, _)| old.rate == rate && *was == identity && !old.restarting(entry.uid)) {
                 hosts.live.insert(entry.uid, (identity, shared.clone()));
-                hosts.delays.push((entry.uid, old.delay(entry.uid)));
+                let delay = if let Some(value) = old.latencies.get(&entry.uid) {
+                    hosts.latencies.insert(entry.uid, value.clone());
+                    (value.load(Ordering::Acquire) as usize).min(MAX_DELAY)
+                } else {
+                    old.delay(entry.uid)
+                };
+                hosts.delays.push((entry.uid, delay));
+                hosts.outputs.insert(entry.uid, old.output_count(entry.uid));
+                if old.emits_midi(entry.uid) {
+                    hosts.emitters.push(entry.uid);
+                }
+                if let Some(flag) = old.restarts.get(&entry.uid) {
+                    hosts.restarts.insert(entry.uid, flag.clone());
+                }
+                if let Some(control) = old.controls.get(&entry.uid) {
+                    hosts.controls.insert(entry.uid, control.clone());
+                }
                 if let Some(params) = old.params.get(&entry.uid) {
                     hosts.params.insert(entry.uid, params.clone());
                 }
@@ -341,14 +406,31 @@ impl Hosts {
                 LIVE.lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .as_ref()
-                    .and_then(|live| live.live.get(&entry.uid).filter(|(was, _)| *was == identity).map(|(_, shared)| shared.clone()))
+                    .and_then(|live| live.live.get(&entry.uid).filter(|(was, _)| was.is(entry)).map(|(_, shared)| shared.clone()))
             };
             let state = kept.map(|(_, shared)| shared.clone()).or_else(live).and_then(|shared| state_of(&shared)).unwrap_or_else(|| entry.state_bytes());
             let loaded = LOADER.get().ok_or_else(|| "this build of LoopCraft does not load installed plugins".to_string());
-            match loaded.and_then(|loader| loader.load(entry, &state, rate, MAX_BLOCK)) {
+            match loaded.and_then(
+                |loader| {
+                    if offline { loader.load_offline(entry, &state, rate, MAX_BLOCK) } else { loader.load(entry, &state, rate, MAX_BLOCK) }
+                },
+            ) {
                 Ok(plugin) => {
+                    if let Some(value) = plugin.live_latency() {
+                        hosts.latencies.insert(entry.uid, value);
+                    }
                     hosts.delays.push((entry.uid, plugin.latency().min(MAX_DELAY)));
                     hosts.params.insert(entry.uid, plugin.params().into());
+                    hosts.outputs.insert(entry.uid, plugin.output_count());
+                    if plugin.emits_midi() {
+                        hosts.emitters.push(entry.uid);
+                    }
+                    if let Some(flag) = plugin.restart_flag() {
+                        hosts.restarts.insert(entry.uid, flag);
+                    }
+                    if let Some(control) = plugin.control() {
+                        hosts.controls.insert(entry.uid, control);
+                    }
                     hosts.live.insert(entry.uid, (identity, Arc::new(Mutex::new(plugin)))).map(drop)
                 }
                 Err(reason) => hosts.failed.insert(entry.uid, (identity, reason)).map(drop),
@@ -357,14 +439,26 @@ impl Hosts {
         hosts
     }
 
+    fn restarting(&self, uid: u64) -> bool {
+        self.restarts.get(&uid).is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
     /// Whether these are the copies `project` plays at `rate`: one for each of its hosted plugins
     /// (or the reason it did not load), and none for a plugin it no longer has.
     pub fn fits(&self, project: &Project, rate: f32) -> bool {
         let tried = |entry: &Entry| {
-            let identity = Identity::of(entry);
-            self.live.get(&entry.uid).map(|(was, _)| was).or_else(|| self.failed.get(&entry.uid).map(|(was, _)| was)) == Some(&identity)
+            !self.restarting(entry.uid)
+                && self
+                    .live
+                    .get(&entry.uid)
+                    .map(|(was, _)| was)
+                    .or_else(|| self.failed.get(&entry.uid).map(|(was, _)| was))
+                    .is_some_and(|was| was.is(entry) && was.outputs == entry.output_mask())
         };
-        self.rate == rate && project.hosted().all(tried) && project.hosted().count() == self.live.len() + self.failed.len()
+        self.rate == rate
+            && self.delays.iter().all(|(uid, frames)| self.latencies.get(uid).is_none_or(|v| (v.load(Ordering::Acquire) as usize).min(MAX_DELAY) == *frames))
+            && project.hosted().all(tried)
+            && project.hosted().count() == self.live.len() + self.failed.len()
     }
 
     /// The sample rate the copies were loaded at.
@@ -396,6 +490,18 @@ impl Hosts {
     /// are loaded. Asked without allocating, on the audio thread too.
     pub fn plays(&self, entry: &Entry) -> bool {
         self.live.get(&entry.uid).is_some_and(|(was, _)| was.is(entry))
+    }
+
+    pub fn emits_midi(&self, uid: u64) -> bool {
+        self.emitters.contains(&uid)
+    }
+
+    pub fn output_count(&self, uid: u64) -> usize {
+        self.outputs.get(&uid).copied().unwrap_or_default()
+    }
+
+    pub fn control(&self, entry: &Entry) -> Option<&Control> {
+        self.controls.get(&entry.uid).filter(|_| self.plays(entry))
     }
 
     /// The loaded copy of the hosted plugin `uid`.

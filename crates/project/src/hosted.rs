@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod vstpreset;
+
 /// The most bytes of a plugin's saved state a project keeps, as [`Hosted::state`] holds it.
 pub const MAX_STATE: usize = 64 << 20;
 /// The longest id, name or vendor of a plugin a project keeps, in bytes.
@@ -48,9 +50,27 @@ pub struct Hosted {
     /// ([`crate::Project::sanitise`] hands out the missing ones).
     #[serde(default)]
     pub uid: u64,
+    /// Destinations for additional instrument buses. Index zero is output bus 1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<Option<usize>>,
+    /// Opt in to the plug-in's generated events on the configured MIDI notes port.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub midi_output: bool,
 }
 
 impl Hosted {
+    /// Bus zero always plays through the channel. Extra buses are opt-in.
+    pub fn output_mask(&self) -> u64 {
+        self.outputs.iter().take(63).enumerate().fold(1, |mask, (n, dest)| if dest.is_some() { mask | (2u64 << n) } else { mask })
+    }
+
+    pub fn trim_outputs(&mut self) {
+        self.outputs.truncate(63);
+        while self.outputs.last() == Some(&None) {
+            self.outputs.pop();
+        }
+    }
+
     /// The saved state as bytes; empty for none, or for text that is no base64.
     pub fn state_bytes(&self) -> Vec<u8> {
         decode(&self.state).unwrap_or_default()

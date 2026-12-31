@@ -705,6 +705,11 @@ impl Session {
         }
     }
 
+    /// Reload only the copies that requested it and replan their delays off the audio thread.
+    pub fn refresh_plugins(&self) {
+        stretch::restretch(&self.restretch, &self.renderer, self.project.clone(), self.bank());
+    }
+
     /// The region song-mode playback goes round with the playhead at `tick`: the one the user
     /// set, else the one the loop marker ahead makes with the marker before it.
     pub fn looped(&self, tick: f64) -> Option<(u32, u32)> {

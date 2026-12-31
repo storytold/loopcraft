@@ -428,6 +428,24 @@ impl FxChain {
         tempo: f32,
         song: Song,
     ) -> bool {
+        self.process_with_midi(effects, l, r, key, impulses, hosts, sent, transports, sr, tempo, song, None)
+    }
+
+    pub(crate) fn process_with_midi(
+        &mut self,
+        effects: &[EffectSlot],
+        l: &mut [f32],
+        r: &mut [f32],
+        key: &[Vec<f32>; 2],
+        impulses: &Impulses,
+        hosts: &Hosts,
+        sent: &crate::hosted::Sent,
+        transports: &[(usize, crate::hosted::Transport)],
+        sr: f32,
+        tempo: f32,
+        song: Song,
+        mut midi: Option<&mut crate::midiout::MidiOut>,
+    ) -> bool {
         let made = self.sync(effects, sr);
         // Whether the sidechain bus is nothing at all: asked at most once a block.
         let mut bus = None;
@@ -486,7 +504,13 @@ impl FxChain {
                     let still = crate::hosted::Transport { tempo: f64::from(tempo), ..Default::default() };
                     for (start, end, transport) in crate::hosted::parts(transports, l.len(), &still) {
                         let (Some(bl), Some(br)) = (l.get_mut(start..end), r.get_mut(start..end)) else { break };
-                        plugin.process(&[], transport, bl, br);
+                        let key = key.each_ref().map(|side| side.get(start..end).unwrap_or_default());
+                        plugin.process_effect(transport, bl, br, key);
+                        if let Some(port) = midi.as_deref_mut()
+                            && slot.plugin.hosted.as_deref().is_some_and(|h| h.midi_output && hosts.plays(h))
+                        {
+                            port.plugin(&**plugin, start);
+                        }
                     }
                     if mix < 1.0 {
                         for (side, keep) in [&mut *l, &mut *r].into_iter().zip(dry.iter()) {

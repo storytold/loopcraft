@@ -1160,7 +1160,13 @@ pub(crate) fn follow(s: &mut Session, id: &str, p: &Value, before: &Arc<Project>
                 targets.push(target);
             }
         }
-        let mut levels: Vec<(Target, f32, bool)> = targets.into_iter().filter_map(|t| Some((t.clone(), s.project.automation_level(&t)?, false))).collect();
+        let mut levels: Vec<(Target, f32, bool)> = targets
+            .into_iter()
+            .filter_map(|t| {
+                let level = s.project.automation_level(&t).or_else(|| controllers::plugin_level(s, p, &t))?;
+                Some((t, level, false))
+            })
+            .collect();
         levels.extend(played(s, id, p).map(|(target, level)| (target, level, true)));
         // The pitch wheel let go: its middle is written, however small the last bend was.
         let at_rest = id == "channel.bend" && num(p, "amount").filter(|a| a.is_finite()).unwrap_or(0.0) == 0.0;

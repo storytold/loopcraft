@@ -52,8 +52,10 @@ recording was checked against a scripted clock; what needs a device was not.
   - The pedal and the wheel can be [linked to a parameter](automation.md#midi-controller-links)
     instead: while **Remote control** is on, a linked one moves its parameter and no longer holds or
     bends the notes. Taking over, it lets go of the keys the pedal held and of the bend.
-  - **Aftertouch**: channel and key pressure go to a plugin instrument (CLAP; key pressure only for
-    VST3). The built-in instruments do not answer to it.
+  - **Aftertouch**: channel and key pressure go to a plugin instrument. The built-in instruments do
+    not answer to it.
+  - A VST3 instrument is handed the wheel and channel pressure as the parameters it names for them
+    (its MIDI mapping); one that names none is not handed them, and plays its notes as before.
   - **Rack preview**: pick a MIDI channel under **Rack preview** at the foot of the MIDI settings
     (kept as `midi_rack_preview`, 1–16, in `options.get`; 0 is off). Keys on that channel play the
     channel rack's channels in turn instead of the selected one: C4 (note 48) the first channel the
@@ -264,6 +266,13 @@ screen frame instead. **Options ▸ Send MIDI time code** sends MIDI time code (
 unless `options.midiTimecode` is given 24 or 30), with a full frame on every locate, timed on a
 thread of its own.
 
+A VST3 plugin with an event output offers **Send plugin MIDI** in its window.
+Enable MIDI output and switch this on to send the first event bus to the chosen port.
+For instruments, generated notes replace the rack notes on that port. Effects can
+also send events. Notes, key and channel pressure, controller changes, program
+changes and pitch bend are supported. **Stop sending plugin MIDI** disconnects
+that plugin. The project remembers this choice.
+
 **Program change**, in the same settings, switches the sound of the instrument on the output port:
 set its MIDI channel, the bank (**Bank MSB** and **Bank LSB**, controllers 0 and 32, each off
 until you set it) and the program, and turning any of them sends a program change at once, with
@@ -297,6 +306,8 @@ It listens on the MIDI inputs switched on in the settings.
 - MIDI notes, the pedal, the wheel and pressure are taken once a screen frame, so they can sound up
   to a frame late. Controller knobs, and a linked pedal or wheel, are handled by
   [controller links](automation.md#midi-controller-links).
-- A VST3 instrument is not handed channel pressure or the pitch wheel.
-- MIDI output notes are the song's: notes you play live are not sent on. When the output queue
+- A VST3 instrument without a MIDI mapping for them is not handed channel pressure or the pitch
+  wheel. A block hands a parameter at most 16 points; past that the last one takes the newest value.
+- Live notes only reach MIDI output if a plugin forwards them with **Send plugin MIDI**.
+  The plugin output accepts up to 1024 short events per block. When the output queue
   is full, note starts and clock ticks are dropped first; a note's end and stop are kept.

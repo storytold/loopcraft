@@ -100,6 +100,8 @@ impl Report {
             self.say("a built-in plugin that also named an installed one was left built-in", 1);
         }
         if let Some(hosted) = plugin.hosted.as_deref_mut() {
+            let max_outputs = if plugin.kind == PluginKind::HostedInstrument && hosted.format == crate::Format::Vst3 { 63 } else { 0 };
+            self.cap(&mut hosted.outputs, max_outputs, "unsupported plugin output routes were removed");
             if hosted.path.len() > MAX_PATH {
                 hosted.path.clear();
                 self.say("a plugin file path too long to be one was dropped", 1);
@@ -185,6 +187,15 @@ impl Report {
                 self.say("a channel that held an effect as its instrument got an empty sampler", 1);
             }
             self.plugin(&mut channel.plugin);
+            if let Some(host) = channel.plugin.hosted.as_deref_mut() {
+                for dest in &mut host.outputs {
+                    if dest.is_some_and(|i| i >= inserts) {
+                        *dest = None;
+                        self.say("a plugin output to a missing track was disconnected", 1);
+                    }
+                }
+                host.trim_outputs();
+            }
             self.settings(&mut channel.settings);
         }
         for channel in channels.iter_mut() {

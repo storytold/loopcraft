@@ -60,6 +60,14 @@ impl PluginHost for Plugins {
         loopcraft_plugins::idle();
     }
 
+    fn take_restart(&self) -> bool {
+        loopcraft_plugins::vst3::take_restart()
+    }
+
+    fn parameter(&self, handle: u64, id: u32) -> Option<(f64, String)> {
+        loopcraft_plugins::vst3::parameter(handle, id)
+    }
+
     fn open_editor(&mut self, handle: u64, title: &str) -> Result<(), String> {
         loopcraft_plugins::open_editor(handle, title)
     }
