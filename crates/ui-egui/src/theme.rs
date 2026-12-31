@@ -57,6 +57,15 @@ static CRAFT_FONTS: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/craft_
 const CHARCOAL_FILE: &[u8] = include_bytes!("../themes/loopcraft-charcoal.json");
 /// Dark and Light: one theme in its two modes.
 const DESK_FILE: &[u8] = include_bytes!("../themes/loopcraft-desk.json");
+/// The other palettes, one mode each: Charcoal's and Light's lightness in other hues.
+const MIDNIGHT_FILE: &[u8] = include_bytes!("../themes/loopcraft-midnight.json");
+const OCEAN_FILE: &[u8] = include_bytes!("../themes/loopcraft-ocean.json");
+const FOREST_FILE: &[u8] = include_bytes!("../themes/loopcraft-forest.json");
+const EMBER_FILE: &[u8] = include_bytes!("../themes/loopcraft-ember.json");
+const ROSE_FILE: &[u8] = include_bytes!("../themes/loopcraft-rose.json");
+const GRAPHITE_FILE: &[u8] = include_bytes!("../themes/loopcraft-graphite.json");
+const SAND_FILE: &[u8] = include_bytes!("../themes/loopcraft-sand.json");
+const MINT_FILE: &[u8] = include_bytes!("../themes/loopcraft-mint.json");
 /// The app's own base sizes over the size set's (a menu as narrow as its rows).
 const SIZES_FILE: &[u8] = include_bytes!("../themes/loopcraft-sizes.json");
 
@@ -298,10 +307,26 @@ pub(crate) fn def(theme: Theme) -> Option<(&'static ThemeDef, bool)> {
 fn library(theme: Theme) -> (Option<&'static Arc<ThemeDef>>, bool) {
     static CHARCOAL: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
     static DESK: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
+    static MIDNIGHT: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
+    static OCEAN: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
+    static FOREST: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
+    static EMBER: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
+    static ROSE: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
+    static GRAPHITE: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
+    static SAND: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
+    static MINT: OnceLock<Option<Arc<ThemeDef>>> = OnceLock::new();
     match theme {
         Theme::Charcoal => (CHARCOAL.get_or_init(|| parsed(CHARCOAL_FILE)).as_ref(), true),
         Theme::Dark => (DESK.get_or_init(|| parsed(DESK_FILE)).as_ref(), true),
         Theme::Light => (DESK.get_or_init(|| parsed(DESK_FILE)).as_ref(), false),
+        Theme::Midnight => (MIDNIGHT.get_or_init(|| parsed(MIDNIGHT_FILE)).as_ref(), true),
+        Theme::Ocean => (OCEAN.get_or_init(|| parsed(OCEAN_FILE)).as_ref(), true),
+        Theme::Forest => (FOREST.get_or_init(|| parsed(FOREST_FILE)).as_ref(), true),
+        Theme::Ember => (EMBER.get_or_init(|| parsed(EMBER_FILE)).as_ref(), true),
+        Theme::Rose => (ROSE.get_or_init(|| parsed(ROSE_FILE)).as_ref(), true),
+        Theme::Graphite => (GRAPHITE.get_or_init(|| parsed(GRAPHITE_FILE)).as_ref(), true),
+        Theme::Sand => (SAND.get_or_init(|| parsed(SAND_FILE)).as_ref(), false),
+        Theme::Mint => (MINT.get_or_init(|| parsed(MINT_FILE)).as_ref(), false),
     }
 }
 
@@ -387,7 +412,18 @@ mod tests {
 
     #[test]
     fn lettering_and_marks_stand_out_from_what_they_are_on_in_every_theme() {
-        for (name, bytes) in [("loopcraft-charcoal.json", CHARCOAL_FILE), ("loopcraft-desk.json", DESK_FILE)] {
+        for (name, bytes) in [
+            ("loopcraft-charcoal.json", CHARCOAL_FILE),
+            ("loopcraft-desk.json", DESK_FILE),
+            ("loopcraft-midnight.json", MIDNIGHT_FILE),
+            ("loopcraft-ocean.json", OCEAN_FILE),
+            ("loopcraft-forest.json", FOREST_FILE),
+            ("loopcraft-ember.json", EMBER_FILE),
+            ("loopcraft-rose.json", ROSE_FILE),
+            ("loopcraft-graphite.json", GRAPHITE_FILE),
+            ("loopcraft-sand.json", SAND_FILE),
+            ("loopcraft-mint.json", MINT_FILE),
+        ] {
             let file = match craft::theme::format::parse(bytes) {
                 Ok(file) => file,
                 Err(errors) => panic!("{name} does not parse:\n{errors}"),
