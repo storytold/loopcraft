@@ -674,27 +674,33 @@ fn heard<'a>(
     placements: impl IntoIterator<Item = (&'a [Note], f64, std::ops::Range<f64>)>,
     swing: f64,
     ms: f64,
-    cut_check: Option<(usize, bool)>,
+    limit: usize,
+    cut_resume: Option<bool>,
 ) -> Result<Heard> {
     let Some(live) = channels.get(ch) else { return Ok(Heard::default()) };
-    let (limit, resume) = cut_check.unwrap_or((usize::MAX, false));
-    let too_many = || bad(format!("cut validation exceeds the limit of {MAX_NEW} notes or attacks"));
+    let too_many = || {
+        let check = if cut_resume.is_some() { "cut" } else { "overlapping clip" };
+        bad(format!("{check} validation exceeds the limit of {MAX_NEW} notes or attacks"))
+    };
     let mut slides = Vec::new();
     let mut resumed_chord = Vec::new();
     let (mut out, mut events) = (Vec::new(), Vec::with_capacity(channel::MAX_EVENTS));
     for (notes, origin, range) in placements {
-        if cut_check.is_some() && notes.len() > MAX_NEW {
+        if limit != usize::MAX && notes.len() > MAX_NEW {
             return Err(too_many());
         }
         let mut groups = (live.settings.arp() != 0).then(|| onsets(notes));
         for n in notes.iter().filter(|n| !n.muted) {
             let at = channel::start(live, n.start, swing, ms);
             let placement = channel::placement_tick(live, n.start, at);
-            let entry = cut_check.is_some() && placement < range.start && at < range.end && !n.slide && (resume || at >= range.start);
+            let entry = placement < range.start && at < range.end && !n.slide && cut_resume.is_some_and(|resume| resume || at >= range.start);
             if !entry && !range.contains(&placement) {
                 continue;
             }
             if n.slide {
+                if limit != usize::MAX && slides.len() == MAX_NEW {
+                    return Err(too_many());
+                }
                 slides.push(origin + at);
                 continue;
             }
@@ -970,7 +976,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(format!("the arpeggio would make more than {MAX_NEW} notes")));
         }
     }
-    let pattern_attacks = |channels: &[Channel], notes: &[Note], ms| heard(channels, ch, [(notes, 0.0, 0.0..f64::INFINITY)], swing, ms, None);
+    let pattern_attacks = |channels: &[Channel], notes: &[Note], ms| heard(channels, ch, [(notes, 0.0, 0.0..f64::INFINITY)], swing, ms, usize::MAX, None);
     let before = pattern_attacks(&project.channels, score, ms)?;
     if before.attacks.is_empty() {
         return Err(bad(format!("channel {ch} plays nothing in pattern {pattern} for its arpeggiator to write")));
@@ -1084,7 +1090,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                     let offset = ChannelSettings::FIELDS.iter().find(|f| f.desc.id == "offset").map_or(0.0, |f| f64::from(f.desc.max - f.desc.min));
                     let reach = offset * ms + swing;
                     let remaining = MAX_NEW - attacks.len() - automated.len();
-                    let all = heard(&off, row, [(notes.as_slice(), *origin, 0.0..f64::INFINITY)], swing, ms, Some((remaining, false)))?;
+                    let all = heard(&off, row, [(notes.as_slice(), *origin, 0.0..f64::INFINITY)], swing, ms, remaining, Some(false))?;
                     for (at, e) in all.attacks {
                         let trigger = at - e.at;
                         let lo = (trigger - reach).max(origin + range.start);
@@ -1096,7 +1102,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 let remaining = MAX_NEW - attacks.len() - automated.len();
                 let placed = |channels: &[Channel], notes: &[Note]| {
-                    heard(channels, row, [(notes, *origin, range.clone())], swing, ms, Some((remaining, project.play_cut_notes)))
+                    heard(channels, row, [(notes, *origin, range.clone())], swing, ms, remaining, Some(project.play_cut_notes))
                 };
                 let original = placed(&project.channels, notes)?;
                 let changed = if *index == pattern && row == ch { Some(placed(&off, &written)?) } else { None };
@@ -1278,7 +1284,7 @@ fn write_arpeggio(s: &mut Session, p: &Value) -> Result<Value> {
                     let range = f64::from(clip.offset)..f64::from(clip.end().min(playback_end)) - origin;
                     (if write && index == pattern { &written[..] } else { notes }, origin, range)
                 });
-                heard(channels, ch, placed, swing, ms, None)
+                heard(channels, ch, placed, swing, ms, MAX_NEW, None)
             };
             for ms in speeds() {
                 if !alike(&off, ch, &attacks(&project.channels, false, ms)?, &attacks(&off, true, ms)?, ticks_per_frame(ms)) {
@@ -2564,6 +2570,17 @@ mod tests {
         let before = render(&s);
         run(&mut s, "pianoRoll.writeArpeggio", json!({}));
         assert_eq!(render(&s), before);
+    }
+
+    #[test]
+    fn write_arpeggio_bounds_overlapping_clips_with_max_poly() {
+        let mut s = pitched(&[(0, 768, 60), (0, 768, 64)], json!({"arp": "up", "max_voices": 1}));
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        let clip = s.project.clips[0].clone();
+        s.edit().clips.extend(std::iter::repeat_n(clip, 999));
+        let project = s.project.clone();
+        assert!(matches!(s.execute("pianoRoll.writeArpeggio", &json!({})), Err(Error::BadParam(msg)) if msg.contains("overlapping clip validation exceeds")));
+        assert_eq!(*s.project, *project);
     }
 
     #[test]

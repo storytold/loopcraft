@@ -158,7 +158,7 @@ whose written notes could change a cut involving another note or a playing Playl
 notes of the channel in other patterns that would play differently without the arpeggiator, or audible tempo or channel-setting automation that overlaps the channel's notes.
 Linking a mixer Peak Controller or Envelope Controller to tempo or any setting of this channel
 also prevents the write, even in pattern mode. Controller links to another channel's Shift or Swing
-are checked when they could change a cut. If cut validation exceeds its budget of 16,384 attacks,
+are checked when they could change a cut. If checking cuts or comparing overlapping clips exceeds the limit of 16,384 notes or attacks,
 the command leaves the project untouched.
 At an ordinary song end, delayed attacks can ring into the tail if all steps were scheduled inside the final clip.
 A transport action such as a Stop marker can cancel pending attacks and prevent the write.
