@@ -897,6 +897,10 @@ impl Session {
             self.view.arrange.armed = None;
             self.track_edits = self.track_edits.wrapping_add(1);
         }
+        // A script step can change which arrangement is current while keeping the same index and count.
+        if self.project.arrangement != p.arrangement || self.project.arrangements.len() != p.arrangements.len() || label == scripts::LABEL {
+            self.jobs.playlist_changed();
+        }
         self.controllers.retain_waiting(|target| routing::same_target(&self.project, &p, target));
         let (left, mut was) = (self.project.clone(), self.project.clone());
         hosting::let_go(self, &left, Some(&mut was), &p);
@@ -934,6 +938,7 @@ impl Session {
             r.stop();
         });
         self.cancel_placing_jobs();
+        self.jobs.playlist_changed();
         self.metronome_insert = None;
         self.monitor_insert = None;
         // Its installed plugins are its own, not the running ones of the project it replaces.
@@ -1083,6 +1088,7 @@ impl Session {
             self.project = before.clone();
         }
         if !Arc::ptr_eq(&before, &self.project) {
+            self.jobs.clips_changed(&before.clips, &self.project.clips);
             let (rack, mixer) = shown_in_panels(&before, &self.project);
             self.revision += 1;
             if rack {

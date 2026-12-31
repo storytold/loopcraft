@@ -20,10 +20,11 @@ use craft_mcp::roots::Roots;
 use loopcraft_audio::hosted::Place;
 use loopcraft_audio::{Offline, PlayMode, SampleBank};
 use loopcraft_dsp::AudioBuffer;
-use loopcraft_project::{ClipSource, Plugin, Project};
+use loopcraft_project::{Clip, ClipSource, Plugin, Project};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::bounce::ClipWatch;
 use crate::commands::{Command, cmd, flag, no_history};
 use crate::package::{Channels, Format, RenderOptions, Split};
 use crate::{Error, Result, Session};
@@ -550,6 +551,7 @@ struct Running {
     label: String,
     /// The command that places what the job rendered, and its parameters.
     then: Option<(&'static str, Value)>,
+    clip_watch: Option<ClipWatch>,
     /// The read roots the job was started under: they hold for that command too.
     read_roots: Option<Roots>,
     shared: Arc<Shared>,
@@ -593,9 +595,38 @@ pub struct Jobs {
     pub sliced: bool,
     /// Workers told to stop that may still be at it.
     stopping: Vec<JoinHandle<()>>,
+    /// Changes when the playlist may be a different arrangement, even if its clips are equal.
+    pub(crate) playlist_revision: u64,
 }
 
 impl Jobs {
+    pub(crate) fn playlist_changed(&mut self) {
+        self.playlist_revision = self.playlist_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn watch_clips(&mut self, id: u64, watch: ClipWatch) {
+        if let Some(job) = self.running.iter_mut().find(|job| job.id == id)
+            && let Some((_, params)) = &mut job.then
+        {
+            params["clips_lost"] = json!(false);
+            job.clip_watch = Some(watch);
+        }
+    }
+
+    pub(crate) fn clips_changed(&mut self, before: &[Clip], after: &[Clip]) {
+        if !self.running.iter().any(|job| job.clip_watch.is_some()) || before == after {
+            return;
+        }
+        for job in &mut self.running {
+            if job.clip_watch.as_mut().is_some_and(|watch| watch.lost_copy(after)) {
+                job.clip_watch = None;
+                if let Some((_, params)) = &mut job.then {
+                    params["clips_lost"] = json!(true);
+                }
+            }
+        }
+    }
+
     /// Whether a job is running.
     pub fn busy(&self) -> bool {
         !self.running.is_empty()
@@ -661,7 +692,7 @@ pub(crate) fn run<J: Job + 'static>(
     let mut params = p.clone();
     params["job"] = json!(id);
     let (then, read_roots) = (then.map(|command| (command, params)), s.read_roots.clone());
-    s.jobs.running.push(Running { id, label: label.clone(), then, read_roots, shared, local, thread });
+    s.jobs.running.push(Running { id, label: label.clone(), then, clip_watch: None, read_roots, shared, local, thread });
     Ok(Output { value: json!({"job": id, "label": label}), ..Output::default() })
 }
 

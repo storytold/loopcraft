@@ -1,6 +1,7 @@
 //! Turning what plays into audio that can be arranged: rendering a pattern to a file and placing
 //! it as an audio clip. Also project templates and the project's own notes.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use loopcraft_audio::PlayMode;
@@ -291,13 +292,15 @@ fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &
     let (start, end) = span.ok_or_else(|| Error::BadParam("there are no pattern or audio clips there to render".into()))?;
     let mut params = p.clone();
     params["expect"] = json!(chosen);
-    jobs::run(s, &params, label, Some(id), |s| {
+    params["playlist_revision"] = json!(s.jobs.playlist_revision);
+    let output = jobs::run(s, &params, label, Some(id), |s| {
         let sample_rate = rate(p);
         let seconds = loopcraft_audio::song_secs(&s.project, f64::from(end)) - loopcraft_audio::song_secs(&s.project, f64::from(start));
         crate::package::check_length(s, seconds + f64::from(tail(p)), sample_rate)?;
         let mut project = (*s.project).clone();
         // Only the chosen clips sound; automation plays on as it does in the song.
-        project.clips.retain(|clip| !sounds(clip) || chosen.contains(clip));
+        let mut selected = places(s, p, chosen).ok_or_else(|| Error::BadParam("the clips to render have changed".into()))?.into_iter();
+        project.clips.retain(|clip| selected.next().unwrap_or(false) || !sounds(clip));
         for (i, insert) in project.mixer.iter_mut().enumerate() {
             if i == 0 || !effects {
                 insert.effects.clear();
@@ -305,7 +308,11 @@ fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &
             }
         }
         Ok(RenderJob::audio(Source { project, bank: s.bank(), sample_rate, mode: PlayMode::Song, span: Some(Some((start, end))), tail: tail(p), seconds }))
-    })
+    })?;
+    if let Some(job) = output.value.get("job").and_then(Value::as_u64) {
+        s.jobs.watch_clips(job, ClipWatch::new(&s.project.clips, chosen));
+    }
+    Ok(output)
 }
 
 /// Keeps bounced `audio` as a file (`name`) and puts an audio clip of it at `start` on `track`,
@@ -324,12 +331,96 @@ fn place(s: &mut Session, p: &Value, audio: loopcraft_dsp::AudioBuffer, name: &s
     Ok(placed)
 }
 
-/// Where each of `chosen` is in the playlist now; `None` when one is no longer what and where it was.
-fn places(s: &Session, chosen: &[Clip]) -> Option<Vec<usize>> {
-    let mut places = chosen.iter().map(|clip| s.project.clips.iter().position(|now| now == clip)).collect::<Option<Vec<usize>>>()?;
-    places.sort_unstable();
-    places.dedup();
-    Some(places)
+fn arrangement_changed(s: &Session, p: &Value) -> bool {
+    p.get("job").and_then(Value::as_u64).is_some() && p.get("playlist_revision").and_then(Value::as_u64) != Some(s.jobs.playlist_revision)
+}
+
+struct ClipCopies<'a> {
+    clip: &'a Clip,
+    selected: usize,
+    slots: Vec<usize>,
+}
+
+fn clip_copies<'a>(clips: &[Clip], chosen: &'a [Clip]) -> impl Iterator<Item = ClipCopies<'a>> {
+    let mut stacks = BTreeMap::<_, Vec<ClipCopies<'_>>>::new();
+    for clip in chosen {
+        let stack = stacks.entry((clip.track, clip.start)).or_default();
+        if let Some(count) = stack.iter_mut().find(|count| count.clip == clip) {
+            count.selected += 1;
+        } else {
+            stack.push(ClipCopies { clip, selected: 1, slots: Vec::new() });
+        }
+    }
+    for (slot, clip) in clips.iter().enumerate() {
+        if let Some(stack) = stacks.get_mut(&(clip.track, clip.start))
+            && let Some(count) = stack.iter_mut().find(|count| count.clip == clip)
+        {
+            count.slots.push(slot);
+        }
+    }
+    stacks.into_values().flatten()
+}
+
+/// Remember a stack's slots if only some of its twins were selected, or its count otherwise.
+fn copies(s: &Session, chosen: &[Clip]) -> Vec<Value> {
+    clip_copies(&s.project.clips, chosen).map(|count| if count.selected < count.slots.len() { json!(count.slots) } else { json!(count.slots.len()) }).collect()
+}
+
+/// Follow matching occurrences between edits, even if the final playlist looks the same.
+pub(crate) struct ClipWatch {
+    chosen: Vec<Clip>,
+    counts: Vec<usize>,
+}
+
+impl ClipWatch {
+    fn new(clips: &[Clip], chosen: &[Clip]) -> Self {
+        Self { chosen: chosen.to_vec(), counts: clip_copies(clips, chosen).map(|count| count.slots.len()).collect() }
+    }
+
+    pub(crate) fn lost_copy(&mut self, clips: &[Clip]) -> bool {
+        let counts: Vec<_> = clip_copies(clips, &self.chosen).map(|count| count.slots.len()).collect();
+        let lost = self.counts.iter().zip(&counts).any(|(before, after)| after < before);
+        self.counts = counts;
+        lost
+    }
+}
+
+/// A mark for each playlist clip, one per chosen occurrence. The project can have been
+/// reordered during a background render, but one surviving copy cannot stand for two.
+fn places(s: &Session, p: &Value, chosen: &[Clip]) -> Option<Vec<bool>> {
+    let clips = &s.project.clips;
+    if p.get("job").and_then(Value::as_u64).is_some() && p.get("clips_lost").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    // A changed set of slots makes a partial stack ambiguous, even if a twin now
+    // sits at a selected index. Keep the render without replacing any clips.
+    if let Some(before) = p.get("copies")
+        && *before != json!(copies(s, chosen))
+    {
+        return None;
+    }
+    let mut used = vec![false; clips.len()];
+    // Reserve every still-matching slot first. A moved clip must not take a twin's place.
+    let slots = p.get("clips").and_then(Value::as_array);
+    let mut moved = Vec::new();
+    for (n, clip) in chosen.iter().enumerate() {
+        if let Some(i) = slots.and_then(|list| list.get(n)).and_then(crate::commands::whole)
+            && clips.get(i) == Some(clip)
+            && !used[i]
+        {
+            used[i] = true;
+        } else {
+            moved.push(clip);
+        }
+    }
+    // Search once per remaining occurrence, wrapping when the playlist was reordered.
+    let mut from = 0;
+    for clip in moved {
+        let at = (from..clips.len()).chain(0..from).find(|&i| !used[i] && clips[i] == *clip)?;
+        used[at] = true;
+        from = at + 1;
+    }
+    Some(used)
 }
 
 /// Bounce in place: renders clips of the playlist ([`bounce`]) to a file in the recordings folder
@@ -339,10 +430,24 @@ fn places(s: &Session, chosen: &[Clip]) -> Option<Vec<usize>> {
 /// In the background the clips are replaced when the render is done. Were they moved, changed or
 /// removed in the meantime, the audio is kept and the playlist left as it is.
 fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
+    let mut request;
+    let mut p = p;
     let chosen: Vec<Clip> = match expected(p)? {
         Some(expect) => expect,
         None if p.get("clips").is_some() => {
-            crate::arrange::clip_list(s, p)?.into_iter().filter_map(|i| s.project.clips.get(i)).filter(|c| sounds(c)).cloned().collect()
+            // Save the expanded, sounding selection alongside the clips. After an edit even one
+            // stale index can invalidate the whole list, and the groups may have changed too.
+            let slots: Vec<_> = crate::arrange::clip_list(s, p)?.into_iter().filter(|&i| sounds(&s.project.clips[i])).collect();
+            request = p.clone();
+            request["clips"] = json!(slots);
+            let selected: Vec<_> = slots.into_iter().map(|i| s.project.clips[i].clone()).collect();
+            // A track or span includes all identical clips. Only an explicit list can leave a
+            // spare twin behind that might stand in for a deleted selection at job completion.
+            if flag(p, "background")? == Some(true) && selected.len() < s.project.clips.len() {
+                request["copies"] = json!(copies(s, &selected));
+            }
+            p = &request;
+            selected
         }
         None => {
             let (track, span) = (index(p, "track", 0)?, tick(p, "start").zip(tick(p, "end")).filter(|(start, end)| end > start));
@@ -364,9 +469,11 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
     if audio.peak() < 1e-5 {
         return Err(Error::BadParam("the clips are silent: there is nothing to consolidate".into()));
     }
-    let Some(places) = places(s, &chosen) else {
+    let switched = arrangement_changed(s, p);
+    let Some(places) = (!switched).then(|| places(s, p, &chosen)).flatten() else {
         let path = s.keep_wav(&audio, |n| format!("Consolidated {n}.wav"))?;
-        let warning = format!("The clips changed while they were rendered: the playlist is left as it is, and the audio is kept in {path}");
+        let changed = if switched { "The arrangement" } else { "The clips" };
+        let warning = format!("{changed} changed while the clips were rendered: the playlist is left as it is, and the audio is kept in {path}");
         return Ok(json!({"path": path, "replaced": 0, "warning": warning}));
     };
     fits_track(&s.project, track, &ClipSource::Audio { channel: u32::MAX })?;
@@ -390,12 +497,9 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // The new clip is the last one, so the places of the old ones still hold.
-    let mut place = 0;
-    project.clips.retain(|_| {
-        place += 1;
-        !places.contains(&(place - 1))
-    });
-    Ok(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "replaced": places.len()}))
+    let mut remove = places.into_iter();
+    project.clips.retain(|_| !remove.next().unwrap_or(false));
+    Ok(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "replaced": chosen.len()}))
 }
 
 /// Freezes a playlist track: renders its clips as a bounce does, through their channels and the
@@ -403,6 +507,9 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
 /// muted and tagged with the id of the channel that plays the audio ([`Clip::frozen_original`]),
 /// so that [`unfreeze`] has them back as they were whatever became of the undo history.
 fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
+    if arrangement_changed(s, p) {
+        return Err(Error::BadParam("the arrangement changed while the clips were rendered: the playlist is left as it is".into()));
+    }
     let track = crate::arrange::track_at(s, p)?;
     let on_track = |c: &&Clip| c.track == track && sounds(c) && !c.muted && c.audio.frozen == 0;
     let chosen = match expected(p)? {
@@ -416,7 +523,7 @@ fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
     if audio.peak() < 1e-5 {
         return Err(Error::BadParam(format!("track {} is silent: there is nothing to freeze", track + 1)));
     }
-    let Some(places) = places(s, &chosen) else {
+    let Some(places) = places(s, p, &chosen) else {
         return Err(Error::BadParam(format!("the clips of track {} changed while they were rendered: it is left as it is; freeze it again", track + 1)));
     };
     fits_track(&s.project, track, &ClipSource::Audio { channel: u32::MAX })?;
@@ -427,15 +534,15 @@ fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
     // The audio has the levels of what it was rendered from in it.
     (channel.volume, channel.pan) = (1.0, 0.0);
     let id = channel.id;
-    for (at, clip) in project.clips.iter_mut().enumerate() {
-        if places.contains(&at) {
+    for (clip, original) in project.clips.iter_mut().zip(places) {
+        if original {
             (clip.muted, clip.audio.frozen) = (true, id);
         }
     }
     if let Some(clip) = project.clips.last_mut() {
         clip.audio.frozen = id;
     }
-    Ok(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "frozen": places.len()}))
+    Ok(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "frozen": chosen.len()}))
 }
 
 /// Replaces the frozen render with its originals in this arrangement. Other arrangements
@@ -988,6 +1095,278 @@ mod tests {
         assert_eq!(s.execute("playlist.removeClips", &json!({"clips": [1]})).unwrap()["removed"], 1);
         assert_eq!(s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap()["restored"], 1);
         assert_eq!(s.project.clips, [original]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn losing_a_selected_twin_during_consolidation_keeps_the_audio_and_leaves_the_playlist_alone() {
+        let (mut s, dir) = saved_session("consolidate-missing-twin");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        for _ in 0..3 {
+            s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+        }
+        assert_eq!(s.project.clips[0], s.project.clips[1]);
+        assert_eq!(s.project.clips[1], s.project.clips[2]);
+        s.jobs.sliced = true;
+        let job = s.execute("playlist.consolidate", &json!({"clips": [0, 2], "background": true, "sample_rate": 8000, "effects": false})).unwrap();
+        assert!(job["job"].is_u64());
+        s.execute("playlist.removeClip", &json!({"clip": 2})).unwrap();
+        let edited = s.project.clone();
+        while s.jobs.busy() {
+            s.advance_jobs(1 << 20);
+        }
+        let done = s.jobs.finished.last().unwrap().result.clone().unwrap();
+        assert_eq!(done["replaced"], 0, "{done}");
+        assert!(done["warning"].is_string() && Path::new(done["path"].as_str().unwrap()).is_file(), "{done}");
+        assert_eq!(*s.project, *edited);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recreating_a_selected_twin_during_consolidation_keeps_the_playlist() {
+        let add = || ("playlist.addClip", json!({"track": 0, "start": 0}));
+        let remove = || ("playlist.removeClip", json!({"clip": 0}));
+        let other = ("playlist.addClip", json!({"track": 1, "start": 384}));
+        for (edits, replaced) in [([remove(), add()], 0), ([add(), remove()], 0), ([other, ("playlist.removeClip", json!({"clip": 2}))], 1)] {
+            let (mut s, dir) = saved_session("bounce-recreated-twin");
+            s.jobs.sliced = true;
+            s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+            for _ in 0..2 {
+                s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+            }
+            let before = s.project.clone();
+            assert_eq!(before.clips[0], before.clips[1]);
+            let start = s.execute("playlist.consolidate", &json!({"clips": [0], "background": true, "sample_rate": 8000, "effects": false})).unwrap();
+            assert!(start["job"].is_u64());
+            for (id, params) in edits {
+                s.execute(id, &params).unwrap();
+            }
+            assert_eq!(s.project.clips, before.clips, "same clip values in the same slots");
+            let history = s.history().0.len();
+            while s.jobs.busy() {
+                s.advance_jobs(1 << 20);
+            }
+            let done = s.jobs.finished.last().unwrap().result.as_ref().unwrap();
+            assert_eq!(done["replaced"], replaced, "{done}");
+            assert!(Path::new(done["path"].as_str().unwrap()).is_file(), "{done}");
+            if replaced == 0 {
+                assert!(done["warning"].is_string(), "{done}");
+                assert_eq!(s.project, before);
+                assert_eq!(s.history().0.len(), history);
+            } else {
+                assert_eq!(s.project.clips[0], before.clips[1]);
+                assert!(matches!(s.project.clips[1].source, ClipSource::Audio { .. }));
+                assert_eq!(s.history().0.len(), history + 1);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn background_consolidation_keeps_the_unselected_twin_in_its_layer() {
+        let (mut s, dir) = saved_session("consolidate-shift");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        for start in [0, 24, 0, 48, 96] {
+            s.execute("playlist.addClip", &json!({"track": 0, "start": start, "len": 192})).unwrap();
+        }
+        assert_eq!(s.project.clips[0], s.project.clips[2]);
+        s.jobs.sliced = true;
+        let job = s.execute("playlist.consolidate", &json!({"clips": [2, 4], "background": true, "sample_rate": 8000, "effects": false})).unwrap();
+        assert!(job["job"].is_u64());
+
+        // Only the last chosen clip shifts. Slot 2 still belongs to the render, not its twin at 0.
+        s.execute("playlist.removeClip", &json!({"clip": 3})).unwrap();
+        let edited = s.project.clips.clone();
+        while s.jobs.busy() {
+            s.advance_jobs(1 << 20);
+        }
+        let done = s.jobs.finished.last().unwrap().result.clone().unwrap();
+        assert_eq!(done["replaced"], 2, "{done}");
+        assert_eq!(s.project.clips.len(), 3);
+        assert_eq!(s.project.clips[..2], edited[..2], "the unselected twin must stay before the distinct clip");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project.clips, edited);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn background_consolidation_keeps_the_playlist_when_a_selected_twin_shifts() {
+        let (mut s, dir) = saved_session("consolidate-shifted-twin");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        for start in [0, 24, 48, 0] {
+            s.execute("playlist.addClip", &json!({"track": 0, "start": start, "len": 192})).unwrap();
+        }
+        assert_eq!(s.project.clips[0], s.project.clips[3]);
+        s.jobs.sliced = true;
+        s.execute("playlist.consolidate", &json!({"clips": [3], "background": true, "sample_rate": 8000})).unwrap();
+        s.execute("playlist.removeClip", &json!({"clip": 2})).unwrap();
+        let edited = s.project.clone();
+        let history = s.history().0.len();
+        while s.jobs.busy() {
+            s.advance_jobs(1 << 20);
+        }
+        let done = s.jobs.finished.last().unwrap().result.as_ref().unwrap();
+        assert_eq!(done["replaced"], 0, "{done}");
+        assert!(done["warning"].is_string() && Path::new(done["path"].as_str().unwrap()).is_file(), "{done}");
+        assert_eq!(s.project, edited);
+        assert_eq!(s.history().0.len(), history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_background_bounce_does_not_replace_clips_in_another_arrangement() {
+        let cases = [
+            ("playlist.consolidate", "arrangement.select", json!({"arrangement": 1})),
+            ("playlist.consolidate", "arrangement.add", json!({"name": "Empty"})),
+            ("playlist.freezeTrack", "arrangement.remove", json!({"arrangement": 0})),
+            ("playlist.consolidate", "edit.undo", json!({})),
+            ("playlist.freezeTrack", "arrangement.clone", json!({})),
+        ];
+        for (command, change, params) in cases {
+            let (mut s, dir) = saved_session("bounce-arrangement");
+            s.jobs.sliced = true;
+            s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+            for _ in 0..2 {
+                s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+            }
+            s.execute("arrangement.clone", &json!({})).unwrap();
+            s.execute("arrangement.select", &json!({"arrangement": 0})).unwrap();
+            let clips = s.project.clips.clone();
+            let start = s.execute(command, &json!({"track": 0, "clips": [0], "sample_rate": 8000, "background": true})).unwrap();
+            let id = start["job"].as_u64().unwrap();
+            s.execute(change, &params).unwrap();
+            if change == "arrangement.add" {
+                assert!(s.project.clips.is_empty());
+            } else {
+                assert_eq!(s.project.clips, clips, "{change} leaves identical clips in view");
+            }
+            if change == "arrangement.remove" {
+                assert_eq!(s.project.arrangement, 0, "the other arrangement took the same slot");
+            }
+            let before = s.project.clone();
+            let history = s.history().0.len();
+            while !s.jobs().is_empty() {
+                s.advance_jobs(1 << 20);
+            }
+            let finished = s.jobs.finished.iter().find(|j| j.id == id).unwrap();
+            if command == "playlist.consolidate" {
+                let kept = finished.result.as_ref().unwrap();
+                assert_eq!(kept["replaced"], 0, "{change}: {kept}");
+                assert!(kept["warning"].as_str().unwrap().contains("arrangement changed"), "{change}: {kept}");
+                assert!(Path::new(kept["path"].as_str().unwrap()).is_file(), "{change}: {kept}");
+                std::fs::remove_dir_all(&dir).unwrap();
+            } else {
+                assert!(matches!(&finished.result, Err(reason) if reason.contains("arrangement changed")), "{change}: {:?}", finished.result);
+                assert!(!dir.exists(), "the refused freeze should not leave a file");
+            }
+            assert_eq!(s.project, before, "{change}");
+            assert_eq!(s.history().0.len(), history, "{change}");
+        }
+    }
+
+    #[test]
+    fn background_consolidation_respects_a_failed_scripts_arrangement_rollback() {
+        for change in ["arrangement.select", "file.open", "playlist.addClip"] {
+            let (mut s, dir) = saved_session("bounce-script-rollback");
+            s.jobs.sliced = true;
+            s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+            s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+            s.execute("arrangement.clone", &json!({})).unwrap();
+            s.execute("arrangement.select", &json!({"arrangement": 0})).unwrap();
+            let before = s.project.clone();
+            let history = s.history().0.len();
+            let params = match change {
+                "arrangement.select" => json!({"arrangement": 1}),
+                "file.open" => {
+                    // A second project with identical clips and the same active arrangement slot.
+                    let second = dir.join("second.loopproj");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(&second, serde_json::to_vec(&*before).unwrap()).unwrap();
+                    json!({"path": second})
+                }
+                _ => json!({"track": 1, "start": 384}),
+            };
+            let script = format!(
+                "{change} {params}\nplaylist.consolidate {{\"clips\": [0], \"sample_rate\": 8000, \"background\": true}}\nplaylist.moveTrack {{\"track\": 9999, \"to\": 0}}"
+            );
+            assert!(matches!(s.execute("script.run", &json!({"text": script})), Err(Error::Io(reason)) if reason.starts_with("line 3:")));
+            assert_eq!(s.project, before);
+            assert_eq!(s.history().0.len(), history);
+            assert!(s.jobs.busy(), "the render survived the failed script");
+
+            while s.jobs.busy() {
+                s.advance_jobs(1 << 20);
+            }
+            let done = s.jobs.finished.last().unwrap().result.as_ref().unwrap();
+            assert!(Path::new(done["path"].as_str().unwrap()).is_file(), "{done}");
+            if change != "playlist.addClip" {
+                assert_eq!(done["replaced"], 0, "{change}: {done}");
+                assert!(done["warning"].as_str().unwrap().contains("arrangement changed"), "{done}");
+                assert_eq!(s.project, before);
+                assert_eq!(s.history().0.len(), history);
+            } else {
+                assert_eq!(done["replaced"], 1, "{done}");
+                assert_eq!(s.project.clips.len(), 1);
+                assert!(matches!(s.project.clips[0].source, ClipSource::Audio { .. }));
+                assert_eq!(s.history().0.len(), history + 1);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_background_consolidation_survives_undoing_an_unrelated_clip() {
+        let (mut s, dir) = saved_session("bounce-ordinary-undo");
+        s.jobs.sliced = true;
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+        s.execute("playlist.addClip", &json!({"track": 1, "start": 384})).unwrap();
+        let start = s.execute("playlist.consolidate", &json!({"clips": [0], "sample_rate": 8000, "background": true})).unwrap();
+        let id = start["job"].as_u64().unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        while !s.jobs().is_empty() {
+            s.advance_jobs(1 << 20);
+        }
+        let finished = s.jobs.finished.iter().find(|j| j.id == id).unwrap();
+        assert!(finished.result.is_ok(), "{:?}", finished.result);
+        assert_eq!(s.project.clips.len(), 1);
+        assert!(matches!(s.project.clips[0].source, ClipSource::Audio { .. }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stacked_clips_are_bounced_once_per_selected_original() {
+        let (mut s, dir) = saved_session("stacked-bounce");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+        let one = s.project.clips.clone();
+        let render = |s: &mut Session| bounce(s, &json!({}), "playlist.consolidate", "one".into(), &one, true).unwrap().audio.pop().unwrap();
+        let single = render(&mut s);
+        assert!(single.peak() > 1e-5);
+        for track in [1, 0] {
+            s.execute("playlist.addClip", &json!({"track": track, "start": 0})).unwrap();
+        }
+        let clips = s.project.clips.clone();
+        assert_eq!(clips[0], clips[2]);
+        assert_eq!(render(&mut s).channels, single.channels, "the unselected copy must not enter the render");
+        assert_eq!(places(&s, &json!({"clips": [2]}), &clips[2..]), Some(vec![false, false, true]));
+        let frozen = s.execute("playlist.freezeTrack", &json!({"track": 0})).unwrap();
+        assert_eq!(frozen["frozen"], 2);
+        assert!(s.project.clips[0].frozen_original() && s.project.clips[2].frozen_original());
+        assert_eq!(s.project.clips[1], clips[1]);
+        s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap();
+        assert_eq!(s.project.clips, clips);
+
+        // A render finishing after a reorder still has its originals. Losing one twin is different.
+        s.edit().clips.swap(0, 1);
+        assert_eq!(places(&s, &json!({}), &clips), Some(vec![true; 3]));
+        assert_eq!(s.edit().clips.pop(), Some(clips[2].clone()));
+        assert_eq!(places(&s, &json!({}), &clips), None);
+        s.edit().clips.push(clips[2].clone());
+        let made = s.execute("playlist.consolidate", &json!({"clips": [1, 2]})).unwrap();
+        assert_eq!(made["replaced"], 2);
+        assert_eq!(s.project.clips.len(), 2);
+        assert_eq!(s.project.clips[0], clips[1]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
