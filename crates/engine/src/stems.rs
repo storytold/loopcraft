@@ -30,7 +30,6 @@ use loopcraft_dsp::AudioBuffer;
 use loopcraft_project::{Channel, Clip, ClipSource, MAX_TRACKS, PluginKind, Project, Target, sampler};
 use serde_json::{Map, Value, json};
 
-use crate::arrange::clip_at;
 use crate::bounce::{safe_name, sub};
 use crate::commands::{Command, cmd, flag, rack_full, room_in_rack};
 use crate::jobs::{self, Job, Output, Progress, Stage, Staged};
@@ -297,7 +296,8 @@ struct Origin {
 /// The audio clip `p` names, with the sample it plays, in the arrangement in use.
 fn source(s: &Session, p: &Value, layout: &Layout) -> Result<Origin> {
     installed(s, layout)?;
-    let (i, clip) = clip_at(s, p)?;
+    let i = p.get("clip").and_then(crate::commands::whole).ok_or_else(|| Error::BadParam("'clip' must be a non-negative integer".into()))?;
+    let clip = s.project.clips.get(i).cloned().ok_or_else(|| crate::commands::missing("clip", i))?;
     let ClipSource::Audio { channel } = clip.source else { return Err(Error::BadParam(format!("clip {i} is not an audio clip"))) };
     let sample = s.project.channels.iter().find(|c| c.id == channel).map(|c| c.plugin.sample.clone()).unwrap_or_default();
     if s.clip_audio(&clip).is_none() {
@@ -948,7 +948,7 @@ mod tests {
         (clip.offset, clip.len) = (24, clip.len - 24);
         // Played, the stems sound as the stretched clip does. Their clips start as far into their
         // files as the clip into its sample, or `along` a tempo curve at their start.
-        let nulls = |s: &mut Session, what: &str, along: bool| {
+        let nulls = |s: &mut Session, what: &str, along: bool, seek: Tick| {
             let offset = if along { 0 } else { s.project.clips[i].offset };
             let (before, source) = (s.project.clone(), s.project.clips[i].clone());
             let job = s.execute("tools.stems", &json!({"clip": i})).unwrap()["job"].as_u64().unwrap();
@@ -972,7 +972,7 @@ mod tests {
             let off = stems_only.channels.iter().flatten().zip(clip_only.channels.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(off < 1e-3, "{what}: the stems play {off} off the clip");
             // Played from partway through the clip (off a reading of the tempo), they are as far in as it is.
-            let span = Some((source.start + source.len / 2 + 5, source.end()));
+            let span = Some((source.start + seek, source.end()));
             let stems_later = render_from(s, |c| matches!(c.source, ClipSource::Audio { .. }) && c.track != 1, span);
             let clip_later = render_from(s, |c| *c == source, span);
             assert!(clip_later.peak() > 0.05, "{what}");
@@ -981,21 +981,30 @@ mod tests {
             s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(*s.project, *before);
         };
+        let midway = s.project.clips[i].len / 2 + 5;
         // A stretch of its own.
         s.execute("playlist.clipProps", &json!({"clip": i, "stretch": 1.5})).unwrap();
         assert!(plays_stretched(&s.project, &s.project.clips[i]) && !plays_stretched(&s.project, &s.project.clips[0]));
-        nulls(&mut s, "the clip's stretch", false);
-        s.execute("edit.undo", &json!({})).unwrap();
+        nulls(&mut s, "the clip's stretch", false, midway);
+        // Seek past a tempo step while the clip plays a fixed stretched copy.
+        let step = s.project.clips[i].start + 12;
+        let value = (60.0 - 10.0) / 512.0;
+        let auto = s.execute("automation.add", &json!({"target": {"type": "tempo"}, "points": [[0, value], [400, value]]})).unwrap();
+        s.execute("playlist.addClip", &json!({"automation": auto["automation"], "track": 0, "start": step})).unwrap();
+        nulls(&mut s, "the clip's stretch across a tempo step", false, 24);
+        for _ in 0..3 {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
         // Its sampler following the song's tempo from a slower one of its own.
         s.edit().channels[at].plugin.set(sampler::STRETCH, 1.0);
         let slower = s.project.tempo * 0.8;
         s.edit().channels[at].plugin.set(sampler::TEMPO, slower);
-        nulls(&mut s, "the sampler's stretch", false);
+        nulls(&mut s, "the sampler's stretch", false, midway);
         // And along a tempo curve under the clip.
         let curve = s.execute("automation.add", &json!({"target": {"type": "tempo"}, "place": true, "points": [[0, 0.3], [400, 0.6]]})).unwrap();
         let curve = curve["automation"].as_u64().unwrap() as usize;
-        nulls(&mut s, "a tempo curve", true);
-        assert_eq!(recordings(&dir).len(), 12);
+        nulls(&mut s, "a tempo curve", true, midway);
+        assert_eq!(recordings(&dir).len(), 16);
 
         // Its sampler, its own tempo or the tempo curve changed while it is separated: the stems
         // are kept as files.
@@ -1022,29 +1031,28 @@ mod tests {
             }
             let result = s.jobs.finished.last().unwrap().result.clone().unwrap();
             assert!(result["warning"].is_string() && Arc::ptr_eq(&s.project, &changed), "{n}: {result}");
-            assert_eq!(recordings(&dir).len(), 16 + 4 * n);
+            assert_eq!(recordings(&dir).len(), 20 + 4 * n);
         }
-        // Two short steps of the tempo in the first two stretches the curve is read along, swapped:
-        // the song's time is the same where the second ends, but not where the first does, which
-        // the copy is made by too.
+        // Swapping two tempo steps within one regular knot keeps the interval's total time,
+        // but changes the warp inside it.
         let steps = |s: &mut Session, from: Tick, tempos: [f32; 2]| {
             for (k, tempo) in tempos.into_iter().enumerate() {
                 let value = (tempo - 10.0) / 512.0;
                 let points = json!([[0, value], [4, value]]);
                 let index = s.execute("automation.add", &json!({"target": {"type": "tempo"}, "points": points})).unwrap()["automation"].as_u64().unwrap();
-                let placed = s.execute("playlist.addClip", &json!({"automation": index, "track": 7, "start": from + 12 * k as Tick})).unwrap();
+                let placed = s.execute("playlist.addClip", &json!({"automation": index, "track": 7, "start": from + 5 * k as Tick})).unwrap();
                 let placed = placed["clip"].as_u64().unwrap() as usize;
                 s.edit().clips[placed].len = 4;
             }
         };
         let start = s.project.clips[i].start;
-        steps(&mut s, start + 4, [100.0, 200.0]);
+        steps(&mut s, start + 2, [100.0, 200.0]);
         s.edit().channels[at].plugin.set(sampler::STRETCH, 1.0);
         let was = (loopcraft_audio::song_secs(&s.project, f64::from(start + 24)), baked(&s.project, &s.bank(), &s.project.clips[i]));
         s.execute("tools.stems", &json!({"clip": i})).unwrap();
         let steps_at: Vec<usize> = (0..s.project.clips.len()).filter(|k| s.project.clips[*k].track == 7).collect();
-        s.edit().clips[steps_at[0]].start = start + 16;
-        s.edit().clips[steps_at[1]].start = start + 4;
+        s.edit().clips[steps_at[0]].start = start + 7;
+        s.edit().clips[steps_at[1]].start = start + 2;
         let now = (loopcraft_audio::song_secs(&s.project, f64::from(start + 24)), baked(&s.project, &s.bank(), &s.project.clips[i]));
         assert!((was.0 - now.0).abs() < 1e-12 && was.1 != now.1, "{was:?} {now:?}");
         let changed = s.project.clone();
@@ -1226,6 +1234,19 @@ mod tests {
         let (first, _) = create_new(&dir, name).unwrap();
         let (second, _) = create_new(&dir, name).unwrap();
         assert!(first.ends_with("Loop Drums.wav") && second.ends_with("Loop Drums 2.wav"), "{first:?} {second:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_clip_indices_do_not_start_separation() {
+        let (mut s, dir, i) = session("invalid-index");
+        s.edit().clips[0] = s.project.clips[i].clone();
+        for index in [json!(-1), json!(i as f64 + 0.9)] {
+            let err = s.execute("tools.stems", &json!({"clip": index})).unwrap_err();
+            assert!(err.to_string().contains("non-negative integer"));
+            assert!(!s.jobs.busy());
+        }
+        assert!(recordings(&dir).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

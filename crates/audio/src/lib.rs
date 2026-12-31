@@ -1331,10 +1331,11 @@ impl Renderer {
                     // One that is only repitched runs through its sample that much faster.
                     let repitched = !props.stretched() && props.pitch() != 1.0;
                     let mut into = (from - start + offset) / tps / f64::from(self.sample_rate);
-                    // One that plays its sample as it is under a tempo curve is as far into it as the song's time since its start.
-                    let timing = if own.is_some() || copy.is_some() || self.performing() { None } else { self.stretched.timing(channel, clip, from - start) };
-                    if let Some(secs) = timing {
-                        into = offset / tps / f64::from(self.sample_rate) + secs;
+                    if own.is_none()
+                        && !self.performing()
+                        && let Some(secs) = self.stretched.timing(clip, &project.channels[ch].plugin, from - start)
+                    {
+                        into = secs;
                     }
                     if repitched {
                         into *= props.pitch();

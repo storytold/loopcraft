@@ -314,7 +314,6 @@ fn sound_cost() {
 /// clips it reads the tempo only where a tempo curve lies, and only off the tempo clips.
 #[test]
 fn checking_the_copies_of_a_long_playlist_is_quick() {
-    use std::time::Instant;
     let (mut p, mut bank) = (Project::default(), SampleBank::new());
     bank.insert("long".into(), Arc::new(AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 8000]] }));
     let plugin = Plugin { sample: "long".into(), ..Plugin::new(PluginKind::Sampler) };
@@ -327,33 +326,33 @@ fn checking_the_copies_of_a_long_playlist_is_quick() {
         p.clips.push(clip((k % 20) as usize, k * PPQ, if k % 25 == 0 { minutes } else { PPQ }, source));
     }
     let bank = Arc::new(bank);
-    let timed = |p: &Project| {
-        let start = Instant::now();
+    let read = || crate::stretch::READ.with(std::cell::Cell::get);
+    let build = |p: &Project, expected| {
+        let before = read();
         let made = Stretched::build(p, &bank, &Stretched::default());
         assert!(made.fits(p, &bank));
-        (start.elapsed(), made)
+        assert_eq!(read() - before, expected);
+        made
     };
-    let (took, made) = timed(&p);
-    let timed_at = |made: &Stretched, p: &Project, k: usize| made.timing(channel, &p.clips[k], 10.0).is_some();
-    assert!(!timed_at(&made, &p, 0) && took.as_secs_f64() < 0.02, "at a fixed tempo: {took:?}");
+    let made = build(&p, 0);
+    let timed_at = |made: &Stretched, p: &Project, k: usize| made.timing(&p.clips[k], &p.channels[ch].plugin, 10.0).is_some();
+    assert!(!timed_at(&made, &p, 0));
     // A bar of tempo curve under one of them: only that one is read along it.
     let points = vec![AutoPoint::at(0, 0.2), AutoPoint::at(4 * PPQ, 0.3)];
     p.automation.push(AutomationClip { target: Target::Tempo, points, ..AutomationClip::default() });
     p.clips.push(clip(21, 0, 4 * PPQ, ClipSource::Automation { index: 0 }));
-    let (took, made) = timed(&p);
-    assert!(timed_at(&made, &p, 0) && !timed_at(&made, &p, 25) && took.as_secs_f64() < 0.02, "under a curve: {took:?}");
+    let made = build(&p, 1);
+    assert!(timed_at(&made, &p, 0) && !timed_at(&made, &p, 25));
 
     // A tempo curve over the whole song, muted (or on a muted track), is not read along at all.
-    let read = || crate::stretch::READ.with(std::cell::Cell::get);
     let song = 400 * PPQ + minutes;
     p.clips.push(Clip { muted: true, ..clip(22, 0, song, ClipSource::Automation { index: 0 }) });
-    let before = read();
-    let (took, made) = timed(&p);
-    assert!(!timed_at(&made, &p, 25) && read() == before + 1 && took.as_secs_f64() < 0.02, "muted: {took:?}");
+    let made = build(&p, 1);
+    assert!(!timed_at(&made, &p, 25));
     // Playing, it bends all sixteen, each read once.
     p.clips.last_mut().unwrap().muted = false;
     let before = read();
-    let made = timed(&p).1;
+    let made = build(&p, 16);
     assert!((0..16).all(|k| timed_at(&made, &p, k * 25)) && read() == before + 16);
     // An edit elsewhere has none read again: not to check the copies, nor to make them anew.
     p.clips[1].start += PPQ;
@@ -363,6 +362,16 @@ fn checking_the_copies_of_a_long_playlist_is_quick() {
     // A change to the curve has them all read again.
     p.automation[0].points[1] = AutoPoint::at(4 * PPQ, 0.4);
     assert!(!again.fits(&p, &bank) && read() == before + 32);
+    // The default tempo lane is flat at the stored tempo. Its negative lookups are cached too.
+    let level = p.automation_level(&Target::Tempo).unwrap();
+    p.automation[0].points = vec![AutoPoint::at(0, level), AutoPoint::at(song, level)];
+    let flat = build(&p, 16);
+    assert!((0..16).all(|k| !timed_at(&flat, &p, k * 25)));
+    let before = read();
+    p.clips[1].start += PPQ;
+    assert!(flat.fits(&p, &bank));
+    assert!(Stretched::build(&p, &bank, &flat).fits(&p, &bank));
+    assert_eq!(read(), before);
 }
 
 /// An audio clip that plays its sample as it is, played from partway through after the tempo
@@ -377,13 +386,15 @@ fn a_clip_played_from_after_a_tempo_step_is_where_playing_through_got_to() {
     let points = vec![AutoPoint::at(0, slow), AutoPoint::at(BEATS * PPQ - 100, slow)];
     p.automation.push(AutomationClip { target: Target::Tempo, points, ..AutomationClip::default() });
     p.clips.push(clip(1, 100, BEATS * PPQ - 100, ClipSource::Automation { index: 0 }));
+    p.clips[0].offset = PPQ;
     let p = Arc::new(p);
     let through = clicks(&render_offline(p.clone(), bank.clone(), SR, PlayMode::Song, 0.0));
-    let from = 3 * PPQ;
-    let later = clicks(&render_span(p.clone(), bank, SR, PlayMode::Song, Some((from, BEATS * PPQ)), 0.0).0);
-    let since = song_secs(&p, f64::from(from));
-    let due: Vec<f64> = through.iter().map(|at| at - since).filter(|at| *at > 0.05).collect();
-    assert!(due.len() >= 3 && due.len() == later.len(), "{due:?} {later:?}");
-    let off = due.iter().zip(&later).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-    assert!(off < 0.001, "played from tick {from}, the clicks are {off} s off: {due:?} {later:?}");
+    for from in [98, 102, 3 * PPQ] {
+        let later = clicks(&render_span(p.clone(), bank.clone(), SR, PlayMode::Song, Some((from, BEATS * PPQ)), 0.0).0);
+        let since = song_secs(&p, f64::from(from));
+        let due: Vec<f64> = through.iter().map(|at| at - since).filter(|at| *at > 0.05).collect();
+        assert!(due.len() >= 3 && due.len() == later.len(), "{due:?} {later:?}");
+        let off = due.iter().zip(&later).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(off < 0.001, "played from tick {from}, the clicks are {off} s off: {due:?} {later:?}");
+    }
 }
