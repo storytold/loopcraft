@@ -380,18 +380,29 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
         if let (Some(text), Some((command, mut params))) = (result.ok(), prompt) {
             set_param(&mut params, "name", json!(text.trim()));
             // Saving over a preset or a template of one's own is asked about first.
-            let replaces = match command {
-                "preset.save" => replaces_preset(app, &params).then(|| (params["name"].as_str().unwrap_or_default().to_owned(), None)),
-                "file.saveAsTemplate" => params["name"]
-                    .as_str()
-                    .filter(|name| !name.is_empty())
-                    .and_then(loopcraft_engine::bounce::template_file_taken)
-                    .map(|file| (file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned(), Some(file))),
-                _ => None,
-            };
-            match replaces {
-                Some((shown, file)) => ask_replace(app, command, params, shown, file),
-                None => drop(app.exec(command, params)),
+            match command {
+                "preset.save" => match replaces_preset(app, &params) {
+                    Ok(true) => {
+                        let shown = params["name"].as_str().unwrap_or_default().to_owned();
+                        set_param(&mut params, "replace", json!(true));
+                        ask_replace(app, command, params, shown, None);
+                    }
+                    Ok(false) => {
+                        set_param(&mut params, "replace", json!(false));
+                        app.exec(command, params);
+                    }
+                    Err(e) => app.status = e.to_string(),
+                },
+                "file.saveAsTemplate" => {
+                    let file = params["name"].as_str().filter(|name| !name.is_empty()).and_then(loopcraft_engine::bounce::template_file_taken);
+                    if let Some(file) = file {
+                        let shown = file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned();
+                        ask_replace(app, command, params, shown, Some(file));
+                    } else {
+                        app.exec(command, params);
+                    }
+                }
+                _ => drop(app.exec(command, params)),
             }
         }
     }
@@ -481,7 +492,7 @@ fn ask_replace(app: &mut LoopcraftApp, command: &'static str, mut params: Value,
 }
 
 /// Whether `preset.save` with these parameters would replace a preset the user has.
-fn replaces_preset(app: &LoopcraftApp, p: &Value) -> bool {
+fn replaces_preset(app: &LoopcraftApp, p: &Value) -> loopcraft_engine::Result<bool> {
     let (project, session) = (&app.session.project, &app.session);
     let at = |key: &str, selected: usize| p[key].as_u64().map_or(selected, |i| i as usize);
     let plugin = if p.get("slot").is_some() {
@@ -489,7 +500,10 @@ fn replaces_preset(app: &LoopcraftApp, p: &Value) -> bool {
     } else {
         project.channels.get(at("channel", session.channel)).map(|channel| &channel.plugin)
     };
-    plugin.zip(p["name"].as_str()).is_some_and(|(plugin, name)| loopcraft_engine::userpresets::find(plugin.kind, name).is_some())
+    match plugin.zip(p["name"].as_str()) {
+        Some((plugin, name)) => loopcraft_engine::userpresets::would_replace(plugin.kind, name),
+        None => Ok(false),
+    }
 }
 
 /// Sets `params[key]`, making `params` an object first when it is none.

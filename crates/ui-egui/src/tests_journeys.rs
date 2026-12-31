@@ -370,6 +370,39 @@ fn journey_3_mixing_routing_effects_presets_sidechain_and_automation() {
     rig.text("Dark");
     rig.key("Enter");
     assert_eq!(userpresets::of(PluginKind::Filter), ["Dark"], "{}", rig.app().status);
+
+    // A preset copied in after the menu was populated still needs confirmation.
+    let presets = dir.join("presets").join(PluginKind::Filter.id());
+    let external = presets.join("My Filter.json");
+    let mut bytes = std::fs::read(presets.join("Dark.json")).unwrap();
+    bytes.push(b'\n'); // Distinguish the copy from a fresh save of the same settings.
+    std::fs::write(&external, &bytes).unwrap();
+    rig.click_at(slot, json!({"button": "secondary"}));
+    rig.click("mixer.slot0.menu.presets");
+    rig.click("mixer.slot0.menu.preset.save");
+    rig.text("my filter");
+    rig.key("Enter");
+    assert!(rig.has("confirm.replace"));
+    rig.click("confirm.cancel");
+    assert_eq!(std::fs::read(&external).unwrap(), bytes);
+
+    let alias = presets.join("my filter.json");
+    if !alias.exists() {
+        let mut other = bytes.clone();
+        other.push(b' ');
+        std::fs::write(&alias, &other).unwrap();
+        rig.click_at(slot, json!({"button": "secondary"}));
+        rig.click("mixer.slot0.menu.presets");
+        rig.click("mixer.slot0.menu.preset.save");
+        rig.text("my filter");
+        rig.key("Enter");
+        assert!(rig.app().status.contains("More than one preset"), "{}", rig.app().status);
+        assert_eq!(std::fs::read(&external).unwrap(), bytes);
+        assert_eq!(std::fs::read(&alias).unwrap(), other);
+        std::fs::remove_file(alias).unwrap();
+    }
+    std::fs::remove_file(external).unwrap();
+    assert_eq!(userpresets::of(PluginKind::Filter), ["Dark"], "{}", rig.app().status);
     rig.click("mixer.5.select");
     rig.click("mixer.slot0");
     rig.click("mixer.slot0.menu.filter");
