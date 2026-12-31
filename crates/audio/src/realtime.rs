@@ -87,7 +87,7 @@ impl Scratch {
 /// every new clip or channel asks for new scratch.
 fn bounds(project: &Project) -> (usize, usize, usize) {
     let round = |n: usize| n.min(MAX_READY).next_power_of_two();
-    let spans = project.clips.len().max(1);
+    let spans = project.clips.len().saturating_add(project.bricks.len()).max(1);
     let slides = project.patterns.iter().map(|p| p.notes.values().flatten().filter(|n| n.slide).count()).max().unwrap_or(0);
     (round(spans), round(spans.saturating_mul(slides)), round(project.channels.len().max(1)))
 }
@@ -179,6 +179,7 @@ impl Live {
                 tracks: Vec::new(),
                 track_groups: Vec::new(),
                 clips: Vec::new(),
+                bricks: Vec::new(),
                 automation: Vec::new(),
                 markers: Vec::new(),
                 info: Default::default(),

@@ -46,6 +46,7 @@ use crate::{DragPayload, LoopcraftApp, Panel, markerlane, overview, rack, tempol
 
 pub(crate) use loopcraft_engine::views::Tool;
 
+mod bricks;
 mod clips;
 mod pointers;
 mod strip;
@@ -394,6 +395,10 @@ pub(crate) struct View {
     pub cursor: (Tick, TrackId),
     /// How far the tracks are scrolled down (`TrackStack::scroll`).
     pub track_scroll: ScrollPos,
+    /// How far the pattern-bricks area is scrolled down, and the gesture it is running.
+    pub(super) bricks_scroll: f32,
+    pub(super) brick_drag: Option<bricks::Drag>,
+    pub(super) brick_gesture: u64,
     /// The automation clip a click on the grid places, instead of the selected pattern.
     pub source: Option<usize>,
     /// The project whose pattern indexes the open transpose dialog targets.
@@ -447,6 +452,9 @@ impl Default for View {
             span: (0, 0),
             cursor: (Tick::ZERO, TrackId(0)),
             track_scroll: ScrollPos::default(),
+            bricks_scroll: 0.0,
+            brick_drag: None,
+            brick_gesture: 0,
             source: None,
             transpose_project: Default::default(),
             picks_held: Held::default(),
@@ -849,6 +857,8 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                         });
                         // The overview may have moved the view: the timeline starts from where it left it.
                         (view, cursor, scroll) = (app.playlist.view, app.playlist.cursor, app.playlist.track_scroll);
+                        // The bricks area below shares this time axis; it draws from the same view.
+                        let bricks_view = view;
                         let timeline = built_apart(|| {
                             let timeline = TimelineView::new("Playlist", Bind::bound(&mut view), grid::format(), end)
                                 .gap(Gap::None)
@@ -905,6 +915,18 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                             // The scope stands inside the view, whose own takes − and = as zoom: the keys the
                             // tracks' focus holds are the playlist's first.
                             built_apart(|| Stack::new().sizing(Sizing::Fill).command_scope(SCOPE)).show(ui, |ui, cx| {
+                            // Pattern bricks sit under the clip tracks, on the same time axis. They show
+                            // whenever the setting asks for them, and while a project still holds any.
+                            if prefs::pattern_bricks() || !project.bricks.is_empty() {
+                                egui::Panel::bottom("playlist.patternBricks")
+                                    .resizable(true)
+                                    .default_size(160.0)
+                                    .min_size(72.0)
+                                    .frame(egui::Frame::NONE)
+                                    .show(ui, |ui| {
+                                        bricks::show(app, ui, &project, &bricks_view, header.extent(), tool, playhead);
+                                    });
+                            }
                             // Let TrackStack choose the rows to build, including any it needs for
                             // focus or measurement. Keep each lane only for this run of the stack
                             // so edits, previews and scrolling always use the current project.

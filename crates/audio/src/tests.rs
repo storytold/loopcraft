@@ -1,5 +1,5 @@
 use super::*;
-use loopcraft_project::{Channel, Clip, EffectSlot, Note, Plugin, PluginKind, STEP};
+use loopcraft_project::{Channel, Clip, EffectSlot, Note, PatternBrick, Plugin, PluginKind, STEP};
 
 fn bank() -> Arc<SampleBank> {
     Arc::new(SampleBank::new())
@@ -60,6 +60,30 @@ fn song_mode_plays_clips_at_their_position_with_offset() {
     let out = render_offline(Arc::new(p), bank(), 44100, PlayMode::Song, 0.5);
     assert!(energy(&out, 0.0, 1.9) == 0.0, "nothing before the clip");
     assert!(energy(&out, 2.0, 2.05) > 1.0 && energy(&out, 2.5, 2.55) > 1.0);
+}
+
+#[test]
+fn a_pattern_brick_plays_like_a_clip_of_the_whole_pattern() {
+    let mut p = kick_pattern();
+    p.tempo = 120.0;
+    p.bricks.push(PatternBrick { pattern: 0, start: 384, muted: false });
+    let out = render_offline(Arc::new(p), bank(), 44100, PlayMode::Song, 0.5);
+    assert_eq!(energy(&out, 0.0, 1.9), 0.0, "nothing before the brick");
+    assert!(energy(&out, 2.0, 2.05) > 1.0 && energy(&out, 2.5, 2.55) > 1.0);
+    let mut clip = kick_pattern();
+    clip.tempo = 120.0;
+    clip.clips.push(Clip {
+        track: 0,
+        start: 384,
+        len: 384,
+        offset: 0,
+        source: ClipSource::Pattern { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    });
+    let same = render_offline(Arc::new(clip), bank(), 44100, PlayMode::Song, 0.5);
+    assert_eq!(out.channels, same.channels, "the brick plays the whole pattern as the clip does");
 }
 
 #[test]

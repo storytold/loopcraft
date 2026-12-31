@@ -23,6 +23,7 @@ pub mod audioedit;
 pub mod autoedit;
 pub mod autosave;
 pub mod bounce;
+mod bricks;
 pub mod catalog;
 mod chansettings;
 mod chanstate;
@@ -80,6 +81,7 @@ pub static COMMANDS: std::sync::LazyLock<Vec<Command>> = std::sync::LazyLock::ne
         autosave::COMMANDS,
         arrange::COMMANDS,
         arrangements::COMMANDS,
+        bricks::COMMANDS,
         clips::COMMANDS,
         presets::COMMANDS,
         recording::COMMANDS,
@@ -418,6 +420,7 @@ fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
         tracks: _,
         track_groups: _,
         clips: _,
+        bricks: _,
         automation: _,
         markers: _,
         arrangements: _,

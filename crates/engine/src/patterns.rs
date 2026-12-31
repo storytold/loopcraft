@@ -109,6 +109,10 @@ pub(crate) fn relist(s: &mut Session, order: &[usize]) {
             _ => true,
         });
     }
+    for bricks in project.brick_lists() {
+        bricks.retain_mut(|brick| now(brick.pattern).map(|to| brick.pattern = to).is_some());
+        bricks.sort_by_key(|brick| (brick.pattern, brick.start));
+    }
     // The picker's picks are places, which now hold other patterns (even identical ones).
     s.view.arrange.pattern_picks = None;
     // A selected pattern that went leaves the one that took its place selected.
@@ -173,6 +177,11 @@ fn merge(s: &mut Session, p: &Value) -> Result<Value> {
             clip.source = ClipSource::Pattern { index: into };
         }
     }
+    for brick in project.brick_lists().flatten() {
+        if brick.pattern == with {
+            brick.pattern = into;
+        }
+    }
     s.pattern = into;
     relist(s, &(0..count).filter(|i| *i != with).collect::<Vec<_>>());
     Ok(json!({"pattern": s.pattern, "notes": notes}))
@@ -181,7 +190,8 @@ fn merge(s: &mut Session, p: &Value) -> Result<Value> {
 /// Deletes every pattern that holds no notes and that no playlist clip plays.
 fn remove_unused(s: &mut Session, _: &Value) -> Result<Value> {
     let project = &s.project;
-    let played = |i: usize| project.all_clips().any(|clip| clip.source == ClipSource::Pattern { index: i });
+    let played =
+        |i: usize| project.all_clips().any(|clip| clip.source == ClipSource::Pattern { index: i }) || project.all_bricks().any(|brick| brick.pattern == i);
     let kept: Vec<usize> =
         (0..project.patterns.len()).filter(|i| played(*i) || project.patterns.get(*i).is_some_and(|p| p.notes.values().any(|n| !n.is_empty()))).collect();
     // The one pattern a project always has is not an unused one.
@@ -268,6 +278,21 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         assert_eq!((names(&s).as_str(), clips(&s).as_str()), ("ABCD", "ABC"));
         assert!(s.execute("pattern.remove", &json!({"pattern": 4})).is_err());
+    }
+
+    #[test]
+    fn moving_or_deleting_a_pattern_takes_its_bricks_and_renumbers_the_rest() {
+        let mut s = Session::default();
+        run(&mut s, "pattern.add", json!({"name": "B"}));
+        run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 0}));
+        run(&mut s, "playlist.addBrick", json!({"pattern": 1, "start": 384}));
+        run(&mut s, "pattern.remove", json!({"pattern": 0}));
+        assert_eq!(s.project.bricks.iter().map(|brick| brick.pattern).collect::<Vec<_>>(), [0]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project.bricks.iter().map(|brick| brick.pattern).collect::<Vec<_>>(), [0, 1]);
+        run(&mut s, "pattern.move", json!({"pattern": 0, "to": 1}));
+        assert_eq!(s.project.bricks.iter().map(|brick| brick.pattern).collect::<Vec<_>>(), [0, 1]);
+        assert!((*s.project).clone().sanitise().is_empty());
     }
 
     #[test]

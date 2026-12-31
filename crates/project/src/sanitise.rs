@@ -21,6 +21,8 @@ pub const MAX_TICK: Tick = u32::MAX / 2;
 pub const MAX_ARRANGEMENTS: usize = 64;
 /// Playlist tracks an arrangement holds at most.
 pub const MAX_TRACKS: usize = 500;
+/// Pattern bricks an arrangement holds at most.
+pub const MAX_BRICKS: usize = 1 << 16;
 /// Channels the channel rack holds at most: the furthest row a number in a plugin's parameter
 /// (an Envelope Controller's channel) names exactly, and further than any rack goes.
 pub const MAX_CHANNELS: usize = 1 << 24;
@@ -429,6 +431,15 @@ impl Project {
                 clip.audio.untrimmed = None;
                 r.say("a clip's untrimmed length out of its range, or of a clip that is not reversed audio, was dropped", 1);
             }
+        }
+        r.cap(&mut self.bricks, MAX_BRICKS, "a pattern brick past the most an arrangement holds was dropped");
+        r.keep(&mut self.bricks, "a pattern brick of a pattern that is not there was dropped", |brick| brick.pattern < patterns);
+        for brick in &mut self.bricks {
+            r.tick(&mut brick.start, 0, "a pattern brick's position out of its range was brought into it");
+        }
+        if !self.bricks.is_sorted_by_key(|brick| (brick.pattern, brick.start)) {
+            self.bricks.sort_by_key(|brick| (brick.pattern, brick.start));
+            r.say("pattern bricks out of order were sorted", 1);
         }
         for marker in &mut self.markers {
             r.tick(&mut marker.tick, 0, "a marker past the end of time was moved to it");

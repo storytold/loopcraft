@@ -1,0 +1,233 @@
+//! The playlist's pattern-bricks area: whole instances of a pattern, one row per pattern, on the
+//! same song time line as the clip tracks. A brick starts on a bar line and lasts as long as its
+//! pattern, and bricks of the same pattern may overlap.
+
+use std::collections::BTreeMap;
+
+use loopcraft_project::{Clip, ClipSource, MAX_TICK, PatternBrick, Project, Track};
+use serde_json::{Value, json};
+
+use crate::arrange::MAX_TRACKS;
+use crate::commands::{Command, cmd, flag, index, missing, need_index, tick};
+use crate::{Error, Result, Session};
+
+pub const COMMANDS: &[Command] = &[
+    cmd(
+        "playlist.addBrick",
+        "Add pattern brick",
+        "",
+        "",
+        "pattern? (its row; the selected pattern when omitted), start (ticks, snapped to the nearest bar line), muted? (default false)",
+        add,
+    ),
+    cmd("playlist.moveBrick", "Move pattern brick", "", "", "brick (index), start (ticks, snapped to the nearest bar line)", move_brick),
+    cmd("playlist.removeBricks", "Delete pattern bricks", "", "", "bricks (indexes)", remove),
+    cmd("playlist.muteBricks", "Mute pattern bricks", "", "", "bricks (indexes), muted? (true or false; toggles when omitted)", mute),
+    cmd(
+        "playlist.turnBricksIntoClips",
+        "Turn pattern bricks into clips",
+        "Patterns/Turn pattern bricks into clips",
+        "",
+        "Puts each pattern's bricks on an empty playlist track of its own, whole, then removes the bricks",
+        turn_into_clips,
+    ),
+];
+
+fn started(project: &Project, requested: u32) -> u32 {
+    project.bars().round(requested.min(MAX_TICK))
+}
+
+fn listed(s: &Session, p: &Value) -> Result<Vec<usize>> {
+    let list = p.get("bricks").and_then(Value::as_array).ok_or_else(|| Error::BadParam("'bricks' (a list of brick indexes) is required".into()))?;
+    let mut indexes = Vec::with_capacity(list.len());
+    for value in list {
+        let i =
+            value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| Error::BadParam("'bricks' must be a list of non-negative integers".into()))?;
+        if i >= s.project.bricks.len() {
+            return Err(missing("brick", i));
+        }
+        indexes.push(i);
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    Ok(indexes)
+}
+
+fn add(s: &mut Session, p: &Value) -> Result<Value> {
+    let pattern = index(p, "pattern", s.pattern)?;
+    if pattern >= s.project.patterns.len() {
+        return Err(missing("pattern", pattern));
+    }
+    let requested = tick(p, "start").ok_or_else(|| Error::BadParam("'start' (ticks) is required".into()))?;
+    let start = started(&s.project, requested);
+    let muted = flag(p, "muted")?.unwrap_or(false);
+    let project = s.edit();
+    if let Some(i) = project.bricks.iter().position(|brick| brick.pattern == pattern && brick.start == start) {
+        return Ok(json!({"brick": i, "start": start}));
+    }
+    if project.bricks.len() >= loopcraft_project::MAX_BRICKS {
+        return Err(Error::BadParam("the arrangement already holds the most pattern bricks it can".into()));
+    }
+    project.bricks.push(PatternBrick { pattern, start, muted });
+    project.bricks.sort_by_key(|brick| (brick.pattern, brick.start));
+    let brick = project
+        .bricks
+        .iter()
+        .position(|brick| brick.pattern == pattern && brick.start == start)
+        .ok_or_else(|| Error::BadParam("the brick was not added".into()))?;
+    Ok(json!({"brick": brick, "start": start}))
+}
+
+fn move_brick(s: &mut Session, p: &Value) -> Result<Value> {
+    let i = need_index(p, "brick")?;
+    let mut brick = s.project.bricks.get(i).cloned().ok_or_else(|| missing("brick", i))?;
+    let requested = tick(p, "start").ok_or_else(|| Error::BadParam("'start' (ticks) is required".into()))?;
+    let start = started(&s.project, requested);
+    let project = s.edit();
+    brick.start = start;
+    let pattern = brick.pattern;
+    if let Some(slot) = project.bricks.get_mut(i) {
+        *slot = brick;
+    }
+    project.bricks.sort_by_key(|brick| (brick.pattern, brick.start));
+    let brick = project
+        .bricks
+        .iter()
+        .position(|brick| brick.pattern == pattern && brick.start == start)
+        .ok_or_else(|| Error::BadParam("the brick was not moved".into()))?;
+    Ok(json!({"brick": brick, "start": start}))
+}
+
+fn remove(s: &mut Session, p: &Value) -> Result<Value> {
+    let indexes = listed(s, p)?;
+    if indexes.is_empty() {
+        return Ok(json!({"removed": 0}));
+    }
+    let bricks = &mut s.edit().bricks;
+    let before = bricks.len();
+    for i in indexes.into_iter().rev() {
+        if i < bricks.len() {
+            bricks.remove(i);
+        }
+    }
+    Ok(json!({"removed": before - bricks.len()}))
+}
+
+fn mute(s: &mut Session, p: &Value) -> Result<Value> {
+    let indexes = listed(s, p)?;
+    if indexes.is_empty() {
+        return Ok(json!({"muted": false}));
+    }
+    let wanted = flag(p, "muted")?;
+    let bricks = &mut s.edit().bricks;
+    for i in indexes {
+        if let Some(brick) = bricks.get_mut(i) {
+            brick.muted = wanted.unwrap_or(!brick.muted);
+        }
+    }
+    Ok(json!({"muted": wanted.unwrap_or(false)}))
+}
+
+fn turn_into_clips(s: &mut Session, _: &Value) -> Result<Value> {
+    if s.project.bricks.is_empty() {
+        return Err(Error::BadParam("the playlist has no pattern bricks to turn into clips".into()));
+    }
+    // What each brick lasts is decided before the clips are made.
+    let rows: BTreeMap<usize, Vec<(u32, u32, bool)>> = {
+        let project = &s.project;
+        let mut rows: BTreeMap<usize, Vec<(u32, u32, bool)>> = BTreeMap::new();
+        for (i, brick) in project.bricks.iter().enumerate() {
+            let end = project.brick_end(i);
+            rows.entry(brick.pattern).or_default().push((brick.start, end.saturating_sub(brick.start).max(1), brick.muted));
+        }
+        rows
+    };
+    let project = s.edit();
+    let mut next_track = project.clips.iter().map(|clip| clip.track.saturating_add(1)).max().unwrap_or(0);
+    let mut made_clips = Vec::new();
+    let mut made_tracks = Vec::new();
+    for (pattern, row) in rows {
+        while next_track < project.tracks.len() && project.clips.iter().any(|clip| clip.track == next_track) {
+            next_track += 1;
+        }
+        if next_track >= project.tracks.len() {
+            if project.tracks.len() >= MAX_TRACKS {
+                return Err(Error::BadParam("the playlist has no empty track for another pattern".into()));
+            }
+            project.tracks.push(Track::default());
+        }
+        let Some(track) = project.tracks.get_mut(next_track) else { continue };
+        if let Some(pattern) = project.patterns.get(pattern) {
+            track.name.clone_from(&pattern.name);
+            track.color = pattern.color;
+        }
+        for (start, len, muted) in row {
+            let clip =
+                Clip { track: next_track, start, len, offset: 0, source: ClipSource::Pattern { index: pattern }, muted, group: 0, audio: Default::default() };
+            made_clips.push(project.clips.len());
+            project.clips.push(clip);
+        }
+        made_tracks.push(next_track);
+        next_track += 1;
+    }
+    project.bricks.clear();
+    Ok(json!({"clips": made_clips, "tracks": made_tracks}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(s: &mut Session, id: &str, p: Value) -> Value {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    #[test]
+    fn a_brick_snaps_to_the_bar_and_lasts_as_long_as_its_pattern() {
+        let mut s = Session::default();
+        run(&mut s, "pattern.length", json!({"bars": 2}));
+        let out = run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 40}));
+        assert_eq!(out["start"], 0);
+        assert_eq!(s.project.brick_end(0), s.project.pattern_len(0));
+        // A brick lasts its whole pattern even when another one of its pattern comes before its end.
+        run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 384}));
+        assert_eq!(s.project.brick_end(0), s.project.pattern_len(0));
+        assert_eq!(s.project.brick_end(1), 384 + s.project.pattern_len(0));
+        // Clicking the same place again changes nothing.
+        let once = std::sync::Arc::clone(&s.project);
+        run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 384}));
+        assert!(std::sync::Arc::ptr_eq(&once, &s.project));
+    }
+
+    #[test]
+    fn moving_and_deleting_bricks_keeps_them_on_their_pattern_row() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 0}));
+        run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 768}));
+        // A brick dragged onto another one of its pattern overlaps it.
+        let moved = run(&mut s, "playlist.moveBrick", json!({"brick": 0, "start": 768}));
+        assert_eq!(moved["start"], 768);
+        assert_eq!(s.project.bricks.iter().map(|b| b.start).collect::<Vec<_>>(), [768, 768]);
+        run(&mut s, "playlist.removeBricks", json!({"bricks": [0]}));
+        assert_eq!(s.project.bricks.iter().map(|b| b.start).collect::<Vec<_>>(), [768]);
+        assert!((*s.project).clone().sanitise().is_empty());
+    }
+
+    #[test]
+    fn turning_bricks_into_clips_keeps_their_timing_and_mute() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 0}));
+        let second = run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 768}))["brick"].as_u64().unwrap_or_default() as usize;
+        run(&mut s, "playlist.muteBricks", json!({"bricks": [second], "muted": true}));
+        let out = run(&mut s, "playlist.turnBricksIntoClips", json!({}));
+        assert!(s.project.bricks.is_empty());
+        assert_eq!(s.project.clips.iter().map(|c| (c.start, c.len, c.muted)).collect::<Vec<_>>(), [(0, 384, false), (768, 384, true)]);
+        assert_eq!(out["clips"].as_array().map(Vec::len), Some(2));
+        assert!(s.project.clips.iter().all(|c| c.source == ClipSource::Pattern { index: 0 }));
+        assert!((*s.project).clone().sanitise().is_empty());
+
+        let mut empty = Session::default();
+        assert!(empty.execute("playlist.turnBricksIntoClips", &json!({})).is_err());
+        assert!(Session::default().project.bricks.is_empty());
+    }
+}
