@@ -1435,7 +1435,8 @@ mod tests {
         s.execute("playlist.clipProps", &json!({"clips": [0], "gain_by": 99})).unwrap();
         assert_eq!(gains(&s)[0], CLIP_GAIN_DB.1);
         s.execute("edit.undo", &json!({})).unwrap();
-        s.execute("playlist.clipProps", &json!({"clips": [0, 1], "gain": -6})).unwrap();
+        let unchanged = s.execute("playlist.clipProps", &json!({"clips": [0, 1], "gain": -6})).unwrap();
+        assert_eq!(unchanged["clips"], json!([0, 1]));
         assert_eq!(s.history().0.len(), steps + 2);
 
         s.execute("edit.undo", &json!({})).unwrap();

@@ -129,6 +129,8 @@ pub(crate) struct View {
     menu: Option<(usize, u32)>,
     /// The gain a clip had as its gain handle was taken hold of: the drag counts from there.
     gain_grab: f32,
+    /// The relative gain awaiting Apply in the clip menu.
+    gain_offset: f32,
     /// The keyboard's cursor on the grid (a tick and a track), and where a selection made with
     /// Shift and the arrows began ([`keyboard`]).
     pub cursor: (u32, usize),
@@ -159,6 +161,7 @@ impl Default for View {
             ruler_from: None,
             menu: None,
             gain_grab: 0.0,
+            gain_offset: 0.0,
             cursor: (0, 0),
             anchor: None,
             tempo: tempolane::State::default(),
@@ -190,7 +193,10 @@ impl LoopcraftApp {
         let result = self.exec(command, params)?;
         // New clips go to the end of the list, so the selected indexes still hold.
         self.playlist.held.keep(&self.session.project);
-        if let Some(made) = result["clips"].as_array() {
+        // clipProps reports the audio clips it covered, which may be a subset of the selection.
+        if command != "playlist.clipProps"
+            && let Some(made) = result["clips"].as_array()
+        {
             self.playlist.selected = made.iter().filter_map(Value::as_u64).map(|i| i as usize).collect();
         }
         Some(result)
@@ -1937,6 +1943,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     }
     let open = if opened.is_some() || point_menu.is_some() {
+        app.playlist.gain_offset = 0.0;
         (app.playlist.menu, app.curves.menu) = (opened, point_menu);
         Some(egui::SetOpenCommand::Bool(true))
     } else if clicked || right_clicked || swept_off {
@@ -1953,6 +1960,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // A tool that asks for numbers first: its dialog, and what it opens on.
     let mut dialog: Option<(&str, Value)> = None;
     let mut alike = None;
+    let mut gain_offset = app.playlist.gain_offset;
     // A click on a pattern chooser's scroll bar must not close it: its entries close it when chosen.
     egui::Popup::context_menu(&resp).open_memory(open).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         if let Some((automation, index)) = point_menu {
@@ -1961,6 +1969,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let Some((i, tick, clip)) = menu else { return ui.close() };
         // The submenus' own entries, registered once the items have let go of the app.
         let mut subs: Vec<(&str, &str, egui::Response)> = Vec::new();
+        let mut offset_field = None;
         let mut item = |ui: &mut Ui, id: &str, label: &str, enabled: bool| widgets::menu_item(app, ui, "playlist.menu", id, label, enabled);
         if item(ui, "mute", if clip.muted { "Unmute" } else { "Mute" }, true) {
             action = Some(("playlist.muteClips", json!({"clips": group, "muted": !clip.muted, "inSight": true})));
@@ -2037,9 +2046,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             if item(ui, "reverse", if audio.reversed { "Play forwards" } else { "Reverse" }, true) {
                 action = Some(("playlist.clipProps", json!({"clip": i, "reversed": !audio.reversed})));
             }
-            // Gain sets, or moves by a decibel, every audio clip of the selection.
             let gains = || group.iter().filter_map(|&c| project.clips.get(c)).filter(|c| matches!(c.source, ClipSource::Audio { .. })).map(|c| c.audio.gain);
-            let gain = widgets::sub_menu(ui, "Gain", |ui| {
+            let gain = widgets::menu_row(ui, widgets::MenuRow::new("Gain").sub(), Sense::click());
+            let config = egui::containers::menu::MenuConfig::default().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            egui::containers::menu::SubMenu::new().config(config).show(ui, &gain, |ui| {
                 for db in CLIP_GAINS {
                     if item(ui, &format!("gain{db}"), &format!("{db:+} dB"), gains().any(|g| g != db)) {
                         action = Some(("playlist.clipProps", json!({"clips": group, "gain": db, "inSight": true})));
@@ -2050,6 +2060,16 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     if item(ui, id, label, gains().any(|g| g != room)) {
                         action = Some(("playlist.clipProps", json!({"clips": group, "gain_by": by, "inSight": true})));
                     }
+                }
+                ui.separator();
+                let span = CLIP_GAIN_DB.1 - CLIP_GAIN_DB.0;
+                ui.horizontal(|ui| {
+                    let label = ui.label("Offset");
+                    let field = ui.add(egui::DragValue::new(&mut gain_offset).range(-span..=span).speed(0.1).suffix(" dB"));
+                    offset_field = Some(field.labelled_by(label.id).rect);
+                });
+                if item(ui, "applyGainOffset", "Apply offset", gain_offset != 0.0) {
+                    action = Some(("playlist.clipProps", json!({"clips": group, "gain_by": gain_offset, "inSight": true})));
                 }
             });
             if item(ui, "removeFades", "Remove fades", audio.fade_in > 0 || audio.fade_out > 0) {
@@ -2113,7 +2133,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         for (id, label, entry) in subs {
             widgets::submenu(app, ui, id, label, &entry);
         }
+        if let Some(rect) = offset_field {
+            app.register("playlist.menu.gainOffset", rect);
+        }
     });
+    app.playlist.gain_offset = gain_offset;
     if let Some((command, params)) = action {
         app.clip_command(command, params);
     }
@@ -2262,6 +2286,48 @@ mod tests {
         visible_focus(&rig, "none");
         press(&mut rig, Key::Enter);
         assert_eq!(rig.app().session.project.tracks[0].insert, None);
+    }
+
+    #[test]
+    fn gain_menu_sets_and_offsets_audio_in_one_step_and_keeps_the_selection() {
+        let mut session = Session::default();
+        session.add_sample("take.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 8000]] });
+        let channel = session.execute("channel.add", &json!({"kind": "sampler", "sample": "take.wav"})).unwrap()["channel"].clone();
+        for (track, gain) in [(0, -9), (1, -3), (2, -4)] {
+            let clip = session.execute("playlist.addClip", &json!({"audio": channel, "track": track, "start": 0, "len": 384})).unwrap()["clip"].clone();
+            session.execute("playlist.clipProps", &json!({"clip": clip, "gain": gain})).unwrap();
+        }
+        session.execute("playlist.addClip", &json!({"track": 3, "start": 0})).unwrap();
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        let selected = vec![0, 1, 3];
+        rig.h.state_mut().playlist.selected = selected.clone();
+        let open_gain = |rig: &mut crate::rig::Rig, clip| {
+            rig.click(&format!("playlist.clip{clip}.menu"));
+            rig.click("playlist.menu.gain");
+        };
+        let gains = |rig: &crate::rig::Rig| rig.app().session.project.clips.iter().take(3).map(|clip| clip.audio.gain).collect::<Vec<_>>();
+
+        open_gain(&mut rig, 0);
+        rig.click("playlist.menu.gainOffset");
+        rig.text("2");
+        rig.key("Enter");
+        rig.click("playlist.menu.applyGainOffset");
+        assert_eq!(gains(&rig), [-7.0, -1.0, -4.0]);
+        assert_eq!(rig.app().playlist.selected, selected);
+        open_gain(&mut rig, 1);
+        rig.click("playlist.menu.gain-6");
+        assert_eq!(gains(&rig), [-6.0, -6.0, -4.0]);
+        assert_eq!(rig.app().playlist.selected, selected);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(gains(&rig), [-7.0, -1.0, -4.0]);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(gains(&rig), [-9.0, -3.0, -4.0]);
+
+        rig.h.state_mut().playlist.selected = selected.clone();
+        open_gain(&mut rig, 2);
+        rig.click("playlist.menu.gainUp");
+        assert_eq!(gains(&rig), [-9.0, -3.0, -3.0]);
+        assert_eq!(rig.app().playlist.selected, selected);
     }
 
     /// A stack of two on the first track, a partial overlap on the second, a pair that only touch on the
