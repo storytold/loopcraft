@@ -351,6 +351,7 @@ mod tests {
     /// craft-fonts (`CRAFT_FONTS_DIR`, how releases and the look captures build) or without:
     /// a missing glyph would panic here, as it does under egui_kittest.
     #[test]
+    #[expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "the faces must lay out in egui's own label, with no component in between")]
     fn the_star_and_names_in_other_scripts_lay_out_with_the_embedded_faces() {
         let ctx = egui::Context::default();
         ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Panic);
