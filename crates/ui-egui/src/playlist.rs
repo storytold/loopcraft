@@ -37,7 +37,7 @@ use craft::ui::style::{StyleCx, TypeRole};
 use egui::{Pos2, Rect, Response, Ui, Vec2};
 use loopcraft_engine::views::Snap;
 use loopcraft_engine::{Held, prefs};
-use loopcraft_project::{Bars, Channel, ClipSource, MAX_TICK, Project};
+use loopcraft_project::{AudioProps, Bars, Channel, ClipSource, MAX_TICK, Project};
 use serde_json::{Value, json};
 
 use crate::grid::{self, MusicGrid, at};
@@ -403,6 +403,9 @@ pub(crate) struct View {
     /// Selected clip indexes, valid for the clips of the project `held` keeps.
     pub selected: Vec<usize>,
     dragged: Option<ClipDrag>,
+    /// The drag a fade handle is held in, by its merge key, the clip as that drag found it, and
+    /// the time under the pointer where its press began.
+    fade_drag: Option<(String, AudioProps, Option<Tick>)>,
     /// The key of the Alt+wheel turn over a track header in progress, and the pointed track's height when it began.
     pub turn: Option<(String, f32)>,
     /// The Paint stroke in progress: where it lays its copies.
@@ -455,6 +458,7 @@ impl Default for View {
             picks_held: Held::default(),
             selected: Vec::new(),
             dragged: None,
+            fade_drag: None,
             turn: None,
             painting: None,
             held: Held::default(),
@@ -588,7 +592,9 @@ impl LoopcraftApp {
             self.playlist.cursor = (at(u32::try_from(tick).unwrap_or(MAX_TICK)), TrackId(track));
         }
         let said = done.and_then(|done| said(&self.session.project, id, &done, self.session.revision != revision));
-        self.playlist.said = said.map(|said| (said, self.said_of()));
+        if let Some(said) = said {
+            self.playlist.said = Some((said, self.said_of()));
+        }
     }
 }
 

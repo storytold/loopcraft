@@ -76,6 +76,24 @@ const ACCENT_SWEEP: f32 = 2.0;
 const ACCENT_FEEDBACK: f32 = 0.3;
 const ACCENT_LEVEL: f32 = 0.5;
 
+/// The fewest frames a loop goes around: a shorter one is not played.
+const MIN_LOOP: f64 = 2.0;
+
+/// The loop region the sampler `p` goes around in a sample `frames` long, in frames, and whether
+/// it bounces (ping-pong) instead of wrapping; `None` when it plays the sample once.
+pub fn loop_of(p: &Plugin, frames: f64) -> Option<(f64, f64, bool)> {
+    let mode = p.get(sampler::LOOP) as usize;
+    let (_, (a, b)) = sampler::regions(p);
+    let (a, b) = (f64::from(a) * frames, f64::from(b) * frames);
+    (p.kind == PluginKind::Sampler && mode > 0 && b - a >= MIN_LOOP).then_some((a, b, mode == 2))
+}
+
+/// How many frames of the end of its loop `(start, end)` the sampler `p` crosses over into the
+/// loop's start (one that wraps), in a sample of `rate` frames a second.
+pub fn crossfade(p: &Plugin, (a, b): (f64, f64), rate: f64) -> f64 {
+    (f64::from(p.get(sampler::CROSSFADE)) / 1000.0 * rate).min((b - a) / 2.0)
+}
+
 /// How many times a grid to add to a number, and take away again, to round it to that grid.
 const ROUNDS_TO_GRID: f64 = 1.5 * (1_u64 << 52) as f64;
 
@@ -100,12 +118,11 @@ impl Cut {
     /// The sampler's: its start and end, loop, direction, gain and declick parameters.
     fn of_sampler(p: &Plugin, buf: &AudioBuffer) -> Self {
         let frames = buf.frames() as f64;
-        let ((lo, hi), (a, b)) = sampler::regions(p);
+        let ((lo, hi), _) = sampler::regions(p);
         let at = |fraction: f32| f64::from(fraction) * frames;
-        let mode = p.get(sampler::LOOP) as usize;
         Cut {
             span: (at(lo), at(hi)),
-            looped: (mode > 0).then(|| (at(a), at(b), mode == 2)),
+            looped: loop_of(p, frames),
             reverse: p.get(sampler::REVERSE) >= 0.5,
             rate: f64::from(buf.sample_rate),
             gain: db_to_gain(p.get(sampler::GAIN)),
@@ -181,6 +198,9 @@ struct Playhead {
     roam: f64,
     pace: f64,
     wobble: f32,
+    /// A sampler that plays only part of its file ([`Plugin::part`]): the channels read for the
+    /// left and the right, every read held to the frames of the region.
+    part: Option<(usize, usize)>,
 }
 
 /// The frame of `buf` at `pos`, through its four neighbours (a Catmull-Rom spline: third-order
@@ -237,8 +257,7 @@ impl Playhead {
     fn refine(&mut self, p: &Plugin, vel: f32, struck: f32) {
         self.cubic = p.get(sampler::INTERPOLATION) >= 0.5;
         if let Some((a, b, false)) = self.looped {
-            let cross = f64::from(p.get(sampler::CROSSFADE)) / 1000.0 * f64::from(self.buf.sample_rate);
-            self.cross = on_grid(cross.min((b - a) / 2.0), self.grid);
+            self.cross = on_grid(crossfade(p, (a, b), f64::from(self.buf.sample_rate)), self.grid);
         }
         let (room, forwards) = (self.span.1 - self.span.0, self.step.signum());
         let into = f64::from(p.get(sampler::VEL_START) * (1.0 - vel)) * room;
@@ -248,6 +267,7 @@ impl Playhead {
         self.home = self.pos;
         self.roam = forwards * f64::from(p.get(sampler::RANDOM_START)) * (room - into).max(0.0);
         self.wobble = p.get(sampler::DETUNE);
+        self.part = p.part.map(|(first, count)| (usize::from(first), usize::from(first) + usize::from(count.clamp(1, 2)) - 1));
         let heeded = p.get(sampler::VEL_VOLUME);
         if heeded < 1.0 && struck > 0.0 {
             // The mixer takes the whole velocity: what is not to count is made up here.
@@ -268,7 +288,24 @@ impl Playhead {
 
     #[inline]
     fn read(&self, pos: f64) -> (f32, f32) {
-        if self.cubic { cubic(&self.buf, pos) } else { self.buf.frame_at(pos) }
+        let Some((left, right)) = self.part else {
+            return if self.cubic { cubic(&self.buf, pos) } else { self.buf.frame_at(pos) };
+        };
+        // Held to the region: a neighbour past either end of it is the frame at that end.
+        let (lo, hi) = (self.span.0.max(0.0).floor() as usize, (self.span.1.max(0.0).ceil() as usize).saturating_sub(1));
+        let i = pos.max(0.0) as usize;
+        let f = (pos - i as f64) as f32;
+        let at = |channel: usize| {
+            let Some(c) = self.buf.channels.get(channel) else { return 0.0 };
+            let s = |n: usize| c.get((i + n).saturating_sub(1).clamp(lo, hi.max(lo))).copied().unwrap_or(0.0);
+            let (before, a, b, after) = (s(0), s(1), s(2), s(3));
+            if !self.cubic {
+                return a + (b - a) * f;
+            }
+            let (c1, c2, c3) = (0.5 * (b - before), before - 2.5 * a + 2.0 * b - 0.5 * after, 0.5 * (after - before) + 1.5 * (a - b));
+            ((c3 * f + c2) * f + c1) * f + a
+        };
+        (at(left), at(right))
     }
 
     /// Turns the read head around for a clip that plays `len` output frames, `played` of which have
@@ -349,7 +386,7 @@ impl Playhead {
             _ => 0.0,
         };
         // A loop needs at least two frames to go around.
-        let looped = cut.looped.filter(|(a, b, _)| b - a >= 2.0);
+        let looped = cut.looped.filter(|(a, b, _)| b - a >= MIN_LOOP);
         let grid = if looped.is_some() { fineness(buf.frames()) } else { 0.0 };
         let on_grid = |place: f64| on_grid(place, grid);
         let (span, skip) = ((on_grid(span.0), on_grid(span.1)), on_grid(skip));
@@ -374,6 +411,7 @@ impl Playhead {
             roam: 0.0,
             pace: step,
             wobble: 0.0,
+            part: None,
         }
     }
 
@@ -1207,6 +1245,11 @@ impl Voice {
     /// where it had got to): what it is held for and cut off at counts from there.
     pub fn played_to(&mut self, at: usize) {
         self.counted = self.counted.max(at);
+    }
+
+    /// The block frame the voice has played the block up to; where it starts, before it plays.
+    pub fn played_up_to(&self) -> usize {
+        self.counted
     }
 
     /// A new block starts, `frames` after the last: the voice's frames count from its first, or

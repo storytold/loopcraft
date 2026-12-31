@@ -19,7 +19,10 @@ recording was checked against a scripted clock; what needs a device was not.
   keyboard C5 is the bottom-left key printed <kbd>Y</kbd>, and A6 is the top-row key printed
   <kbd>Z</kbd>. A key the piano plays is the piano's even when your layout prints a shortcut's
   letter on it. Keys with <kbd>Ctrl</kbd>, <kbd>Shift</kbd> or <kbd>Alt</kbd> held stay
-  shortcuts, and typing in a text field plays nothing.
+  shortcuts, and typing in a text field plays nothing. A note lasts until its key comes up, even
+  with one of those down or in a text field by then. It also ends when you go to another window,
+  switch the typing keyboard off or start composing text with an input method. A sustain pedal that
+  is down holds it on.
 - **Touch controller** (**View ▸ Touch controller**): sixteen pads and a two-octave keyboard to
   click. On the keys, lower on the key is harder.
 
@@ -151,7 +154,9 @@ take away without writing a file.
   region or loop marker, a song with an End marker goes round the whole song, and each pass through
   it is a take the same way. A clip's
   menu then has **Use this take**, **Use next take**, **Use previous take** and **Delete other
-  takes**; the take that plays is drawn on top. With Loop record off, a loop region or loop marker
+  takes**; the take that plays is drawn on top. A clip's takes are the clips of its group that lie
+  over it on its track, so after cutting the stack each part keeps its own choice of take, and
+  neither item touches the other parts or clips grouped with it elsewhere. With Loop record off, a loop region or loop marker
   keeps only its first pass, while going round the whole song keeps the recording whole as one
   clip, as does a song with no End marker, which plays on.
   A sliver of a pass after the last wrap (under a quarter of a second) is not kept; at most the
@@ -224,8 +229,17 @@ unfinished one goes; a cancelled take leaves nothing behind. A take is as long a
 back of a file at the output's rate, some 93 minutes at 48 kHz: there it stops, the hint bar says
 so and the take is kept. If the output comes back from an outage at a higher rate, a take that would
 be too long at it is kept at half that rate (or half again). If the disk fills while a take is recorded, what came before is kept and
-the hint bar says why. If there is no room to keep it as its own file, the unfinished one stays
-where it is and the hint bar says where.
+the hint bar says why. If there is no room to keep it as its own file, the project plays the
+unfinished one as it was recorded (each pass of a loop recording a clip of its own part of it); none
+of its audio is written again, and the hint bar says so, and where it is. Played that way, a take
+starts on a tick (up to a tick early with a negative recording offset), plays only the inputs you
+chose, and is not corrected for an output outage. An unfinished file over 2 GB (one of many inputs,
+recorded for a long time) is loaded too, also when the project is opened again, if it was recorded
+at any rate an input device runs at with no more than 64 inputs. One longer than
+LoopCraft loads from a file (over 268,435,456 frames: about 46 minutes at 96 kHz) is brought down to
+a lower rate as it is loaded, so it plays as long as it was recorded, at the same pitch, with less
+of its highest treble. Where the take cannot be placed at all, the unfinished one stays where it is
+and the hint bar says where.
 
 ## The score log
 
@@ -236,10 +250,19 @@ forgets them.
 ## MIDI out and sync
 
 **Options ▸ MIDI settings** also picks an output port. **Options ▸ Enable MIDI output** sends the
-notes there once per UI frame, and **Options ▸ Enable MIDI master sync** sends clock, start, continue, stop and the
-song position whenever you move the playhead. **Options ▸ Send MIDI time code** sends MIDI time
-code (25 frames a second unless `options.midiTimecode` is given 24 or 30), with a full frame on
-every locate. Both are timed on a thread of their own, so the clock leaves evenly spaced.
+notes there, and **Options ▸ Enable MIDI master sync** sends clock, start, continue, stop and the
+song position: on Play, and when you move the playhead while it plays (or a jump or skip marker
+moves it, after a stop at the marker's sample), a song position and a continue (a start, from
+the top) go out at the next sixteenth note, then the clock, 24 to the quarter note, through loops
+without a gap. Moving the playhead while stopped sends the song position alone. A note ends where its sound does, also when a cut group or the polyphony limit
+cuts it short; a note that ends where the next one on its key starts is let go first. The notes and the clock are placed by the audio
+engine at the exact sample they fall on, not at the start of the audio buffer they are in, and
+leave as that sample is heard: the app holds each one until its moment (the MIDI library it uses
+takes no timestamps, so the system's timer decides how close: well under a millisecond on Linux
+and macOS, about one on Windows). With no sound card open (a headless run) they go out once a
+screen frame instead. **Options ▸ Send MIDI time code** sends MIDI time code (25 frames a second
+unless `options.midiTimecode` is given 24 or 30), with a full frame on every locate, timed on a
+thread of its own.
 
 **Program change**, in the same settings, switches the sound of the instrument on the output port:
 set its MIDI channel, the bank (**Bank MSB** and **Bank LSB**, controllers 0 and 32, each off
@@ -275,4 +298,5 @@ It listens on the MIDI inputs switched on in the settings.
   to a frame late. Controller knobs, and a linked pedal or wheel, are handled by
   [controller links](automation.md#midi-controller-links).
 - A VST3 instrument is not handed channel pressure or the pitch wheel.
-- MIDI output is timed by the screen frame, not the sample.
+- MIDI output notes are the song's: notes you play live are not sent on. When the output queue
+  is full, note starts and clock ticks are dropped first; a note's end and stop are kept.

@@ -648,8 +648,7 @@ fn clips_are_placed_selected_moved_and_removed_with_the_playlists_cursor() {
     assert!(!rig.app().transport.playing);
 }
 
-/// Guards the playlist's grid telling what each editing key did before where the cursor is, as the
-/// piano roll's does, until the cursor moves (for good: back again, it is not said again) or the
+/// Guards the playlist's grid telling what each editing key did until the cursor moves or the
 /// project changes under it.
 #[test]
 fn the_playlists_grid_says_what_each_key_did_until_the_cursor_or_the_project_moves_on() {
@@ -676,6 +675,10 @@ fn the_playlists_grid_says_what_each_key_did_until_the_cursor_or_the_project_mov
     assert_eq!(grid(&rig), format!("Clip lengthened. {name}, track 1, bar 1 beat 2, 20 steps long. track 1, bar 1 beat 2"));
     press(&mut rig, none, Key::Minus);
     assert_eq!(grid(&rig), format!("Clip shortened. {name}, track 1, bar 1 beat 2, 1 bar long. track 1, bar 1 beat 2"));
+    press(&mut rig, alt, Key::Minus);
+    assert_eq!(grid(&rig), format!("Clip shortened. {name}, track 1, bar 1 beat 3, 12 steps long. track 1, bar 1 beat 2"));
+    press(&mut rig, alt, Key::Plus);
+    assert_eq!(grid(&rig), format!("Clip lengthened. {name}, track 1, bar 1 beat 2, 1 bar long. track 1, bar 1 beat 2"));
     press(&mut rig, none, Key::Delete);
     assert_eq!(grid(&rig), "Clip deleted. track 1, bar 1 beat 2");
     press(&mut rig, none, Key::Delete);
@@ -697,6 +700,20 @@ fn the_playlists_grid_says_what_each_key_did_until_the_cursor_or_the_project_mov
     rig.run("arrangement.select", json!({"arrangement": 0}));
     rig.frames(2);
     assert_eq!(grid(&rig), "track 1, bar 1 beat 2");
+}
+
+#[test]
+fn a_clamped_cursor_move_keeps_the_playlists_last_edit_message() {
+    let mut rig = rig();
+    to_tracks(&mut rig);
+    press(&mut rig, Modifiers::NONE, Key::Enter);
+    press(&mut rig, Modifiers::NONE, Key::Delete);
+    let deleted = "Clip deleted. track 1, bar 1 beat 1";
+    assert_eq!(rig.value("playlist.tracks").as_deref(), Some(deleted));
+    press(&mut rig, Modifiers::ALT, Key::ArrowLeft);
+    assert_eq!(rig.value("playlist.tracks").as_deref(), Some(deleted));
+    press(&mut rig, Modifiers::NONE, Key::ArrowRight);
+    assert_eq!(rig.value("playlist.tracks").as_deref(), Some("track 1, bar 1 beat 2"));
 }
 
 /// Tabs to the playlist's track stack, the stop of its cell cursor.

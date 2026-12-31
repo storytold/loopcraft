@@ -26,7 +26,10 @@ uses, which it refers to by path.
 New, Open, Recent, Revert, the demo songs and the templates replace the open project. So do a
 project file dropped on the window (or opened from the [browser](browser.md)) and a backup opened
 from File settings. With unsaved changes each of them asks first: **Save** (and then goes ahead,
-unless the save was cancelled), **Don't save** or **Cancel**.
+unless the save was cancelled or failed), **Don't save** or **Cancel**. A save that warns (an installed
+plugin whose current settings it could not keep) stops there instead: the project stays open, saved,
+with the warning in the hint bar, and choosing the command again goes ahead. This is so whether
+Save writes in place or first asks where.
 
 **Options ▸ General settings ▸ Reopen last project** starts LoopCraft on the project you last
 opened or saved instead of a new one (off unless you switch it on; a project given on the command
@@ -92,7 +95,8 @@ They start at the tempo of a new project. The ones with a master chain end in a 
 Maximizer with its ceiling at -1 dB.
 
 **File ▸ Save as template…** asks for a name and keeps the open project as a template of your own,
-in a `templates` folder in the user data folder. Yours are listed under the starters in **File ▸ New
+in a `templates` folder in the user data folder. If you already have a template of that name, it
+asks before replacing it. Yours are listed under the starters in **File ▸ New
 from template**, in alphabetical order, and open untitled as the starters do (unsaved work is asked
 about first). A command opens one with `file.newFromTemplate` and its name (`file.templates` lists
 every template); one of yours with the name of a starter is the one that command opens, and
@@ -249,7 +253,8 @@ option get none.
 
 A MIDI export takes the range (full song or pattern), **As heard** and **One track** from the
 dialog, and nothing else of it. The song is the playlist as it plays: each pattern clip gives the
-notes that start inside it, once, where it lies; muted clips and muted tracks give nothing.
+notes that start inside it, once, where it lies; muted clips and muted tracks give nothing. An
+end marker ends the file's notes as it ends playback: a note held across it stops there.
 
 | In the project | In the file |
 |---|---|

@@ -375,6 +375,49 @@ fn mixer_effects_and_plugin_params() {
 }
 
 #[test]
+fn a_tracks_effect_chain_is_bypassed_whole_and_comes_back_as_it_was() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-engine-bypass-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::default();
+    let insert = 1;
+    run(&mut s, "channel.set", json!({"channel": 0, "insert": insert}));
+    run(&mut s, "channel.step", json!({"channel": 0, "step": 0}));
+    run(&mut s, "mixer.set", json!({"insert": insert, "volume": 0.8, "pan": -0.3}));
+    s.edit().mixer[insert].sends.push(loopcraft_project::Send { to: 5, level: 0.5, sidechain: false });
+    let render = |s: &Session| loopcraft_audio::render_offline(s.project.clone(), s.bank(), 22050, PlayMode::Pattern(0), 1.0).channels;
+    let dry = render(&s);
+    assert!(dry[0].iter().any(|x| x.abs() > 0.01), "the channel sounds");
+
+    run(&mut s, "mixer.addEffect", json!({"insert": insert, "kind": "delay"}));
+    run(&mut s, "mixer.addEffect", json!({"insert": insert, "kind": "distortion"}));
+    run(&mut s, "mixer.effect", json!({"insert": insert, "slot": 1, "enabled": false, "mix": 0.6}));
+    let wet = render(&s);
+    assert_ne!(wet, dry, "the delay is heard");
+    run(&mut s, "mixer.set", json!({"insert": insert, "muted": true}));
+    let processed = s.project.mixer[insert].clone();
+    assert!(processed.muted);
+
+    run(&mut s, "mixer.set", json!({"insert": insert, "bypass": true}));
+    let bypassed = s.project.mixer[insert].clone();
+    assert!(bypassed.bypass);
+    assert_eq!(loopcraft_project::Insert { bypass: false, ..bypassed.clone() }, processed, "nothing else on the strip changes");
+
+    let saved = run(&mut s, "file.save", json!({"path": dir.join("bypass").to_str().unwrap()}));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "file.open", json!({"path": saved["path"]}));
+    assert_eq!(s.project.mixer[insert], bypassed, "the bypass and the strip survive a save and reopen");
+
+    run(&mut s, "mixer.set", json!({"insert": insert, "bypass": false}));
+    assert_eq!(s.project.mixer[insert], processed);
+    run(&mut s, "mixer.set", json!({"insert": insert, "muted": false}));
+    assert!(!s.project.mixer[insert].effects[1].enabled, "the distortion stays off");
+    assert_eq!(render(&s), wet, "the delay is back");
+    run(&mut s, "mixer.set", json!({"insert": insert, "bypass": true}));
+    assert_eq!(render(&s), dry, "a bypassed chain renders dry");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn save_open_export_round_trip() {
     let dir = std::env::temp_dir().join(format!("loopcraft-engine-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

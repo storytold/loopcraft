@@ -69,9 +69,14 @@ full scale and repeatable). `cargo test -p loopcraft-engine --test fuzz -- --ign
 
 Every user-visible action is a `Command` in `crates/engine/src/commands.rs`. `Session::execute`:
 
-1. keeps the current `Arc<Project>`;
+1. keeps the current `Arc<Project>`. Before a save with a file to write to (`file.save`,
+   `file.saveAs`, `file.saveNewVersion`), it first stores the installed plugins' current state in
+   the open project and keeps that project: what a save stores is no edit, so it makes no undo
+   step, keeps the redo, and leaves the project saved. A gesture under way and a running script
+   start their step from the stored state too;
 2. runs the command, which edits through `Arc::make_mut` (copy-on-write);
-3. on error, restores the kept project, so a failed command changes nothing;
+3. on error, restores the project as it was before anything was stored, so a failed command,
+   a failed save included, changes nothing;
 4. on success, if the project changed, pushes the kept project as an undo step. Passing
    `"drag": "<key>"` merges a continuous gesture into one step;
 5. hands the new project to the renderer.
@@ -115,7 +120,8 @@ latter muted, so unfreezing needs no undo history.
 
 An effect that looks ahead delays what passes through it, and says by how much for the settings it
 has (`fx::latency`; today only the Maximizer's look-ahead does). A mixer track's delay is the sum
-over its enabled effects. Where tracks meet (in the master, in the track a send goes to, on a
+over its enabled effects while the chain is active. A bypassed chain contributes zero effect latency.
+Where tracks meet (in the master, in the track a send goes to, on a
 sidechain bus) the shorter ways there are held back until the longest has arrived
 (`crates/audio/src/pdc.rs`): each track gets the delay of what reaches its input, the longest way
 there over the sends, and from that follow the delays of what is played straight into it, of each

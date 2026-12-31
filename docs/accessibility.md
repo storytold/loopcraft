@@ -106,10 +106,10 @@ their drawing is their hit area:
 
 ## What is missing
 
-1. A session with a real screen reader on each platform, and fixes for what it finds. Whether a
-   reader speaks the cursor of the piano roll and the playlist as it moves, and what a key did
-   to a note or a clip (both are the grid's value, which changes under the focus), is the first
-   thing to listen for.
+1. A session with a real screen reader on each platform, and fixes for what it finds. First check
+   whether the reader speaks the grid value as the cursor moves in each editor. After an editing
+   key, listen for the piano roll's polite live announcement or the clip edit in the playlist's
+   focused grid value.
 2. Actions on the notes and clips a screen reader lists (they are read-only), and the handles that
    only a drag moves: a note's start, fades, gain, automation points, the velocity lane.
 3. Groups in the tree (a rack row, a mixer strip, a window's page) instead of names that repeat the owner.
