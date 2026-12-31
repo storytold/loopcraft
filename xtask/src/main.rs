@@ -1,4 +1,4 @@
-//! Developer tasks: `cargo xtask <ci | layers | assets | wasm | parity [--check] | manual [--check] | version [x.y.z] | ico | icns>`.
+//! Developer tasks: `cargo xtask <ci | layers | assets | widgets [--write | --list] | wasm | parity [--check] | manual [--check] | version [x.y.z] | ico | icns>`.
 
 mod icons;
 
@@ -241,12 +241,50 @@ fn version(new: Option<&str>) -> Outcome {
     Ok(())
 }
 
+/// The design-lint findings the UI had when the check was added. A file's count may fall, never rise.
+const DESIGN_BASELINE: &str = "design-lint.baseline.toml";
+
+/// Keeps the UI on the suite's shared widgets, with the suite's own checker (craft-design-lint).
+///
+/// `clippy.toml` must carry the suite's template, which makes `cargo clippy` refuse stock egui widgets, stock
+/// tooltips and raw colour constructors. The sources named in `design-lint.toml` are then read for literal
+/// sizes, named colour constants and style changes, and each file's count is held at its baseline. `--list`
+/// prints every finding. `--write` merges the template into `clippy.toml` and records the counts again: use it
+/// after removing findings, never to admit one.
+fn widgets(option: Option<&str>) -> Outcome {
+    use craft_design_lint::{Baseline, Config, check, check_clippy, write_clippy};
+    let root = root();
+    let config = Config::load(&root.join("design-lint.toml")).map_err(|e| e.to_string())?;
+    let baseline = root.join(DESIGN_BASELINE);
+    match option {
+        Some("--write") => {
+            write_clippy(&root).map_err(|e| e.to_string())?;
+            let report = check(&config, &root).map_err(|e| e.to_string())?;
+            std::fs::write(&baseline, Baseline::from_report(&report).to_toml()).map_err(|e| format!("{}: {e}", baseline.display()))?;
+            println!("Wrote clippy.toml and {DESIGN_BASELINE}: {}", report.summary_line());
+            Ok(())
+        }
+        Some("--list") => {
+            print!("{}", check(&config, &root).map_err(|e| e.to_string())?.render_with_table());
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown option {other}; usage: cargo xtask widgets [--write | --list]")),
+        None => {
+            check_clippy(&root).map_err(|e| e.to_string())?;
+            let result = Baseline::load(&baseline).map_err(|e| e.to_string())?.check(&check(&config, &root).map_err(|e| e.to_string())?);
+            print!("{}", result.render());
+            if result.exit_code() == 0 { Ok(()) } else { Err("design-system findings above the baseline".into()) }
+        }
+    }
+}
+
 fn ci() -> Outcome {
     run("cargo", &["fmt", "--all", "--check"])?;
     run("cargo", &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])?;
     run("cargo", &["test", "--workspace"])?;
     layers()?;
     assets()?;
+    widgets(None)?;
     wasm()?;
     parity(true)?;
     manual(true)
@@ -258,12 +296,13 @@ fn main() {
         Some("ci") => ci(),
         Some("layers") => layers(),
         Some("assets") => assets(),
+        Some("widgets") => widgets(args.get(1).map(String::as_str)),
         Some("wasm") => wasm(),
         Some("parity") => parity(args.get(1).is_some_and(|a| a == "--check")),
         Some("manual") => manual(args.get(1).is_some_and(|a| a == "--check")),
         Some("version") => version(args.get(1).map(String::as_str)),
         Some(format @ ("ico" | "icns")) => icons::run(format, args.get(1..).unwrap_or_default()),
-        _ => Err("usage: cargo xtask <ci | layers | assets | wasm | parity [--check] | manual [--check] | version [x.y.z] | ico|icns <out> <in.png>…>".into()),
+        _ => Err("usage: cargo xtask <ci | layers | assets | widgets [--write | --list] | wasm | parity [--check] | manual [--check] | version [x.y.z] | ico|icns <out> <in.png>…>".into()),
     };
     if let Err(e) = result {
         eprintln!("{e}");

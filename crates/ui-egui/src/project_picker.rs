@@ -13,7 +13,7 @@ use egui::Ui;
 use loopcraft_project::Rgb;
 use serde_json::{Value, json};
 
-use crate::{LoopcraftApp, mixer};
+use crate::{LoopcraftApp, mixer, widgets};
 
 /// One column: its heading, the command a pick runs and the parameter that names the item, the
 /// session's current item, and every item by project index (its name and colour).
@@ -93,6 +93,6 @@ fn column(ui: &mut Ui, column: &Column, query: &str) -> Option<(&'static str, Va
 
 /// Project and pattern pickers use the same colour cue as the playlist. A short inset
 /// keeps neighbouring rows distinct, even for tracks with the same colour.
-pub(super) fn picker_row(name: String, [r, g, b]: Rgb) -> ListRow<'static> {
-    ListRow::new(name).stripe(DataColor::new(egui::Color32::from_rgb(r, g, b)), StrokeWidth::Heavy).stripe_look(StripeLook::Bar)
+pub(super) fn picker_row(name: String, color: Rgb) -> ListRow<'static> {
+    ListRow::new(name).stripe(DataColor::new(egui::Color32::from(widgets::srgba_of(color))), StrokeWidth::Heavy).stripe_look(StripeLook::Bar)
 }

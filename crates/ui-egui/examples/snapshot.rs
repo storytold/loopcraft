@@ -120,6 +120,7 @@ fn step_by(h: &mut Harness<'_, LoopcraftApp>, dt: f64) {
 
 /// A native window receives the pointer as a separate image. The hotspot and bitmap are
 /// already in physical pixels, so only the pointer position needs the frame's scale.
+#[expect(clippy::disallowed_methods, reason = "the pointer bitmap's own pixels are image content, not chrome")]
 fn cursor_pixels(cursor: &egui::CustomCursorImage, at: egui::Pos2, scale: f32) -> impl Iterator<Item = (u32, u32, egui::Color32)> {
     let [w, h] = cursor.size;
     let [hx, hy] = cursor.hotspot;
@@ -136,6 +137,7 @@ fn cursor_pixels(cursor: &egui::CustomCursorImage, at: egui::Pos2, scale: f32) -
     })
 }
 
+#[expect(clippy::disallowed_methods, reason = "blending the pointer into the rendered frame reads the frame's own pixels, not chrome")]
 fn snap(h: &mut Harness<'_, LoopcraftApp>, path: &str) -> Result<(), String> {
     // Keep kittest's synthetic arrow only when there is no window cursor bitmap.
     h.set_render_cursor(h.output().platform_output.cursor_image.is_none());

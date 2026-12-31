@@ -917,6 +917,7 @@ struct Shown {
 }
 
 /// `a` mixed toward `b` by `t`, 0 to 1.
+#[expect(clippy::disallowed_methods, reason = "a spectrogram level between two token colours is signal content, not chrome")]
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let ch = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t) as u8;
     Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))

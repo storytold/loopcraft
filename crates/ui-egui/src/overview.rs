@@ -10,7 +10,7 @@ use craft::ui::contract::{Bind, Props as _, Show as _};
 use egui::{Color32, Ui};
 use loopcraft_project::Project;
 
-use crate::{LoopcraftApp, grid, playlist};
+use crate::{LoopcraftApp, grid, playlist, widgets};
 
 /// Bars the overview and the playlist's time area run on past the song's end, room to add to it.
 const TAIL_BARS: u32 = 8;
@@ -33,10 +33,10 @@ fn rows(project: &Project) -> Vec<Vec<OverviewClip>> {
     let mut clips: Vec<_> = project.clips.iter().filter(|clip| !clip.frozen_original()).collect();
     clips.sort_by_key(|clip| clip.start);
     for clip in clips {
-        let [r, g, b] = playlist::clip_name(project, &clip.source).1;
+        let color = Color32::from(widgets::srgba_of(playlist::clip_name(project, &clip.source).1));
         let range = TimeRange::from_bounds(grid::tick(clip.start as f32), grid::tick(clip.end() as f32));
         if let Some(row) = rows.get_mut(clip.track.min(count - 1)) {
-            row.push(OverviewClip::new(range, Color32::from_rgb(r, g, b)).muted(clip.muted));
+            row.push(OverviewClip::new(range, color).muted(clip.muted));
         }
     }
     // Give the miniature to the tracks in use. Empty tracks between clips keep their place,
