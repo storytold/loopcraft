@@ -565,10 +565,7 @@ fn lay(app: &mut LoopcraftApp, event: &TrackEvent, track: usize, ctx: &egui::Con
             continue;
         };
         let reached = (i64::from(at) - i64::from(painting.origin)).div_euclid(i64::from(painting.step));
-        while painting.last != reached {
-            painting.last += (reached - painting.last).signum();
-            let start = i64::from(painting.origin) + painting.last * i64::from(painting.step);
-            let Ok(start) = u32::try_from(start) else { continue };
+        for start in super::paint_places(painting.origin, painting.step, &mut painting.last, reached) {
             if !app.session.project.clips.iter().any(|clip| clip.track == track && clip.start == start) {
                 app.place_clip(track, start, Some(&key));
             }

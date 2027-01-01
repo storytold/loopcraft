@@ -648,6 +648,20 @@ fn nearest_line(bars: &loopcraft_project::Bars, snap: Snap, ppt: f32, tick: f32)
     if tick - (lo as f32) < hi as f32 - tick { lo } else { hi }
 }
 
+/// The starts a brush still has to lay from `origin`, one `step` apart, through `reached` steps
+/// from the origin. A negative `reached` runs back from it, as a Paint drag does over copies it passed.
+fn paint_places(origin: u32, step: u32, last: &mut i64, reached: i64) -> Vec<u32> {
+    let mut places = Vec::new();
+    while *last != reached {
+        *last += (reached - *last).signum();
+        let start = i64::from(origin) + *last * i64::from(step);
+        if let Ok(start) = u32::try_from(start) {
+            places.push(start);
+        }
+    }
+    places
+}
+
 /// Slip's chord, Ctrl+Alt (Ctrl is the platform's command key): held over a clip's body, it slides
 /// what the clip plays under it.
 const SLIP: Mods = Mods { cmd: true, alt: true, ..Mods::NONE };
@@ -920,6 +934,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                             let bricks_project = Arc::clone(&project);
                             let bricks_bars = bars.clone();
                             let bricks_divisions = Arc::clone(&divisions);
+                            let bricks_targets = &targets;
                             let bricks_app = &app_cell;
                             // The scope stands inside the view, whose own takes − and = as zoom: the keys the
                             // tracks' focus holds are the playlist's first.
@@ -939,6 +954,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                                             &bricks_bars,
                                             snap,
                                             ppt,
+                                            bricks_targets,
                                             bricks_divisions.as_ref(),
                                         );
                                     });

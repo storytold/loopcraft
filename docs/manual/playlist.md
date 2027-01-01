@@ -61,8 +61,11 @@ Any kind of clip can go on any track.
 shares the ruler's bar lines, zoom, scroll, loop region and playhead with the tracks above, so one
 song position means the same thing in both areas. Each row is one pattern: click or drag in a row
 with **Draw** or **Paint** to put whole instances of that pattern there, on the playlist's snap
-grid, without picking a pattern first. A brick lasts the pattern's full length, and bricks of the
-same pattern may overlap when dragged. **Draw** or **Paint** drags a brick it starts on sideways within its row;
+grid, without picking a pattern first. A placed brick starts at the grid line at or before the
+pointer, as a placed clip does, and lasts the pattern's full length; bricks of the same pattern may
+overlap when dragged, and each brick's border keeps its start and end visible. A **Paint** stroke
+lays its bricks one pattern length apart, so it skips the rest of a brick it has just laid. **Draw**
+or **Paint** drags a brick it starts on sideways within its row;
 **Delete** and the right mouse button sweep bricks away across rows; **Mute** toggles the brick it
 starts on and paints that state across the others it crosses. The pattern name in a row's header is
 a click to select it and a double-click to open it for editing.

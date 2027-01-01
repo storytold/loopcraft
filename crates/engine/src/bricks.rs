@@ -18,7 +18,7 @@ pub const COMMANDS: &[Command] = &[
         "Add pattern brick",
         "",
         "",
-        "pattern? (its row; the selected pattern when omitted), start (ticks, snapped to the playlist's grid), zoom? (points a tick for the Line snap), muted? (default false)",
+        "pattern? (its row; the selected pattern when omitted), start (ticks, snapped to the playlist's grid line at or before it, as a clip is placed), zoom? (points a tick for the Line snap), muted? (default false)",
         add,
     ),
     cmd(
@@ -41,7 +41,7 @@ pub const COMMANDS: &[Command] = &[
     ),
 ];
 
-fn snapped(s: &Session, p: &Value, requested: u32) -> Result<u32> {
+fn grid_lines(s: &Session, p: &Value, requested: u32) -> Result<(u32, u32)> {
     let mode = s.view.arrange.snap.unwrap_or(s.view.snap);
     let zoom = match p.get("zoom") {
         None | Some(Value::Null) => None,
@@ -53,11 +53,21 @@ fn snapped(s: &Session, p: &Value, requested: u32) -> Result<u32> {
         ),
     };
     let requested = requested.min(MAX_TICK);
-    let (before, after) = s
-        .project
+    Ok(s.project
         .bars()
-        .grid_lines(requested, |section| mode.cell(zoom.map_or(section.beat, |zoom| Snap::playlist_line(zoom as f32, section)), section.beat, section.len));
+        .grid_lines(requested, |section| mode.cell(zoom.map_or(section.beat, |zoom| Snap::playlist_line(zoom as f32, section)), section.beat, section.len)))
+}
+
+/// The line nearest `requested`, as a moved brick follows the pointer.
+fn snapped(s: &Session, p: &Value, requested: u32) -> Result<u32> {
+    let (before, after) = grid_lines(s, p, requested)?;
+    let requested = requested.min(MAX_TICK);
     Ok(if requested - before < after - requested || after > MAX_TICK { before } else { after })
+}
+
+/// The line at or before `requested`, as placing a clip or brick picks the cell holding the pointer.
+fn placed(s: &Session, p: &Value, requested: u32) -> Result<u32> {
+    Ok(grid_lines(s, p, requested)?.0)
 }
 
 fn listed(s: &Session, p: &Value) -> Result<Vec<usize>> {
@@ -82,7 +92,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(missing("pattern", pattern));
     }
     let requested = tick(p, "start").ok_or_else(|| Error::BadParam("'start' (ticks) is required".into()))?;
-    let start = snapped(s, p, requested)?;
+    let start = placed(s, p, requested)?;
     let muted = flag(p, "muted")?.unwrap_or(false);
     let project = s.edit();
     if let Some(i) = project.bricks.iter().position(|brick| brick.pattern == pattern && brick.start == start) {
@@ -226,7 +236,9 @@ mod tests {
     fn a_brick_follows_the_playlist_grid() {
         let mut s = Session::default();
         run(&mut s, "playlist.snap", json!({"snap": "halfbeat"}));
-        assert_eq!(run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 40}))["start"], 48);
+        // Placing takes the cell holding the pointer, as placing a clip does; moving goes to the
+        // nearest line, as moving a clip does.
+        assert_eq!(run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 40}))["start"], 0);
         assert_eq!(run(&mut s, "playlist.moveBrick", json!({"brick": 0, "start": 100}))["start"], 96);
         // Line follows the playlist zoom, like the clip grid.
         run(&mut s, "playlist.snap", json!({"snap": null}));

@@ -4,7 +4,7 @@
 //! on it as they do on clips, except that a brick stays in its own row and keeps its whole length.
 
 use craft::time::{Tick, TimeRange};
-use craft::timeline::{TimeDivisions, TimeView};
+use craft::timeline::{SnapTargets, TimeDivisions, TimeView, snap_floor};
 use craft::ui::primitives::{GridInk, GridLines, grid_lines};
 use craft::ui::runtime::{env::Env, measure};
 use egui::{Align2, Color32, FontId, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
@@ -20,7 +20,7 @@ use crate::{LoopcraftApp, grid};
 pub(crate) struct Drag {
     mode: Mode,
     pattern: usize,
-    /// The bar the brick being moved or painted last sat at.
+    /// The brick being moved, or the start the brush laid its first brick at.
     start: u32,
     gesture: u64,
 }
@@ -28,15 +28,30 @@ pub(crate) struct Drag {
 #[derive(Clone, Copy, Debug)]
 enum Mode {
     Move,
-    Paint,
+    /// A brush stroke: a brick's whole length, and the step from the first brick it last reached.
+    Paint {
+        step: u32,
+        last: i64,
+    },
     Erase,
-    Mute { on: Option<bool> },
+    Mute {
+        on: Option<bool>,
+    },
 }
 
 fn snap_line(bars: &Bars, snap: Snap, ppt: f32, tick: Tick) -> u32 {
     let tick = grid::app_tick(tick).round().clamp(0.0, MAX_TICK as f32);
     let line = super::nearest_line(bars, snap, ppt, tick);
     if line <= MAX_TICK { line } else { bars.grid_lines(tick as u32, |section| super::playlist_cell(snap, ppt, section)).0 }
+}
+
+/// The starts a Paint stroke lays for brick pattern `pattern`: a whole brick length apart from
+/// `origin`, skipping a start that already holds a brick of the same pattern.
+fn paint_starts(project: &Project, pattern: usize, origin: u32, step: u32, last: &mut i64, reached: i64) -> Vec<u32> {
+    super::paint_places(origin, step, last, reached)
+        .into_iter()
+        .filter(|start| *start <= MAX_TICK && !project.bricks.iter().any(|brick| brick.pattern == pattern && brick.start == *start))
+        .collect()
 }
 
 fn brick_at(project: &Project, pattern: usize, view: &TimeView, left: f32, x: f32) -> Option<usize> {
@@ -81,6 +96,7 @@ pub(super) fn show(
     bars: &Bars,
     snap: Snap,
     ppt: f32,
+    targets: &SnapTargets,
     divisions: &dyn TimeDivisions,
 ) {
     let env = Env::of(ui);
@@ -90,6 +106,7 @@ pub(super) fn show(
     let lane_bg = to_egui(tokens.color.surface.lane);
     let panel_bg = to_egui(tokens.color.surface.panel);
     let line = to_egui(tokens.color.line.divider);
+    let border = to_egui(tokens.color.line.border);
     let ink = to_egui(tokens.color.text.normal);
     let muted_ink = to_egui(tokens.color.text.muted);
     let accent = to_egui(tokens.color.accent.indicator);
@@ -192,15 +209,20 @@ pub(super) fn show(
         let Some(pattern) = project.patterns.get(row) else { continue };
         let [r, g, b] = pattern.color;
         let fill = Color32::from_rgb(r, g, b);
+        let mut drawn = Vec::new();
         for (i, brick) in project.bricks.iter().enumerate().filter(|(_, brick)| brick.pattern == row) {
             let (x0, x1) = (view.x_of(grid::at(brick.start), left), view.x_of(grid::at(project.brick_end(i)), left));
             let shown = Rect::from_x_y_ranges(x0.max(lane.left())..=x1.min(lane.right()), (y + 2.0)..=(y + row_h - 2.0));
             if shown.width() <= 0.5 {
                 continue;
             }
-            let muted = brick.muted;
-            painter.rect_filled(shown, 2.0, if muted { fill.gamma_multiply(0.35) } else { fill });
-            painter.rect_stroke(shown, 2.0, Stroke::new(1.0, if muted { line } else { fill.gamma_multiply(0.7) }), StrokeKind::Inside);
+            painter.rect_filled(shown, 2.0, if brick.muted { fill.gamma_multiply(0.35) } else { fill });
+            drawn.push((shown, brick.muted));
+        }
+        // All of the row's borders go over all of its fills: an overlapping brick then still shows
+        // every start and end, instead of its fill hiding the border of the brick beneath it.
+        for (shown, muted) in drawn {
+            painter.rect_stroke(shown, 2.0, Stroke::new(tokens.stroke.medium, border), StrokeKind::Inside);
             if muted {
                 let at = pos2(shown.center().x, shown.center().y);
                 painter.text(at, Align2::CENTER_CENTER, "M", FontId::proportional(row_h * 0.55), muted_ink);
@@ -245,10 +267,11 @@ pub(super) fn show(
                         app.playlist.brick_drag = Some(Drag { mode: Mode::Move, pattern: row, start: brick.start, gesture });
                         let _ = app.exec("pattern.select", json!({"pattern": row}));
                     } else {
-                        let start = snap_line(bars, snap, ppt, view_tick(view, left, pos.x));
+                        // Place on the leftmost grid line, as a clip lane does on the same targets.
+                        let start = super::ticks(snap_floor(targets, view_tick(view, left, pos.x)));
                         app.playlist.brick_gesture = app.playlist.brick_gesture.wrapping_add(1);
                         let gesture = app.playlist.brick_gesture;
-                        let mode = if tool == Tool::Paint { Mode::Paint } else { Mode::Move };
+                        let mode = if tool == Tool::Paint { Mode::Paint { step: project.pattern_len(row).max(1), last: 0 } } else { Mode::Move };
                         let _ = app.exec("playlist.addBrick", drag_params(json!({"pattern": row, "start": start, "zoom": ppt}), &token(gesture)));
                         app.playlist.brick_drag = Some(Drag { mode, pattern: row, start, gesture });
                     }
@@ -290,14 +313,18 @@ pub(super) fn show(
                             }
                         }
                     }
-                    Mode::Paint => {
-                        let target = snap_line(bars, snap, ppt, view_tick(view, left, x));
-                        if target != drag.start {
-                            let _ = app
-                                .exec("playlist.addBrick", drag_params(json!({"pattern": drag.pattern, "start": target, "zoom": ppt}), &token(drag.gesture)));
-                            if let Some(drag) = app.playlist.brick_drag.as_mut() {
-                                drag.start = target;
-                            }
+                    Mode::Paint { step, mut last } => {
+                        let pointer = view_tick(view, left, x);
+                        let origin = grid::at(drag.start);
+                        let reached = (pointer.0 - origin.0).div_euclid(grid::at(step).0);
+                        for start in paint_starts(project, drag.pattern, drag.start, step, &mut last, reached) {
+                            let _ =
+                                app.exec("playlist.addBrick", drag_params(json!({"pattern": drag.pattern, "start": start, "zoom": ppt}), &token(drag.gesture)));
+                        }
+                        if let Some(held) = app.playlist.brick_drag.as_mut()
+                            && let Mode::Paint { last: held_last, .. } = &mut held.mode
+                        {
+                            *held_last = last;
                         }
                     }
                     Mode::Erase => {
@@ -353,5 +380,22 @@ fn mute_at(app: &mut LoopcraftApp, project: &Project, view: &TimeView, left: f32
     if brick.muted != wanted {
         let params = token.map_or_else(|| json!({"bricks": [index], "muted": wanted}), |token| drag_params(json!({"bricks": [index], "muted": wanted}), token));
         let _ = app.exec("playlist.muteBricks", params);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loopcraft_project::PatternBrick;
+
+    #[test]
+    fn a_brush_lays_a_brick_length_apart_and_skips_a_start_that_holds_one() {
+        let mut project = Project::default();
+        project.patterns[0].bars = 2;
+        let step = project.pattern_len(0);
+        project.bricks.push(PatternBrick { pattern: 0, start: step, muted: false });
+        let mut last = 0;
+        assert_eq!(paint_starts(&project, 0, 0, step, &mut last, 2), [step * 2]);
+        assert_eq!(last, 2);
     }
 }
