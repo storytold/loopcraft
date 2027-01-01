@@ -6,6 +6,7 @@ use craft::behavior::{CursorIcon, CursorPriority};
 pub(super) struct Audition {
     within: (usize, usize, u64, Tool, bool),
     source: Input,
+    frame: u64,
     pub tick: u32,
     pub keys: Vec<u8>,
     pub indexes: Vec<usize>,
@@ -39,7 +40,7 @@ fn play(app: &mut LoopcraftApp, ui: &Ui, notes: &[Note], input: Input, tick: u32
     keys.sort_unstable();
     keys.dedup();
     let settle = (reply["crossed"] == true).then_some(app.now + f64::from(loopcraft_audio::SCRUB_PREVIEW_SECS));
-    let current = Audition { within: target(app), source: input, tick, keys, indexes, settle };
+    let current = Audition { within: target(app), source: input, frame: ui.ctx().cumulative_frame_nr(), tick, keys, indexes, settle };
     if matches!(input, Input::Keyboard { .. }) {
         announce(ui.ctx(), current.pitches(), Politeness::Polite);
     }
@@ -61,16 +62,46 @@ pub(super) fn advance(app: &mut LoopcraftApp, ui: &Ui, notes: &[Note]) {
         return;
     }
     let Input::Pointer { button, origin, solo } = current.source else { return };
-    if current.within != target(app) || app.gesture_escape {
+    if current.within != target(app) || app.gesture_escape || current.frame == ui.ctx().cumulative_frame_nr() {
         return;
     }
-    let Some(pos) = ui.input(|i| i.pointer.interact_pos().filter(|_| i.focused && i.pointer.button_down(button))) else { return };
     let Some(grid) = &app.piano.painted else { return };
     let slop = ui.ctx().options(|o| o.input_options.max_click_dist);
-    let held = solo.filter(|_| (pos.x - origin).abs() <= slop);
-    let at = grid.tick(pos.x).clamp(0., MAX_TICK as f32) as u32;
-    if at != current.tick || held != solo || current.settle.is_some_and(|until| app.now >= until) {
-        play(app, ui, notes, Input::Pointer { button, origin, solo: held }, at, held);
+    let mut turns = Vec::new();
+    ui.input(|i| {
+        let Some(pos) = i.pointer.interact_pos().filter(|_| i.focused && i.pointer.button_down(button)) else { return };
+        let moves = i.raw.events.iter().filter_map(|e| match e {
+            egui::Event::PointerMoved(pos) => Some(pos.x),
+            _ => None,
+        });
+        let (mut previous, mut at) = (current.tick, current.tick);
+        let mut single = solo.is_some();
+        for x in moves.chain([pos.x]) {
+            // Keep the press as the start of the sweep until the click becomes a drag.
+            if single && (x - origin).abs() <= slop {
+                continue;
+            }
+            single = false;
+            let tick = grid.tick(x).clamp(0., MAX_TICK as f32) as u32;
+            if tick == at {
+                continue;
+            }
+            // The engine hears everything along a straight run. Preserve
+            // its turning points even when the cursor ends where it began.
+            if previous != at && (at > previous) != (tick > at) {
+                turns.push(at);
+            }
+            (previous, at) = (at, tick);
+        }
+        if !single && (!turns.is_empty() || at != current.tick || solo.is_some() || current.settle.is_some_and(|until| app.now >= until)) {
+            turns.push(at);
+        }
+    });
+    for tick in turns {
+        play(app, ui, notes, Input::Pointer { button, origin, solo: None }, tick, None);
+        if app.piano.scrubbing.is_none() {
+            break;
+        }
     }
 }
 

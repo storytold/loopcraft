@@ -409,6 +409,51 @@ fn scrub_shortcut_leaves_typing_keys_alone_and_the_grid_auditions_by_keyboard() 
 }
 
 #[test]
+fn scrub_turns_in_a_batch_sound_like_the_same_moves_in_order() {
+    let sweep = |batched: bool| {
+        let mut h = scrub_harness();
+        click(&mut h, "piano.tool.scrub");
+        let start = cell(&h, 72., 69);
+        let turn = cell(&h, 288., 69);
+        hold_through(&mut h, &[start], Modifiers::NONE);
+        if batched {
+            h.input_mut().events.extend([egui::Event::PointerMoved(turn), egui::Event::PointerMoved(start)]);
+            h.step();
+            assert_eq!(h.state().piano.scrubbing.as_ref().unwrap().tick, 72);
+        } else {
+            for (tick, order) in [(288, [0, 1, 2]), (72, [2, 0, 1])] {
+                let heard = h.state_mut().session.execute("pianoRoll.scrub", &json!({"tick":tick})).unwrap();
+                assert_eq!(heard["attacks"], json!(order));
+            }
+        }
+        let mut samples = vec![0.; 14400];
+        h.state().session.with_renderer(|r| r.render(&mut samples));
+        release(&mut h, start, Modifiers::NONE);
+        samples
+    };
+    let separate = sweep(false);
+    assert!(separate.iter().any(|&v| v != 0.));
+    assert!(sweep(true) == separate, "the combined event batch lost or reordered attacks");
+}
+
+#[test]
+fn scrub_leaving_a_solo_includes_short_notes_near_the_press() {
+    let mut h = scrub_harness();
+    h.state_mut().exec("note.add", json!({"start":98,"key":72,"len":2}));
+    h.run_steps(2);
+    click(&mut h, "piano.tool.scrub");
+    let start = cell(&h, 96.5, 71);
+    let near = cell(&h, 101., 71);
+    let end = cell(&h, 110., 71);
+    hold_through(&mut h, &[start, near], Modifiers::NONE);
+    assert_eq!(h.state().piano.scrubbing.as_ref().unwrap().keys, [71]);
+    h.event(egui::Event::PointerMoved(end));
+    h.step();
+    assert!(h.state().piano.scrubbing.as_ref().unwrap().keys.contains(&72), "a short note inside the click threshold was skipped");
+    release(&mut h, end, Modifiers::NONE);
+}
+
+#[test]
 fn scrub_crossing_repeated_notes_lights_each_note_but_names_the_pitch_once() {
     let mut h = scrub_harness();
     click(&mut h, "piano.tool.scrub");
