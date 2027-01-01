@@ -87,7 +87,7 @@ fn brick_rects(project: &Project, view: &TimeView, left: f32, rect: Rect, scroll
             let y = rect.top() + brick.pattern as f32 * row_h - scroll;
             let x0 = view.x_of(grid::at(brick.start), left);
             let x1 = view.x_of(grid::at(project.brick_end(i)), left);
-            let shown = Rect::from_x_y_ranges(x0.max(lane.left())..=x1.min(lane.right()), (y + 2.0)..=(y + row_h - 2.0)).intersect(lane);
+            let shown = Rect::from_x_y_ranges(x0.max(lane.left())..=x1.min(lane.right()), y..=(y + row_h)).intersect(lane);
             if shown.width() > 0.5 { shown } else { Rect::NOTHING }
         })
         .collect()
@@ -267,7 +267,12 @@ pub(super) fn show(
         );
         let name_pos = pos2(head.left() + 21.0, y + row_h * 0.5 - name.size().y * 0.5);
         painter.with_clip_rect(head.shrink2(vec2(4.0, 0.0))).galley(name_pos, name, ink);
-        painter.line_segment([pos2(head.left(), y + row_h), pos2(head.right(), y + row_h)], Stroke::new(1.0, line));
+    }
+    // Row separators go over the alternating lane tints, but under the bricks: a brick's own
+    // hairline takes over on its edge, while the line still names the lane across empty space.
+    for row in first..shown {
+        let y = rect.top() + row as f32 * row_h - scroll;
+        painter.line_segment([pos2(rect.left(), y + row_h), pos2(rect.right(), y + row_h)], Stroke::new(1.0, line));
     }
     // The same snap grid the clip lanes draw, from the same divisions and theme.
     painter.line_segment([pos2(left, rect.top()), pos2(left, rect.bottom())], Stroke::new(1.0, line));
@@ -293,7 +298,7 @@ pub(super) fn show(
         // The project's order is the stacking order: a later brick paints over an earlier one.
         for (i, brick) in project.bricks.iter().enumerate().filter(|(_, brick)| brick.pattern == row) {
             let (x0, x1) = (view.x_of(grid::at(brick.start), left), view.x_of(grid::at(project.brick_end(i)), left));
-            let shown = Rect::from_x_y_ranges(x0.max(lane.left())..=x1.min(lane.right()), (y + 2.0)..=(y + row_h - 2.0));
+            let shown = Rect::from_x_y_ranges(x0.max(lane.left())..=x1.min(lane.right()), y..=(y + row_h));
             if shown.width() <= 0.5 {
                 continue;
             }
