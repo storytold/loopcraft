@@ -237,6 +237,8 @@ fn main() -> eframe::Result {
                 loopcraft_ui_egui::SystemReader::start(move || ctx.request_repaint())
             };
             let mut app = LoopcraftApp::new(session).install_framed(cc, system, backend, frame)?.with_recovery();
+            #[cfg(target_os = "macos")]
+            app.install_native_menu(&cc.egui_ctx, app_title);
             app.show_warnings(&opened);
             let (wake_in, wake_out) = (wake.clone(), wake.clone());
             app.attach_audio_recorder(Box::new(audio_in::CpalIn::new(input).with_clock(clock).with_waker(move || wake_in.wake())));

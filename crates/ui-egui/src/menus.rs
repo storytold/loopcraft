@@ -19,6 +19,11 @@ use serde_json::json;
 
 use crate::{LoopcraftApp, widgets, workspace};
 
+#[cfg(any(target_os = "macos", test))]
+mod native;
+#[cfg(target_os = "macos")]
+pub(crate) use native::Native;
+
 /// The main menu: each with its title, the first part of its commands' menu paths, and its key.
 pub(crate) const MENUS: [(&str, &str); 8] = [
     ("File", "menu.file"),
@@ -74,7 +79,6 @@ pub(crate) fn menu_bar(app: &mut LoopcraftApp, ui: &mut Ui, dense: bool) {
                 env.values.set(pad).set(MenuTitleRole::new(craft::ui::style::TypeRole::Body));
             },
             |ui| {
-                // In the window on macOS too: LoopCraft puts no menus in the system's menu bar.
                 let _ = MenuBar::new("Main menu", titles).in_view(true).show(ui);
             },
         );
@@ -93,30 +97,52 @@ fn title_hint(top: &str, letters: bool) -> String {
     }
 }
 
-/// The rows of the menu titled `top` (keyed `key`): its catalog commands in catalog order, the
-/// submenus by the middle part of their menu paths, and the rows the menu adds of its own.
-fn menu(ui: &mut Ui, session: &Session, top: &str, key: &str, files: bool, chosen: &RefCell<Vec<Chosen>>) {
-    let mut subs: Vec<&str> = Vec::new();
+/// The ordered catalogue rows used by both the window and the native menu bar.
+enum CatalogRow {
+    Command(&'static Command, &'static str),
+    Submenu(&'static str, Vec<(&'static Command, &'static str)>),
+}
+
+fn catalogue(top: &str) -> Vec<CatalogRow> {
+    let mut rows = Vec::new();
+    let mut subs = Vec::new();
     for c in COMMANDS.iter() {
         let Some(rest) = c.menu.strip_prefix(top).and_then(|r| r.strip_prefix('/')) else { continue };
         match rest.split_once('/') {
-            None => {
-                command_row(ui, c, rest);
-                // What was open before sits right under Open.
+            None => rows.push(CatalogRow::Command(c, rest)),
+            Some((sub, _)) if !subs.contains(&sub) => {
+                subs.push(sub);
+                let children = COMMANDS
+                    .iter()
+                    .filter_map(|c| {
+                        let leaf = c.menu.strip_prefix(top)?.strip_prefix('/')?.strip_prefix(sub)?.strip_prefix('/')?;
+                        Some((c, leaf))
+                    })
+                    .collect();
+                rows.push(CatalogRow::Submenu(sub, children));
+            }
+            Some(_) => {}
+        }
+    }
+    rows
+}
+
+/// The rows of the menu titled `top` (keyed `key`): its catalog commands in catalog order, the
+/// submenus by the middle part of their menu paths, and the rows the menu adds of its own.
+fn menu(ui: &mut Ui, session: &Session, top: &str, key: &str, files: bool, chosen: &RefCell<Vec<Chosen>>) {
+    for row in catalogue(top) {
+        match row {
+            CatalogRow::Command(c, label) => {
+                command_row(ui, c, label);
                 if c.id == "file.open" {
                     recent(ui, session, chosen);
                 }
             }
-            Some((sub, _)) if !subs.contains(&sub) => {
-                subs.push(sub);
+            CatalogRow::Submenu(sub, children) => {
                 let head = format!("{key}.sub.{}", widgets::menu_id(sub));
                 Menu::submenu_row_keyed(ui, sub, head, true, None, |ui, _| {
-                    for c in COMMANDS.iter() {
-                        let leaf =
-                            c.menu.strip_prefix(top).and_then(|r| r.strip_prefix('/')).and_then(|r| r.strip_prefix(sub)).and_then(|r| r.strip_prefix('/'));
-                        if let Some(leaf) = leaf {
-                            command_row(ui, c, leaf);
-                        }
+                    for (c, leaf) in &children {
+                        command_row(ui, c, leaf);
                     }
                     if (top, sub) == ("Tools", "Scripts") {
                         scripts(ui, session, files, chosen);
@@ -126,7 +152,6 @@ fn menu(ui: &mut Ui, session: &Session, top: &str, key: &str, files: bool, chose
                     }
                 });
             }
-            Some(_) => {}
         }
     }
     match top {
