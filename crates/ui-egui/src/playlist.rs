@@ -397,7 +397,11 @@ pub(crate) struct View {
     pub track_scroll: ScrollPos,
     /// How far the pattern-bricks area is scrolled down, and the gesture it is running.
     pub(super) bricks_scroll: f32,
+    /// The height the resize handle gave the bricks area; `None` is the default five rows.
+    pub(super) bricks_height: Option<f32>,
     pub(super) brick_drag: Option<bricks::Drag>,
+    /// Erasing in the bricks area, as the clips area has its own sweep.
+    pub(super) brick_sweep: widgets::Sweep,
     pub(super) brick_gesture: u64,
     /// The automation clip a click on the grid places, instead of the selected pattern.
     pub source: Option<usize>,
@@ -453,7 +457,9 @@ impl Default for View {
             cursor: (Tick::ZERO, TrackId(0)),
             track_scroll: ScrollPos::default(),
             bricks_scroll: 0.0,
+            bricks_height: None,
             brick_drag: None,
+            brick_sweep: widgets::Sweep::default(),
             brick_gesture: 0,
             source: None,
             transpose_project: Default::default(),
@@ -935,6 +941,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                             let bricks_bars = bars.clone();
                             let bricks_divisions = Arc::clone(&divisions);
                             let bricks_targets = &targets;
+                            let bricks_total = ui.available_height();
                             let bricks_app = &app_cell;
                             // The scope stands inside the view, whose own takes − and = as zoom: the keys the
                             // tracks' focus holds are the playlist's first.
@@ -955,6 +962,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                                             snap,
                                             ppt,
                                             bricks_targets,
+                                            bricks_total,
                                             bricks_divisions.as_ref(),
                                         );
                                     });

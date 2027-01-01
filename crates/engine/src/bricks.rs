@@ -101,13 +101,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if project.bricks.len() >= loopcraft_project::MAX_BRICKS {
         return Err(Error::BadParam("the arrangement already holds the most pattern bricks it can".into()));
     }
+    let brick = project.bricks.len();
     project.bricks.push(PatternBrick { pattern, start, muted });
-    project.bricks.sort_by_key(|brick| (brick.pattern, brick.start));
-    let brick = project
-        .bricks
-        .iter()
-        .position(|brick| brick.pattern == pattern && brick.start == start)
-        .ok_or_else(|| Error::BadParam("the brick was not added".into()))?;
     Ok(json!({"brick": brick, "start": start}))
 }
 
@@ -118,17 +113,10 @@ fn move_brick(s: &mut Session, p: &Value) -> Result<Value> {
     let start = snapped(s, p, requested)?;
     let project = s.edit();
     brick.start = start;
-    let pattern = brick.pattern;
     if let Some(slot) = project.bricks.get_mut(i) {
         *slot = brick;
     }
-    project.bricks.sort_by_key(|brick| (brick.pattern, brick.start));
-    let brick = project
-        .bricks
-        .iter()
-        .position(|brick| brick.pattern == pattern && brick.start == start)
-        .ok_or_else(|| Error::BadParam("the brick was not moved".into()))?;
-    Ok(json!({"brick": brick, "start": start}))
+    Ok(json!({"brick": i, "start": start}))
 }
 
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
@@ -257,6 +245,21 @@ mod tests {
         assert_eq!(s.project.bricks.iter().map(|b| b.start).collect::<Vec<_>>(), [768, 768]);
         run(&mut s, "playlist.removeBricks", json!({"bricks": [0]}));
         assert_eq!(s.project.bricks.iter().map(|b| b.start).collect::<Vec<_>>(), [768]);
+        assert!((*s.project).clone().sanitise().is_empty());
+    }
+
+    #[test]
+    fn a_brick_keeps_its_stacking_order_when_added_or_moved() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 0}));
+        run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 768}));
+        // A later brick paints above an earlier one even when it starts before it.
+        run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 384}));
+        assert_eq!(s.project.bricks.iter().map(|b| b.start).collect::<Vec<_>>(), [0, 768, 384]);
+        // Moving a brick keeps its place in the stacking order, as moving a clip does.
+        let moved = run(&mut s, "playlist.moveBrick", json!({"brick": 0, "start": 1536}));
+        assert_eq!(moved["brick"], 0);
+        assert_eq!(s.project.bricks.iter().map(|b| b.start).collect::<Vec<_>>(), [1536, 768, 384]);
         assert!((*s.project).clone().sanitise().is_empty());
     }
 

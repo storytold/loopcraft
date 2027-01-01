@@ -111,7 +111,6 @@ pub(crate) fn relist(s: &mut Session, order: &[usize]) {
     }
     for bricks in project.brick_lists() {
         bricks.retain_mut(|brick| now(brick.pattern).map(|to| brick.pattern = to).is_some());
-        bricks.sort_by_key(|brick| (brick.pattern, brick.start));
     }
     // The picker's picks are places, which now hold other patterns (even identical ones).
     s.view.arrange.pattern_picks = None;
@@ -291,7 +290,8 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.project.bricks.iter().map(|brick| brick.pattern).collect::<Vec<_>>(), [0, 1]);
         run(&mut s, "pattern.move", json!({"pattern": 0, "to": 1}));
-        assert_eq!(s.project.bricks.iter().map(|brick| brick.pattern).collect::<Vec<_>>(), [0, 1]);
+        // The brick order is the stacking order, so renumbering patterns does not reorder it.
+        assert_eq!(s.project.bricks.iter().map(|brick| brick.pattern).collect::<Vec<_>>(), [1, 0]);
         assert!((*s.project).clone().sanitise().is_empty());
     }
 

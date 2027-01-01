@@ -1519,7 +1519,6 @@ fn remap_clips(project: &mut Project, map: impl Fn(usize) -> usize) {
         for brick in bricks.iter_mut() {
             brick.pattern = map(brick.pattern);
         }
-        bricks.sort_by_key(|brick| (brick.pattern, brick.start));
     }
 }
 

@@ -437,10 +437,6 @@ impl Project {
         for brick in &mut self.bricks {
             r.tick(&mut brick.start, 0, "a pattern brick's position out of its range was brought into it");
         }
-        if !self.bricks.is_sorted_by_key(|brick| (brick.pattern, brick.start)) {
-            self.bricks.sort_by_key(|brick| (brick.pattern, brick.start));
-            r.say("pattern bricks out of order were sorted", 1);
-        }
         for marker in &mut self.markers {
             r.tick(&mut marker.tick, 0, "a marker past the end of time was moved to it");
             if marker.kind == MarkerKind::Jump {

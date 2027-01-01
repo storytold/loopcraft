@@ -3,17 +3,20 @@
 //! instance of that pattern on the playlist's snap grid; the Draw, Paint, Delete and Mute tools act
 //! on it as they do on clips, except that a brick stays in its own row and keeps its whole length.
 
+use craft::behavior::divider::{Give, Segment, resize};
 use craft::time::{Tick, TimeRange};
+use craft::timeline::ui::stack::TrackSizes;
 use craft::timeline::{SnapTargets, TimeDivisions, TimeView, snap_floor};
 use craft::ui::primitives::{GridInk, GridLines, grid_lines};
 use craft::ui::runtime::{env::Env, measure};
-use egui::{Align2, Color32, FontId, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use craft::ui::style::{Flags, State, StateMix, StateSet, resize_line_look};
+use egui::{Align2, Color32, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use loopcraft_engine::views::{Snap, Tool};
 use loopcraft_project::{Bars, MAX_TICK, Project};
 use serde_json::{Value, json};
 
 use super::open_pattern;
-use crate::{LoopcraftApp, grid};
+use crate::{LoopcraftApp, grid, widgets};
 
 /// The drag one press runs in the bricks area, from press to release.
 #[derive(Clone, Copy, Debug)]
@@ -22,6 +25,8 @@ pub(crate) struct Drag {
     pattern: usize,
     /// The brick being moved, or the start the brush laid its first brick at.
     start: u32,
+    /// The brick the press caught (only Move uses it).
+    brick: usize,
     gesture: u64,
 }
 
@@ -33,7 +38,6 @@ enum Mode {
         step: u32,
         last: i64,
     },
-    Erase,
     Mute {
         on: Option<bool>,
     },
@@ -59,6 +63,7 @@ fn brick_at(project: &Project, pattern: usize, view: &TimeView, left: f32, x: f3
         .bricks
         .iter()
         .enumerate()
+        .rev()
         .find(|(i, brick)| {
             brick.pattern == pattern && {
                 let start = view.x_of(grid::at(brick.start), left);
@@ -67,6 +72,22 @@ fn brick_at(project: &Project, pattern: usize, view: &TimeView, left: f32, x: f3
             }
         })
         .map(|(i, _)| i)
+}
+
+/// The screen rectangles of the bricks in the project's stacking order, for a sweep.
+fn brick_rects(project: &Project, view: &TimeView, left: f32, rect: Rect, scroll: f32, row_h: f32, lane: Rect) -> Vec<Rect> {
+    project
+        .bricks
+        .iter()
+        .enumerate()
+        .map(|(i, brick)| {
+            let y = rect.top() + brick.pattern as f32 * row_h - scroll;
+            let x0 = view.x_of(grid::at(brick.start), left);
+            let x1 = view.x_of(grid::at(project.brick_end(i)), left);
+            let shown = Rect::from_x_y_ranges(x0.max(lane.left())..=x1.min(lane.right()), (y + 2.0)..=(y + row_h - 2.0)).intersect(lane);
+            if shown.width() > 0.5 { shown } else { Rect::NOTHING }
+        })
+        .collect()
 }
 
 fn row_at(y: f32, top: f32, scroll: f32, row_h: f32, rows: usize) -> Option<usize> {
@@ -97,6 +118,7 @@ pub(super) fn show(
     snap: Snap,
     ppt: f32,
     targets: &SnapTargets,
+    total_height: f32,
     divisions: &dyn TimeDivisions,
 ) {
     let env = Env::of(ui);
@@ -114,14 +136,75 @@ pub(super) fn show(
     let loop_fill = accent.gamma_multiply(0.12);
     let select_fill = ink.gamma_multiply(0.08);
 
+    let handle_h = tokens.size.hit.target;
+    let least_tracks = TrackSizes::of(tokens).least * 2.0;
+    let least_bricks = handle_h + row_h * 2.0;
+    let most_bricks = (total_height - least_tracks).max(least_bricks);
+    let default_height = handle_h + row_h * 5.0;
+    let chosen_height = app.playlist.bricks_height.unwrap_or(default_height).clamp(least_bricks, most_bricks);
+
     // Craft measures a container's footer before its real pass. Reserve the room in both, but only
     // claim the widget in the real pass: an interactive ID seen twice in one pass draws egui's ID-clash
     // warning over the area whenever the layout changes (enabling the bricks or restoring the window).
-    let (id, rect) = ui.allocate_space(vec2(ui.available_width(), (row_h * 5.0).max(72.0)));
+    let (id, area) = ui.allocate_space(vec2(ui.available_width(), chosen_height));
     if !measure::effect(ui.ctx(), "playlist::bricks") {
         return;
     }
+    let handle_rect = Rect::from_min_max(area.left_top(), pos2(area.right(), area.top() + handle_h));
+    let rect = Rect::from_min_max(pos2(area.left(), area.top() + handle_h), area.max);
     let response = ui.interact(rect, id, Sense::click_and_drag());
+    let handle = ui.interact(handle_rect, ui.scope_id().with("playlist.patternBricks.resize"), Sense::click_and_drag());
+    handle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Splitter, true, "Resize pattern bricks"));
+    let adjust = |delta: f32| {
+        if delta == 0.0 {
+            return None;
+        }
+        let track = (total_height - chosen_height).max(least_tracks);
+        let row = [Segment::new(track, least_tracks, f32::INFINITY), Segment::new(chosen_height, least_bricks, f32::INFINITY)];
+        resize(&row, 0, track + delta, Give::Pair).get(1).map(|height| height.clamp(least_bricks, most_bricks))
+    };
+    if handle.dragged() {
+        if let Some(height) = adjust(handle.drag_delta().y) {
+            app.playlist.bricks_height = Some(height);
+        }
+    }
+    if handle.has_focus() {
+        let step = ui.input(|i| {
+            let (up, down) = (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown));
+            if up == down {
+                0.0
+            } else if down {
+                row_h
+            } else {
+                -row_h
+            }
+        });
+        if let Some(height) = adjust(step) {
+            app.playlist.bricks_height = Some(height);
+        }
+    }
+    if handle.clicked() || handle.dragged() {
+        handle.request_focus();
+    }
+    if handle.hovered() || handle.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    let resize_look = resize_line_look(tokens);
+    let handle_state = StateSet::new(
+        State::Rest,
+        Flags::empty(),
+        StateMix::new(if handle.hovered() || handle.dragged() { 1.0 } else { 0.0 }, if handle.dragged() { 1.0 } else { 0.0 }, 0.0),
+    );
+    let (handle_width, handle_color) = if handle.hovered() || handle.dragged() {
+        (handle_state.resolve(&resize_look.width), handle_state.resolve(&resize_look.line).egui())
+    } else if handle.has_focus() {
+        (resize_look.focus_width, resize_look.focus.egui())
+    } else {
+        (handle_state.resolve(&resize_look.width), handle_state.resolve(&resize_look.line).egui())
+    };
+    let painter = ui.painter().with_clip_rect(area);
+    painter.rect_filled(area, 0.0, panel_bg);
+    painter.line_segment([pos2(area.left(), area.top()), pos2(area.right(), area.top())], Stroke::new(handle_width, handle_color));
     if rect.width() <= header || rect.height() <= row_h * 0.5 {
         return;
     }
@@ -129,8 +212,8 @@ pub(super) fn show(
     let left = rect.left() + header;
     let lane = Rect::from_min_max(pos2(left, rect.top()), rect.max);
     let rows = project.patterns.len();
-    let total = rows as f32 * row_h;
-    let max_scroll = (total - rect.height()).max(0.0);
+    let content = rows as f32 * row_h;
+    let max_scroll = (content - rect.height()).max(0.0);
     let mut scroll = app.playlist.bricks_scroll.clamp(0.0, max_scroll);
     if response.hovered() {
         let wheel = ui.input(|i| i.smooth_scroll_delta.y);
@@ -141,8 +224,6 @@ pub(super) fn show(
     }
     app.playlist.bricks_scroll = scroll;
 
-    let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, 0.0, panel_bg);
     painter.rect_filled(lane, 0.0, lane_bg);
     // The loop region and time selection, as under the clip tracks above.
     let bands = app
@@ -209,7 +290,7 @@ pub(super) fn show(
         let Some(pattern) = project.patterns.get(row) else { continue };
         let [r, g, b] = pattern.color;
         let fill = Color32::from_rgb(r, g, b);
-        let mut drawn = Vec::new();
+        // The project's order is the stacking order: a later brick paints over an earlier one.
         for (i, brick) in project.bricks.iter().enumerate().filter(|(_, brick)| brick.pattern == row) {
             let (x0, x1) = (view.x_of(grid::at(brick.start), left), view.x_of(grid::at(project.brick_end(i)), left));
             let shown = Rect::from_x_y_ranges(x0.max(lane.left())..=x1.min(lane.right()), (y + 2.0)..=(y + row_h - 2.0));
@@ -217,13 +298,8 @@ pub(super) fn show(
                 continue;
             }
             painter.rect_filled(shown, 2.0, if brick.muted { fill.gamma_multiply(0.35) } else { fill });
-            drawn.push((shown, brick.muted));
-        }
-        // All of the row's borders go over all of its fills: an overlapping brick then still shows
-        // every start and end, instead of its fill hiding the border of the brick beneath it.
-        for (shown, muted) in drawn {
             painter.rect_stroke(shown, 2.0, Stroke::new(tokens.stroke.medium, border), StrokeKind::Inside);
-            if muted {
+            if brick.muted {
                 let at = pos2(shown.center().x, shown.center().y);
                 painter.text(at, Align2::CENTER_CENTER, "M", FontId::proportional(row_h * 0.55), muted_ink);
             }
@@ -241,22 +317,46 @@ pub(super) fn show(
     // right button always deletes, in every row, as it does on clips.
     let pointer = response.interact_pointer_pos();
     let primary = ui.input(|i| i.pointer.button_pressed(PointerButton::Primary));
-    let secondary = ui.input(|i| i.pointer.button_pressed(PointerButton::Secondary));
     let primary_down = ui.input(|i| i.pointer.button_down(PointerButton::Primary));
-    let secondary_down = ui.input(|i| i.pointer.button_down(PointerButton::Secondary));
-    if !primary_down && !secondary_down {
+    if !primary_down {
         app.playlist.brick_drag = None;
+    }
+    // Erasing reuses the clips' sweep: a secondary click removes the topmost brick, while a drag
+    // (or Delete's primary button) sweeps the bricks its path crosses, under one gesture key.
+    let mut lane_response = response.clone();
+    lane_response.interact_rect = lane;
+    let erase_buttons: &[PointerButton] = if tool == Tool::Delete { &[PointerButton::Secondary, PointerButton::Primary] } else { &[PointerButton::Secondary] };
+    for press in widgets::Sweep::presses_on(ui, &lane_response, erase_buttons) {
+        app.playlist.brick_gesture = app.playlist.brick_gesture.wrapping_add(1);
+        let key = format!("bricks-erase-{}", app.playlist.brick_gesture);
+        app.playlist.brick_sweep.press(ui, press, key);
+    }
+    let (sweeps, clicked, right) = app.playlist.brick_sweep.take(ui, &lane_response, app.gesture_escape);
+    for sweep in sweeps {
+        let rects = brick_rects(&app.session.project, view, left, rect, scroll, row_h, lane);
+        let gone = widgets::swept_over(ui.ctx(), response.layer_id, &sweep.path, &rects);
+        if !gone.is_empty() {
+            let _ = app.exec("playlist.removeBricks", drag_params(json!({"bricks": gone}), &sweep.key));
+        }
+    }
+    let erase_click = |app: &mut LoopcraftApp, at: Pos2| {
+        let Some(row) = row_at(at.y, rect.top(), scroll, row_h, rows) else { return };
+        let Some(index) = brick_at(&app.session.project, row, view, left, at.x) else { return };
+        let _ = app.exec("playlist.removeBricks", json!({"bricks": [index]}));
+    };
+    if let Some(at) = right {
+        erase_click(app, at);
+    }
+    if tool == Tool::Delete
+        && let Some(at) = clicked
+    {
+        erase_click(app, at);
     }
     let token = |gesture: u64| format!("playlist.bricks-{gesture}");
     if let Some(pos) = pointer.filter(|pos| rect.contains(*pos)) {
         let in_lane = pos.x >= left;
         let row = row_at(pos.y, rect.top(), scroll, row_h, rows);
-        if secondary && in_lane {
-            app.playlist.brick_gesture = app.playlist.brick_gesture.wrapping_add(1);
-            let gesture = app.playlist.brick_gesture;
-            app.playlist.brick_drag = Some(Drag { mode: Mode::Erase, pattern: row.unwrap_or(0), start: 0, gesture });
-            erase_at(app, project, view, left, pos, row, Some(&token(gesture)));
-        } else if primary && in_lane {
+        if primary && in_lane {
             let Some(row) = row else { return };
             match tool {
                 Tool::Draw | Tool::Paint => {
@@ -264,7 +364,7 @@ pub(super) fn show(
                         app.playlist.brick_gesture = app.playlist.brick_gesture.wrapping_add(1);
                         let gesture = app.playlist.brick_gesture;
                         let Some(brick) = project.bricks.get(index) else { return };
-                        app.playlist.brick_drag = Some(Drag { mode: Mode::Move, pattern: row, start: brick.start, gesture });
+                        app.playlist.brick_drag = Some(Drag { mode: Mode::Move, pattern: row, start: brick.start, brick: index, gesture });
                         let _ = app.exec("pattern.select", json!({"pattern": row}));
                     } else {
                         // Place on the leftmost grid line, as a clip lane does on the same targets.
@@ -273,19 +373,14 @@ pub(super) fn show(
                         let gesture = app.playlist.brick_gesture;
                         let mode = if tool == Tool::Paint { Mode::Paint { step: project.pattern_len(row).max(1), last: 0 } } else { Mode::Move };
                         let _ = app.exec("playlist.addBrick", drag_params(json!({"pattern": row, "start": start, "zoom": ppt}), &token(gesture)));
-                        app.playlist.brick_drag = Some(Drag { mode, pattern: row, start, gesture });
+                        app.playlist.brick_drag = Some(Drag { mode, pattern: row, start, brick: 0, gesture });
                     }
                 }
-                Tool::Delete => {
-                    app.playlist.brick_gesture = app.playlist.brick_gesture.wrapping_add(1);
-                    let gesture = app.playlist.brick_gesture;
-                    app.playlist.brick_drag = Some(Drag { mode: Mode::Erase, pattern: row, start: 0, gesture });
-                    erase_at(app, project, view, left, pos, Some(row), Some(&token(gesture)));
-                }
+                Tool::Delete => {}
                 Tool::Mute => {
                     app.playlist.brick_gesture = app.playlist.brick_gesture.wrapping_add(1);
                     let gesture = app.playlist.brick_gesture;
-                    app.playlist.brick_drag = Some(Drag { mode: Mode::Mute { on: None }, pattern: row, start: 0, gesture });
+                    app.playlist.brick_drag = Some(Drag { mode: Mode::Mute { on: None }, pattern: row, start: 0, brick: 0, gesture });
                     mute_at(app, project, view, left, pos, row, None, Some(&token(gesture)));
                 }
                 Tool::Select | Tool::Slice => {
@@ -295,17 +390,16 @@ pub(super) fn show(
         }
     }
     if let Some(drag) = app.playlist.brick_drag {
-        let live = if drag.gesture == app.playlist.brick_gesture { primary_down || secondary_down } else { false };
+        let live = if drag.gesture == app.playlist.brick_gesture { primary_down } else { false };
         if live {
             if let Some(pos) = pointer {
                 let x = pos.x.clamp(lane.left(), lane.right());
                 match drag.mode {
                     Mode::Move => {
                         let target = snap_line(bars, snap, ppt, view_tick(view, left, x));
-                        if target != drag.start
-                            && let Some((i, _)) = project.bricks.iter().enumerate().find(|(_, b)| b.pattern == drag.pattern && b.start == drag.start)
-                        {
-                            let out = app.exec("playlist.moveBrick", drag_params(json!({"brick": i, "start": target, "zoom": ppt}), &token(drag.gesture)));
+                        if target != drag.start && project.bricks.get(drag.brick).is_some_and(|b| b.pattern == drag.pattern && b.start == drag.start) {
+                            let out =
+                                app.exec("playlist.moveBrick", drag_params(json!({"brick": drag.brick, "start": target, "zoom": ppt}), &token(drag.gesture)));
                             if let Some(start) = parse(out, "start")
                                 && let Some(drag) = app.playlist.brick_drag.as_mut()
                             {
@@ -326,10 +420,6 @@ pub(super) fn show(
                         {
                             *held_last = last;
                         }
-                    }
-                    Mode::Erase => {
-                        let row = row_at(pos.y, rect.top(), scroll, row_h, rows);
-                        erase_at(app, project, view, left, pos, row, Some(&token(drag.gesture)));
                     }
                     Mode::Mute { on } => {
                         if let Some(row) = row_at(pos.y, rect.top(), scroll, row_h, rows) {
@@ -366,13 +456,6 @@ fn view_tick(view: &TimeView, left: f32, x: f32) -> Tick {
     view.time_at(x, left)
 }
 
-fn erase_at(app: &mut LoopcraftApp, project: &Project, view: &TimeView, left: f32, pos: Pos2, row: Option<usize>, token: Option<&str>) {
-    let Some(row) = row else { return };
-    let Some(index) = brick_at(project, row, view, left, pos.x) else { return };
-    let params = token.map_or_else(|| json!({"bricks": [index]}), |token| drag_params(json!({"bricks": [index]}), token));
-    let _ = app.exec("playlist.removeBricks", params);
-}
-
 fn mute_at(app: &mut LoopcraftApp, project: &Project, view: &TimeView, left: f32, pos: Pos2, row: usize, on: Option<bool>, token: Option<&str>) {
     let Some(index) = brick_at(project, row, view, left, pos.x) else { return };
     let Some(brick) = project.bricks.get(index) else { return };
@@ -397,5 +480,16 @@ mod tests {
         let mut last = 0;
         assert_eq!(paint_starts(&project, 0, 0, step, &mut last, 2), [step * 2]);
         assert_eq!(last, 2);
+    }
+
+    #[test]
+    fn the_last_brick_in_the_stacking_order_is_the_one_under_the_pointer() {
+        let mut project = Project::default();
+        project.patterns[0].bars = 2;
+        project.bricks.push(PatternBrick { pattern: 0, start: 0, muted: false });
+        project.bricks.push(PatternBrick { pattern: 0, start: 384, muted: false });
+        let view = TimeView::new(Tick::ZERO, 100.0);
+        // Tick 500 lies in both overlapping bricks; the later one receives the click.
+        assert_eq!(brick_at(&project, 0, &view, 0.0, view.x_of(grid::at(500), 0.0)), Some(1));
     }
 }
