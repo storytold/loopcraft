@@ -185,9 +185,10 @@ buffer to reach playback. The two times can differ by several buffers. If the dr
 supplies no playback time, the delay reads **unavailable**.
 
 For more responsive playing, lower **Buffer size** one step and play a demanding part of
-the song. Watch **Underruns**, the number the driver has reported since the output opened.
-If the count climbs or you hear clicks, go back up a step. Reopening the output resets
-the count. **Recording offset** changes where a take lands. It cannot speed up playback.
+the song. **Underruns** counts playback interruptions reported since the output opened.
+It reads **unavailable** when the driver cannot report them. If the count climbs or you
+hear clicks, go back up a step. Reopening the output resets the count. **Recording offset**
+changes where a take lands. It cannot speed up playback.
 
 What you hear is a little behind the song, and what you play reaches LoopCraft a little later
 again. LoopCraft moves every take earlier by the sum: the output's latency and the input's as the
@@ -202,12 +203,13 @@ find the rest:
    to a line input on the interface and select that input under **Input channels**.
 2. Stop the song and press **Measure round trip**. LoopCraft plays a short sweep and listens for it,
    then looks for it in what it heard; the key reads **Measuring…** until it is done.
-3. Compare **Measured** with **Estimated**. The estimate includes device timing and the master
-   effects' delay. Choose **Set offset to …** to apply the difference to future takes.
+3. Compare **Measured** with **Estimated**. LoopCraft saves the device timing and master
+   effects' delay when capture ends. Choose **Set offset to …** to apply the difference to future takes.
    Both times stay visible beside **Offset applied**. Choose **Restore** to return to your
    previous offset. A failed measurement leaves **Restore** available. A new result, a manual
-   offset change or a change of audio device clears it. If the difference exceeds the 500 ms
-   offset limit, check the routing and measure again.
+   offset change or a change of audio device clears it. Measure again if the system moves
+   playback to another device. If the difference exceeds the 500 ms offset limit, check
+   the routing and measure again.
 
 Measure two or three times: results can differ by up to a buffer, as where in a buffer recording
 begins differs from take to take. A take begun by **Start on input** is not moved: its first sound

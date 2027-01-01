@@ -886,8 +886,9 @@ fn opened(app: &mut LoopcraftApp, ui: &mut Ui) {
                 line.show(ui);
             }
             if let Some(stats) = diagnostics {
-                let line = Text::new(format!("Driver output delay {}    Underruns {}", device_delay(stats.delay), stats.underruns));
-                let line = if stats.underruns > 0 { line.tone(Tone::Warn) } else { line };
+                let count = stats.underruns.map_or_else(|| "unavailable".to_owned(), |n| n.to_string());
+                let line = Text::new(format!("Driver output delay {}    Underruns {count}", device_delay(stats.delay)));
+                let line = if stats.underruns.is_some_and(|n| n > 0) { line.tone(Tone::Warn) } else { line };
                 line.show(ui);
             }
             if !input.is_empty() {
@@ -1827,12 +1828,16 @@ mod tests {
         });
         rig.run("options.audio", json!({}));
         rig.h.get_by_label_contains("Driver output delay unavailable");
+        rig.h.get_by_label_contains("Underruns unavailable");
         let openings = rig.app().settings.outputs;
-        current.set(OutputDiagnostics { delay: Some(Latency { frames: 720, rate: 48000 }), underruns: 3 });
+        current.set(OutputDiagnostics { delay: None, underruns: Some(0) });
+        rig.frames(12);
+        rig.h.get_by_label_contains("Underruns 0");
+        current.set(OutputDiagnostics { delay: Some(Latency { frames: 720, rate: 48000 }), underruns: Some(3) });
         rig.frames(12);
         rig.h.get_by_label_contains("Driver output delay 15.0 ms");
         rig.h.get_by_label_contains("Underruns 3");
-        current.set(OutputDiagnostics { delay: Some(Latency { frames: 1, rate: 48000 }), underruns: 3 });
+        current.set(OutputDiagnostics { delay: Some(Latency { frames: 1, rate: 48000 }), underruns: Some(3) });
         rig.frames(12);
         rig.h.get_by_label_contains("Driver output delay <0.1 ms");
         assert_eq!(rig.app().settings.outputs, openings);

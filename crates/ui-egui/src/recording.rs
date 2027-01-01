@@ -93,9 +93,9 @@ pub(crate) struct State {
     pub whole: bool,
     /// The measurement in progress listens until then, then looks for its sweep in what was heard
     /// on a thread of its own (a cross-correlation of a second of sound is a hitch where it is
-    /// drawn). The worker returns seconds. Keep the result until the route changes.
+    /// drawn). Keep the result until the route changes.
     pub measuring: Option<f64>,
-    pub analysis: Option<std::thread::JoinHandle<Result<f64, String>>>,
+    pub analysis: Option<std::thread::JoinHandle<Result<RoundTrip, String>>>,
     /// The frame that started the analysis, and the frame now (passes a frame reruns share one).
     analysing_since: u64,
     pub frame: u64,
@@ -269,10 +269,10 @@ impl LoopcraftApp {
                 if self.rec.measured_channel.is_none() {
                     return Err("The audio settings changed. Measure the round trip again.".into());
                 }
-                let seconds = result?;
+                let trip = result?;
                 // A rejected or failed retry must leave the previous correction reversible.
                 self.rec.applied = None;
-                Ok(RoundTrip { measured_ms: seconds * 1000.0, estimated_ms: reported(self) * 1000.0 })
+                Ok(trip)
             });
         }
         if !self.rec.measuring.is_some_and(|until| self.now >= until) || self.recorder.as_ref().is_some_and(|input| !input.measurement_ready()) {
@@ -280,9 +280,13 @@ impl LoopcraftApp {
         }
         self.rec.measuring = None;
         let Some(recorder) = self.recorder.as_mut() else { return };
-        // (The file the take went to goes as soon as it is read.)
-        let (heard, channel) = (recorder.stop().and_then(|mut file| file.read().map_err(|e| e.to_string())), prefs::stored().input_channel as usize);
+        let take = recorder.stop();
         self.rec.input = recorder.input();
+        // A later callback can report a different delay while the file
+        // is read or the analysis runs. Use the timing of this capture.
+        let estimated_ms = reported(self) * 1000.;
+        let channel = prefs::stored().input_channel as usize;
+        let heard = take.and_then(|mut file| file.read().map_err(|e| e.to_string()));
         let find = move || {
             heard.and_then(|audio| {
                 let (rate, audio) = (audio.sample_rate, chosen(audio, channel, false, true));
@@ -291,7 +295,8 @@ impl LoopcraftApp {
                     .first()
                     .and_then(|heard| loopcraft_dsp::delay_of(&loopcraft_dsp::sweep(rate), heard, (f64::from(rate) * MAX_ROUND_TRIP_SECS) as usize));
                 let nothing = "Nothing heard. Join output and input with a cable, or hold the microphone to the speaker.";
-                found.map(|frames| frames as f64 / f64::from(rate.max(1))).ok_or_else(|| nothing.to_string())
+                let frames = found.ok_or_else(|| nothing.to_string())?;
+                Ok(RoundTrip { measured_ms: frames as f64 * 1000. / f64::from(rate.max(1)), estimated_ms })
             })
         };
         match std::thread::Builder::new().name("lc-round-trip".into()).spawn(find) {
@@ -333,6 +338,7 @@ mod tests {
         ring: Option<Arc<MonitorRing>>,
         /// The output came back by itself, and has not said so yet.
         back: bool,
+        extra_delay: u32,
     }
 
     #[derive(Clone, Default)]
@@ -400,7 +406,7 @@ mod tests {
         }
 
         fn latency(&self) -> Option<Latency> {
-            Some(Latency { frames: OUT, rate: RATE })
+            Some(Latency { frames: OUT + self.0.0.borrow().extra_delay, rate: RATE })
         }
     }
 
@@ -860,6 +866,52 @@ mod tests {
         rig.click("settings.audio.restoreOffset");
         assert_eq!(rig.app().session.prefs().record_offset_ms, -2.5);
         assert!(rig.has("settings.audio.useMeasured"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sweep_uses_the_driver_estimate_at_capture_end_even_if_analysis_takes_longer() {
+        let (mut rig, input, dir) = rig("estimate-at-stop");
+        rig.run("options.audio", json!({}));
+        return_sweep(&input, 1000, 1);
+        rig.click("settings.audio.measure");
+        for _ in 0..1000 {
+            if rig.app().rec.analysis.is_some() {
+                break;
+            }
+            rig.frames(1);
+        }
+        assert!(rig.app().rec.analysis.is_some());
+        let expected = reported(rig.app()) * 1000.;
+        input.0.borrow_mut().extra_delay = RATE / 10;
+        let found = measured(&mut rig).unwrap() * 1000.;
+        rig.frames(2);
+        assert_eq!(rig.app().rec.round_trip().unwrap().estimated_ms, expected);
+        rig.click("settings.audio.useMeasured");
+        assert!((rig.app().session.prefs().record_offset_ms - (found - expected)).abs() < 0.1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_output_route_clears_the_offer_and_the_restore_action() {
+        let (mut rig, input, dir) = rig("route-changed");
+        rig.run("options.audio", json!({}));
+        for apply in [false, true] {
+            return_sweep(&input, 1000, 1);
+            rig.click("settings.audio.measure");
+            measured(&mut rig).unwrap();
+            rig.frames(2);
+            assert!(rig.has("settings.audio.useMeasured"));
+            if apply {
+                rig.click("settings.audio.useMeasured");
+                rig.frames(2);
+                assert!(rig.has("settings.audio.restoreOffset"));
+            }
+            input.0.borrow_mut().back = true;
+            rig.frames(2);
+            assert!(rig.app().rec.round_trip().is_none());
+            assert!(!rig.has("settings.audio.useMeasured") && !rig.has("settings.audio.restoreOffset"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

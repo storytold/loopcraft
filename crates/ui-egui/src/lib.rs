@@ -180,8 +180,8 @@ fn heard(mut audio: loopcraft_dsp::AudioBuffer) -> loopcraft_dsp::AudioBuffer {
 pub struct OutputDiagnostics {
     /// From the callback to playback of its first frame, when the driver reports it.
     pub delay: Option<Latency>,
-    /// Buffer underruns reported since this stream opened.
-    pub underruns: u32,
+    /// Buffer underruns since this stream opened, if the host can count them.
+    pub underruns: Option<u32>,
 }
 
 /// The system's audio devices, supplied by hosts that can choose among them. `apply` opens the
