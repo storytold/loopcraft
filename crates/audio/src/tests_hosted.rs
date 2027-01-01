@@ -1163,6 +1163,34 @@ fn a_scrub_sweep_retriggers_the_same_pitch_in_order_across_audio_blocks() {
 }
 
 #[test]
+fn a_scrub_chord_starts_before_its_arpeggios_and_releases_them_together() {
+    for hosted in [true, false] {
+        let mut p = project();
+        if !hosted {
+            p.channels[0].plugin = Plugin::new(PluginKind::TripleOsc);
+        }
+        p.channels[0].settings.arp = 1.;
+        let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 48000.);
+        let chord = [60, 64, 67].map(|key| Placed { key, vel: 0.4, ..Placed::default() });
+        r.scrub_on(0, &[], chord.iter().enumerate());
+        let mut block = [0.; 128];
+        r.render(&mut block);
+        let plugins = r.pending.iter().filter(|p| p.started).map(|p| p.played);
+        let owners = plugins.chain(r.voices.iter().filter(|v| v.delay == 0).map(|v| v.played));
+        for i in 0..chord.len() {
+            assert!(owners.clone().flatten().any(|k| matches!(k.source, LiveSource::Scrub(index) if index == i)), "chord member {i} missing (hosted {hosted})");
+        }
+        r.stop_scrub();
+        let mut tail = vec![0.; 9600];
+        for _ in 0..20 {
+            r.render(&mut tail);
+        }
+        assert!(r.pending.is_empty() && r.voices.is_empty() && r.waiting.is_empty());
+        assert!(tail.iter().all(|&sample| sample == 0.));
+    }
+}
+
+#[test]
 fn a_dense_scrub_leaves_room_for_every_layer_at_the_destination() {
     let mut p = project();
     let mut layer = p.channels[0].clone();

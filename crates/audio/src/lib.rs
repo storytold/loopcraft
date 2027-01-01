@@ -1524,7 +1524,10 @@ impl Renderer {
                     event.len > 0.
                 });
             }
-            self.play_events(channels, note.seed, at, tps, Some(owner), at != 0);
+            // Start the whole chord before later steps of any one pitch
+            // can fill the plugin queue or steal another pitch's voice.
+            let played = Some(owner);
+            self.play_events(channels, note.seed, at, tps, played, scrub_voice(played));
         }
     }
 
