@@ -1,14 +1,15 @@
 //! The playlist's pattern-bricks area under its clip tracks. It shares the playhead, zoom, loop
 //! region and time selection of the tracks above it. A row is one pattern, and a brick is a whole
-//! instance of that pattern from a bar line; the Draw, Paint, Delete and Mute tools act on it as
-//! they do on clips, except that a brick stays in its own row and keeps its whole length.
+//! instance of that pattern on the playlist's snap grid; the Draw, Paint, Delete and Mute tools act
+//! on it as they do on clips, except that a brick stays in its own row and keeps its whole length.
 
-use craft::time::Tick;
-use craft::timeline::TimeView;
+use craft::time::{Tick, TimeRange};
+use craft::timeline::{TimeDivisions, TimeView};
+use craft::ui::primitives::{GridInk, GridLines, grid_lines};
 use craft::ui::runtime::env::Env;
-use egui::{Align2, Color32, FontId, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use loopcraft_engine::views::Tool;
-use loopcraft_project::{MAX_TICK, Project};
+use egui::{Align2, Color32, FontId, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use loopcraft_engine::views::{Snap, Tool};
+use loopcraft_project::{Bars, MAX_TICK, Project};
 use serde_json::{Value, json};
 
 use super::open_pattern;
@@ -32,9 +33,10 @@ enum Mode {
     Mute { on: Option<bool> },
 }
 
-fn bar(project: &Project, tick: Tick) -> u32 {
-    let tick = grid::app_tick(tick).round().clamp(0.0, MAX_TICK as f32) as u32;
-    project.bars().round(tick)
+fn snap_line(bars: &Bars, snap: Snap, ppt: f32, tick: Tick) -> u32 {
+    let tick = grid::app_tick(tick).round().clamp(0.0, MAX_TICK as f32);
+    let line = super::nearest_line(bars, snap, ppt, tick);
+    if line <= MAX_TICK { line } else { bars.grid_lines(tick as u32, |section| super::playlist_cell(snap, ppt, section)).0 }
 }
 
 fn brick_at(project: &Project, pattern: usize, view: &TimeView, left: f32, x: f32) -> Option<usize> {
@@ -68,7 +70,19 @@ fn drag_params(mut params: Value, token: &str) -> Value {
 
 /// Draws the bricks area and runs its pointer gestures. `header` is the width of the track
 /// headers above, so the two lanes share one time axis and one left edge.
-pub(super) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, view: &TimeView, header: f32, tool: Tool, playhead: Option<Tick>) {
+pub(super) fn show(
+    app: &mut LoopcraftApp,
+    ui: &mut Ui,
+    project: &Project,
+    view: &TimeView,
+    header: f32,
+    tool: Tool,
+    playhead: Option<Tick>,
+    bars: &Bars,
+    snap: Snap,
+    ppt: f32,
+    divisions: &dyn TimeDivisions,
+) {
     let env = Env::of(ui);
     let tokens = &env.tokens;
     let row_h = (tokens.size.control.sm + 4.0).max(16.0);
@@ -83,7 +97,7 @@ pub(super) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, view:
     let loop_fill = accent.gamma_multiply(0.12);
     let select_fill = ink.gamma_multiply(0.08);
 
-    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), (row_h * 5.0).max(72.0)), Sense::click_and_drag());
     if rect.width() <= header || rect.height() <= row_h * 0.5 {
         return;
     }
@@ -103,7 +117,6 @@ pub(super) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, view:
     }
     app.playlist.bricks_scroll = scroll;
 
-    let bars = project.bars();
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 0.0, panel_bg);
     painter.rect_filled(lane, 0.0, lane_bg);
@@ -150,17 +163,22 @@ pub(super) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, view:
         painter.with_clip_rect(head.shrink2(vec2(4.0, 0.0))).galley(name_pos, name, ink);
         painter.line_segment([pos2(head.left(), y + row_h), pos2(head.right(), y + row_h)], Stroke::new(1.0, line));
     }
-    // Bar lines over the rows, at the same ticks the clip grid and ruler count.
+    // The same snap grid the clip lanes draw, from the same divisions and theme.
     painter.line_segment([pos2(left, rect.top()), pos2(left, rect.bottom())], Stroke::new(1.0, line));
-    let start_tick = grid::app_tick(view.time_at(lane.left(), left)).round().clamp(0.0, MAX_TICK as f32) as u32;
-    let end_tick = grid::app_tick(view.time_at(lane.right(), left)).round().clamp(0.0, MAX_TICK as f32) as u32;
-    let (first_bar, last_bar) = (bars.at(start_tick).bar_of(start_tick), bars.at(end_tick).bar_of(end_tick).saturating_add(1));
-    for number in first_bar..=last_bar {
-        let x = view.x_of(grid::at(bars.bar_tick(number)), left);
-        if x >= lane.left() && x <= lane.right() {
-            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, line));
+    let ppp = ui.ctx().pixels_per_point();
+    let mut grid = GridLines::screen(lane, Vec2::ZERO, lane, ppp);
+    let visible = TimeRange::from_bounds(view.time_at(lane.left(), left), view.time_at(lane.right(), left));
+    for grid_line in divisions.lines(visible, view.points_per_second, tokens.space.gap.inline, f32::INFINITY) {
+        let x = view.x_of(grid_line.at, left);
+        if (lane.left()..=lane.right()).contains(&x) {
+            if grid_line.level == 0 {
+                grid.x.major.push(f64::from(x));
+            } else {
+                grid.x.minor.push(f64::from(x));
+            }
         }
     }
+    painter.extend(grid_lines(&tokens, &grid, &GridInk::new(), ppp, lane));
     // Bricks themselves: solid in their pattern's colour, muted dimmed and marked.
     for row in first..shown {
         let y = rect.top() + row as f32 * row_h - scroll;
@@ -220,11 +238,11 @@ pub(super) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, view:
                         app.playlist.brick_drag = Some(Drag { mode: Mode::Move, pattern: row, start: brick.start, gesture });
                         let _ = app.exec("pattern.select", json!({"pattern": row}));
                     } else {
-                        let start = bar(project, view_tick(view, left, pos.x));
+                        let start = snap_line(bars, snap, ppt, view_tick(view, left, pos.x));
                         app.playlist.brick_gesture = app.playlist.brick_gesture.wrapping_add(1);
                         let gesture = app.playlist.brick_gesture;
                         let mode = if tool == Tool::Paint { Mode::Paint } else { Mode::Move };
-                        let _ = app.exec("playlist.addBrick", drag_params(json!({"pattern": row, "start": start}), &token(gesture)));
+                        let _ = app.exec("playlist.addBrick", drag_params(json!({"pattern": row, "start": start, "zoom": ppt}), &token(gesture)));
                         app.playlist.brick_drag = Some(Drag { mode, pattern: row, start, gesture });
                     }
                 }
@@ -253,11 +271,11 @@ pub(super) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, view:
                 let x = pos.x.clamp(lane.left(), lane.right());
                 match drag.mode {
                     Mode::Move => {
-                        let target = bar(project, view_tick(view, left, x));
+                        let target = snap_line(bars, snap, ppt, view_tick(view, left, x));
                         if target != drag.start
                             && let Some((i, _)) = project.bricks.iter().enumerate().find(|(_, b)| b.pattern == drag.pattern && b.start == drag.start)
                         {
-                            let out = app.exec("playlist.moveBrick", drag_params(json!({"brick": i, "start": target}), &token(drag.gesture)));
+                            let out = app.exec("playlist.moveBrick", drag_params(json!({"brick": i, "start": target, "zoom": ppt}), &token(drag.gesture)));
                             if let Some(start) = parse(out, "start")
                                 && let Some(drag) = app.playlist.brick_drag.as_mut()
                             {
@@ -266,9 +284,10 @@ pub(super) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, view:
                         }
                     }
                     Mode::Paint => {
-                        let target = bar(project, view_tick(view, left, x));
+                        let target = snap_line(bars, snap, ppt, view_tick(view, left, x));
                         if target != drag.start {
-                            let _ = app.exec("playlist.addBrick", drag_params(json!({"pattern": drag.pattern, "start": target}), &token(drag.gesture)));
+                            let _ = app
+                                .exec("playlist.addBrick", drag_params(json!({"pattern": drag.pattern, "start": target, "zoom": ppt}), &token(drag.gesture)));
                             if let Some(drag) = app.playlist.brick_drag.as_mut() {
                                 drag.start = target;
                             }

@@ -1,14 +1,15 @@
 //! The playlist's pattern-bricks area: whole instances of a pattern, one row per pattern, on the
-//! same song time line as the clip tracks. A brick starts on a bar line and lasts as long as its
-//! pattern, and bricks of the same pattern may overlap.
+//! same song time line as the clip tracks. A brick starts on the playlist's snap grid and lasts as
+//! long as its pattern, and bricks of the same pattern may overlap.
 
 use std::collections::BTreeMap;
 
-use loopcraft_project::{Clip, ClipSource, MAX_TICK, PatternBrick, Project, Track};
+use loopcraft_project::{Clip, ClipSource, MAX_TICK, PatternBrick, Track};
 use serde_json::{Value, json};
 
 use crate::arrange::MAX_TRACKS;
 use crate::commands::{Command, cmd, flag, index, missing, need_index, tick};
+use crate::views::Snap;
 use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
@@ -17,10 +18,17 @@ pub const COMMANDS: &[Command] = &[
         "Add pattern brick",
         "",
         "",
-        "pattern? (its row; the selected pattern when omitted), start (ticks, snapped to the nearest bar line), muted? (default false)",
+        "pattern? (its row; the selected pattern when omitted), start (ticks, snapped to the playlist's grid), zoom? (points a tick for the Line snap), muted? (default false)",
         add,
     ),
-    cmd("playlist.moveBrick", "Move pattern brick", "", "", "brick (index), start (ticks, snapped to the nearest bar line)", move_brick),
+    cmd(
+        "playlist.moveBrick",
+        "Move pattern brick",
+        "",
+        "",
+        "brick (index), start (ticks, snapped to the playlist's grid), zoom? (points a tick for the Line snap)",
+        move_brick,
+    ),
     cmd("playlist.removeBricks", "Delete pattern bricks", "", "", "bricks (indexes)", remove),
     cmd("playlist.muteBricks", "Mute pattern bricks", "", "", "bricks (indexes), muted? (true or false; toggles when omitted)", mute),
     cmd(
@@ -33,8 +41,23 @@ pub const COMMANDS: &[Command] = &[
     ),
 ];
 
-fn started(project: &Project, requested: u32) -> u32 {
-    project.bars().round(requested.min(MAX_TICK))
+fn snapped(s: &Session, p: &Value, requested: u32) -> Result<u32> {
+    let mode = s.view.arrange.snap.unwrap_or(s.view.snap);
+    let zoom = match p.get("zoom") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(
+            p.get("zoom")
+                .and_then(Value::as_f64)
+                .filter(|zoom| zoom.is_finite() && *zoom > 0.0)
+                .ok_or_else(|| Error::BadParam("'zoom' (points a tick) must be above 0".into()))?,
+        ),
+    };
+    let requested = requested.min(MAX_TICK);
+    let (before, after) = s
+        .project
+        .bars()
+        .grid_lines(requested, |section| mode.cell(zoom.map_or(section.beat, |zoom| Snap::playlist_line(zoom as f32, section)), section.beat, section.len));
+    Ok(if requested - before < after - requested || after > MAX_TICK { before } else { after })
 }
 
 fn listed(s: &Session, p: &Value) -> Result<Vec<usize>> {
@@ -59,7 +82,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(missing("pattern", pattern));
     }
     let requested = tick(p, "start").ok_or_else(|| Error::BadParam("'start' (ticks) is required".into()))?;
-    let start = started(&s.project, requested);
+    let start = snapped(s, p, requested)?;
     let muted = flag(p, "muted")?.unwrap_or(false);
     let project = s.edit();
     if let Some(i) = project.bricks.iter().position(|brick| brick.pattern == pattern && brick.start == start) {
@@ -82,7 +105,7 @@ fn move_brick(s: &mut Session, p: &Value) -> Result<Value> {
     let i = need_index(p, "brick")?;
     let mut brick = s.project.bricks.get(i).cloned().ok_or_else(|| missing("brick", i))?;
     let requested = tick(p, "start").ok_or_else(|| Error::BadParam("'start' (ticks) is required".into()))?;
-    let start = started(&s.project, requested);
+    let start = snapped(s, p, requested)?;
     let project = s.edit();
     brick.start = start;
     let pattern = brick.pattern;
@@ -197,6 +220,18 @@ mod tests {
         let once = std::sync::Arc::clone(&s.project);
         run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 384}));
         assert!(std::sync::Arc::ptr_eq(&once, &s.project));
+    }
+
+    #[test]
+    fn a_brick_follows_the_playlist_grid() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.snap", json!({"snap": "halfbeat"}));
+        assert_eq!(run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 40}))["start"], 48);
+        assert_eq!(run(&mut s, "playlist.moveBrick", json!({"brick": 0, "start": 100}))["start"], 96);
+        // Line follows the playlist zoom, like the clip grid.
+        run(&mut s, "playlist.snap", json!({"snap": null}));
+        let added = run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 1000, "zoom": 1.0}));
+        assert_eq!(added["start"], 996);
     }
 
     #[test]

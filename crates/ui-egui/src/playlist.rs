@@ -912,21 +912,42 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                                     Stack::new().fill_width().show(ui, |ui, _| tempolane::show(app, ui, &project));
                                 });
                             }
-                            // The scope stands inside the view, whose own takes − and = as zoom: the keys the
-                            // tracks' focus holds are the playlist's first.
-                            built_apart(|| Stack::new().sizing(Sizing::Fill).command_scope(SCOPE)).show(ui, |ui, cx| {
                             // Pattern bricks sit under the clip tracks, on the same time axis. They show
                             // whenever the setting asks for them, and while a project still holds any.
-                            if prefs::pattern_bricks() || !project.bricks.is_empty() {
-                                egui::Panel::bottom("playlist.patternBricks")
-                                    .resizable(true)
-                                    .default_size(160.0)
-                                    .min_size(72.0)
-                                    .frame(egui::Frame::NONE)
-                                    .show(ui, |ui| {
-                                        bricks::show(app, ui, &project, &bricks_view, header.extent(), tool, playhead);
+                            let show_bricks = prefs::pattern_bricks() || !project.bricks.is_empty();
+                            let header_extent = header.extent();
+                            let app_cell = RefCell::new(&mut *app);
+                            let bricks_project = Arc::clone(&project);
+                            let bricks_bars = bars.clone();
+                            let bricks_divisions = Arc::clone(&divisions);
+                            let bricks_app = &app_cell;
+                            // The scope stands inside the view, whose own takes − and = as zoom: the keys the
+                            // tracks' focus holds are the playlist's first.
+                            built_apart(|| {
+                                let mut stack = Stack::new().sizing(Sizing::Fill).command_scope(SCOPE);
+                                if show_bricks {
+                                    stack = stack.footer(move |ui, _| {
+                                        let mut app = bricks_app.borrow_mut();
+                                        bricks::show(
+                                            &mut **app,
+                                            ui,
+                                            &bricks_project,
+                                            &bricks_view,
+                                            header_extent,
+                                            tool,
+                                            playhead,
+                                            &bricks_bars,
+                                            snap,
+                                            ppt,
+                                            bricks_divisions.as_ref(),
+                                        );
                                     });
-                            }
+                                }
+                                stack
+                            })
+                            .show(ui, |ui, cx| {
+                            let mut app_guard = app_cell.borrow_mut();
+                            let app = &mut **app_guard;
                             // Let TrackStack choose the rows to build, including any it needs for
                             // focus or measurement. Keep each lane only for this run of the stack
                             // so edits, previews and scrolling always use the current project.
