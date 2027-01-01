@@ -4,10 +4,11 @@
 //! runner (wgpu: WebGPU where available, WebGL2 otherwise), with sound through Web Audio
 //! (`audio`). Build with `trunk build --release` from this directory; see `docs/web.md`.
 //!
-//! Differences from the desktop app, for now: opening and importing work through browser file
-//! choosers and drag-and-drop (projects, zipped loop packages, samples, SoundFonts, MIDI, and
-//! channel/mixer states), while saving/exporting downloads, local folder browsing, and the
-//! control channel (browsers can't listen on sockets) are not supported yet.
+//! Differences from the desktop app, for now: opening and importing projects, zipped loop
+//! packages, samples, SoundFonts, and MIDI work through browser file choosers and drag-and-drop;
+//! channel and mixer state files open through their file choosers only; saving/exporting
+//! downloads, local folder browsing, and the control channel (browsers can't listen on sockets)
+//! are not supported yet.
 //!
 //! URL query flag: `?demo` opens the built-in demo song, like `loopcraft --demo`.
 

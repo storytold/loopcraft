@@ -13,7 +13,7 @@ It is a minimal shell today. What it does and doesn't do:
 | `LoopcraftApp` in a native window | the same `LoopcraftApp` on a `<canvas>` |
 | cpal output stream pulling from the renderer | Web Audio pulling from the same renderer (`src/audio.rs`) |
 | `--demo` | `?demo` in the URL |
-| file dialogs through the host's file service (`craft_host::Files`): open, save, import, export | **partial**: open and import (projects, zipped loop packages, samples, SoundFonts, MIDI, channel/mixer states) work via `BrowserFiles` and drag-and-drop; save/export downloads and folder picking are not yet supported and report an unsupported message |
+| file dialogs through the host's file service (`craft_host::Files`): open, save, import, export | **partial**: open and import (projects, zipped loop packages, samples, SoundFonts, MIDI) work via `BrowserFiles` and drag-and-drop; channel and mixer states open through their file choosers only; save/export downloads and folder picking are not yet supported and report an unsupported message |
 | a project path on the command line | **not yet** |
 | `--control <port>`, MCP | **no**: a browser can't listen on a socket |
 
