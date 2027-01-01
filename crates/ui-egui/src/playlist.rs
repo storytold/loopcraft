@@ -938,7 +938,6 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                             let header_extent = header.extent();
                             let app_cell = RefCell::new(&mut *app);
                             let bricks_project = Arc::clone(&project);
-                            let bricks_bars = bars.clone();
                             let bricks_divisions = Arc::clone(&divisions);
                             let bricks_targets = &targets;
                             let bricks_total = ui.available_height();
@@ -958,8 +957,6 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                                             header_extent,
                                             tool,
                                             playhead,
-                                            &bricks_bars,
-                                            snap,
                                             ppt,
                                             bricks_targets,
                                             bricks_total,

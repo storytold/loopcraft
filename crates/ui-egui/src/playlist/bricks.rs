@@ -6,13 +6,13 @@
 use craft::behavior::divider::{Give, Segment, resize};
 use craft::time::{Tick, TimeRange};
 use craft::timeline::ui::stack::TrackSizes;
-use craft::timeline::{SnapTargets, TimeDivisions, TimeView, snap_floor};
-use craft::ui::primitives::{GridInk, GridLines, grid_lines};
+use craft::timeline::{SnapTargets, TimeDivisions, TimeView, snap_floor, snap_time};
+use craft::ui::primitives::{GridInk, GridLines, StrokeWidth, grid_lines};
 use craft::ui::runtime::{env::Env, measure};
 use craft::ui::style::{Flags, State, StateMix, StateSet, resize_line_look};
-use egui::{Align2, Color32, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
-use loopcraft_engine::views::{Snap, Tool};
-use loopcraft_project::{Bars, MAX_TICK, Project};
+use egui::{Align2, Color32, CornerRadius, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use loopcraft_engine::views::Tool;
+use loopcraft_project::{MAX_TICK, Project};
 use serde_json::{Value, json};
 
 use super::open_pattern;
@@ -32,7 +32,10 @@ pub(crate) struct Drag {
 
 #[derive(Clone, Copy, Debug)]
 enum Mode {
-    Move,
+    /// The tick under the press: a move follows the pointer's travel from where it grabbed.
+    Move {
+        from: Tick,
+    },
     /// A brush stroke: a brick's whole length, and the step from the first brick it last reached.
     Paint {
         step: u32,
@@ -43,12 +46,6 @@ enum Mode {
     },
 }
 
-fn snap_line(bars: &Bars, snap: Snap, ppt: f32, tick: Tick) -> u32 {
-    let tick = grid::app_tick(tick).round().clamp(0.0, MAX_TICK as f32);
-    let line = super::nearest_line(bars, snap, ppt, tick);
-    if line <= MAX_TICK { line } else { bars.grid_lines(tick as u32, |section| super::playlist_cell(snap, ppt, section)).0 }
-}
-
 /// The starts a Paint stroke lays for brick pattern `pattern`: a whole brick length apart from
 /// `origin`, skipping a start that already holds a brick of the same pattern.
 fn paint_starts(project: &Project, pattern: usize, origin: u32, step: u32, last: &mut i64, reached: i64) -> Vec<u32> {
@@ -56,6 +53,12 @@ fn paint_starts(project: &Project, pattern: usize, origin: u32, step: u32, last:
         .into_iter()
         .filter(|start| *start <= MAX_TICK && !project.bricks.iter().any(|brick| brick.pattern == pattern && brick.start == *start))
         .collect()
+}
+
+/// Where a brick dragged from `origin` goes when the pointer has moved from `from` to `now`.
+/// Like a clip drag, it snaps the moved start, not the pointer, so a press does not jump it.
+fn moved_start(targets: &SnapTargets, view: &TimeView, origin: u32, from: Tick, now: Tick, tolerance: f32) -> u32 {
+    super::ticks(snap_time(targets, grid::at(origin) + (now - from), view, tolerance).0)
 }
 
 fn brick_at(project: &Project, pattern: usize, view: &TimeView, left: f32, x: f32) -> Option<usize> {
@@ -95,10 +98,6 @@ fn row_at(y: f32, top: f32, scroll: f32, row_h: f32, rows: usize) -> Option<usiz
     (row >= 0.0 && row < rows as f32).then_some(row as usize)
 }
 
-fn parse(result: Option<Value>, key: &str) -> Option<u32> {
-    result.and_then(|value| value.get(key).and_then(Value::as_u64)).and_then(|n| u32::try_from(n).ok())
-}
-
 fn drag_params(mut params: Value, token: &str) -> Value {
     params["drag"] = json!(token);
     params
@@ -114,8 +113,6 @@ pub(super) fn show(
     header: f32,
     tool: Tool,
     playhead: Option<Tick>,
-    bars: &Bars,
-    snap: Snap,
     ppt: f32,
     targets: &SnapTargets,
     total_height: f32,
@@ -123,6 +120,7 @@ pub(super) fn show(
 ) {
     let env = Env::of(ui);
     let tokens = &env.tokens;
+    let ppp = ui.ctx().pixels_per_point();
     let row_h = (tokens.size.control.sm + 4.0).max(16.0);
     let to_egui = |rgba: craft::theme::Rgba| Color32::from(craft::theme::Srgba::from(rgba));
     let lane_bg = to_egui(tokens.color.surface.lane);
@@ -136,7 +134,10 @@ pub(super) fn show(
     let loop_fill = accent.gamma_multiply(0.12);
     let select_fill = ink.gamma_multiply(0.08);
 
-    let handle_h = tokens.size.hit.target;
+    // The clip lane uses this token as its snap reach and the same hairline stroke as its outline.
+    let snap_reach = tokens.size.hit.target;
+    let brick_edge = StrokeWidth::Hairline.points(tokens, ppp);
+    let handle_h = snap_reach;
     let least_tracks = TrackSizes::of(tokens).least * 2.0;
     let least_bricks = handle_h + row_h * 2.0;
     let most_bricks = (total_height - least_tracks).max(least_bricks);
@@ -270,7 +271,6 @@ pub(super) fn show(
     }
     // The same snap grid the clip lanes draw, from the same divisions and theme.
     painter.line_segment([pos2(left, rect.top()), pos2(left, rect.bottom())], Stroke::new(1.0, line));
-    let ppp = ui.ctx().pixels_per_point();
     let mut grid = GridLines::screen(lane, Vec2::ZERO, lane, ppp);
     let visible = TimeRange::from_bounds(view.time_at(lane.left(), left), view.time_at(lane.right(), left));
     for grid_line in divisions.lines(visible, view.points_per_second, tokens.space.gap.inline, f32::INFINITY) {
@@ -297,8 +297,8 @@ pub(super) fn show(
             if shown.width() <= 0.5 {
                 continue;
             }
-            painter.rect_filled(shown, 2.0, if brick.muted { fill.gamma_multiply(0.35) } else { fill });
-            painter.rect_stroke(shown, 2.0, Stroke::new(tokens.stroke.medium, border), StrokeKind::Inside);
+            painter.rect_filled(shown, CornerRadius::ZERO, if brick.muted { fill.gamma_multiply(0.35) } else { fill });
+            painter.rect_stroke(shown, CornerRadius::ZERO, Stroke::new(brick_edge, border), StrokeKind::Inside);
             if brick.muted {
                 let at = pos2(shown.center().x, shown.center().y);
                 painter.text(at, Align2::CENTER_CENTER, "M", FontId::proportional(row_h * 0.55), muted_ink);
@@ -360,18 +360,19 @@ pub(super) fn show(
             let Some(row) = row else { return };
             match tool {
                 Tool::Draw | Tool::Paint => {
+                    let from = view_tick(view, left, pos.x);
                     if let Some(index) = brick_at(project, row, view, left, pos.x) {
                         app.playlist.brick_gesture = app.playlist.brick_gesture.wrapping_add(1);
                         let gesture = app.playlist.brick_gesture;
                         let Some(brick) = project.bricks.get(index) else { return };
-                        app.playlist.brick_drag = Some(Drag { mode: Mode::Move, pattern: row, start: brick.start, brick: index, gesture });
+                        app.playlist.brick_drag = Some(Drag { mode: Mode::Move { from }, pattern: row, start: brick.start, brick: index, gesture });
                         let _ = app.exec("pattern.select", json!({"pattern": row}));
                     } else {
                         // Place on the leftmost grid line, as a clip lane does on the same targets.
-                        let start = super::ticks(snap_floor(targets, view_tick(view, left, pos.x)));
+                        let start = super::ticks(snap_floor(targets, from));
                         app.playlist.brick_gesture = app.playlist.brick_gesture.wrapping_add(1);
                         let gesture = app.playlist.brick_gesture;
-                        let mode = if tool == Tool::Paint { Mode::Paint { step: project.pattern_len(row).max(1), last: 0 } } else { Mode::Move };
+                        let mode = if tool == Tool::Paint { Mode::Paint { step: project.pattern_len(row).max(1), last: 0 } } else { Mode::Move { from } };
                         let _ = app.exec("playlist.addBrick", drag_params(json!({"pattern": row, "start": start, "zoom": ppt}), &token(gesture)));
                         app.playlist.brick_drag = Some(Drag { mode, pattern: row, start, brick: 0, gesture });
                     }
@@ -395,16 +396,11 @@ pub(super) fn show(
             if let Some(pos) = pointer {
                 let x = pos.x.clamp(lane.left(), lane.right());
                 match drag.mode {
-                    Mode::Move => {
-                        let target = snap_line(bars, snap, ppt, view_tick(view, left, x));
-                        if target != drag.start && project.bricks.get(drag.brick).is_some_and(|b| b.pattern == drag.pattern && b.start == drag.start) {
-                            let out =
+                    Mode::Move { from } => {
+                        let target = moved_start(targets, view, drag.start, from, view_tick(view, left, x), snap_reach);
+                        if project.bricks.get(drag.brick).is_some_and(|b| b.pattern == drag.pattern && b.start != target) {
+                            let _ =
                                 app.exec("playlist.moveBrick", drag_params(json!({"brick": drag.brick, "start": target, "zoom": ppt}), &token(drag.gesture)));
-                            if let Some(start) = parse(out, "start")
-                                && let Some(drag) = app.playlist.brick_drag.as_mut()
-                            {
-                                drag.start = start;
-                            }
                         }
                     }
                     Mode::Paint { step, mut last } => {
@@ -469,7 +465,9 @@ fn mute_at(app: &mut LoopcraftApp, project: &Project, view: &TimeView, left: f32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loopcraft_engine::views::Snap;
     use loopcraft_project::PatternBrick;
+    use std::sync::Arc;
 
     #[test]
     fn a_brush_lays_a_brick_length_apart_and_skips_a_start_that_holds_one() {
@@ -491,5 +489,17 @@ mod tests {
         let view = TimeView::new(Tick::ZERO, 100.0);
         // Tick 500 lies in both overlapping bricks; the later one receives the click.
         assert_eq!(brick_at(&project, 0, &view, 0.0, view.x_of(grid::at(500), 0.0)), Some(1));
+    }
+
+    #[test]
+    fn a_press_does_not_move_a_brick_before_the_pointer_does() {
+        let project = Project::default();
+        let mut targets = SnapTargets::new();
+        targets.grid(Arc::new(grid::MusicGrid::song(&project, Snap::HalfBeat, 1.0)));
+        let view = TimeView::new(Tick::ZERO, 100.0);
+        let start = 288;
+        let from = grid::at(330);
+        assert_eq!(moved_start(&targets, &view, start, from, from, 0.0), start);
+        assert_eq!(moved_start(&targets, &view, start, from, from + grid::at(48), 0.0), start + 48);
     }
 }
