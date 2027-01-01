@@ -260,6 +260,12 @@ fn scrub_with_alt_right_hears_chords_in_both_directions_and_never_erases() {
     h.event(button(chord, false));
     h.run_steps(3);
     assert_eq!(sounding(&h), 0);
+    // A quick tap has no drag to distinguish its release from an eraser click.
+    h.event(egui::Event::ModifiersChanged(Modifiers::ALT));
+    h.event(button(chord, true));
+    h.event(button(chord, false));
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(3);
     assert_eq!(row(&h), before);
     assert_eq!(h.state().session.history().0.len(), steps);
     assert!(!widgets::menu_or_modal_open(&h.ctx));
@@ -308,6 +314,39 @@ fn scrubbing_takes_over_a_held_note_or_edge_without_leaving_a_preview_or_resize(
         let after = notes(&h);
         assert_eq!(after.len(), before.len() + 1);
         assert_eq!(after[..before.len()], before, "the next click must not finish the old drag");
+    }
+}
+
+#[test]
+fn scrubbing_cancels_a_lane_sweep_until_its_button_is_released() {
+    for scrub_first in [false, true] {
+        let mut h = scrub_harness();
+        let before = row(&h);
+        let steps = h.state().session.history().0.len();
+        let lane = rect_of(&h, "piano.lane");
+        let grid = cell(&h, 144., 71);
+        let start = pos2(grid.x, lane.center().y);
+        let end = pos2(cell(&h, 220., 71).x, start.y);
+        hold_through(&mut h, &[start, grid], Modifiers::SHIFT);
+        let right = |pos, pressed| egui::Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::ALT };
+        h.event(egui::Event::ModifiersChanged(Modifiers::ALT));
+        h.event(right(grid, true));
+        h.run_steps(2);
+        assert!(h.state().session.is_scrubbing());
+        h.event(egui::Event::PointerMoved(start));
+        if scrub_first {
+            h.event(right(start, false));
+        }
+        h.run_steps(2);
+        h.event(egui::Event::PointerMoved(end));
+        release(&mut h, end, Modifiers::ALT);
+        if !scrub_first {
+            h.event(right(end, false));
+            h.run_steps(2);
+        }
+        assert_eq!(row(&h), before, "a cancelled sweep changed velocity");
+        assert_eq!(h.state().session.history().0.len(), steps);
+        assert!(!h.state().session.is_scrubbing());
     }
 }
 

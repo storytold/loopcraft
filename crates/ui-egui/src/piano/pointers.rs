@@ -323,7 +323,10 @@ pub(super) fn apply(
         app.piano.stroke = app.piano.stroke.wrapping_add(1);
         app.piano.sweep.press(ui, press, format!("erase:{}", app.piano.stroke));
     }
-    let (sweeps, clicked, right) = app.piano.sweep.take(ui, &resp, app.gesture_escape);
+    // Keep cancelled sweeps until their own button comes up. A scrub
+    // can finish first, and the later release must not become a click.
+    let cancel_sweep = app.gesture_escape || scrubbing;
+    let (sweeps, clicked, right) = app.piano.sweep.take(ui, &resp, cancel_sweep);
     if tool == Tool::Delete || !sweeps.is_empty() || app.piano.sweep.at().is_some() {
         out.erase.clear();
     }
@@ -340,7 +343,7 @@ pub(super) fn apply(
     // deletes only on release, when we know it did not become a sweep.
     let delete = clicked.filter(|_| tool == Tool::Delete && !modifiers.command);
     let mut right_empty = false;
-    if let Some(at) = right.or(delete) {
+    if let Some(at) = right.or(delete).filter(|_| !scrubbing) {
         let live = shown(&app.session.project, pattern, ch.id).map_or(&[][..], Vec::as_slice);
         if let Some(i) = live.iter().rposition(|n| note_rect(n).contains(at)) {
             // Right-click removes the selection. A Delete-tool click takes
@@ -372,8 +375,8 @@ pub(super) fn apply(
         }
     }
     // A sweep's release is no click: only the click `take` tells of edits a single note.
-    let (all_swept, click, _) = app.piano.lane_sweep.take(ui, &resp, app.gesture_escape);
-    if (app.piano.lane_shift && click.is_none()) || !all_swept.is_empty() {
+    let (all_swept, click, _) = app.piano.lane_sweep.take(ui, &resp, cancel_sweep);
+    if scrubbing || (app.piano.lane_shift && click.is_none()) || !all_swept.is_empty() {
         out.level = None;
     }
     // The stretch of `a`..`b` the pointer spent in the lane's height, as the span of x it covered there.
