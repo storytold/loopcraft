@@ -33,6 +33,24 @@ pub struct Played {
     pub porta: bool,
 }
 
+impl Played {
+    /// The same performance controls and random arpeggio seed in playback and audition.
+    pub(crate) fn written(n: &Note, channel: u32) -> Self {
+        Self {
+            key: n.key,
+            vel: n.vel,
+            pan: n.pan,
+            fine: n.fine.clamp(-100.0, 100.0) / 100.0,
+            cutoff: n.cutoff,
+            resonance: n.resonance,
+            release: n.release,
+            len: f64::from(n.len.max(1)),
+            seed: n.start.wrapping_mul(131).wrapping_add(channel),
+            porta: n.porta,
+        }
+    }
+}
+
 /// A key of the chord an arpeggio runs over, with the filter shifts of the note written on it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tone {
