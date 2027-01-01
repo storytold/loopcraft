@@ -136,12 +136,26 @@ fn model(dynamic: &Dynamic) -> MenuBar {
     MenuBar::new(menus)
 }
 
+/// Resolve native system shortcut clashes against the whole keymap, not just menu rows.
+#[cfg(any(target_os = "macos", test))]
+fn native_layout(bar: &MenuBar, name: &str, keymap: &craft::keymap::Keymap) -> craft::menu::Layout {
+    use craft::keymap::{Chord, Key, Mods};
+    use craft::menu::{LayoutOptions, mac_layout};
+    let holder = |chord: &Chord| {
+        keymap.holder(chord).filter(|command| {
+            // The built-in guarded Quit represents file.exit at the system's usual shortcut.
+            command.id != "file.exit" || *chord != Chord::new(Mods::CMD, Key::Q)
+        })
+    };
+    mac_layout(bar, &LayoutOptions::new(name).keys(&holder))
+}
+
 #[cfg(target_os = "macos")]
 mod system {
     use super::*;
     use crate::LoopcraftApp;
     use crate::menus::{Chosen, apply};
-    use craft::menu::{Gate, ItemState, LayoutOptions, NativeMenu, apply_keymap, apply_state, mac, mac_layout};
+    use craft::menu::{Gate, ItemState, NativeMenu, apply_keymap, apply_state, mac};
     use craft::ui::contract::Tracked;
     use craft::ui::runtime::commands::{self, FireSource};
     use craft::ui::runtime::open::{OpenRequest, request_open};
@@ -182,6 +196,7 @@ mod system {
         next_refresh: Instant,
         revision: u64,
         pending: VecDeque<CommandRef>,
+        last_dispatch_frame: Option<u64>,
     }
 
     fn gate(app: &LoopcraftApp, ctx: &Context) -> Gate {
@@ -196,8 +211,8 @@ mod system {
             let raw = model(&Dynamic::read(&app.session));
             let mut model = Tracked::new(raw.clone());
             apply_keymap(&mut model, &app.keymap);
-            let bar = mac::install_with(ctx, &mac_layout(&model, &LayoutOptions::new(name)).bar, mac::MacOptions::default().update_while_open(true))?;
-            Some(Self { bar, name, raw, model, next_refresh: Instant::now(), revision: prefs::revision(), pending: VecDeque::new() })
+            let bar = mac::install_with(ctx, &native_layout(&model, name, &app.keymap).bar, mac::MacOptions::default().update_while_open(true))?;
+            Some(Self { bar, name, raw, model, next_refresh: Instant::now(), revision: prefs::revision(), pending: VecDeque::new(), last_dispatch_frame: None })
         }
 
         /// Built-in Quit gets the close guard even when a minimized window runs no UI pass.
@@ -226,18 +241,24 @@ mod system {
                     ctx.request_repaint();
                 }
             }
-            // Run one choice per pass so a chooser or modal opened by one action can
-            // become active before the next choice is revalidated.
-            if let Some(command) = self.pending.pop_front().filter(|command| gate(app, ctx).allows_command(command)) {
-                run(app, ui, command);
+            // A discarded/repeated UI pass is still the same frame. In particular a
+            // command fired through the runtime may not run until the next before_input.
+            let frame = ctx.cumulative_frame_nr();
+            if self.last_dispatch_frame != Some(frame)
+                && let Some(command) = self.pending.pop_front()
+            {
+                self.last_dispatch_frame = Some(frame);
+                if gate(app, ctx).allows_command(&command) {
+                    run(app, ui, command);
+                }
             }
             if !self.pending.is_empty() {
                 ctx.request_repaint();
             }
             self.bar.set_gate(gate(app, ctx));
-            if let Some(keymap) = commands::keymap(ctx) {
-                apply_keymap(&mut self.model, &keymap);
-            }
+            let current_keymap = commands::keymap(ctx);
+            let keymap = current_keymap.as_deref().unwrap_or(&app.keymap);
+            apply_keymap(&mut self.model, keymap);
             apply_state(&mut self.model, |command| {
                 if command.id.starts_with("loopcraft.menu.") {
                     return ItemState::default();
@@ -250,7 +271,9 @@ mod system {
             });
             let model = &self.model;
             let name = self.name;
-            let _ = self.bar.sync_with(model, || mac_layout(model, &LayoutOptions::new(name)));
+            // Keymap updates for non-menu commands must also invalidate native layout.
+            let key = (model, keymap.shown_builds(), app.generation, revision);
+            let _ = self.bar.sync_with(&key, || native_layout(model, name, keymap));
         }
     }
 
@@ -311,6 +334,17 @@ mod tests {
         {
             assert!(items.iter().any(|it| it.command.id == c.id), "native menu lost {}", c.id);
         }
+    }
+
+    #[test]
+    fn a_non_menu_binding_releases_the_system_close_shortcut() {
+        use craft::keymap::{Binding, Chord, Key, Keymap, Mods, Platform, Policy, Scopes};
+        let mut keymap = Keymap::new(crate::catalog_defs(&[], Platform::Mac), Scopes::new(), Platform::Mac);
+        let chord = Chord::new(Mods::CMD, Key::W);
+        let command = CommandRef::new("transport.play");
+        keymap.assign(&command, Binding::new(chord), Policy::Steal).expect("bind Play");
+        let layout = native_layout(&model(&Dynamic::default()), "LoopCraft", &keymap);
+        assert!(layout.clashes.iter().any(|clash| clash.shortcut == chord && clash.command == command));
     }
 
     #[test]
