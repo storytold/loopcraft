@@ -202,6 +202,814 @@ fn drag_in(h: &mut Harness<'_, LoopcraftApp>, from: Pos2, to: Pos2, steps: usize
     h.run_steps(3);
 }
 
+fn reading(h: &Harness<'_, LoopcraftApp>) -> String {
+    let tree = WindowHost::of(&h.ctx).access_tree_view(egui::ViewportId::ROOT).unwrap();
+    let node = tree.find_key("piano.readout").into_iter().last().expect("on-screen readout");
+    tree.name_of(node).unwrap_or_default().to_owned()
+}
+
+#[test]
+fn roll_readout_tracks_the_sounding_chord_and_the_exact_edited_level_without_reflow() {
+    let mut h = scrub_harness();
+    let tools = rect_of(&h, "piano.tools");
+    let note = rect_of(&h, "piano.note0");
+    let row = row(&h);
+    let (low, high) = (key_name(row[0].key), key_name(row[1].key));
+    wheel(&mut h, note.center(), 1., Modifiers::ALT);
+    let value = reading(&h);
+    let active = &h.state().session;
+    let n = &active.project.patterns[active.pattern].notes[&active.project.channels[active.channel].id][0];
+    assert!(value.contains(&low) && value.contains("Velocity") && value.contains(&format!("{:.0}%", n.vel * 100.)), "{value}");
+    click(&mut h, "piano.tool.scrub");
+    let blank = cell(&h, 125., 69);
+    hold_through(&mut h, &[blank], Modifiers::NONE);
+    let chord = reading(&h);
+    assert!(chord.contains(&low) && chord.contains(&high), "{chord}");
+    h.event(egui::Event::PointerMoved(cell(&h, 205., 69)));
+    h.step();
+    let moved = reading(&h);
+    assert!(!moved.contains(&low) && moved.contains(&high), "{moved}");
+    assert_eq!(rect_of(&h, "piano.tools"), tools);
+    assert_eq!(rect_of(&h, "piano.note0"), note);
+}
+
+#[test]
+fn scrub_with_alt_right_hears_chords_in_both_directions_and_never_erases() {
+    let mut h = scrub_harness();
+    let before = row(&h);
+    let steps = h.state().session.history().0.len();
+    let chord = cell(&h, 128., 71);
+    let single = cell(&h, 228., 74);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: if pressed { Modifiers::ALT } else { Modifiers::NONE },
+    };
+    h.event(egui::Event::PointerMoved(chord));
+    h.event(egui::Event::ModifiersChanged(Modifiers::ALT));
+    h.event(button(chord, true));
+    h.run_steps(3);
+    assert_eq!(sounding(&h), 2);
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    for (pos, count) in [(single, 1), (chord, 2)] {
+        h.event(egui::Event::PointerMoved(pos));
+        h.run_steps(3);
+        assert_eq!(sounding(&h), count);
+    }
+    h.event(button(chord, false));
+    h.run_steps(3);
+    assert_eq!(sounding(&h), 0);
+    assert_eq!(row(&h), before);
+    assert_eq!(h.state().session.history().0.len(), steps);
+    assert!(!widgets::menu_or_modal_open(&h.ctx));
+    assert!(!h.state().transport.playing);
+}
+
+fn scrub_harness() -> Harness<'static, LoopcraftApp> {
+    let mut h = harness();
+    h.state_mut().exec("channel.add", json!({"kind":"triple-osc","at":0}));
+    h.state_mut().exec("channel.select", json!({"channel":0}));
+    for (start, key) in [(96, 71), (96, 74), (192, 74)] {
+        h.state_mut().exec("note.add", json!({"start":start,"key":key,"len":72}));
+    }
+    h.run_steps(3);
+    h
+}
+
+fn sounding(h: &Harness<'_, LoopcraftApp>) -> usize {
+    h.state().session.with_renderer(|r| {
+        let mut samples = vec![0.; 9600];
+        for _ in 0..16 {
+            r.render(&mut samples);
+        }
+        r.voice_count()
+    })
+}
+
+#[test]
+fn scrub_tool_stops_on_cancel_focus_loss_channel_change_stop_or_close() {
+    for cause in ["cancel", "focus", "channel", "stop", "close"] {
+        let mut h = scrub_harness();
+        let before = row(&h);
+        click(&mut h, "piano.tool.scrub");
+        let at = cell(&h, 125., 71);
+        hold_through(&mut h, &[at], Modifiers::NONE);
+        assert_eq!(sounding(&h), 1, "click a note to hear just that note");
+        h.event(egui::Event::PointerMoved(cell(&h, 150., 67)));
+        h.run_steps(2);
+        assert_eq!(sounding(&h), 2);
+        match cause {
+            "focus" => h.input_mut().focused = false,
+            "channel" => {
+                h.state_mut().exec("channel.select", json!({"channel":1}));
+            }
+            "stop" => {
+                h.state_mut().exec("transport.stop", json!({}));
+            }
+            "close" => {
+                h.state_mut().exec("view.pianoRoll", json!({"open":false}));
+            }
+            _ => h.key_press(Key::Escape),
+        }
+        h.run_steps(3);
+        assert_eq!(sounding(&h), 0, "stuck preview after {cause}");
+        assert!(h.state().piano.scrubbing.is_none(), "stuck visual guide after {cause}");
+        h.input_mut().focused = true;
+        release(&mut h, at, Modifiers::NONE);
+        h.state_mut().exec("channel.select", json!({"channel":0}));
+        assert_eq!(row(&h), before, "no edit after {cause}");
+    }
+}
+
+#[test]
+fn scrub_shortcut_leaves_typing_keys_alone_and_the_grid_auditions_by_keyboard() {
+    let mut h = scrub_harness();
+    let before = row(&h);
+    h.state_mut().session.typing_keyboard = true;
+    press(&mut h, Modifiers::NONE, Key::Y);
+    assert!(!h.state().session.view.piano.scrub);
+    h.state_mut().session.typing_keyboard = false;
+    click_cell(&mut h, 110., 71, Modifiers::NONE);
+    press(&mut h, Modifiers::NONE, Key::Y);
+    assert!(h.state().session.view.piano.scrub);
+    h.state_mut().piano.cursor = (at(72), 71);
+    press(&mut h, Modifiers::NONE, Key::ArrowRight);
+    assert_eq!(ticks(h.state().piano.cursor.0), before[0].start);
+    assert_eq!(sounding(&h), 2);
+    h.input_mut().time = Some(h.state().now + 1.);
+    h.run_steps(2);
+    assert_eq!(sounding(&h), 0);
+    press(&mut h, Modifiers::NONE, Key::Y);
+    assert!(!h.state().session.view.piano.scrub);
+    assert_eq!(row(&h), before);
+}
+
+#[test]
+fn scrub_crossing_repeated_notes_lights_each_note_but_names_the_pitch_once() {
+    let mut h = scrub_harness();
+    click(&mut h, "piano.tool.scrub");
+    let from = cell(&h, 72., 69);
+    let to = cell(&h, 288., 69);
+    let key = key_name(74);
+    hold_through(&mut h, &[from, to], Modifiers::NONE);
+    let heard = reading(&h);
+    assert_eq!(heard.matches(&key).count(), 1, "{heard}");
+    assert_eq!(h.state().piano.scrubbing.as_ref().unwrap().indexes.len(), row(&h).len());
+    h.input_mut().time = Some(h.state().now + 1.);
+    h.run_steps(2);
+    let still = reading(&h);
+    assert!(still.contains("Rest") && !still.contains(&key), "{still}");
+    assert!(h.state().piano.scrubbing.as_ref().unwrap().indexes.is_empty());
+    release(&mut h, to, Modifiers::NONE);
+}
+
+#[test]
+fn scrub_line_follows_one_position_above_and_below_the_notes_on_every_frame() {
+    let mut h = scrub_harness();
+    click(&mut h, "piano.tool.scrub");
+    let origin = cell(&h, 100., 67);
+    hold_through(&mut h, &[origin], Modifiers::NONE);
+    let note = rect_of(&h, "piano.note0");
+    let above = cell(&h, 0., 79).y;
+    let below = cell(&h, 0., 65).y;
+    for tick in [111., 142., 155., 128., 102.] {
+        let to = cell(&h, tick, 67);
+        h.event(egui::Event::PointerMoved(to));
+        h.step();
+        let guides: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                let egui::Shape::Rect(r) = &s.shape else { return None };
+                let rect = r.rect;
+                ((rect.center().x - to.x).abs() < 2. && rect.width() < note.height() / 2. && rect.height() > note.height()).then_some(rect)
+            })
+            .collect();
+        for y in [above, below] {
+            assert!(guides.iter().any(|r| r.y_range().contains(y)), "guide missing at {to:?}, row {y}: {guides:?}");
+        }
+        assert!(!guides.iter().any(|r| r.y_range().contains(note.center().y)), "guide cuts the note face");
+    }
+}
+
+#[test]
+fn scrub_at_the_tip_of_a_note_never_paints_a_resize_or_changes_the_note() {
+    let mut h = scrub_harness();
+    let before = row(&h);
+    click(&mut h, "piano.tool.scrub");
+    let note = rect_of(&h, "piano.note0");
+    let from = note.right_center() - vec2(1., 0.);
+    let to = cell(&h, 229., 71);
+    hold_through(&mut h, &[from, to], Modifiers::NONE);
+    assert_eq!(sounding(&h), 1);
+    let extension = h.output().shapes.iter().any(|s| {
+        matches!(&s.shape, egui::Shape::Rect(r) if r.rect.contains(note.center())
+            && r.rect.right() > note.right() + 1. && r.rect.height() <= note.height() + 1.
+            && r.rect.left() >= note.left() - 1.)
+    });
+    assert!(!extension, "a resize preview appeared during a scrub");
+    release(&mut h, to, Modifiers::NONE);
+    assert_eq!(sounding(&h), 0);
+    assert_eq!(row(&h), before);
+}
+
+#[test]
+fn scrub_tool_keeps_ctrl_selection_and_switches_back_to_draw() {
+    let mut h = scrub_harness();
+    let before = row(&h);
+    click(&mut h, "piano.tool.scrub");
+    let start = cell(&h, 70., 76);
+    let end = cell(&h, 172., 68);
+    drag_through(&mut h, &[start, end], Modifiers::COMMAND);
+    assert_eq!(h.state().piano.selected, [0, 1]);
+    drag_through(&mut h, &[end, start], Modifiers::NONE);
+    assert_eq!(sounding(&h), 0);
+    assert_eq!(h.state().piano.selected, [0, 1]);
+    assert_eq!(row(&h), before);
+    click(&mut h, "piano.tool.draw");
+    click_cell(&mut h, 390., 69, Modifiers::NONE);
+    assert_eq!(row(&h).len(), before.len() + 1);
+}
+
+#[test]
+fn left_resize_is_optional_and_the_preview_keeps_each_end_fixed() {
+    let mut h = harness();
+    for (start, key, len) in [(96, 70, 192), (120, 74, 60), (144, 76, 12)] {
+        h.state_mut().exec("note.add", json!({"start":start,"len":len,"key":key}));
+    }
+    h.run_steps(2);
+    let from = rect_of(&h, "piano.note0").left_center() + vec2(2., 0.);
+    h.event(egui::Event::PointerMoved(from));
+    h.run_steps(2);
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
+    click(&mut h, "piano.view");
+    click(&mut h, "piano.view.leftResize");
+    h.event(egui::Event::PointerMoved(from));
+    h.run_steps(2);
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
+    h.state_mut().piano.selected = vec![0, 1, 2];
+    let before = notes(&h);
+    let to = cell(&h, 191., 74);
+    hold_through(&mut h, &[from, to], Modifiers::NONE);
+    let preview = rect_of(&h, "piano.note0");
+    assert!(reading(&h).contains("3 notes"));
+    assert!((preview.left() - to.x).abs() < 3.);
+    assert_eq!(notes(&h), before);
+    release(&mut h, to, Modifiers::NONE);
+    let after = notes(&h);
+    assert_eq!(rect_of(&h, "piano.note0"), preview);
+    assert_eq!(after[0].0, 192);
+    assert_eq!(after[1].1, STEP);
+    assert_eq!(after[2], before[2]);
+    for (old, new) in before.iter().zip(&after) {
+        assert_eq!((old.0 + old.1, old.2), (new.0 + new.1, new.2));
+    }
+    assert_eq!(h.state().piano.note_len, after[0].1);
+    assert_eq!(h.state().piano.selected, [0, 1, 2]);
+    h.state_mut().exec("edit.undo", json!({}));
+    assert_eq!(notes(&h), before);
+}
+
+#[test]
+fn left_resize_shortcut_supports_free_trimming_and_cancelling() {
+    let mut h = harness();
+    h.state_mut().exec("note.add", json!({"start":96,"len":72,"key":71}));
+    h.run_steps(2);
+    let before = notes(&h);
+    let note = rect_of(&h, "piano.note0");
+    click_at(&mut h, note.center(), Modifiers::NONE);
+    press(&mut h, Modifiers::CTRL | Modifiers::COMMAND | Modifiers::ALT, Key::Home);
+    assert!(prefs::resize_notes_from_left(), "shortcut over grid focus {}: {} {}", h.state().piano.on_grid, h.state().notice, h.state().status);
+    let from = note.left_center() + vec2(1., 0.);
+    let to = cell(&h, 33., 71);
+    hold_through(&mut h, &[from, to], Modifiers::NONE);
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    release(&mut h, to, Modifiers::NONE);
+    assert_eq!(notes(&h), before);
+    drag_through(&mut h, &[from, to], Modifiers::ALT);
+    assert_eq!(notes(&h), [(33, 135, 71)]);
+    assert!(h.state().session.view.piano.dialog.is_none());
+}
+
+#[test]
+fn hovering_a_chord_note_finds_its_own_handle_without_selecting_it() {
+    let mut h = harness();
+    for (key, vel) in [(71, 0.8), (75, 0.2)] {
+        h.state_mut().exec("note.add", json!({"start":96, "key":key,"vel":vel,"len":72}));
+    }
+    h.run_steps(2);
+    let before = row(&h);
+    let lane = rect_of(&h, "piano.lane");
+    let x = rect_of(&h, "piano.note0").left();
+    let rings = |h: &Harness<'_, LoopcraftApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(c) if lane.y_range().contains(c.center.y) && (c.center.x - x).abs() < 1. && c.stroke.width > 0. => Some(c.center.y),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for i in [1, 0] {
+        h.event(egui::Event::PointerMoved(rect_of(&h, &format!("piano.note{i}")).center()));
+        h.run_steps(2);
+        let handle = lane.bottom() - lane.height() * before[i].vel;
+        let lit = rings(&h);
+        assert!(lit.iter().any(|y| (y - handle).abs() < 1.), "no ring around {handle}, found {lit:?}");
+        assert!(reading(&h).contains(&key_name(before[i].key)));
+    }
+    h.event(egui::Event::PointerMoved(cell(&h, 300., 60)));
+    h.run_steps(2);
+    assert!(rings(&h).is_empty());
+    assert!(h.state().piano.selected.is_empty());
+    assert_eq!(row(&h), before);
+}
+
+#[test]
+fn lane_extremes_keep_the_whole_ring_visible_and_the_handle_editable() {
+    let mut h = harness();
+    for (start, vel) in [(96, 1.), (192, 0.02), (288, 0.95)] {
+        h.state_mut().exec("note.add", json!({"start":start,"key":72,"vel":vel,"len":48}));
+    }
+    h.run_steps(2);
+    let lane = rect_of(&h, "piano.lane");
+    let before = row(&h);
+    for (i, note) in before.iter().enumerate() {
+        let face = rect_of(&h, &format!("piano.note{i}"));
+        h.event(egui::Event::PointerMoved(face.center()));
+        h.run_steps(2);
+        let head = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Circle(c) if lane.y_range().contains(c.center.y) && (c.center.x - face.left()).abs() < 1. && c.stroke.width > 0. => {
+                    let radius = c.radius + c.stroke.width / 2.;
+                    assert!(lane.contains_rect(Rect::from_center_size(c.center, vec2(radius, radius) * 2.)), "clipped ring at velocity {}", note.vel);
+                    Some(c.center)
+                }
+                _ => None,
+            })
+            .expect("hovering the note lights its stem");
+        click_at(&mut h, head, Modifiers::NONE);
+        assert!((row(&h)[i].vel - note.vel).abs() < 0.001, "a click at the handle changed its level");
+    }
+    let x = rect_of(&h, "piano.note2").left();
+    click_at(&mut h, pos2(x, lane.top() + 0.5), Modifiers::NONE);
+    assert_eq!(row(&h)[2].vel, before[0].vel, "the whole margin can set the maximum");
+    click_at(&mut h, pos2(x, lane.bottom() - 0.5), Modifiers::NONE);
+    assert!(row(&h)[2].vel < before[1].vel, "the minimum is still reachable");
+}
+
+#[test]
+fn alt_wheel_on_a_chord_stem_follows_the_visible_handle_and_stops_grouping_after_a_pause() {
+    let mut h = harness();
+    for (key, vel) in [(70, 0.7), (74, 0.2)] {
+        h.state_mut().exec("note.add", json!({"start":96,"key":key,"vel":vel,"len":72}));
+    }
+    h.run_steps(2);
+    let (grid, lane) = (rect_of(&h, "piano.grid"), rect_of(&h, "piano.lane"));
+    let at = pos2(grid.left() + 96., lane.bottom() - lane.height() * 0.2);
+    let before = row(&h);
+    wheel(&mut h, at, 1., Modifiers::ALT);
+    let first = row(&h);
+    assert_eq!(first[0], before[0]);
+    assert!(first[1].vel > before[1].vel);
+    h.input_mut().time = Some(h.state().now + 1.);
+    wheel(&mut h, at, 1., Modifiers::ALT);
+    assert!(row(&h)[1].vel > first[1].vel);
+    h.state_mut().exec("edit.undo", json!({}));
+    assert_eq!(row(&h), first);
+    h.run_steps(2);
+    h.state_mut().piano.selected = vec![0];
+    wheel(&mut h, at, -1., Modifiers::ALT);
+    assert!(row(&h)[0].vel < before[0].vel);
+    assert_eq!(row(&h)[1], first[1]);
+}
+
+#[test]
+fn alt_wheel_keeps_the_same_chord_note_under_a_stationary_pointer() {
+    let mut h = harness();
+    for (key, vel) in [(70, 0.47), (74, 0.5)] {
+        h.state_mut().exec("note.add", json!({"start":96,"key":key,"vel":vel,"len":72}));
+    }
+    h.run_steps(2);
+    let (grid, lane) = (rect_of(&h, "piano.grid"), rect_of(&h, "piano.lane"));
+    let at = pos2(grid.left() + 96., lane.center().y);
+    let before = row(&h);
+    wheel(&mut h, at, 1., Modifiers::ALT);
+    let first = row(&h);
+    assert!(first[1].vel > before[1].vel);
+    wheel(&mut h, at, 1., Modifiers::ALT);
+    let after = row(&h);
+    assert_eq!(after[0], before[0]);
+    assert!(after[1].vel > first[1].vel);
+    h.input_mut().time = Some(h.state().now + 1.);
+    wheel(&mut h, at, -1., Modifiers::ALT);
+    assert!(row(&h)[0].vel < before[0].vel);
+    assert_eq!(row(&h)[1], after[1]);
+}
+
+#[test]
+fn alt_wheel_edits_the_selected_notes_together_without_scrolling_and_undoes_once() {
+    let mut h = harness();
+    for (start, key, vel) in [(96, 70, 0.5), (96, 74, 0.3), (192, 75, 0.6)] {
+        h.state_mut().exec("note.add", json!({"start":start,"key":key,"vel":vel,"len":72}));
+    }
+    h.run_steps(2);
+    h.state_mut().piano.selected = vec![0, 1];
+    let before = row(&h);
+    let top = h.state().piano.top_key;
+    let at = rect_of(&h, "piano.note0").center();
+    let steps = h.state().session.history().0.len();
+    wheel(&mut h, at, 1., Modifiers::ALT);
+    let first = row(&h);
+    assert!(reading(&h).contains("2 notes"));
+    wheel(&mut h, at, 1., Modifiers::ALT);
+    h.run_steps(15);
+    let after = row(&h);
+    assert!(before[0].vel < first[0].vel && first[0].vel < after[0].vel);
+    assert!(((after[0].vel - before[0].vel) - (after[1].vel - before[1].vel)).abs() < 0.0001);
+    assert_eq!(after[2], before[2]);
+    assert_eq!(h.state().piano.selected, [0, 1]);
+    assert_eq!(h.state().piano.top_key, top);
+    assert_eq!(h.state().session.history().0.len(), steps + 1);
+    h.state_mut().exec("edit.undo", json!({}));
+    assert_eq!(row(&h), before);
+}
+
+fn row(h: &Harness<'_, LoopcraftApp>) -> Vec<Note> {
+    let s = &h.state().session;
+    shown(&s.project, s.pattern, s.project.channels[s.channel].id).cloned().unwrap_or_default()
+}
+
+fn wheel(h: &mut Harness<'_, LoopcraftApp>, at: Pos2, lines: f32, modifiers: Modifiers) {
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    h.run_steps(1);
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0., lines),
+        modifiers,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.run_steps(2);
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+}
+
+#[test]
+fn alt_wheel_combines_small_trackpad_turns_and_uses_the_note_at_each_event() {
+    let mut h = harness();
+    for key in [69, 73] {
+        h.state_mut().exec("note.add", json!({"start":96,"key":key,"len":72}));
+    }
+    h.state_mut().piano.lane = Lane::Fine;
+    h.run_steps(2);
+    let points = h.ctx.options(|o| o.input_options.line_scroll_speed);
+    let before = row(&h);
+    let at = rect_of(&h, "piano.note0").center();
+    let other = rect_of(&h, "piano.note1").center();
+    let mut events = vec![egui::Event::PointerMoved(at)];
+    for _ in 0..8 {
+        events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., points / 8.),
+            modifiers: Modifiers::ALT,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+    }
+    events.push(egui::Event::PointerMoved(other));
+    h.input_mut().events.extend(events);
+    h.run_steps(3);
+    let first = row(&h);
+    assert!(first[0].fine > before[0].fine);
+    assert_eq!(first[1], before[1]);
+    wheel(&mut h, other, 1., Modifiers::ALT);
+    assert_eq!(first[0].fine, row(&h)[1].fine);
+    h.state_mut().exec("edit.undo", json!({}));
+    assert_eq!(row(&h), first);
+    h.state_mut().exec("edit.undo", json!({}));
+    assert_eq!(row(&h), before);
+}
+
+#[test]
+fn alt_wheel_respects_the_active_lane_and_fine_steps_while_empty_space_still_zooms() {
+    let mut h = harness();
+    h.state_mut().exec("note.add", json!({"start":96,"key":73,"len":72}));
+    h.state_mut().exec("note.add", json!({"start":96,"key":75,"len":72}));
+    h.run_steps(2);
+    h.state_mut().piano.selected = vec![1];
+    h.state_mut().piano.lane = Lane::Pan;
+    let before = row(&h);
+    let top = h.state().piano.top_key;
+    let height = h.state().session.view.piano.key_height;
+    let view = h.state().piano.view;
+    let at = rect_of(&h, "piano.note0").center();
+    let fine = Modifiers::ALT | Modifiers::CTRL | Modifiers::COMMAND;
+    wheel(&mut h, at, -1., fine);
+    let first = row(&h);
+    wheel(&mut h, at, -1., Modifiers::ALT);
+    let second = row(&h);
+    assert!(first[0].pan < before[0].pan && second[0].pan < first[0].pan);
+    assert!(before[0].pan - first[0].pan < first[0].pan - second[0].pan);
+    assert_eq!(second[0].vel, before[0].vel);
+    assert_eq!(second[1], before[1]);
+    assert_eq!(h.state().piano.selected, [1]);
+    assert_eq!((h.state().piano.top_key, h.state().session.view.piano.key_height, h.state().piano.view), (top, height, view));
+    let empty = cell(&h, 500., 76);
+    wheel(&mut h, empty, 2., fine);
+    h.run_steps(8);
+    assert_ne!(
+        h.state().session.view.piano.key_height,
+        height,
+        "time zoom {} -> {}, top {} -> {}",
+        view.points_per_second,
+        h.state().piano.view.points_per_second,
+        top,
+        h.state().piano.top_key
+    );
+    assert_eq!(row(&h), second);
+}
+
+#[test]
+fn shift_draw_previews_the_length_keeps_the_pressed_key_and_remembers_the_drop() {
+    let mut h = harness();
+    let steps = h.state().session.history().0.len();
+    let from = cell(&h, 101.0, 73);
+    let to = cell(&h, 287.0, 69);
+    hold_through(&mut h, &[from, to], Modifiers::SHIFT);
+    let preview = rect_of(&h, "piano.note0");
+    assert!(preview.contains(from) && (preview.right() - to.x).abs() < 3.);
+    assert_eq!(h.state().piano.previewing.map(|(_, key)| key), Some(73));
+    release(&mut h, to, Modifiers::SHIFT);
+    assert_eq!(rect_of(&h, "piano.note0"), preview);
+    let drawn = notes(&h);
+    assert_eq!(drawn, [(96, 192, 73)]);
+    assert_eq!(h.state().session.history().0.len(), steps + 1);
+    click_cell(&mut h, 384., 75, Modifiers::NONE);
+    assert_eq!(notes(&h)[1].1, drawn[0].1);
+    h.state_mut().exec("edit.undo", json!({}));
+    h.state_mut().exec("edit.undo", json!({}));
+    assert!(notes(&h).is_empty());
+}
+
+#[test]
+fn shift_draw_stamps_on_scale_and_uses_the_free_end_on_release() {
+    let mut h = harness();
+    h.state_mut().session.view.piano.stamp = CHORDS[0].0.into();
+    h.state_mut().session.view.piano.color = 2;
+    h.state_mut().session.view.piano.slide = true;
+    h.state_mut().exec("piano.scale", json!({"scale":"major","root":0,"draw":true}));
+    h.run_steps(2);
+    let from = cell(&h, 97., 73);
+    let to = cell(&h, 221., 78);
+    hold_through(&mut h, &[from, to], Modifiers::SHIFT);
+    release(&mut h, to, Modifiers::ALT);
+    let session = &h.state().session;
+    let chord = &session.project.patterns[0].notes[&session.project.channels[0].id];
+    assert_eq!(chord.len(), CHORDS[0].1.len() + 1);
+    assert_eq!(chord[0].key, 72);
+    assert!(chord.iter().all(|n| n.start == 96 && n.start + n.len == 221 && n.slide && n.color == 2), "{chord:?}");
+    assert_eq!(h.state().piano.selected.len(), chord.len());
+    h.state_mut().exec("edit.undo", json!({}));
+    assert!(notes(&h).is_empty());
+}
+
+#[test]
+fn shift_draw_cancel_leaves_the_previous_length_and_the_next_click_alone() {
+    let mut h = harness();
+    let original = h.state().piano.note_len;
+    let from = cell(&h, 101., 73);
+    let to = cell(&h, 294., 76);
+    hold_through(&mut h, &[from, to], Modifiers::SHIFT);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    release(&mut h, to, Modifiers::NONE);
+    assert!(notes(&h).is_empty());
+    assert!(h.state().piano.previewing.is_none());
+    click_cell(&mut h, 400., 75, Modifiers::NONE);
+    assert_eq!(notes(&h)[0].1, original);
+}
+
+#[test]
+fn draft_and_trim_follow_a_continuous_drag_on_each_painted_frame() {
+    let mut h = harness();
+    let from = cell(&h, 100., 71);
+    hold_through(&mut h, &[from], Modifiers::SHIFT);
+    for tick in [144., 192., 240., 216.] {
+        let to = cell(&h, tick, 75);
+        h.event(egui::Event::PointerMoved(to));
+        h.step();
+        let preview = rect_of(&h, "piano.note0");
+        assert!((preview.right() - to.x).abs() < 2., "draw at {tick}, edge at {}", preview.right());
+        assert!(notes(&h).is_empty());
+    }
+    let end = cell(&h, 216., 75);
+    release(&mut h, end, Modifiers::SHIFT);
+    h.state_mut().exec("pianoRoll.leftResize", json!({"on":true}));
+    let note = rect_of(&h, "piano.note0");
+    hold_through(&mut h, &[note.left_center() + vec2(1., 0.)], Modifiers::NONE);
+    for tick in [144., 168., 120., 72.] {
+        let to = cell(&h, tick, 70);
+        h.event(egui::Event::PointerMoved(to));
+        h.step();
+        let preview = rect_of(&h, "piano.note0");
+        assert!((preview.left() - to.x).abs() < 2., "trim at {tick}");
+        assert_eq!(preview.right(), note.right());
+    }
+    let end = cell(&h, 72., 70);
+    release(&mut h, end, Modifiers::NONE);
+    let from = rect_of(&h, "piano.note0").center();
+    hold_through(&mut h, &[from], Modifiers::SHIFT);
+    for distance in [120., 168., 216., 168.] {
+        let to = from + vec2(distance, 0.);
+        h.event(egui::Event::PointerMoved(to));
+        h.step();
+        let preview = rect_of(&h, "piano.note1");
+        assert!((preview.center().x - to.x).abs() < 2., "copy after moving {distance}");
+    }
+}
+
+#[test]
+fn closing_the_roll_abandons_the_draft_and_ends_audition() {
+    let mut h = scrub_harness();
+    let before = row(&h);
+    let from = cell(&h, 120., 71);
+    let to = cell(&h, 386., 74);
+    hold_through(&mut h, &[from, to], Modifiers::SHIFT);
+    assert!(h.state().piano.previewing.is_some());
+    h.state_mut().exec("view.pianoRoll", json!({"open":false}));
+    h.run_steps(2);
+    assert!(h.state().piano.previewing.is_none());
+    assert_eq!(sounding(&h), 0);
+    h.state_mut().exec("view.pianoRoll", json!({"open":true}));
+    h.run_steps(3);
+    release(&mut h, to, Modifiers::NONE);
+    assert_eq!(row(&h), before);
+}
+
+#[test]
+fn shift_drag_copies_the_pressed_selection_and_releasing_shift_unlocks_the_pitch() {
+    let mut h = harness();
+    for (start, key) in [(96, 70), (110, 73), (480, 71)] {
+        h.state_mut().exec("note.add", json!({"start":start,"key":key,"len":72}));
+    }
+    h.run_steps(2);
+    h.state_mut().piano.selected = vec![0, 1];
+    let before = notes(&h);
+    let from = rect_of(&h, "piano.note1").center();
+    let to = cell(&h, 339.0, 77);
+    hold_through(&mut h, &[from, to], Modifiers::SHIFT);
+    assert_eq!(h.state().piano.previewing.map(|(_, key)| key), Some(before[1].2));
+    assert!(reading(&h).contains("2 notes"));
+    assert!(rect_of(&h, "piano.note4").center().x > from.x);
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    assert_eq!(h.state().piano.previewing.map(|(_, key)| key), Some(77));
+    let preview = rect_of(&h, "piano.note4");
+    release(&mut h, to, Modifiers::NONE);
+    let after = notes(&h);
+    assert_eq!(after.len(), before.len() + 2);
+    assert_eq!(&after[..3], &before);
+    assert_eq!(after[4].0 - after[3].0, before[1].0 - before[0].0);
+    assert_eq!(after[4].2 - after[3].2, before[1].2 - before[0].2);
+    assert_eq!(after[4].2, 77);
+    assert_eq!(rect_of(&h, "piano.note4"), preview);
+    assert_eq!(h.state().piano.selected, [3, 4]);
+    assert!(h.state().piano.previewing.is_none());
+    h.state_mut().exec("edit.undo", json!({}));
+    assert_eq!(notes(&h), before);
+}
+
+#[test]
+fn shift_drag_left_copies_only_the_grabbed_note_and_a_click_still_toggles() {
+    let mut h = harness();
+    for (start, key) in [(240, 73), (480, 72)] {
+        h.state_mut().exec("note.add", json!({"start":start,"key":key,"len":72}));
+    }
+    h.state_mut().exec("piano.scale", json!({"scale":"major","root":0,"draw":true}));
+    h.run_steps(2);
+    let before = notes(&h);
+    let from = rect_of(&h, "piano.note0").center();
+    let other = rect_of(&h, "piano.note1").center();
+    click_at(&mut h, other, Modifiers::SHIFT);
+    assert_eq!(h.state().piano.selected, [1]);
+    let to = cell(&h, 120.0, 76);
+    drag_through(&mut h, &[from, to], Modifiers::SHIFT);
+    let after = notes(&h);
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(&after[..2], &before);
+    assert!(after[2].0 < before[0].0);
+    assert_eq!(after[2].2, before[0].2);
+    assert_eq!(h.state().piano.selected, [2]);
+    click_at(&mut h, other, Modifiers::SHIFT);
+    assert_eq!(h.state().piano.selected, [2, 1]);
+    click_at(&mut h, other, Modifiers::SHIFT);
+    assert_eq!(h.state().piano.selected, [2]);
+    assert_eq!(notes(&h), after);
+}
+
+#[test]
+fn shift_drag_cancel_or_return_to_origin_leaves_no_copy_or_undo_step() {
+    for cancel in [true, false] {
+        let mut h = harness();
+        h.state_mut().exec("note.add", json!({"start":96,"key":73,"len":72}));
+        h.run_steps(2);
+        let before = notes(&h);
+        let steps = h.state().session.history().0.len();
+        let from = rect_of(&h, "piano.note0").center();
+        let to = cell(&h, 348.0, 73);
+        hold_through(&mut h, &[from, to], Modifiers::SHIFT);
+        if cancel {
+            h.key_press(Key::Escape);
+            h.run_steps(2);
+        }
+        release(&mut h, if cancel { to } else { from }, Modifiers::SHIFT);
+        assert_eq!(notes(&h), before);
+        assert!(h.state().piano.previewing.is_none());
+        assert_eq!(h.state().session.history().0.len(), steps);
+    }
+}
+
+#[test]
+fn a_note_drag_with_shift_after_the_press_keeps_the_original_pitch_and_preview() {
+    let mut h = harness();
+    // The pitch is outside C major. Moving in time alone must not quantize it.
+    h.state_mut().exec("note.add", json!({"start":96,"key":73,"len":96}));
+    h.state_mut().exec("piano.scale", json!({"scale":"major","root":0,"draw":true}));
+    h.run_steps(2);
+    let before = notes(&h);
+    let from = rect_of(&h, "piano.note0").center();
+    let to = cell(&h, 312.0, 76);
+    hold_through(&mut h, &[from, to], Modifiers::NONE);
+    assert_ne!(notes(&h)[0].2, before[0].2);
+    for shift in [true, false, true] {
+        h.event(egui::Event::ModifiersChanged(if shift { Modifiers::SHIFT } else { Modifiers::NONE }));
+        h.run_steps(2);
+        let moved = notes(&h)[0];
+        assert!(moved.0 > before[0].0);
+        assert_eq!(moved.2 == before[0].2, shift);
+        assert_eq!(h.state().piano.previewing.map(|(_, pitch)| pitch), Some(moved.2));
+        let feedback = reading(&h);
+        assert_eq!(feedback.contains("Pitch locked"), shift);
+        assert!(feedback.contains(&key_name(moved.2)), "{feedback}");
+    }
+    let preview = notes(&h);
+    h.input_mut().events.extend([button(to, false, Modifiers::SHIFT), egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    h.run_steps(2);
+    assert_eq!(notes(&h), preview);
+    assert!(h.state().piano.previewing.is_none());
+    h.state_mut().exec("edit.undo", json!({}));
+    assert_eq!(notes(&h), before);
+}
+
+#[test]
+fn a_note_drag_with_ctrl_after_the_press_preserves_the_selections_off_grid_timing() {
+    let mut h = harness();
+    for (start, key) in [(101, 70), (109, 74), (480, 72)] {
+        h.state_mut().exec("note.add", json!({"start":start,"key":key,"len":96}));
+    }
+    h.run_steps(2);
+    h.state_mut().piano.selected = vec![0, 1];
+    let before = notes(&h);
+    let from = rect_of(&h, "piano.note1").center();
+    let to = cell(&h, 312.0, 78);
+    hold_through(&mut h, &[from], Modifiers::NONE);
+    h.event(egui::Event::ModifiersChanged(Modifiers::COMMAND));
+    h.event(egui::Event::PointerMoved(to));
+    h.run_steps(3);
+    let moved = notes(&h);
+    assert!(moved[1].2 > before[1].2);
+    assert_eq!(moved[1].2 - moved[0].2, before[1].2 - before[0].2);
+    assert_eq!((moved[0].0, moved[1].0, moved[2]), (before[0].0, before[1].0, before[2]));
+    let feedback = reading(&h);
+    assert!(feedback.contains("Start locked") && feedback.contains("2 notes") && feedback.contains(&key_name(moved[1].2)), "{feedback}");
+    // The next press can reach the window in the same frame as this drop.
+    let last = cell(&h, 345.0, 80);
+    let next = rect_of(&h, "piano.note2").center();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(last),
+        button(last, false, Modifiers::COMMAND),
+        egui::Event::ModifiersChanged(Modifiers::NONE),
+        egui::Event::PointerMoved(next),
+        button(next, true, Modifiers::NONE),
+    ]);
+    h.run_steps(2);
+    release(&mut h, next, Modifiers::NONE);
+    let dropped = notes(&h);
+    assert!(dropped[1].2 > moved[1].2);
+    assert_eq!((dropped[0].0, dropped[1].0, dropped[2]), (before[0].0, before[1].0, before[2]));
+    h.state_mut().exec("edit.undo", json!({}));
+    assert_eq!(notes(&h), before);
+}
+
 #[test]
 fn a_shift_sweep_across_the_lane_gives_the_notes_it_crosses_one_value_in_one_step() {
     let mut h = harness();
@@ -1118,6 +1926,36 @@ fn short_windows_can_scroll_from_the_first_tool_to_the_last() {
         click(&mut h, "piano.menu.invertSelection");
         assert_eq!(h.state().piano.selected, [0]);
     }
+}
+
+#[test]
+fn a_ctrl_band_is_silent_and_visible_until_release() {
+    let mut h = scrub_harness();
+    let (from, to) = (cell(&h, 70., 77), cell(&h, 177., 66));
+    let visible = |h: &Harness<'_, LoopcraftApp>| {
+        h.output().shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Rect(r) if r.rect.min.distance(from) < 2. && r.rect.max.distance(to) < 2.
+                && (1..255).contains(&r.fill.a()))
+        })
+    };
+    hold_through(&mut h, &[from], Modifiers::COMMAND);
+    for (point, inside) in [(to, true), (cell(&h, 80., 75), false), (to, true)] {
+        h.event(egui::Event::PointerMoved(point));
+        h.step();
+        let tree = WindowHost::of(&h.ctx).access_tree_view(egui::ViewportId::ROOT).unwrap();
+        let first = tree.find_key("piano.note0").into_iter().last().unwrap();
+        assert_eq!(tree.toggled_of(first), Some(craft::behavior::Mixed::Same(inside)), "the selection must track this frame's box");
+        assert!(reading(&h).contains(if inside { "2 notes" } else { "0 notes" }));
+    }
+    assert_eq!(sounding(&h), 0, "selection played a note");
+    assert!(visible(&h), "the box should tint the selected notes without hiding them");
+    assert_eq!(h.state().piano.selected, [0, 1]);
+    release(&mut h, to, Modifiers::COMMAND);
+    assert!(!visible(&h));
+    assert_eq!(h.state().piano.selected, [0, 1]);
+    hold_through(&mut h, &[from], Modifiers::NONE);
+    assert_eq!(sounding(&h), 1, "the next press should still sound");
+    release(&mut h, from, Modifiers::NONE);
 }
 
 #[test]
