@@ -13,7 +13,7 @@ It is a minimal shell today. What it does and doesn't do:
 | `LoopcraftApp` in a native window | the same `LoopcraftApp` on a `<canvas>` |
 | cpal output stream pulling from the renderer | Web Audio pulling from the same renderer (`src/audio.rs`) |
 | `--demo` | `?demo` in the URL |
-| file dialogs through the host's file service (`craft_host::Files`): open, save, import, export | **not yet**: menu items that need a file do nothing, so work can't be saved |
+| file dialogs through the host's file service (`craft_host::Files`): open, save, import, export | **partial**: open and import (projects, zipped loop packages, samples, SoundFonts, MIDI, channel/mixer states) work via `BrowserFiles` and drag-and-drop; save/export downloads and folder picking are not yet supported and report an unsupported message |
 | a project path on the command line | **not yet** |
 | `--control <port>`, MCP | **no**: a browser can't listen on a socket |
 
@@ -59,7 +59,6 @@ callback does on the desktop. Two things to know:
 
 ## What to build next
 
-1. Open and import: a browser `craft_host::Files` service can hand over a picked file's bytes, but
-   `file.open` and the importers take paths, so the engine needs byte-based entry points first.
-2. Save and export as browser downloads, and autosave to browser storage.
+1. Save and export as browser downloads, and autosave to browser storage.
+2. Missing-sample relinking for standalone `.loopproj` files opened in the browser.
 3. Audio in a worklet.
