@@ -533,12 +533,24 @@ impl Scale {
     pub fn units(&self, level: f32) -> f32 {
         // (A level that is no number is the bottom of the range, not a number that is none either.)
         let v = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
-        if self.fader { (v / 0.8).powi(2) } else { self.min + v * (self.max - self.min) }
+        if self.fader {
+            (v / 0.8).powi(2)
+        } else if v == 1.0 {
+            self.max
+        } else {
+            self.min + v * (self.max - self.min)
+        }
     }
 
     /// The curve level that stands for `units`.
     pub fn level(&self, units: f32) -> f32 {
-        let level = if self.fader { units.max(0.0).sqrt() * 0.8 } else { (units - self.min) / (self.max - self.min).max(1e-9) };
+        let level = if self.fader {
+            units.max(0.0).sqrt() * 0.8
+        } else if self.min == self.max || !units.is_finite() {
+            0.0
+        } else {
+            ((units - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
+        };
         if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 }
     }
 }
@@ -705,9 +717,22 @@ impl Project {
             let Some(clip) = self.automation.get(i) else { continue };
             let Some(scale) = self.automation_scale(&clip.target) else { continue };
             let Some(clip) = self.automation.get_mut(i) else { continue };
-            for point in &mut clip.points {
-                if let Some(moved) = follow(scale.units(point.value)) {
-                    point.value = scale.level(moved);
+            let range = clip.output_range();
+            let moved_level = |level| follow(scale.units(level)).map_or(level, |row| scale.level(row));
+            if range.min == range.max {
+                clip.min = moved_level(range.min);
+                clip.max = clip.min;
+                continue;
+            }
+            // A channel can move outside the clip's range. Widen it just enough for the
+            // new point levels, keeping the direction of an inverted clip.
+            let levels = clip.points.iter().map(|point| moved_level(range.units(point.value))).collect::<Vec<_>>();
+            let (lo, hi) = levels.iter().fold((range.min.min(range.max), range.min.max(range.max)), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            (clip.min, clip.max) = if range.min < range.max { (lo, hi) } else { (hi, lo) };
+            let updated = clip.output_range();
+            for (point, moved) in clip.points.iter_mut().zip(levels) {
+                if updated.units(point.value) != moved {
+                    point.value = updated.level(moved);
                 }
             }
         }
@@ -1023,6 +1048,8 @@ pub struct Insert {
     pub pan: f32,
     /// Reverses the polarity of both sides after the level and pan, to line up recordings that cancel.
     pub invert: bool,
+    /// Exchanges the left and right sides after the effects, before the width, level and pan.
+    pub swap: bool,
     /// Stereo width, before the level and pan: 0 = mono, 1 = as it comes, 2 = twice the side signal.
     pub width: f32,
     pub muted: bool,
@@ -1035,14 +1062,15 @@ pub struct Insert {
 
 impl PartialEq for Insert {
     fn eq(&self, other: &Self) -> bool {
-        let Insert { instance: _, name, color, volume, pan, invert, width, muted, solo, effects, to_master, sends } = self;
-        (name, color, volume, pan, invert, width, muted, solo, effects, to_master, sends)
+        let Insert { instance: _, name, color, volume, pan, invert, swap, width, muted, solo, effects, to_master, sends } = self;
+        (name, color, volume, pan, invert, swap, width, muted, solo, effects, to_master, sends)
             == (
                 &other.name,
                 &other.color,
                 &other.volume,
                 &other.pan,
                 &other.invert,
+                &other.swap,
                 &other.width,
                 &other.muted,
                 &other.solo,
@@ -1062,6 +1090,7 @@ impl Default for Insert {
             volume: 1.0,
             pan: 0.0,
             invert: false,
+            swap: false,
             width: 1.0,
             muted: false,
             solo: false,
@@ -1359,14 +1388,17 @@ mod tests {
     }
 
     #[test]
-    fn a_mixer_tracks_reversed_polarity_is_saved_and_older_files_load_it_off() {
+    fn a_mixer_tracks_reversed_polarity_and_swap_are_saved_and_older_files_load_them_off() {
         let mut p = Project::default();
         p.mixer[2].invert = true;
+        p.mixer[3].swap = true;
         let json = serde_json::to_string(&p).unwrap();
         let reopened = serde_json::from_str::<Project>(&json).unwrap();
         assert!(reopened.mixer[2].invert && !reopened.mixer[1].invert);
+        assert!(reopened.mixer[3].swap && !reopened.mixer[2].swap);
+        assert_ne!(reopened.mixer[3], Insert { swap: false, ..reopened.mixer[3].clone() });
         let old: Insert = serde_json::from_str(r#"{"name": "Kick", "volume": 0.5}"#).unwrap();
-        assert!(!old.invert && old.width == 1.0);
+        assert!(!old.invert && !old.swap && old.width == 1.0);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! The editor works on the sample of a sampler channel (or of one pad of a Drum Pads channel) and
 //! never on the user's file. Its edits (`loopcraft_dsp::edit`, `audio.op`) make a chain of their
-//! own, kept in memory with its own undo and redo ([`crate::audiochain`]): nothing is written
+//! own, kept in memory with its own undo and redo (`crate::audiochain`): nothing is written
 //! while the sample is being worked on. Applying the chain (`audio.commit`, or closing the editor
 //! with edits in it) writes one new WAV into the recordings folder, `<name> edit <n>.wav`, with
 //! the gain envelope drawn over it, and points the channel at it, as one undo step of the
@@ -1239,8 +1239,9 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Sets which way several audio clips play, in one step: all backwards, all forwards, or each one turned around.
+/// Only the clips `clips` names: the rest of their groups are left as they are.
 fn reverse_clips(s: &mut Session, p: &Value) -> Result<Value> {
-    let list = crate::arrange::clip_list(s, p)?;
+    let list = crate::arrange::clips_for_edit(s, p, true)?;
     let to: fn(bool) -> bool = match text(p, "mode") {
         Some("reverse") => |_| true,
         Some("forward") => |_| false,
@@ -1648,6 +1649,14 @@ mod tests {
         let steps = s.history().0.len();
         let out = s.execute("playlist.reverseClips", &json!({"clips": [0, 1, 2], "mode": "reverse"})).unwrap();
         assert_eq!((&out["changed"], s.history().0.len()), (&json!([]), steps));
+
+        // Only the clips named: a grouped clip left out of `clips` keeps its direction.
+        s.execute("playlist.group", &json!({"clips": [0, 1, 2, 3]})).unwrap();
+        let out = s.execute("playlist.reverseClips", &json!({"clips": [0, 2], "mode": "flip"})).unwrap();
+        assert_eq!((&out["changed"], reversed(&s)), (&json!([0, 2]), vec![false, true, false, false]));
+        let steps = s.history().0.len();
+        let out = s.execute("playlist.reverseClips", &json!({"clips": [3], "mode": "forward"})).unwrap();
+        assert_eq!((&out["changed"], reversed(&s), s.history().0.len()), (&json!([]), vec![false, true, false, false], steps));
 
         for bad in [json!({"clips": [0]}), json!({"clips": [0], "mode": "sideways"}), json!({"clips": [9], "mode": "flip"}), json!({"mode": "flip"})] {
             assert!(s.execute("playlist.reverseClips", &bad).is_err(), "{bad}");
