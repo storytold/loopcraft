@@ -1132,8 +1132,10 @@ fn a_sub_frame_arpeggio_step_leaves_the_hosted_instrument_silent() {
 
 #[test]
 fn a_scrub_sweep_retriggers_the_same_pitch_in_order_across_audio_blocks() {
-    for (rate, block) in [(8000., 11), (48000., 64), (48000., 2048)] {
-        let mut r = Renderer::new(Arc::new(project()), Arc::new(SampleBank::new()), rate);
+    for (rate, block, gate) in [(8000., 11, 1.), (48000., 64, 1.), (48000., 2048, 1.), (48000., 2048, 2.)] {
+        let mut p = project();
+        p.channels[0].settings.gate = gate;
+        let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), rate);
         let notes = [0.3, 0.6, 0.2, 0.8].map(|vel| Placed { key: 60, vel, ..Placed::default() });
         r.scrub_on(0, &[(0, &notes[0]), (3, &notes[1]), (7, &notes[2])], std::iter::once((3, &notes[3])));
         let mut output = vec![0.; (rate * 0.2) as usize];
@@ -1150,13 +1152,41 @@ fn a_scrub_sweep_retriggers_the_same_pitch_in_order_across_audio_blocks() {
             }
             last = v;
         }
-        assert_eq!(attacks.len(), notes.len(), "{rate} Hz, {block} frames: {attacks:?}");
+        assert_eq!(attacks.len(), notes.len(), "{rate} Hz, {block} frames, gate {gate}: {attacks:?}");
         for (level, note) in attacks.iter().zip(&notes) {
             assert!((level / last - note.vel / notes[3].vel).abs() < 1e-4);
         }
         r.stop_scrub();
         r.render(&mut output);
         assert!(output.iter().all(|&sample| sample == 0.));
+    }
+}
+
+#[test]
+fn a_dense_scrub_leaves_room_for_every_layer_at_the_destination() {
+    let mut p = project();
+    let mut layer = p.channels[0].clone();
+    layer.id = p.channels.iter().map(|ch| ch.id).max().unwrap() + 1;
+    layer.plugin = Plugin::of_hosted(entry("held", 146), true);
+    p.channels[0].settings.layer.push(layer.id);
+    p.channels.push(layer);
+    let note = Placed { key: 60, vel: 0.2, ..Placed::default() };
+    let taps: Vec<_> = (0..128).map(|tick| (tick, &note)).collect();
+    for split in [0, taps.len() / 2, taps.len()] {
+        let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 48000.);
+        // The landing can arrive with the taps or in a later pointer update
+        // before the audio thread has had a chance to play any of them.
+        let mut heard = r.scrub_on(0, &taps[..split], std::iter::empty());
+        heard += r.scrub_on(0, &taps[split..], std::iter::once((128, &note)));
+        let mut out = [0.; 4096];
+        r.render(&mut out);
+        r.render(&mut out);
+        assert_eq!(r.pending.iter().filter(|p| p.gate.is_infinite()).count(), 2, "both layers should sustain after {split} early taps");
+        assert!(out.iter().any(|&x| x > 0.));
+        assert!(heard > 0 && heard < taps.len(), "report the truncated sweep");
+        r.stop_scrub();
+        r.render(&mut out);
+        assert!(out.iter().all(|&sample| sample == 0.));
     }
 }
 

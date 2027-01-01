@@ -694,8 +694,8 @@ pub struct Renderer {
     /// frame, so each voice finds its own at once.
     by_voice: Vec<usize>,
     elapsed: u64,
-    /// End of the short burst between two scrub positions, in render frames.
-    scrub_until: u64,
+    /// End of the burst between scrub positions. A scrub over a rest is still active.
+    scrub_until: Option<u64>,
     /// What notes became that waits for its frame, earliest first, with room for [`MAX_WAITING`]
     /// made before the first block, and the order the next one is made in; and the frames of the
     /// block being rendered (0 between blocks).
@@ -996,7 +996,7 @@ impl Renderer {
             handoffs: Vec::with_capacity(MAX_HANDOFFS),
             by_voice: Vec::with_capacity(MAX_HANDOFFS),
             elapsed: 0,
-            scrub_until: 0,
+            scrub_until: None,
             waiting: std::collections::BinaryHeap::with_capacity(MAX_WAITING),
             made: 0,
             cut: None,
@@ -1313,7 +1313,7 @@ impl Renderer {
     }
 
     fn release_all(&mut self) {
-        self.scrub_until = 0;
+        self.scrub_until = None;
         // What an arpeggio or an echo had still to play is never heard.
         self.retain_voices(|v| v.delay == 0);
         self.handoffs.clear();
@@ -1478,10 +1478,11 @@ impl Renderer {
     pub fn hold_strike(&mut self, channel: usize, key: u8, vel: f32, hold: u8, strike: u64) {
         let Some(ch) = self.project.channels.get(channel) else { return };
         let note = Played { key, vel, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, release: 0.0, len: f64::INFINITY, seed: u32::from(key), porta: false };
-        self.hold_live(channel, std::iter::once((note, LiveKey { channel: ch.id, source: LiveSource::Key { key: hold, strike } }, 0)));
+        let owner = LiveKey { channel: ch.id, source: LiveSource::Key { key: hold, strike } };
+        self.with_live_channels(|r, channels, tps| r.hold_live(channels, channel, tps, std::iter::once((note, owner, 0))));
     }
 
-    fn hold_live(&mut self, channel: usize, strikes: impl Iterator<Item = (Played, LiveKey, usize)>) {
+    fn with_live_channels<T>(&mut self, play: impl FnOnce(&mut Self, &[Channel], f64) -> T) -> T {
         let (project, tps) = (self.project.clone(), self.ticks_per_sample(self.block_tempo()));
         self.chord.clear();
         // A key struck while automation plays starts as the song's notes do, with what the curves
@@ -1505,13 +1506,26 @@ impl Renderer {
             .filter(|c| c.len() == project.channels.len())
             .or(bent.as_ref())
             .unwrap_or(&project.channels);
+        let result = play(self, channels, tps);
+        self.live = live;
+        self.unwrite_without_curves();
+        result
+    }
+
+    fn hold_live(&mut self, channels: &[Channel], channel: usize, tps: f64, strikes: impl Iterator<Item = (Played, LiveKey, usize)>) {
         for (note, owner, at) in strikes {
             self.events.clear();
             channel::expand(channels, channel, &note, &self.chord, &mut self.events);
+            // A passing note has a deadline. Even a layer with a long gate
+            // must release in time for the next attack on this pitch.
+            if note.len.is_finite() {
+                self.events.retain_mut(|event| {
+                    event.len = event.len.min(note.len - event.at);
+                    event.len > 0.
+                });
+            }
             self.play_events(channels, note.seed, at, tps, Some(owner), at != 0);
         }
-        self.live = live;
-        self.unwrite_without_curves();
     }
 
     pub fn note_off(&mut self, channel: usize, key: u8) {

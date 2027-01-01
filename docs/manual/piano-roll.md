@@ -99,10 +99,11 @@ each position. Press <kbd>Y</kbd> again to return to your previous tool.
 
 For automation, send `pianoRoll.scrub` a `tick` and optionally an `index` to isolate one note.
 The reply lists the sounding note indexes in `indexes` and the notes crossed between positions
-in `attacks`, in the order you passed them. A jump can preview up to 128 crossed notes. If the
-queue fills, LoopCraft warns you and still plays the destination. Move more slowly to hear the
-whole passage. Send `{"stop":true}` to release the voices and cancel pending attacks. Scrubbing
-leaves playback, recording and undo alone.
+in `attacks`, in the order you passed them. A jump can preview up to 128 crossed notes.
+Layered plugins may play fewer because each layer needs a voice. LoopCraft reserves space
+for the destination and warns you if it skips passing notes. Move more slowly to hear the
+whole passage. Send `{"stop":true}` to release the voices and cancel pending attacks.
+Scrubbing leaves playback, recording and undo alone.
 
 ### Navigation
 

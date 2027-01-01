@@ -736,7 +736,12 @@ impl Session {
         // Staged again while what it was staged from was swapped out meanwhile (plugins the worker
         // finished loading, which plan other delays; a device that opened at another rate).
         let (stretched, impulses, (hosts, rate), _replaced) = loop {
-            let (basis, pos) = self.with_renderer(|r| (r.basis(), r.pos_ticks()));
+            let (basis, pos, scrubbing) = self.with_renderer(|r| (r.basis(), r.pos_ticks(), r.is_scrubbing()));
+            // A seek, pause or panic can release the voices without editing
+            // the project. A new scrub must then retrigger the same pitches.
+            if !scrubbing {
+                self.scrubbing = None;
+            }
             // shortcut: the loop marker ahead is looked for here, after a command; a song left to wrap
             // round by itself past its last loop marker passes the first until the next command.
             // Follow the playhead from the host's frame if that shows.

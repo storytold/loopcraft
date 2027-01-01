@@ -428,7 +428,7 @@ fn scrub(s: &mut Session, p: &Value) -> Result<Value> {
             } else if old.iter().any(|i| held.binary_search(i).is_err()) {
                 r.keep_scrub(id, &held);
             }
-            if !taps.is_empty() || added.clone().next().is_some() {
+            if last.is_none() || !taps.is_empty() || added.clone().next().is_some() {
                 heard = r.scrub_on(ch, &taps, added);
             }
         });
@@ -1751,7 +1751,13 @@ mod tests {
 
     #[test]
     fn scrub_ends_when_an_edit_or_a_change_of_instrument_invalidates_the_audition() {
-        for (command, params) in [("channel.select", json!({"channel":1})), ("note.remove", json!({"index":0})), ("transport.stop", json!({}))] {
+        for (command, params) in [
+            ("channel.select", json!({"channel":1})),
+            ("note.remove", json!({"index":0})),
+            ("transport.stop", json!({})),
+            ("transport.panic", json!({})),
+            ("transport.mode", json!({})),
+        ] {
             let mut s = Session::default();
             run(&mut s, "channel.add", json!({"kind":"triple-osc","at":0}));
             run(&mut s, "channel.select", json!({"channel":0}));
@@ -1767,6 +1773,11 @@ mod tests {
                 r.voice_count()
             });
             assert_eq!(playing, 0, "a held voice survived {command}");
+            assert!(!s.is_scrubbing(), "the old audition survived {command}");
+            if command.starts_with("transport.") {
+                run(&mut s, "pianoRoll.scrub", json!({"tick":25}));
+                assert!(s.with_renderer(|r| r.voice_count()) > 0, "the same note must sound again after {command}");
+            }
         }
     }
 
