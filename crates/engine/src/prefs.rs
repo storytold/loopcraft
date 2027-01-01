@@ -33,7 +33,7 @@ pub const COMMANDS: &[Command] = &[
          monitor_track (the mixer track Options > Monitor input plays through; 0 = master), \
          metronome_track (0 = direct output, -1 = master, positive = mixer insert), \
          buffer_size (frames, 0 = device default), sample_rate (Hz, 0 = device default), ui_scale (0.5–2.5; null = the system's text scale), autosave_secs (5–3600), default_tempo (10–522), \
-         midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_rack_preview (1–16: the MIDI channel whose keys play the channel rack's rows in turn from C4 (48); 0 = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), global_links (controller links of every project: see controller.link), shortcuts, script_shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         always_piano_roll (a double-click on a pattern opens the piano roll even when the pattern is only steps), \n         piano_roll_at_click (a double-click on a pattern clip opens the piano roll at the pattern's bar under the pointer, else at its first bar), \n         position_in_time (the toolbar's song position shows minutes:seconds:centiseconds, else bar:step:tick), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling; null = as the system's own setting says)",
+         midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_rack_preview (1–16: the MIDI channel whose keys play the channel rack's rows in turn from C4 (48); 0 = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), global_links (controller links of every project: see controller.link), shortcuts, script_shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         always_piano_roll (a double-click on a pattern opens the piano roll even when the pattern is only steps), \n         piano_roll_at_click (a double-click on a pattern clip opens the piano roll at the pattern's bar under the pointer, else at its first bar), \n         resize_notes_from_left (allow dragging a note's left edge to change its start), \n         position_in_time (the toolbar's song position shows minutes:seconds:centiseconds, else bar:step:tick), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling; null = as the system's own setting says)",
         set,
     ),
     no_history(cmd(
@@ -222,6 +222,8 @@ pub struct Prefs {
     /// A double-click on a pattern clip opens the piano roll at the pattern's bar under the pointer
     /// (counting the clip's trimmed start), instead of at the pattern's first bar.
     pub piano_roll_at_click: bool,
+    /// Drag the left edge of a piano roll note to move its start and keep its end.
+    pub resize_notes_from_left: bool,
     /// The toolbar's song position shows real time, minutes:seconds:centiseconds, instead of
     /// bar:step:tick.
     pub position_in_time: bool,
@@ -272,6 +274,7 @@ impl Default for Prefs {
             show_welcome: true,
             always_piano_roll: false,
             piano_roll_at_click: false,
+            resize_notes_from_left: false,
             position_in_time: false,
             high_contrast: None,
             reduce_motion: None,
@@ -955,6 +958,11 @@ pub fn always_piano_roll() -> bool {
 /// Whether a double-click on a pattern clip opens the piano roll at the bar clicked (Settings ▸ General).
 pub fn piano_roll_at_click() -> bool {
     with(|prefs| prefs.piano_roll_at_click)
+}
+
+/// Whether a piano roll note has a resize handle at its start.
+pub fn resize_notes_from_left() -> bool {
+    with(|prefs| prefs.resize_notes_from_left)
 }
 
 /// Whether the toolbar's song position shows minutes:seconds:centiseconds (a click on it switches).
@@ -1993,7 +2001,7 @@ pub(crate) mod tests {
             recording,
             midi,
             installed,
-            json!({"always_piano_roll": true, "piano_roll_at_click": true, "position_in_time": true, "metronome_sound": "cowbell"}),
+            json!({"always_piano_roll": true, "piano_roll_at_click": true, "resize_notes_from_left": true, "position_in_time": true, "metronome_sound": "cowbell"}),
         ] {
             wanted.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         }

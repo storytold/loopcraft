@@ -8,7 +8,7 @@
 use loopcraft_project::{MAX_TICK, NOTE_COLORS, Note, PPQ, STEP};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, flag, need, note_indexes, notes_mut, num, tick};
+use crate::commands::{Command, cmd, flag, maybe_tick, need, note_indexes, notes_mut, num, tick};
 use crate::{Result, Session};
 
 /// What every one of them is addressed with.
@@ -44,10 +44,22 @@ pub const COMMANDS: &[Command] = &[
     cmd("pianoRoll.moveDown", "Move notes down", "", "Alt+Down", at!(", semitones? (default 1)"), |s, p| nudge(s, p, 0, -1)),
     cmd("pianoRoll.lengthen", "Lengthen notes", "", "Equals", at!(", grid? (ticks, default a step)"), |s, p| stretch(s, p, 1)),
     cmd("pianoRoll.shorten", "Shorten notes", "", "Minus", at!(", grid? (ticks, default a step; never shorter than that)"), |s, p| stretch(s, p, -1)),
-    cmd("pianoRoll.startEarlier", "Lengthen notes at the start", "", "Alt+Equals", at!(", grid? (ticks, default a step)"), |s, p| trim_start(s, p, -1)),
-    cmd("pianoRoll.startLater", "Shorten notes at the start", "", "Alt+Minus", at!(", grid? (ticks, default a step; never shorter than that)"), |s, p| {
-        trim_start(s, p, 1)
-    }),
+    cmd(
+        "pianoRoll.startEarlier",
+        "Lengthen notes at the start",
+        "",
+        "Alt+Equals",
+        at!(", grid? (ticks, default a step), amount? (ticks, default one grid)"),
+        |s, p| trim_start(s, p, -1),
+    ),
+    cmd(
+        "pianoRoll.startLater",
+        "Shorten notes at the start",
+        "",
+        "Alt+Minus",
+        at!(", grid? (minimum length in ticks, default a step), amount? (ticks, default one grid)"),
+        |s, p| trim_start(s, p, 1),
+    ),
     cmd("pianoRoll.deleteNotes", "Delete notes at cursor", "", "Delete", at!(""), remove),
 ];
 
@@ -206,7 +218,17 @@ fn stretch(s: &mut Session, p: &Value, by: i64) -> Result<Value> {
     Ok(json!({"indexes": picked, "lens": lens, "changed": changed}))
 }
 
-/// Moves each note's start a grid earlier (`way` < 0) or later (`way` > 0), keeping its end fixed.
+/// Move the start by as much of `by` as fits, keeping the end fixed. A
+/// shorter note can grow, but trimming it must never make it longer.
+pub fn trim_note(n: &mut Note, by: i64, shortest: u32) {
+    let earlier = n.start.min(MAX_TICK.saturating_sub(n.len));
+    let later = n.len.saturating_sub(shortest.max(1)).min(MAX_TICK.saturating_sub(n.start));
+    let delta = by.clamp(-i64::from(earlier), i64::from(later));
+    n.start = (i64::from(n.start) + delta) as u32;
+    n.len = (i64::from(n.len) - delta) as u32;
+}
+
+/// Moves each note's start earlier (`way` < 0) or later (`way` > 0), keeping its end fixed.
 /// Earlier stops at tick 0; later stops at a grid's length (leaving a note shorter than a grid as
 /// it is). When acting on the note under the cursor (no `indexes`), the returned `cursor` follows
 /// a trimmed start so the next press finds the same note.
@@ -214,29 +236,17 @@ fn trim_start(s: &mut Session, p: &Value, way: i64) -> Result<Value> {
     let at = point(p)?;
     let follow = p.get("indexes").is_none_or(Value::is_null);
     let step = grid(p);
+    let by = way * i64::from(maybe_tick(p, "amount")?.unwrap_or(step));
     let notes = notes_mut(s, p)?;
     let picked = group(notes, p)?;
     let (mut changed, mut cursor) = (0usize, at.0);
     for &i in &picked {
         let Some(n) = notes.get_mut(i) else { continue };
-        if way < 0 {
-            let delta = n.start.min(step).min(MAX_TICK.saturating_sub(n.len));
-            n.start -= delta;
-            n.len += delta;
-            changed += usize::from(delta > 0);
-            if follow && delta > 0 {
-                cursor = n.start;
-            }
-        } else {
-            let min_len = n.len.min(step);
-            let max_trim = n.len.saturating_sub(min_len);
-            let delta = step.min(max_trim).min(MAX_TICK.saturating_sub(n.start));
-            n.start += delta;
-            n.len -= delta;
-            changed += usize::from(delta > 0);
-            if follow && cursor < n.start {
-                cursor = n.start;
-            }
+        let start = n.start;
+        trim_note(n, by, step);
+        changed += usize::from(start != n.start);
+        if follow && (if way < 0 { start != n.start } else { cursor < n.start }) {
+            cursor = n.start;
         }
     }
     let starts: Vec<u32> = picked.iter().filter_map(|i| notes.get(*i)).map(|n| n.start).collect();
@@ -434,6 +444,21 @@ mod tests {
         let frac_down = run(&mut s, "pianoRoll.moveDown", json!({"start": 192, "key": 61, "semitones": 0.5}));
         assert_eq!((frac_down["moved"].clone(), frac_down["dkey"].clone()), (json!(true), json!(-1)));
         assert_eq!(s.project.patterns[s.pattern].notes[&id][0].key, 60);
+    }
+
+    #[test]
+    fn a_trim_can_span_many_cells_without_moving_the_ends_or_lengthening_short_notes() {
+        let mut s = Session::default();
+        for (start, len) in [(96, 144), (24, 36), (48, 6)] {
+            run(&mut s, "note.add", json!({"start":start, "len":len, "key":60}));
+        }
+        let before = notes(&s);
+        run(&mut s, "pianoRoll.startLater", json!({"start":96,"key":60,"indexes":[0,1,2],"grid":24,"amount":96}));
+        assert_eq!(notes(&s), [(192, 60, 48), (36, 60, 24), (48, 60, 6)]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(notes(&s), before);
+        run(&mut s, "pianoRoll.startEarlier", json!({"start":96,"key":60,"indexes":[0,1],"grid":24,"amount":72}));
+        assert_eq!(notes(&s), [(24, 60, 216), (0, 60, 60), (48, 60, 6)]);
     }
 
     #[test]

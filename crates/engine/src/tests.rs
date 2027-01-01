@@ -726,6 +726,26 @@ fn note_edit_snaps_to_a_full_bar_without_passing_the_tick_limit() {
 }
 
 #[test]
+fn duplicating_at_a_signed_offset_keeps_the_shape_and_performance_of_the_phrase() {
+    let mut s = Session::default();
+    for (start, key, vel) in [(31, 60, 0.4), (79, 66, 0.9)] {
+        run(&mut s, "note.add", json!({"start":start, "key":key, "vel":vel, "pan":-0.2, "slide":true, "color":2}));
+    }
+    let before = s.project.patterns[0].notes[&1].clone();
+    let added = run(&mut s, "note.duplicate", json!({"indexes":[1,0], "dstart":-100, "dkey":80}));
+    assert_eq!(added["indexes"], json!([2, 3]));
+    let row = &s.project.patterns[0].notes[&1];
+    assert_eq!(&row[..2], &before);
+    for (original, copy) in before.iter().zip(&row[2..]) {
+        assert_eq!(copy.start, original.start - before[0].start);
+        assert_eq!(copy.key, original.key + (127 - before[1].key));
+        assert_eq!(copy, &loopcraft_project::Note { start: copy.start, key: copy.key, ..original.clone() });
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.project.patterns[0].notes[&1], before);
+}
+
+#[test]
 fn editing_several_notes_at_once() {
     let mut s = Session::default();
     for (start, key) in [(0, 60), (30, 62), (50, 64), (96, 65)] {

@@ -524,6 +524,7 @@ pub struct Session {
     /// How recording behaves (the Options menu's switches), and the recording in progress.
     pub record: recopts::RecordOptions,
     pub live: recopts::Live,
+    pub(crate) scrubbing: Option<pianoroll::Scrub>,
     /// MIDI remote control and output: the switches, the last tweaked parameter, what waits for a controller.
     pub controllers: controllers::Controllers,
     pub view: View,
@@ -643,6 +644,7 @@ impl Session {
             monitor_input: false,
             record: recopts::RecordOptions::default(),
             live: recopts::Live::default(),
+            scrubbing: None,
             controllers: controllers::Controllers::default(),
             view: View::default(),
             path: None,
@@ -1447,7 +1449,13 @@ impl Session {
         if !Arc::ptr_eq(&before, &self.project) && same_project(&before, &self.project) && self.view.arrange.armed == armed && self.pattern_ids == pattern_ids {
             self.project = before.clone();
         }
-        if !Arc::ptr_eq(&before, &self.project) {
+        let project_changed = !Arc::ptr_eq(&before, &self.project);
+        // A different score can put an unrelated note under the same index.
+        // A headless session has no pointer release to end the old voices.
+        if project_changed || (self.pattern, self.channel) != (selected.0, selected.1) {
+            pianoroll::stop_scrub(self);
+        }
+        if project_changed {
             let (rack, mixer) = shown_in_panels(&before, &self.project);
             self.revision += 1;
             if rack {
