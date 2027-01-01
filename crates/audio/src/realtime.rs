@@ -527,6 +527,11 @@ impl Renderer {
     #[must_use = "drop what was replaced after letting go of the renderer"]
     pub fn install(&mut self, mut staged: Staged) -> Staged {
         if let Some((rate, impulses)) = &mut staged.rate {
+            // The same plugin may stay loaded across a device reopen. End
+            // its held scrub notes as well as the built-in voices below.
+            if self.is_scrubbing() {
+                self.stop_scrub();
+            }
             // The frames a hosted plugin is told go on from the same time, counted at a new rate;
             // at the same one (the device opened again) they go on as they were.
             if self.sample_rate.to_bits() != rate.to_bits() {

@@ -361,10 +361,16 @@ pub(crate) struct Scrub {
 }
 
 impl Session {
-    /// A scrub can be active over a rest. Stop and seek end it even if
-    /// the pointer is still down in the roll.
+    // Reopening an output can release the voices between commands. Only
+    // reuse the held notes and the last position while the renderer agrees.
+    fn active_scrub(&self) -> Option<&Scrub> {
+        self.scrubbing.as_ref().filter(|_| self.with_renderer(|r| r.is_scrubbing()))
+    }
+
+    /// A scrub can be active over a rest. Stop, seek and reopening the
+    /// output end it even if the pointer is still down in the roll.
     pub fn is_scrubbing(&self) -> bool {
-        self.scrubbing.is_some()
+        self.active_scrub().is_some()
     }
 }
 
@@ -389,7 +395,7 @@ fn scrub(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(missing("note", i));
     }
-    let last = s.scrubbing.as_ref().filter(|last| (last.id, last.pattern) == (id, pattern));
+    let last = s.active_scrub().filter(|last| (last.id, last.pattern) == (id, pattern));
     let from = last.map_or(tick, |last| last.tick);
     // Reserve one voice per pitch at the destination. The other half of
     // the renderer's voice budget can play notes crossed between frames.
@@ -1778,6 +1784,25 @@ mod tests {
                 run(&mut s, "pianoRoll.scrub", json!({"tick":25}));
                 assert!(s.with_renderer(|r| r.voice_count()) > 0, "the same note must sound again after {command}");
             }
+        }
+    }
+
+    #[test]
+    fn scrub_restarts_the_same_note_after_the_output_reopens() {
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind":"triple-osc","at":0}));
+        run(&mut s, "channel.select", json!({"channel":0}));
+        run(&mut s, "note.add", json!({"start":0,"key":60,"len":72}));
+        run(&mut s, "pianoRoll.scrub", json!({"tick":24}));
+        let rate = s.with_renderer(|r| r.sample_rate());
+        assert!(s.with_renderer(|r| r.voice_count()) > 0);
+        for next in [rate, rate * 2.] {
+            let staged = s.with_renderer(|r| r.basis()).retune(next);
+            drop(s.with_renderer(|r| r.install(staged)));
+            assert_eq!(s.with_renderer(|r| r.voice_count()), 0);
+            assert!(!s.is_scrubbing());
+            run(&mut s, "pianoRoll.scrub", json!({"tick":25}));
+            assert!(s.with_renderer(|r| r.voice_count()) > 0);
         }
     }
 

@@ -1270,6 +1270,19 @@ fn stopping_a_scrub_cancels_queued_attacks_and_keeps_the_live_key() {
 }
 
 #[test]
+fn reopening_the_output_releases_a_held_scrub_on_a_hosted_instrument() {
+    let mut r = Renderer::new(Arc::new(project()), Arc::new(SampleBank::new()), 48000.);
+    let note = Placed { key: 60, vel: 0.7, ..Placed::default() };
+    r.scrub_on(0, &[], std::iter::once((0, &note)));
+    let mut block = [0.; 64];
+    r.render(&mut block);
+    assert!(block[0] > 0.);
+    r.set_sample_rate(r.sample_rate());
+    r.render(&mut block);
+    assert!(block.iter().all(|&sample| sample == 0.));
+}
+
+#[test]
 fn hosted_strikes_on_the_same_pitch_release_independently() {
     let mut r = Renderer::new(Arc::new(project()), Arc::new(SampleBank::new()), 8000.0);
     let mut out = [0.0; 128];
