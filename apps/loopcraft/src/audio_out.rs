@@ -25,7 +25,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use loopcraft_audio::{Callback, Renderer};
 use loopcraft_engine::prefs::Prefs;
-use loopcraft_ui_egui::{AudioSettingsHost, Latency};
+use loopcraft_ui_egui::{AudioSettingsHost, Latency, OutputDiagnostics};
 
 use crate::song_clock::SongClock;
 
@@ -47,10 +47,27 @@ struct Signals {
     /// first of them is played (0: not said).
     block: AtomicU32,
     delay: AtomicU32,
+    underruns: AtomicU32,
     /// The device reported an error (unplugged, taken over): the stream is as good as closed.
     failed: AtomicBool,
     /// The renderer was retuned for the stream: until then its callbacks play silence.
     live: AtomicBool,
+}
+
+impl Signals {
+    fn report(&self, kind: cpal::ErrorKind) {
+        if kind == cpal::ErrorKind::Xrun {
+            let _ = self.underruns.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+        } else if ends_stream(kind) {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn diagnostics(&self, rate: u32) -> OutputDiagnostics {
+        let frames = self.delay.load(Ordering::Relaxed);
+        let delay = (frames != 0 && rate != 0).then_some(Latency { frames, rate });
+        OutputDiagnostics { delay, underruns: self.underruns.load(Ordering::Relaxed) }
+    }
 }
 
 /// The device called `name` among `devices`, if it is connected. Shared with `audio_in`.
@@ -91,16 +108,15 @@ fn stream<T: SizedSample + FromSample<f32>>(
             move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
                 signals.block.store(u32::try_from(out.len() / channels).unwrap_or(u32::MAX), Ordering::Relaxed);
                 let stamp = info.timestamp();
-                if let Some(late) = stamp.playback.checked_duration_since(stamp.callback) {
-                    signals.delay.store((late.as_secs_f64() * rate) as u32, Ordering::Relaxed);
-                }
+                let late = stamp.playback.checked_duration_since(stamp.callback).unwrap_or(Duration::ZERO);
+                signals.delay.store((late.as_secs_f64() * rate) as u32, Ordering::Relaxed);
                 stereo.resize(out.len() / channels * 2, 0.0);
                 if signals.live.load(Ordering::Acquire) {
                     clock.render(clock.now(), (out.len() / channels) as f64 / rate.max(1.0), std::mem::take(&mut first));
                     // Never waits: while the interface holds the renderer, the block is a fade to silence.
                     let started = std::time::Instant::now();
                     // What the MIDI output is sent goes out as the frame it falls on is heard.
-                    let heard = started + stamp.playback.checked_duration_since(stamp.callback).unwrap_or(Duration::ZERO);
+                    let heard = started + late;
                     callback.fill_with_midi(&renderer, &mut stereo, || started.elapsed().as_secs_f64(), to_midi(heard, rate));
                 } else {
                     stereo.fill(0.0);
@@ -118,9 +134,9 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 }
             },
             move |e| {
+                failed.report(e.kind());
                 if ends_stream(e.kind()) {
                     log::error!("audio output: {e}");
-                    failed.failed.store(true, Ordering::Relaxed);
                 } else {
                     log::warn!("audio output: {e}");
                 }
@@ -389,13 +405,13 @@ fn attempt(req: &Request, renderer: &Arc<Mutex<Renderer>>, interface: &Interface
     }
 }
 
-/// What was opened, for the settings window: the device, then its configuration and the latency
-/// of one buffer, then anything that was asked for and not honoured.
+/// The device, its opening configuration and any settings it could not honour.
+/// One buffer's duration is distinct from the driver's playback delay.
 fn describe(name: &str, config: &cpal::StreamConfig, block: u32, notes: &[String]) -> String {
     let rate = config.sample_rate;
     let mut text = format!("{name}\n{rate} Hz, {} ch", config.channels);
     if block != 0 {
-        text += &format!(", {block} frames = {:.1} ms latency", f64::from(block) * 1000.0 / f64::from(rate.max(1)));
+        text += &format!(", {block} frames ({:.1} ms buffer)", f64::from(block) * 1000.0 / f64::from(rate.max(1)));
     }
     if !notes.is_empty() {
         text += &format!("\nInstead of what was asked: {}", notes.join("; "));
@@ -753,6 +769,11 @@ impl AudioSettingsHost for AudioHost {
         outcome.map(|opened| opened.text)
     }
 
+    fn output_diagnostics(&self) -> Option<OutputDiagnostics> {
+        let opened = self.worker.as_ref()?.playing()?;
+        Some(opened.signals.diagnostics(opened.rate))
+    }
+
     fn latency(&self) -> Option<Latency> {
         let opened = self.worker.as_ref()?.playing()?;
         let block = opened.signals.block.load(Ordering::Relaxed);
@@ -774,10 +795,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn driver_timing_never_falls_back_to_a_buffer_and_underruns_belong_to_one_stream() {
+        let signals = Signals::default();
+        signals.block.store(480, Ordering::Relaxed);
+        assert!(signals.diagnostics(48000).delay.is_none());
+        signals.delay.store(1440, Ordering::Relaxed);
+        signals.report(cpal::ErrorKind::Xrun);
+        signals.report(cpal::ErrorKind::RealtimeDenied);
+        let measured = signals.diagnostics(48000);
+        assert_eq!(measured.delay, Some(Latency { frames: 1440, rate: 48000 }));
+        assert_eq!(measured.underruns, 1);
+        assert!(!signals.failed.load(Ordering::Relaxed));
+        signals.report(cpal::ErrorKind::DeviceNotAvailable);
+        assert!(signals.failed.load(Ordering::Relaxed));
+        assert_eq!(Signals::default().diagnostics(48000).underruns, 0);
+    }
+
+    #[test]
     fn the_opened_configuration_reads_as_device_rate_and_latency() {
         let config = cpal::StreamConfig { channels: 2, sample_rate: 48000, buffer_size: cpal::BufferSize::Default };
         let heard = describe("Speakers", &config, 480, &[]);
         assert!(heard.contains("Speakers") && heard.contains("48000") && heard.contains("2 ch"), "{heard}");
+        assert!(heard.contains("10.0 ms buffer") && !heard.contains("ms latency"), "{heard}");
         // No callback yet: no latency is claimed. A fallback is said.
         let silent = describe("Speakers", &config, 0, &[]);
         assert!(silent.contains("Speakers") && silent.len() < heard.len(), "{silent} / {heard}");

@@ -175,6 +175,15 @@ fn heard(mut audio: loopcraft_dsp::AudioBuffer) -> loopcraft_dsp::AudioBuffer {
     audio
 }
 
+/// Live observations from the current output stream, before recording compensation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OutputDiagnostics {
+    /// From the callback to playback of its first frame, when the driver reports it.
+    pub delay: Option<Latency>,
+    /// Buffer underruns reported since this stream opened.
+    pub underruns: u32,
+}
+
 /// The system's audio devices, supplied by hosts that can choose among them. `apply` opens the
 /// output as the preferences ask (falling back where the device will not) and answers with what
 /// was actually opened, for display; an error leaves the app running silent.
@@ -203,7 +212,11 @@ pub trait AudioSettingsHost {
     fn poll(&mut self) -> Option<Result<String, String>> {
         None
     }
-    /// How late what is played is heard, as far as the open output says.
+    /// Measurements for the Audio tab. A host may have no device statistics.
+    fn output_diagnostics(&self) -> Option<OutputDiagnostics> {
+        None
+    }
+    /// Output timing used for recording compensation, including any host correction.
     fn latency(&self) -> Option<Latency> {
         None
     }
