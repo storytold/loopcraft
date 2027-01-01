@@ -6,7 +6,7 @@
 use craft::time::{Tick, TimeRange};
 use craft::timeline::{TimeDivisions, TimeView};
 use craft::ui::primitives::{GridInk, GridLines, grid_lines};
-use craft::ui::runtime::env::Env;
+use craft::ui::runtime::{env::Env, measure};
 use egui::{Align2, Color32, FontId, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use loopcraft_engine::views::{Snap, Tool};
 use loopcraft_project::{Bars, MAX_TICK, Project};
@@ -97,7 +97,14 @@ pub(super) fn show(
     let loop_fill = accent.gamma_multiply(0.12);
     let select_fill = ink.gamma_multiply(0.08);
 
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), (row_h * 5.0).max(72.0)), Sense::click_and_drag());
+    // Craft measures a container's footer before its real pass. Reserve the room in both, but only
+    // claim the widget in the real pass: an interactive ID seen twice in one pass draws egui's ID-clash
+    // warning over the area whenever the layout changes (enabling the bricks or restoring the window).
+    let (id, rect) = ui.allocate_space(vec2(ui.available_width(), (row_h * 5.0).max(72.0)));
+    if !measure::effect(ui.ctx(), "playlist::bricks") {
+        return;
+    }
+    let response = ui.interact(rect, id, Sense::click_and_drag());
     if rect.width() <= header || rect.height() <= row_h * 0.5 {
         return;
     }
