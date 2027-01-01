@@ -1662,7 +1662,16 @@ fn note_edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         n.start = start as u32;
         n.key = (i64::from(n.key) + dkey).clamp(0, 127) as u8;
-        n.len = (i64::from(n.len) + dlen).clamp(shortest, i64::from(MAX_TICK)) as u32;
+        let new = i64::from(n.len) + dlen;
+        if dlen < 0 {
+            // A shortening never ends a note shorter than `shortest`, and it must not
+            // lengthen a note already that short or shorter (e.g. a hi-hat shorter than
+            // a grid cell): the floor is then the note's own length, so it stays put.
+            let floor = i64::min(i64::from(n.len), shortest);
+            n.len = new.max(floor).min(i64::from(MAX_TICK)) as u32;
+        } else {
+            n.len = new.clamp(shortest, i64::from(MAX_TICK)) as u32;
+        }
         set_f32(p, "vel", &mut n.vel, 0.0, 1.0);
     }
     Ok(Value::Null)
