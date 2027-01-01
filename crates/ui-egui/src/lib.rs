@@ -728,7 +728,9 @@ impl LoopcraftApp {
     pub(crate) fn draws_menu_in_window(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            self.native_menu.is_none()
+            // The opt-in control channel uses real, keyed window controls and their
+            // geometry. Keep those controls for automation without fake invisible nodes.
+            self.native_menu.is_none() || self.control.is_some()
         }
         #[cfg(not(target_os = "macos"))]
         {

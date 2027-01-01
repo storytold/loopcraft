@@ -149,6 +149,7 @@ mod system {
     use craft::ui::runtime::windows::WindowHost;
     use egui::{Context, Ui};
     use loopcraft_engine::{Session, prefs};
+    use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
     impl Dynamic {
@@ -180,7 +181,7 @@ mod system {
         model: Tracked<MenuBar>,
         next_refresh: Instant,
         revision: u64,
-        pending: Option<CommandRef>,
+        pending: VecDeque<CommandRef>,
     }
 
     fn gate(app: &LoopcraftApp, ctx: &Context) -> Gate {
@@ -196,19 +197,16 @@ mod system {
             let mut model = Tracked::new(raw.clone());
             apply_keymap(&mut model, &app.keymap);
             let bar = mac::install_with(ctx, &mac_layout(&model, &LayoutOptions::new(name)).bar, mac::MacOptions::default().update_while_open(true))?;
-            Some(Self { bar, name, raw, model, next_refresh: Instant::now(), revision: prefs::revision(), pending: None })
+            Some(Self { bar, name, raw, model, next_refresh: Instant::now(), revision: prefs::revision(), pending: VecDeque::new() })
         }
 
         /// Built-in Quit gets the close guard even when a minimized window runs no UI pass.
         pub(crate) fn poll(&mut self, app: &LoopcraftApp, ctx: &Context) {
             self.bar.set_gate(gate(app, ctx));
             self.bar.poll(ctx);
-            let chosen = self.bar.take_clicks(ctx);
-            if self.pending.is_none() {
-                self.pending = chosen.into_iter().next();
-                if self.pending.is_some() {
-                    ctx.request_repaint();
-                }
+            self.pending.extend(self.bar.take_clicks(ctx));
+            if !self.pending.is_empty() {
+                ctx.request_repaint();
             }
         }
 
@@ -228,8 +226,13 @@ mod system {
                     ctx.request_repaint();
                 }
             }
-            if let Some(command) = self.pending.take().filter(|command| gate(app, ctx).allows_command(command)) {
+            // Run one choice per pass so a chooser or modal opened by one action can
+            // become active before the next choice is revalidated.
+            if let Some(command) = self.pending.pop_front().filter(|command| gate(app, ctx).allows_command(command)) {
                 run(app, ui, command);
+            }
+            if !self.pending.is_empty() {
+                ctx.request_repaint();
             }
             self.bar.set_gate(gate(app, ctx));
             if let Some(keymap) = commands::keymap(ctx) {
