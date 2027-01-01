@@ -5,10 +5,6 @@
      a reason in a comment. -->
 <plist version="1.0">
 <dict>
-  <!-- Installed plugins are signed by their own makers, or ad hoc when built locally. Library
-       validation refuses to load code that is not from Apple or signed by our own team. -->
-  <key>com.apple.security.cs.disable-library-validation</key>
-  <true/>
   <!-- "Record audio input": without this the hardened runtime denies the microphone without
        asking the user, and takes are silent. NSMicrophoneUsageDescription alone is not enough. -->
   <key>com.apple.security.device.audio-input</key>
