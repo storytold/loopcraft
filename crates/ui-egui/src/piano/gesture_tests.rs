@@ -288,6 +288,30 @@ fn sounding(h: &Harness<'_, LoopcraftApp>) -> usize {
 }
 
 #[test]
+fn scrubbing_takes_over_a_held_note_or_edge_without_leaving_a_preview_or_resize() {
+    for edge in [false, true] {
+        let mut h = scrub_harness();
+        let before = notes(&h);
+        let rect = rect_of(&h, "piano.note0");
+        let at = if edge { rect.right_center() - vec2(2., 0.) } else { rect.center() };
+        hold_through(&mut h, &[at], Modifiers::NONE);
+        let right = |pressed| egui::Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::ALT };
+        h.event(egui::Event::ModifiersChanged(Modifiers::ALT));
+        h.event(right(true));
+        h.run_steps(2);
+        assert!(h.state().session.is_scrubbing());
+        release(&mut h, at, Modifiers::ALT);
+        h.event(right(false));
+        h.run_steps(3);
+        assert_eq!(sounding(&h), 0, "a preview survived the scrub (edge {edge})");
+        click_cell(&mut h, 384., 75, Modifiers::NONE);
+        let after = notes(&h);
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(after[..before.len()], before, "the next click must not finish the old drag");
+    }
+}
+
+#[test]
 fn scrub_tool_stops_on_cancel_focus_loss_channel_change_stop_or_close() {
     for cause in ["cancel", "focus", "channel", "stop", "close"] {
         let mut h = scrub_harness();
@@ -661,6 +685,41 @@ fn wheel(h: &mut Harness<'_, LoopcraftApp>, at: Pos2, lines: f32, modifiers: Mod
     });
     h.run_steps(2);
     h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+}
+
+#[test]
+fn undo_and_an_alt_wheel_edit_follow_their_order_in_a_batch() {
+    let mut h = harness();
+    for key in [69, 73] {
+        h.state_mut().exec("note.add", json!({"start":96,"key":key,"len":72,"vel":0.5}));
+    }
+    h.run_steps(2);
+    let before = row(&h);
+    let at = rect_of(&h, "piano.note0").center();
+    let undo = Modifiers::CTRL | Modifiers::COMMAND;
+    let key = |pressed| egui::Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed, repeat: false, modifiers: undo };
+    let turn = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0., 1.),
+        modifiers: Modifiers::ALT,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    let events = vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::ModifiersChanged(undo),
+        key(true),
+        key(false),
+        egui::Event::ModifiersChanged(Modifiers::ALT),
+        turn,
+        egui::Event::ModifiersChanged(Modifiers::NONE),
+    ];
+    feed(&mut h, events, true);
+    let edited = row(&h);
+    assert_eq!(edited.len(), 1, "Undo should remove the second note");
+    assert!(edited[0].vel > before[0].vel, "the later wheel turn should still edit the first note");
+    h.state_mut().exec("edit.undo", json!({}));
+    assert_eq!(row(&h), &before[..1]);
 }
 
 #[test]

@@ -99,7 +99,9 @@ pub(super) fn pointer(
         let solo = (press.button == PointerButton::Primary).then(|| notes.iter().rposition(|n| note_rect(n).contains(press.at))).flatten();
         let source = Input::Pointer { button: press.button, origin: press.at.x, solo };
         resp.request_focus();
-        app.stop_scrub();
+        // The other button can still own a resize or a sounding preview.
+        // Its eventual release belongs to the scrub, so end that edit now.
+        app.cancel_roll_drag();
         play(app, ui, notes, source, tick(press.at.x), solo);
     }
     let Some(current) = &app.piano.scrubbing else { return press.is_some() };

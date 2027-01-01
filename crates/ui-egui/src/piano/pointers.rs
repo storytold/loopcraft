@@ -481,7 +481,6 @@ pub(super) fn apply(
     }
     if scrubbing {
         app.piano.claimed = true;
-        app.piano.move_anchor = None;
         out.edit = None;
         out.audition = None;
         out.open = None;

@@ -95,6 +95,15 @@ impl LoopcraftApp {
         {
             return;
         }
+        // Keyboard commands run later in the pass. A subsequent turn must
+        // wait for an earlier edit (especially Undo) to reach the grid.
+        let mut keyed = false;
+        if let Some(at) = raw.events.iter().position(|event| {
+            keyed |= matches!(event, egui::Event::Key { pressed: true, .. });
+            keyed && matches!(event, egui::Event::MouseWheel { modifiers, .. } if modifiers.alt)
+        }) {
+            self.waiting_input.splice(..0, raw.events.drain(at..));
+        }
         let line = ctx.options(|o| o.input_options.line_scroll_speed).max(1.);
         let mut pointer = ctx.pointer_hover_pos();
         let mut pressed = false;
