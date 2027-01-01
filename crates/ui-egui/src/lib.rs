@@ -1050,6 +1050,8 @@ impl LoopcraftApp {
             let enabled = match c.id {
                 "edit.undo" => session.can_undo(),
                 "edit.redo" => session.can_redo(),
+                // Turning bricks into clips needs bricks to turn; the editor says so by disabling this.
+                "playlist.turnBricksIntoClips" => !session.project.bricks.is_empty(),
                 _ => true,
             };
             let tweaked = session.controllers.last_tweaked.as_ref().filter(|_| c.id == "tools.lastTweaked");

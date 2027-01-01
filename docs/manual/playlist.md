@@ -73,7 +73,8 @@ header is a click to select it and a double-click to open it for editing.
 
 The bricks play alongside the clips. **Patterns ▸ Turn pattern bricks into clips** puts each
 pattern's bricks on an empty track of its own, whole and with their mute state, and removes the
-bricks. When a project already holds pattern bricks, its bricks area stays visible so nothing plays
+bricks; it is disabled while the playlist holds no bricks. When a project already holds pattern
+bricks, its bricks area stays visible so nothing plays
 out of sight. The commands are `playlist.addBrick`, `playlist.moveBrick`, `playlist.removeBricks`,
 `playlist.muteBricks` and `playlist.turnBricksIntoClips`.
 
