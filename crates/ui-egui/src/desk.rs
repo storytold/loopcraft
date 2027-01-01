@@ -859,23 +859,25 @@ fn row_two(app: &mut LoopcraftApp, ui: &mut Ui) {
     let compact = ui.available_width() < COMPACT_DESK.points(&Env::of(ui).tokens);
     let full = full_desk(ui);
     let dense = !compact && (app.chrome || full);
-    built_apart(|| {
-        let well = Stack::new().surface(SurfaceKind::Raised);
-        if compact {
-            well.width(MENU_WELL)
-        } else {
-            // Match the project label inset in the dense menu without shrinking the hit targets.
-            let well = well.theme(Part::Tile.scope(ui)).pad(if dense { Pad::Chip } else { Pad::Tight }).sizing(Sizing::FillHeight);
-            if app.chrome {
-                well.least_width(TITLE_MENU_WELL)
-            } else if full {
-                well.least_width(OPEN_MENU_WELL)
+    if app.draws_menu_in_window() {
+        built_apart(|| {
+            let well = Stack::new().surface(SurfaceKind::Raised);
+            if compact {
+                well.width(MENU_WELL)
             } else {
-                well
+                // Match the project label inset in the dense menu without shrinking the hit targets.
+                let well = well.theme(Part::Tile.scope(ui)).pad(if dense { Pad::Chip } else { Pad::Tight }).sizing(Sizing::FillHeight);
+                if app.chrome {
+                    well.least_width(TITLE_MENU_WELL)
+                } else if full {
+                    well.least_width(OPEN_MENU_WELL)
+                } else {
+                    well
+                }
             }
-        }
-    })
-    .show(ui, |ui, _| menus::menu_bar(app, ui, dense));
+        })
+        .show(ui, |ui, _| menus::menu_bar(app, ui, dense));
+    }
     group(ui, "volume", Some(3), |ui| {
         // The dials are knobs of the bar's row, not the standard dial a panel stands alone.
         with_env(

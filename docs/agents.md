@@ -591,3 +591,5 @@ Menus and lists are controls while they are open:
 
 `<item>` is the entry's label in camel case (`Rotate left` is `rotateLeft`) or the id of what it
 stands for (a plugin kind, `color<n>`).
+
+On macOS, the opt-in control server retains the in-window menu controls and their documented keys alongside the native menu bar, so screen-based control requests still target real visible controls. Ordinary desktop sessions use only the native menu bar.

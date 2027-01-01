@@ -436,6 +436,8 @@ type MidiSource = Option<(Arc<str>, u8)>;
 struct HeldKey(u8, HeldChannel, Option<f64>, Option<f32>, MidiSource, u64);
 
 pub struct LoopcraftApp {
+    #[cfg(target_os = "macos")]
+    native_menu: Option<menus::Native>,
     waiting_input: Vec<egui::Event>,
     /// The events of the last frame, if it ran no pass: they come again before the new ones.
     unpassed_input: Vec<egui::Event>,
@@ -625,6 +627,8 @@ impl LoopcraftApp {
         let desk = dock::Desk::from_view(&session.view);
         let app = craft::host::AppInfo { id: "loopcraft", name: "LoopCraft", version: env!("CARGO_PKG_VERSION") };
         LoopcraftApp {
+            #[cfg(target_os = "macos")]
+            native_menu: None,
             #[cfg(not(target_arch = "wasm32"))]
             updates: Default::default(),
             session,
@@ -716,6 +720,25 @@ impl LoopcraftApp {
     pub fn with_custom_chrome(mut self) -> Self {
         self.chrome = true;
         self
+    }
+
+    /// Installs the shared macOS menu bar only for the actual desktop app, not the snapshot or test harness.
+    #[cfg(target_os = "macos")]
+    pub fn install_native_menu(&mut self, ctx: &egui::Context, name: &'static str) {
+        self.native_menu = menus::Native::install(ctx, self, name);
+    }
+
+    pub(crate) fn draws_menu_in_window(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            // The opt-in control channel uses real, keyed window controls and their
+            // geometry. Keep those controls for automation without fake invisible nodes.
+            self.native_menu.is_none() || self.control.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            true
+        }
     }
 
     /// Offers to recover work left behind by a session that crashed or was closed without asking, and
@@ -2230,6 +2253,11 @@ impl LoopcraftApp {
     /// (the title bar under custom chrome, else the options bar) over the desk.
     #[inline(never)]
     fn frame(&mut self, ui: &mut egui::Ui) {
+        #[cfg(target_os = "macos")]
+        if let Some(mut menu) = self.native_menu.take() {
+            menu.frame(self, ui);
+            self.native_menu = Some(menu);
+        }
         // The window host injects automation keys after before_input. During a drag
         // the pointer owner can take Escape before window intents are offered.
         // Observe the routed press here, before any editor runs or requests another pass.
@@ -2303,6 +2331,11 @@ impl eframe::App for LoopcraftApp {
     /// Once a frame, also while the window is minimised: the renderer's report, the control
     /// channel, recording and the MIDI keyboards, then the root window's close path.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        if let Some(mut menu) = self.native_menu.take() {
+            menu.poll(self, ctx);
+            self.native_menu = Some(menu);
+        }
         // While an update replaces the app's files nothing may change the saved document; the
         // close waits too (`dialogs::close_requested`).
         #[cfg(not(target_arch = "wasm32"))]
