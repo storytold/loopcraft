@@ -205,8 +205,9 @@ find the rest:
 3. Compare **Measured** with **Estimated**. The estimate includes device timing and the master
    effects' delay. Choose **Set offset to …** to apply the difference to future takes.
    Both times stay visible beside **Offset applied**. Choose **Restore** to return to your
-   previous offset. If the difference exceeds the 500 ms offset limit, check the routing
-   and measure again.
+   previous offset. A failed measurement leaves **Restore** available. A new result, a manual
+   offset change or a change of audio device clears it. If the difference exceeds the 500 ms
+   offset limit, check the routing and measure again.
 
 Measure two or three times: results can differ by up to a buffer, as where in a buffer recording
 begins differs from take to take. A take begun by **Start on input** is not moved: its first sound

@@ -902,20 +902,21 @@ fn round_trip_row(app: &mut LoopcraftApp, ui: &mut Ui, stored: f64) {
     let taken = Row::new().fill_width().center_line().gap(Gap::Inline).least_height(LeastHeight::Points(height)).show(ui, |ui, _| {
         if app.rec.measuring.is_some() {
             Text::new("Listening for the sweep…").tone(Tone::Accent).show(ui);
-        } else if app.rec.analysis.is_some() {
+            return None;
+        }
+        if app.rec.analysis.is_some() {
             Text::new("Finding the sweep in what was heard…").tone(Tone::Accent).show(ui);
-        } else if let Some(Err(why)) = &app.rec.measured {
-            Text::new(why.clone()).tone(Tone::Bad).show(ui);
+            return None;
+        }
+        if let Some(Err(why)) = &app.rec.measured {
+            use craft::ui::display::Elide;
+            Text::new(why.clone()).tone(Tone::Bad).sizing(Sizing::FillWidth).elide(Elide::End).tooltip(why.clone()).show(ui);
         } else if let Some(trip) = app.rec.round_trip() {
             let (measured, estimated) = (trip.measured_ms, trip.estimated_ms);
             let offset = trip.offset_ms();
             Text::new(format!("Measured {measured:.1} ms    Estimated {estimated:.1} ms")).automation_key("settings.audio.roundTrip").show(ui);
-            if let Some((_, previous)) = app.rec.applied {
+            if app.rec.applied.is_some() {
                 Text::new("Offset applied").tone(Tone::Good).show(ui);
-                let hint = format!("Restore the previous recording offset of {previous:+.1} ms");
-                if Button::new("Restore").tooltip(hint).automation_key("settings.audio.restoreOffset").show(ui).clicks > 0 {
-                    return Some((trip, previous));
-                }
             } else if offset.abs() > prefs::MAX_OFFSET_MS {
                 Text::new(format!("Over the {:.0} ms offset limit", prefs::MAX_OFFSET_MS)).tone(Tone::Warn).show(ui);
             } else if offset == stored {
@@ -929,6 +930,12 @@ fn round_trip_row(app: &mut LoopcraftApp, ui: &mut Ui, stored: f64) {
         } else {
             let estimate = crate::recording::reported(app) * 1000.0;
             Text::new(format!("Estimated round trip {estimate:.1} ms. Measure it to check the recording offset.")).shade(Shade::Muted).show(ui);
+        }
+        if let Some((trip, previous)) = app.rec.applied {
+            let hint = format!("Restore the previous recording offset of {previous:+.1} ms");
+            if Button::new("Restore").tooltip(hint).automation_key("settings.audio.restoreOffset").show(ui).clicks > 0 {
+                return Some((trip, previous));
+            }
         }
         None
     });

@@ -237,7 +237,6 @@ impl LoopcraftApp {
 
     /// Settings ▸ Audio ▸ Measure round trip: starts a take and plays the sweep into it.
     pub(crate) fn measure_round_trip(&mut self) {
-        self.rec.applied = None;
         if self.take.is_some() || self.transport.playing || self.rec.measuring.is_some() || self.rec.analysis.is_some() {
             self.rec.measured = Some(Err("Stop the song first: the measurement needs the input and the output to itself".into()));
             return;
@@ -270,7 +269,10 @@ impl LoopcraftApp {
                 if self.rec.measured_channel.is_none() {
                     return Err("The audio settings changed. Measure the round trip again.".into());
                 }
-                result.map(|seconds| RoundTrip { measured_ms: seconds * 1000.0, estimated_ms: reported(self) * 1000.0 })
+                let seconds = result?;
+                // A rejected or failed retry must leave the previous correction reversible.
+                self.rec.applied = None;
+                Ok(RoundTrip { measured_ms: seconds * 1000.0, estimated_ms: reported(self) * 1000.0 })
             });
         }
         if !self.rec.measuring.is_some_and(|until| self.now >= until) || self.recorder.as_ref().is_some_and(|input| !input.measurement_ready()) {
@@ -822,6 +824,42 @@ mod tests {
         input.0.borrow_mut().closed = true;
         rig.click("settings.audio.measure");
         assert!(rig.app().rec.measured.clone().unwrap().unwrap_err().contains("did not open"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_repeat_measurement_keeps_the_previous_offset_restorable() {
+        use egui_kittest::kittest::Queryable as _;
+
+        let (mut rig, input, dir) = rig("retry-measure");
+        rig.run("options.audio", json!({}));
+        rig.run("options.set", json!({"record_offset_ms": -2.5}));
+        return_sweep(&input, 1000, 1);
+        rig.click("settings.audio.measure");
+        measured(&mut rig).unwrap();
+        rig.frames(2);
+        rig.click("settings.audio.useMeasured");
+        let applied = rig.app().session.prefs().record_offset_ms;
+        rig.run("transport.play", json!({}));
+        rig.frames(2);
+        rig.click("settings.audio.measure");
+        assert!(rig.h.query_by_label_contains("Stop the song first").is_some());
+        assert!(rig.has("settings.audio.restoreOffset"));
+        rig.run("transport.stop", json!({}));
+        rig.frames(2);
+        input.0.borrow_mut().closed = true;
+        rig.click("settings.audio.measure");
+        assert!(rig.h.query_by_label_contains("did not open").is_some());
+        assert!(rig.has("settings.audio.restoreOffset"));
+        input.0.borrow_mut().closed = false;
+        input.0.borrow_mut().heard.channels[0].fill(0.);
+        rig.click("settings.audio.measure");
+        assert!(measured(&mut rig).unwrap_err().contains("Nothing heard"));
+        rig.frames(2);
+        assert_eq!(rig.app().session.prefs().record_offset_ms, applied);
+        rig.click("settings.audio.restoreOffset");
+        assert_eq!(rig.app().session.prefs().record_offset_ms, -2.5);
+        assert!(rig.has("settings.audio.useMeasured"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

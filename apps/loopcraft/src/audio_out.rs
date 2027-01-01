@@ -55,6 +55,13 @@ struct Signals {
 }
 
 impl Signals {
+    fn set_delay(&self, late: Duration, rate: f64) {
+        // Zero marks missing timing. Even one frame can be a fraction
+        // shorter than expected after rounding the timestamp to nanoseconds.
+        let frames = late.as_secs_f64() * rate;
+        self.delay.store(if frames > 0. { (frames as u32).max(1) } else { 0 }, Ordering::Relaxed);
+    }
+
     fn report(&self, kind: cpal::ErrorKind) {
         if kind == cpal::ErrorKind::Xrun {
             let _ = self.underruns.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
@@ -109,7 +116,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 signals.block.store(u32::try_from(out.len() / channels).unwrap_or(u32::MAX), Ordering::Relaxed);
                 let stamp = info.timestamp();
                 let late = stamp.playback.checked_duration_since(stamp.callback).unwrap_or(Duration::ZERO);
-                signals.delay.store((late.as_secs_f64() * rate) as u32, Ordering::Relaxed);
+                signals.set_delay(late, rate);
                 stereo.resize(out.len() / channels * 2, 0.0);
                 if signals.live.load(Ordering::Acquire) {
                     clock.render(clock.now(), (out.len() / channels) as f64 / rate.max(1.0), std::mem::take(&mut first));
@@ -799,7 +806,11 @@ mod tests {
         let signals = Signals::default();
         signals.block.store(480, Ordering::Relaxed);
         assert!(signals.diagnostics(48000).delay.is_none());
-        signals.delay.store(1440, Ordering::Relaxed);
+        signals.set_delay(Duration::from_micros(1), 48000.);
+        assert!(signals.diagnostics(48000).delay.is_some(), "a positive sub-frame delay is still a measurement");
+        signals.set_delay(Duration::ZERO, 48000.);
+        assert!(signals.diagnostics(48000).delay.is_none(), "missing timing clears the previous measurement");
+        signals.set_delay(Duration::from_millis(30), 48000.);
         signals.report(cpal::ErrorKind::Xrun);
         signals.report(cpal::ErrorKind::RealtimeDenied);
         let measured = signals.diagnostics(48000);
