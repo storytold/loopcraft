@@ -12,6 +12,7 @@ workspace = true
 # The browser shell is wasm32-only; on other targets the binary just says how to build it, so
 # `cargo build --workspace` still works. Build the site with `trunk build --release` (docs/web.md).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+craft = { workspace = true, features = ["platform-browser"] }
 loopcraft-engine = { workspace = true }
 loopcraft-audio = { workspace = true }
 loopcraft-ui-egui = { workspace = true }

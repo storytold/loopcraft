@@ -48,7 +48,10 @@ mod web {
                     // The browser's contrast and motion preferences, which the settings left unset follow.
                     let ctx = cc.egui_ctx.clone();
                     let system = SystemReader::start(move || ctx.request_repaint());
-                    let app = LoopcraftApp::new(session).install(cc, system)?;
+                    let files_ctx = cc.egui_ctx.clone();
+                    let files = craft::platform::browser_files::BrowserFiles::new(move || files_ctx.request_repaint());
+                    let mut app = LoopcraftApp::new(session).install(cc, system)?;
+                    app.attach_files(std::sync::Arc::new(files));
                     // Attach only after installation registers the runtime on this context.
                     if !loopcraft_ui_egui::attach_accessibility_canvas(&cc.egui_ctx, &canvas) {
                         log::warn!("Could not expose the desk controls to browser assistive technology");
