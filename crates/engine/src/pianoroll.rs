@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use loopcraft_audio::Renderer;
 use loopcraft_project::{NOTE_COLORS, Note, PPQ, STEP, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -360,17 +361,36 @@ pub(crate) struct Scrub {
     indexes: Vec<usize>,
 }
 
-impl Session {
-    // Reopening an output can release the voices between commands. Only
-    // reuse the held notes and the last position while the renderer agrees.
-    fn active_scrub(&self) -> Option<&Scrub> {
-        self.scrubbing.as_ref().filter(|_| self.with_renderer(|r| r.is_scrubbing()))
+impl Scrub {
+    /// Return the number of crossed notes played, or None for a fresh start.
+    fn play(&self, r: &mut Renderer, channel: usize, notes: &[Note], last: Option<&Self>, taps: &[(Tick, &Note)]) -> Option<usize> {
+        let here = self.indexes.iter().filter_map(|&i| Some((i, notes.get(i)?)));
+        // The output can reopen while we scan the score. Check and start
+        // the voices under one lock so a held chord never loses a member.
+        let Some(last) = last.filter(|_| r.is_scrubbing()) else {
+            r.stop_scrub();
+            r.scrub_on(channel, &[], here);
+            return None;
+        };
+        if taps.is_empty() && last.indexes == self.indexes {
+            return Some(0);
+        }
+        if last.indexes.iter().any(|i| self.indexes.binary_search(i).is_err()) {
+            r.keep_scrub(self.id, &self.indexes);
+        }
+        let added = here.filter(|(i, _)| last.indexes.binary_search(i).is_err());
+        if taps.is_empty() && added.clone().next().is_none() {
+            return Some(0);
+        }
+        Some(r.scrub_on(channel, taps, added))
     }
+}
 
+impl Session {
     /// A scrub can be active over a rest. Stop, seek and reopening the
     /// output end it even if the pointer is still down in the roll.
     pub fn is_scrubbing(&self) -> bool {
-        self.active_scrub().is_some()
+        self.scrubbing.is_some() && self.with_renderer(|r| r.is_scrubbing())
     }
 }
 
@@ -395,7 +415,7 @@ fn scrub(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(missing("note", i));
     }
-    let last = s.active_scrub().filter(|last| (last.id, last.pattern) == (id, pattern));
+    let last = s.scrubbing.as_ref().filter(|last| (last.id, last.pattern) == (id, pattern));
     let from = last.map_or(tick, |last| last.tick);
     // Reserve one voice per pitch at the destination. The other half of
     // the renderer's voice budget can play notes crossed between frames.
@@ -423,32 +443,19 @@ fn scrub(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut held: Vec<_> = keys.into_iter().flatten().collect();
     held.sort_unstable();
-    let mut heard = 0;
-    if !passed.is_empty() || last.is_none_or(|last| last.indexes != held) {
-        let old = last.map_or(&[][..], |last| last.indexes.as_slice());
-        let added = held.iter().filter(|i| old.binary_search(i).is_err()).filter_map(|&i| Some((i, notes.get(i)?)));
-        let taps: Vec<_> = passed.iter().filter_map(|(&(distance, _), &i)| Some((distance, notes.get(i)?))).collect();
-        s.with_renderer(|r| {
-            if last.is_none() {
-                r.stop_scrub();
-            } else if old.iter().any(|i| held.binary_search(i).is_err()) {
-                r.keep_scrub(id, &held);
-            }
-            if last.is_none() || !taps.is_empty() || added.clone().next().is_some() {
-                heard = r.scrub_on(ch, &taps, added);
-            }
-        });
-    }
-    limited |= heard < passed.len();
-    let attacks: Vec<_> = passed.into_values().take(heard).collect();
-    let mut indexes = held.clone();
+    let position = Scrub { id, pattern, tick, indexes: held };
+    let taps: Vec<_> = passed.iter().filter_map(|(&(distance, _), &i)| Some((distance, notes.get(i)?))).collect();
+    let heard = s.with_renderer(|r| position.play(r, ch, notes, last, &taps));
+    let limited = heard.is_some_and(|count| limited || count < passed.len());
+    let attacks: Vec<_> = passed.into_values().take(heard.unwrap_or_default()).collect();
+    let mut indexes = position.indexes.clone();
     indexes.extend_from_slice(&attacks);
     indexes.sort_unstable();
     let mut reply = json!({"indexes":indexes, "attacks":attacks, "crossed":!attacks.is_empty()});
     if limited {
         reply["warning"] = json!("Too many notes crossed at once. Scrub more slowly to hear every attack.");
     }
-    s.scrubbing = Some(Scrub { id, pattern, tick, indexes: held });
+    s.scrubbing = Some(position);
     Ok(reply)
 }
 
@@ -1807,6 +1814,28 @@ mod tests {
     }
 
     #[test]
+    fn scrub_restarts_the_whole_chord_if_the_output_reopens_during_a_move() {
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind":"triple-osc","at":0}));
+        run(&mut s, "channel.select", json!({"channel":0}));
+        for (start, key) in [(0, 60), (48, 64)] {
+            run(&mut s, "note.add", json!({"start":start,"key":key,"len":96}));
+        }
+        run(&mut s, "pianoRoll.scrub", json!({"tick":24}));
+        assert_eq!(s.with_renderer(|r| r.voice_count()), 1);
+        let last = s.scrubbing.as_ref().unwrap();
+        let notes = &s.project.patterns[0].notes[&last.id];
+        let chord = Scrub { id: last.id, pattern: 0, tick: 60, indexes: vec![0, 1] };
+        // Reopen after locating the chord but before handing it to the renderer.
+        let (basis, rate) = s.with_renderer(|r| (r.basis(), r.sample_rate()));
+        let staged = basis.retune(rate);
+        drop(s.with_renderer(|r| r.install(staged)));
+        let heard = s.with_renderer(|r| chord.play(r, 0, notes, Some(last), &[]));
+        assert_eq!(s.with_renderer(|r| r.voice_count()), chord.indexes.len());
+        assert!(heard.is_none(), "a new output starts at the chord");
+    }
+
+    #[test]
     fn scrub_limits_a_dense_sweep_and_preserves_the_destination() {
         let mut s = Session::default();
         let notes: Vec<_> = (1..=600).map(|start| Note { key: 60, start, len: 1, ..Note::default() }).collect();
@@ -1818,6 +1847,11 @@ mod tests {
         assert!(!hits.is_empty() && hits.len() < 599);
         assert!(out["warning"].is_string());
         assert!(out["indexes"].as_array().unwrap().contains(&json!(599)));
+        run(&mut s, "transport.panic", json!({}));
+        let restart = run(&mut s, "pianoRoll.scrub", json!({"tick":1}));
+        assert_eq!(restart["indexes"], json!([0]));
+        assert_eq!(restart["attacks"], json!([]));
+        assert!(restart.get("warning").is_none(), "a new scrub has no prior sweep to truncate");
     }
 
     #[test]
