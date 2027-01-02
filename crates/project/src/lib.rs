@@ -25,8 +25,8 @@ pub use plugins::{
     soundfont, strings, stutter, tone_gen, tuner, vocoder, wavetable,
 };
 pub use sanitise::{
-    CLIP_GAIN_DB, MAX_ARRANGEMENTS, MAX_CHANNELS, MAX_EFFECTS, MAX_INSERTS, MAX_LINKS, MAX_PATH, MAX_POINTS, MAX_SURFACE, MAX_SURFACE_NAME, MAX_TICK,
-    MAX_TRACKS, VERSION,
+    CLIP_GAIN_DB, MAX_ARRANGEMENTS, MAX_BRICKS, MAX_CHANNELS, MAX_EFFECTS, MAX_INSERTS, MAX_LINKS, MAX_PATH, MAX_POINTS, MAX_SURFACE, MAX_SURFACE_NAME,
+    MAX_TICK, MAX_TRACKS, VERSION,
 };
 pub use settings::{ARPS, ChannelSettings, DIVISIONS, Setting, division};
 
@@ -230,6 +230,18 @@ pub struct Clip {
     /// Playback properties stored with this placement.
     #[serde(flatten)]
     pub audio: AudioProps,
+}
+
+/// One whole instance of a pattern in the playlist's pattern-bricks area. It has no track or
+/// length of its own: it sits in its pattern's row, and lasts as long as the pattern does.
+/// Bricks of the same pattern may overlap.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PatternBrick {
+    pub pattern: usize,
+    pub start: Tick,
+    #[serde(skip_serializing_if = "is_false")]
+    pub muted: bool,
 }
 
 /// How the level of a fade moves from nothing to full.
@@ -1317,6 +1329,9 @@ pub struct Arrangement {
     pub tracks: Vec<Track>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub clips: Vec<Clip>,
+    /// Whole-pattern instances, one row per pattern, on the same song time line as the clips.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bricks: Vec<PatternBrick>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<Marker>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1330,7 +1345,7 @@ impl Arrangement {
     }
 
     fn is_empty(&self) -> bool {
-        self.tracks.is_empty() && self.clips.is_empty() && self.markers.is_empty() && self.track_groups.is_empty()
+        self.tracks.is_empty() && self.clips.is_empty() && self.bricks.is_empty() && self.markers.is_empty() && self.track_groups.is_empty()
     }
 }
 
@@ -1363,6 +1378,9 @@ pub struct Project {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub track_groups: Vec<TrackGroup>,
     pub clips: Vec<Clip>,
+    /// Whole-pattern instances of the playlist's pattern-bricks area; left out of the file when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bricks: Vec<PatternBrick>,
     pub automation: Vec<AutomationClip>,
     /// Named positions on the song's time line, sorted by tick.
     pub markers: Vec<Marker>,
@@ -1411,6 +1429,7 @@ impl Default for Project {
             tracks: vec![Track::default(); DEFAULT_TRACKS],
             track_groups: Vec::new(),
             clips: Vec::new(),
+            bricks: Vec::new(),
             automation: Vec::new(),
             markers: Vec::new(),
             info: ProjectInfo::default(),
@@ -1481,9 +1500,16 @@ impl Project {
         bars.saturating_mul(bar)
     }
 
-    /// Where the song ends: at its first end marker, else at the end of the last playlist clip.
+    /// Where pattern brick `index` ends: a brick always lasts its pattern's whole length, even
+    /// when it overlaps another brick of the same pattern.
+    pub fn brick_end(&self, index: usize) -> Tick {
+        let Some(brick) = self.bricks.get(index) else { return 0 };
+        brick.start.saturating_add(self.pattern_len(brick.pattern))
+    }
+
+    /// Where the song ends: at its first end marker, else at the end of the last playlist clip or pattern brick.
     pub fn song_len(&self) -> Tick {
-        self.end_marker().unwrap_or_else(|| self.clips.iter().map(Clip::end).max().unwrap_or(0))
+        self.end_marker().unwrap_or_else(|| self.clips.iter().map(Clip::end).chain((0..self.bricks.len()).map(|i| self.brick_end(i))).max().unwrap_or(0))
     }
 
     /// Where the song's first end marker stops it, if it has one.
@@ -1503,6 +1529,7 @@ impl Project {
         if let Some(a) = self.arrangements.get_mut(i) {
             std::mem::swap(&mut self.tracks, &mut a.tracks);
             std::mem::swap(&mut self.clips, &mut a.clips);
+            std::mem::swap(&mut self.bricks, &mut a.bricks);
             std::mem::swap(&mut self.markers, &mut a.markers);
             std::mem::swap(&mut self.track_groups, &mut a.track_groups);
         }
@@ -1546,6 +1573,7 @@ impl Project {
                 name: kept.name.clone(),
                 tracks: self.tracks.clone(),
                 clips: self.clips.clone(),
+                bricks: self.bricks.clone(),
                 markers: self.markers.clone(),
                 track_groups: self.track_groups.clone(),
             }
@@ -1563,6 +1591,16 @@ impl Project {
     /// wherever it is played.
     pub fn clip_lists(&mut self) -> impl Iterator<Item = &mut Vec<Clip>> {
         std::iter::once(&mut self.clips).chain(self.arrangements.iter_mut().map(|a| &mut a.clips))
+    }
+
+    /// The pattern bricks of every arrangement.
+    pub fn all_bricks(&self) -> impl Iterator<Item = &PatternBrick> {
+        self.bricks.iter().chain(self.arrangements.iter().flat_map(|a| &a.bricks))
+    }
+
+    /// The brick list of every arrangement, for what follows a pattern wherever it is played.
+    pub fn brick_lists(&mut self) -> impl Iterator<Item = &mut Vec<PatternBrick>> {
+        std::iter::once(&mut self.bricks).chain(self.arrangements.iter_mut().map(|a| &mut a.bricks))
     }
 
     /// Every plugin of the project: the channels' instruments, then the mixer tracks' effects.
@@ -1632,6 +1670,20 @@ mod tests {
         assert_eq!((p.clips.len(), p.markers[0].name.as_str()), (0, "Verse"));
         assert_eq!(p.arrangement_at(0).map(|a| a.markers.len()), Some(1));
         // It saves and loads as it is, and the sanitiser has nothing to say about it.
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Project>(&json).unwrap(), p);
+        assert!(p.clone().sanitise().is_empty());
+    }
+
+    #[test]
+    fn pattern_bricks_belong_to_their_arrangement_and_round_trip() {
+        let mut p = Project::default();
+        p.bricks.push(PatternBrick { pattern: 0, start: 384, muted: true });
+        p.arrangements.push(Arrangement::new("B".into()));
+        assert!(p.switch_arrangement(1));
+        assert!(p.bricks.is_empty(), "the other arrangement has no bricks");
+        assert_eq!(p.arrangement_at(0).map(|a| a.bricks.len()), Some(1));
+        assert!(p.switch_arrangement(0) && p.bricks[0].start == 384 && p.bricks[0].muted);
         let json = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<Project>(&json).unwrap(), p);
         assert!(p.clone().sanitise().is_empty());

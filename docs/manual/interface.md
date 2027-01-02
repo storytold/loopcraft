@@ -340,6 +340,23 @@ With snap off the step is a sixteenth in the piano roll and a beat in the playli
 scrolls to keep the cursor in sight. These keys are the grid's only while it has the keyboard; the
 piano roll's and playlist's other keys (on their pages) go by where the pointer is.
 
+The pattern-bricks area has its own grid cursor, reached with <kbd>Tab</kbd> or
+<kbd>Ctrl</kbd>+<kbd>F6</kbd> like the clip grid. Its arrows move over time and pattern rows,
+<kbd>Page Up</kbd>/<kbd>Page Down</kbd>, <kbd>Home</kbd> and <kbd>End</kbd> move between rows.
+Clicking a brick with Draw, Paint, Select or Slice selects it, and clicking empty lane space with
+those tools lets it go; <kbd>Enter</kbd> selects the brick under the cursor or, on an empty cell,
+places one. <kbd>Delete</kbd> or <kbd>Backspace</kbd> removes the selected brick if there is one,
+else the topmost brick under the cursor. <kbd>Alt</kbd>+<kbd>←</kbd> <kbd>→</kbd> moves the selected
+brick, or else the brick under the cursor, one grid step without snapping it again
+(<kbd>Ctrl</kbd>+<kbd>Alt</kbd> goes a bar), the cursor going with it. A selected brick stays the
+keyboard's target when it moves behind another brick. The area still has no multi-selection, so
+<kbd>Shift</kbd> with those arrows moves the cursor as it does without it. A brick has no length of
+its own and cannot leave its pattern row, so the trim keys and <kbd>Alt</kbd>+<kbd>↑</kbd>
+<kbd>↓</kbd> do nothing there; <kbd>Alt</kbd>+<kbd>↑</kbd> <kbd>↓</kbd> are not remapped to moving
+or reordering patterns. As in the clip grid, the cursor ring shows only after keyboard focus; a
+pointer click focuses the area without showing it. These are the playlist grid commands, rebound in
+the same place.
+
 On the playlist grid, the keys that place, remove, move or trim clips run commands
 (`playlist.cursorPlace`, `playlist.cursorDelete`, `playlist.cursorEarlier`,
 `playlist.cursorEndLater`, `playlist.cursorStartLater` and the rest). Each edit takes one step to
@@ -397,6 +414,10 @@ tells the note under the cursor and how many are selected, and, after an editing
 key did: "Note added. C5, bar 2 beat 3, on a note 2 steps long", "2 notes moved. …", "Cannot
 move further. …". Moving the cursor on lets that go.
 
+The pattern-bricks area is a list named "Pattern bricks". Its value is where its cursor stands
+("Pattern 1, bar 2 beat 3"), and every brick in sight is listed with its pattern's name, its
+start and whole-pattern length, whether it is muted and whether it is selected.
+
 ### Seeing
 
 - **Options ▸ General settings ▸ High contrast** gives every theme stronger lettering and a clear
@@ -422,7 +443,7 @@ move further. …". Moving the cursor on lets that go.
 
 ## Known limits
 
-- The keyboard can trim either edge of a playlist clip and the end of a piano roll note. Fades and the velocity lane require the pointer. Only the piano roll announces what an editing key did. A screen reader can read the notes and clips but cannot act on one.
+- The keyboard can trim either edge of a playlist clip and the end of a piano roll note. Fades and the velocity lane require the pointer. Only the piano roll announces what an editing key did. A screen reader can read the notes and clips but cannot act on one. The pattern-bricks area has no multi-selection and no keyboard mute: a grid key acts on the selected brick, or else the single brick under its cursor, and muting a brick is the Mute tool or `playlist.muteBricks`.
 - <kbd>Tab</kbd> reaches what is on screen: scroll a long rack or mixer to get to the rest.
 - The Menu key does not open a control's menu: use <kbd>Shift</kbd>+<kbd>F10</kbd>.
 - No screen reader was run against this version: what is described is what LoopCraft tells one.

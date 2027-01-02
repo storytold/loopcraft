@@ -2491,6 +2491,22 @@ impl Renderer {
                         self.place(&project, channels, (clip, Some(i)), (f64::from(clip.start), end), (t0, t1), delay, tps, &mut spans);
                     }
                 }
+                // Pattern bricks share the same clock and song length as the clip tracks; their
+                // pattern rows hold no track of their own, so no track mute applies to them.
+                for (i, brick) in project.bricks.iter().enumerate().filter(|(_, brick)| !brick.muted) {
+                    let (start, end) = (f64::from(brick.start), f64::from(project.brick_end(i)));
+                    if end <= start {
+                        continue;
+                    }
+                    if end <= t0 && t0 - end < back {
+                        spans.push((brick.pattern, t0 - start, end - start, start, 0, None, 0.0..end - start));
+                    } else {
+                        let (a, b) = (t0.max(start), t1.min(end));
+                        if a < b {
+                            spans.push((brick.pattern, a - start, b - start, start, 0, None, 0.0..end - start));
+                        }
+                    }
+                }
                 // On landing, several pieces can share the same block start. Process
                 // them in placement order so an earlier piece can pass on its hit.
                 if spans.iter().any(|s| s.6.start > 0.0 && (self.seeked || s.1 == s.6.start)) {

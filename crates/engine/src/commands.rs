@@ -1515,6 +1515,11 @@ fn remap_clips(project: &mut Project, map: impl Fn(usize) -> usize) {
             *index = map(*index);
         }
     }
+    for bricks in project.brick_lists() {
+        for brick in bricks.iter_mut() {
+            brick.pattern = map(brick.pattern);
+        }
+    }
 }
 
 /// Selects the first pattern without notes (`next`: after the selected one), or makes a new one when there is none.

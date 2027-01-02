@@ -2329,12 +2329,17 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
     // (pattern, first tick taken, one past the last tick taken, shift into song time, clip)
     let mut spans: Vec<(usize, u32, u32, i64, Option<&Clip>)> = if song {
         let clips = project.clips.iter().filter(|c| plays(project, c));
-        clips
-            .filter_map(|c| match c.source {
-                ClipSource::Pattern { index } => Some((index, c.offset, c.offset.saturating_add(c.len), i64::from(c.start) - i64::from(c.offset), Some(c))),
-                _ => None,
-            })
-            .collect()
+        let played = clips.filter_map(|c| match c.source {
+            ClipSource::Pattern { index } => Some((index, c.offset, c.offset.saturating_add(c.len), i64::from(c.start) - i64::from(c.offset), Some(c))),
+            _ => None,
+        });
+        // Pattern bricks play whole patterns on the same song clock, with no track to mute them.
+        let bricks = project
+            .bricks
+            .iter()
+            .filter(|brick| !brick.muted)
+            .map(|brick| (brick.pattern, 0, project.pattern_len(brick.pattern), i64::from(brick.start), None));
+        played.chain(bricks).collect()
     } else {
         vec![(pattern, 0, u32::MAX, 0, None)]
     };
@@ -2705,7 +2710,7 @@ pub(crate) fn export_midi_with(s: &mut Session, p: &Value, publish: Publish) -> 
             }
             (false, Some(ch))
         }
-        None => (!project.clips.is_empty(), None),
+        None => (!project.clips.is_empty() || !project.bricks.is_empty(), None),
         Some(what) => return Err(Error::BadParam(format!("'{what}' is not song, pattern or channel"))),
     };
     let single = match text(p, "split") {

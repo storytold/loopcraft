@@ -1604,6 +1604,8 @@ fn general_page(app: &mut LoopcraftApp, ui: &mut Ui, current: &Value) {
     lamp_row(app, ui, "settings.general.welcome", "Welcome on start", "show_welcome", current, hint);
     let hint = "A double-click on a pattern opens the piano roll, even when the pattern is only steps (off: those open in the channel rack)";
     lamp_row(app, ui, "settings.general.alwaysPianoRoll", "Always open piano roll", "always_piano_roll", current, hint);
+    let hint = "Enable pattern bricks: show the playlist's brick rows under its clip tracks, one row per pattern, on the same time line";
+    lamp_row(app, ui, "settings.general.patternBricks", "Enable pattern bricks", "pattern_bricks", current, hint);
     let hint = "Piano roll at clicked bar: double-click a pattern clip to open its piano roll at that bar (off: at the pattern's first bar)";
     lamp_row(app, ui, "settings.general.pianoRollAtClick", "Piano roll at clicked bar", "piano_roll_at_click", current, hint);
     // Each lamp shows what applies: what is set, else what the system says.
