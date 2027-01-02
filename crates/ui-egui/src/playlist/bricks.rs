@@ -264,8 +264,10 @@ impl Component for BricksSurface<'_> {
             }
             let node = access.node(PartKey::new("brick").at(i as u64), Role::LIST_ITEM);
             node.full_key(format!("playlist.patternBricks.brick{i}"));
-            node.name = Name::Text(self.project.patterns.get(brick.pattern).map_or_else(|| "Pattern".to_owned(), |pattern| pattern.name.clone()));
-            node.value(format!("{}, whole pattern", place_words(&self.bars, grid::at(brick.start))));
+            let pattern = self.project.patterns.get(brick.pattern).map_or("Pattern", |pattern| pattern.name.as_str());
+            let place = place_words(&self.bars, grid::at(brick.start));
+            node.name = Name::Text(format!("{pattern}, {place}, brick {}", i + 1));
+            node.value("whole pattern".to_owned());
             node.description = brick.muted.then(|| "Muted".to_owned());
             let selected = Some(i) == self.selected;
             node.selected = Some(selected);

@@ -2046,11 +2046,14 @@ mod tests {
         let tree = rig.tree();
         let node = tree.find_key("playlist.patternBricks.brick0").into_iter().next().expect("the brick is exposed");
         assert_eq!(tree.role_of(node), Some(Role::LIST_ITEM));
-        assert!(tree.name_of(node).is_some());
-        assert!(tree.value_of(node).is_some_and(|value| value.ends_with("whole pattern")));
+        assert_eq!(tree.value_of(node), Some("whole pattern"));
         assert_eq!(tree.selected_of(node), Some(false), "the cursor alone does not select the brick");
+        let name = rig.app().session.project.patterns[0].name.clone();
         let spoken = rig.value("playlist.patternBricks").unwrap_or_default();
         assert!(spoken.contains("bar 1"), "the cursor is spoken: {spoken}");
+        let place = spoken.strip_prefix(&format!("{name}, ")).expect("the cursor names the pattern and place");
+        let expected = format!("{name}, {place}, brick 1");
+        assert_eq!(tree.name_of(node), Some(expected.as_str()), "the brick is named by pattern, place and number");
         rig.key("Enter");
         rig.frames(2);
         assert_eq!(rig.app().playlist.bricks_selected, Some(0), "Enter selects the brick at the cursor");
@@ -2079,11 +2082,11 @@ mod tests {
         let tree = rig.tree();
         let node = tree.find_key("playlist.patternBricks.brick0").into_iter().next().expect("the moved brick is still exposed");
         assert_eq!(tree.selected_of(node), Some(true), "the selection stays with the moved brick for assistive technology");
-        let name = rig.app().session.project.patterns[0].name.clone();
         let spoken = rig.value("playlist.patternBricks").unwrap_or_default();
         let place = spoken.strip_prefix(&format!("{name}, ")).expect("the cursor names the pattern and place");
-        let expected = format!("{place}, whole pattern");
-        assert_eq!(tree.value_of(node), Some(expected.as_str()), "the brick is announced at its moved place");
+        let expected = format!("{name}, {place}, brick 1");
+        assert_eq!(tree.name_of(node), Some(expected.as_str()), "the brick is announced at its moved place");
+        assert_eq!(tree.value_of(node), Some("whole pattern"));
 
         rig.key("ArrowLeft");
         rig.frames(2);
@@ -2112,6 +2115,17 @@ mod tests {
         let mut rig = Rig::with(session, 1.0 / 60.0);
         rig.run("view.playlist", json!({"open": true}));
         rig.frames(2);
+        let names = |rig: &Rig| {
+            let tree = rig.tree();
+            (0..2)
+                .map(|i| {
+                    let node = tree.find_key(&format!("playlist.patternBricks.brick{i}")).into_iter().next().expect("the brick is exposed");
+                    tree.name_of(node).unwrap_or_default().to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = names(&rig);
+        assert_ne!(before[0], before[1], "same-pattern bricks at different starts have different accessible names");
         let (first, second) = (rig.rect("playlist.patternBricks.brick0"), rig.rect("playlist.patternBricks.brick1"));
         rig.click_at(Pos2::new((first.left() + second.left()) * 0.5, first.center().y), json!({}));
         rig.frames(2);
@@ -2122,6 +2136,8 @@ mod tests {
             rig.frames(2);
         }
         assert_eq!(starts(&rig), [96, 96], "the picked brick has moved under the later brick");
+        let overlapped = names(&rig);
+        assert_ne!(overlapped[0], overlapped[1], "overlapping bricks keep distinct accessible names");
         assert_eq!(rig.app().playlist.bricks_selected, Some(0), "the selection survives the overlapping move");
         press(&mut rig, "ArrowRight", &["alt"]);
         rig.frames(2);
