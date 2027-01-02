@@ -385,6 +385,35 @@ mod tests {
         assert!(!sizes.is_empty(), "the sizes file sets its overrides");
     }
 
+    /// egui keeps a dark and a light style and, unless told otherwise, follows the system's mode:
+    /// a theme in the other mode must still draw its menus in its own colours, or the system's
+    /// light mode letters a dark menu bar dark and a popup light on light.
+    #[test]
+    fn menus_keep_the_theme_whatever_the_system_is_set_to() {
+        use crate::rig::Rig;
+        let file: fn(&mut Rig) = |rig| rig.click("menu.file");
+        let channel: fn(&mut Rig) = |rig| rig.click_at(rig.rect("rack.0.name").center(), serde_json::json!({"button": "secondary"}));
+        for theme in [Theme::Charcoal, Theme::Dark, Theme::Light] {
+            for (open, entry) in [(file, "menu.file.openZip"), (channel, "rack.0.menu.rename")] {
+                let drawn = [(egui::Theme::Dark, Mode::Dark), (egui::Theme::Light, Mode::Light)].map(|(system, mode)| {
+                    let mut session = loopcraft_engine::Session::default();
+                    session.view.theme = theme;
+                    let mut rig = Rig::with(session, 0.25);
+                    let input = rig.h.input_mut();
+                    input.system_theme = Some(system);
+                    input.events.push(egui::Event::SystemTheme(system));
+                    rig.frames(3);
+                    open(&mut rig);
+                    rig.frames(3);
+                    assert!(rig.has(entry), "{theme:?} with the system {system:?}: {entry} shows");
+                    assert_eq!(craft::ui::runtime::env::system_appearance(&rig.h.ctx).appearance.mode, Some(mode));
+                    rig.painted()
+                });
+                assert!(drawn[0] == drawn[1], "{theme:?}: the menu bar and the menu with {entry} draw alike whatever mode the system is in");
+            }
+        }
+    }
+
     #[test]
     fn lettering_and_marks_stand_out_from_what_they_are_on_in_every_theme() {
         for (name, bytes) in [("loopcraft-charcoal.json", CHARCOAL_FILE), ("loopcraft-desk.json", DESK_FILE)] {
