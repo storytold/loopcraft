@@ -9,11 +9,14 @@
 
   Per-machine install with a setup wizard that names the version: Welcome, install folder
   (Program Files\LoopCraft by default, remembered for upgrades), Shortcuts (a desktop shortcut,
-  ticked), Ready, a progress page, and a Finish page with a ticked "Launch LoopCraft" box. Installs
+  ticked on a first install; on an upgrade, ticked only if the shortcut is still there), Ready, a
+  progress page, and a Finish page with a ticked "Launch LoopCraft" box. Installs
   a Start Menu shortcut, an App Paths entry (so `loopcraft` starts from the Run dialog),
   loopcraft-cli, and makes LoopCraft the app for `.loopproj` (LoopCraft's project format).
-  `msiexec /qn` still installs silently, with the desktop shortcut unless INSTALLDESKTOPSHORTCUT=""
-  is passed.
+  `msiexec /qn` still installs silently. A first install creates the desktop shortcut unless
+  INSTALLDESKTOPSHORTCUT=0 is passed; an upgrade (the ArtCraft Launcher runs `msiexec /passive` with
+  no properties) keeps it only if it is still on the desktop, so a deleted shortcut stays deleted.
+  INSTALLDESKTOPSHORTCUT=1 or =0 on the command line wins either way.
 
   UpgradeCode and the LoopcraftApp component Guid were generated for LoopCraft and must never
   change: Windows uses them to recognise an installed LoopCraft and upgrade it in place.
@@ -59,9 +62,22 @@
       <ComponentRef Id="DesktopShortcut" />
     </Feature>
 
-    <!-- A desktop shortcut: the Shortcuts page's box (ticked), or INSTALLDESKTOPSHORTCUT="" on the
-         msiexec command line for none. Secure, so the wizard's choice reaches the install. -->
-    <Property Id="INSTALLDESKTOPSHORTCUT" Value="1" Secure="yes" />
+    <!-- A desktop shortcut: the Shortcuts page's box, or INSTALLDESKTOPSHORTCUT=0 (or =1) on the
+         msiexec command line. Secure, so the wizard's choice reaches the install. No static default
+         (#435): the launcher upgrades with /passive and no properties, so deleting the shortcut is
+         the only way its users can say no. AppSearch looks for it on the desktop this install uses
+         (the all-users desktop, as the install is per machine) before the old version is removed;
+         the SetProperty then turns it on for a first install, and for an upgrade only if the
+         shortcut is still there. A value given on the command line is left alone. Sequence="first"
+         runs it in the wizard, so the box starts ticked and unticking it sticks. -->
+    <Property Id="INSTALLDESKTOPSHORTCUT" Secure="yes" />
+    <Property Id="EXISTINGDESKTOPSHORTCUT">
+      <DirectorySearch Id="DesktopSearch" Path="[DesktopFolder]" Depth="0">
+        <FileSearch Name="LoopCraft.lnk" />
+      </DirectorySearch>
+    </Property>
+    <SetProperty Id="INSTALLDESKTOPSHORTCUT" Value="1" After="AppSearch" Sequence="first"
+        Condition="NOT INSTALLDESKTOPSHORTCUT AND (NOT WIX_UPGRADE_DETECTED OR EXISTINGDESKTOPSHORTCUT)" />
 
     <!-- The setup wizard: WixUI_InstallDir without its licence page (the code is MIT OR
          Apache-2.0; there is nothing to accept). A later NewDialog on the same button wins. -->
@@ -138,10 +154,10 @@
       </Component>
     </ComponentGroup>
 
-    <!-- Installed only with INSTALLDESKTOPSHORTCUT set (the Shortcuts page's box); removed with the
+    <!-- Installed only with INSTALLDESKTOPSHORTCUT = 1 (the Shortcuts page's box); removed with the
          app. A per-machine install puts it on the common desktop. `wix msi validate` reports ICE38,
          ICE43 and ICE57 for it: they take a desktop shortcut for per-user data, which it isn't here. -->
-    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="B917EA38-730A-4E4C-BAD3-6D2B5B1D8327" Condition="INSTALLDESKTOPSHORTCUT">
+    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="B917EA38-730A-4E4C-BAD3-6D2B5B1D8327" Condition="INSTALLDESKTOPSHORTCUT = 1">
       <Shortcut Id="DesktopShortcut" Name="LoopCraft" Description="LoopCraft music workstation"
           Target="[#LoopcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="LoopcraftIcon.exe" IconIndex="0" />
       <RegistryValue Root="HKLM" Key="Software\LoopCraft" Name="DesktopShortcut" Value="1" Type="integer" KeyPath="yes" />
