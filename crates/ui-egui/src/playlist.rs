@@ -908,9 +908,9 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                             // Let TrackStack choose the rows to build, including any it needs for
                             // focus or measurement. Keep each lane only for this run of the stack
                             // so edits, previews and scrolling always use the current project.
-                            let (session, project) = (&app.session, project.as_ref());
+                            let (session, project, ppt) = (&app.session, project.as_ref(), app.playlist.view.points_per_second * grid::tick(1.0).seconds());
                             let datas: Vec<_> = clip_indices.iter().enumerate().map(|(track, indices)| {
-                                LazyCell::new(move || clips::lane_data(session, project, revision, track, indices))
+                                LazyCell::new(move || clips::lane_data(session, project, revision, track, indices, ppt))
                             }).collect();
                             let lanes: Vec<_> = datas.iter().map(|data| LazyCell::new(move || (data.clips(), data.content(), data.has_lines()))).collect();
                             // Closures of a concrete type (no drop code), so the rows can borrow them for the data's own borrow.

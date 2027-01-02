@@ -10,7 +10,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use craft::audio::ui::response::{NodeOutput, PlotAxis, PlotCurve, PlotInk, PlotKind, PlotNode, ResponsePlot};
 use craft::behavior::Mixed;
@@ -49,18 +49,52 @@ const Q_WHEEL_OCTAVE: f32 = 120.0;
 /// A 96th of an octave: the spectrum shows the loudest bin this near each frequency where the bins crowd.
 const NEAR: f64 = 1.007_246;
 
+/// The visible slice of a wide waveform: `start..end` out of `total` columns, and whether the
+/// sample is read in reverse (`mirrored`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PeakSlice {
+    pub(crate) total: u64,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) mirrored: bool,
+}
+
 /// The lowest and highest sample of `buf`'s `channel`, over its `frames`, in each of `columns` equal columns: the
 /// min/max picture of a waveform, one column a point.
-pub(crate) fn peak_columns(buf: &AudioBuffer, (channel, frames): (usize, Range<usize>), columns: usize) -> Vec<(f32, f32)> {
+pub(crate) fn peak_columns(buf: &AudioBuffer, part: (usize, Range<usize>), columns: usize) -> Vec<(f32, f32)> {
+    let columns = columns.max(1) as u64;
+    peak_range(buf, part, columns, 0, columns, false)
+}
+
+/// The min/max peak pairs for display columns `start_col..end_col` of a waveform spanning
+/// `total_columns` points across `buf`'s `channel` over `frames`. When `mirrored` is set, column
+/// `0` reads the end of the sample so reversed playback aligns left-to-right.
+pub(crate) fn peak_range(
+    buf: &AudioBuffer,
+    (channel, frames): (usize, Range<usize>),
+    total_columns: u64,
+    start_col: u64,
+    end_col: u64,
+    mirrored: bool,
+) -> Vec<(f32, f32)> {
     let samples = buf.channels.get(channel).and_then(|c| c.get(frames)).unwrap_or_default();
-    if samples.is_empty() {
+    let total = total_columns.max(1);
+    let end = end_col.min(total);
+    if samples.is_empty() || start_col >= end {
         return Vec::new();
     }
-    let columns = columns.max(1);
     // The columns share the whole sample out: of one with fewer samples than columns, each shows the sample it lies on.
-    let edge = |i: usize| (i as u64 * samples.len() as u64 / columns as u64) as usize;
+    // Use u128 so `i * samples.len()` never overflows even for very long, deeply zoomed clips.
+    let edge = |i: u128| (i * samples.len() as u128 / u128::from(total)) as usize;
     let column = |chunk: &[f32]| chunk.iter().fold((0.0f32, 0.0f32), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
-    (0..columns).map(|i| column(samples.get(edge(i)..edge(i + 1).max(edge(i) + 1)).unwrap_or_default())).collect()
+    (start_col..end)
+        .map(|col| {
+            let i = if mirrored { total - 1 - col } else { col };
+            let from = edge(u128::from(i));
+            let to = edge(u128::from(i) + 1).max(from + 1);
+            column(samples.get(from..to).unwrap_or_default())
+        })
+        .collect()
 }
 
 /// The [`peak_columns`] of the `part` (channel and frames) of the sample the project names `name` (`buf`, at the
@@ -78,6 +112,119 @@ pub(crate) fn kept_peaks(
     derived(ctx, id, &(name, revision, part.clone(), columns), || peak_columns(buf, part, columns))
 }
 
+/// Number of display columns stored in each cached tile of a wide waveform.
+/// Aligning cache entries to fixed tiles lets smooth scrolling reuse every overlapping
+/// tile and compute only newly exposed edges.
+pub(crate) const PEAK_TILE_COLUMNS: u64 = 256;
+
+/// One cached tile of a wide waveform, covering display columns `start..start + peaks.len()`.
+pub(crate) struct PeakTile {
+    pub(crate) start: u64,
+    pub(crate) peaks: Arc<Vec<(f32, f32)>>,
+}
+
+type TileKey = (String, u64, usize, usize, usize, u64, bool, u64);
+
+/// Bounded LRU cache of fixed-width waveform peak tiles stored in egui context temp data.
+/// Keeps distinct active tiles in separate entries (avoiding hash-slot thrashing) while
+/// evicting the least-recently-used entry once `capacity` is reached.
+#[derive(Default)]
+struct TileCache {
+    entries: Vec<(TileKey, Arc<Vec<(f32, f32)>>)>,
+}
+
+/// The [`peak_range`] tiles covering `slice` for the `part` (channel and frames) of the sample the
+/// project names `name` (`buf`, at the session's `revision` of it), kept in a bounded LRU cache
+/// under `id`. Each tile is aligned to [`PEAK_TILE_COLUMNS`] so smooth scrolling reuses overlapping
+/// tiles and computes only newly exposed columns.
+pub(crate) fn kept_peak_tiles(
+    ctx: &egui::Context,
+    id: egui::Id,
+    (name, revision): (&str, u64),
+    part: (usize, Range<usize>),
+    buf: &AudioBuffer,
+    slice: PeakSlice,
+    capacity: usize,
+) -> Vec<PeakTile> {
+    if slice.start >= slice.end {
+        return Vec::new();
+    }
+    let cache: Arc<Mutex<TileCache>> = ctx.data_mut(|d| {
+        if let Some(existing) = d.get_temp::<Arc<Mutex<TileCache>>>(id) {
+            existing
+        } else {
+            let created = Arc::new(Mutex::new(TileCache::default()));
+            d.insert_temp(id, Arc::clone(&created));
+            created
+        }
+    });
+    let (channel, ref frames) = part;
+    let first_tile = slice.start / PEAK_TILE_COLUMNS;
+    let last_tile = (slice.end - 1) / PEAK_TILE_COLUMNS;
+    let limit = capacity.max(1);
+    let matches = |(n, rev, ch, f_start, f_end, total, mirrored, t): &TileKey, tile: u64| {
+        *rev == revision
+            && *ch == channel
+            && *f_start == frames.start
+            && *f_end == frames.end
+            && *total == slice.total
+            && *mirrored == slice.mirrored
+            && *t == tile
+            && n == name
+    };
+    let mut out = Vec::with_capacity((last_tile - first_tile + 1) as usize);
+    for tile in first_tile..=last_tile {
+        let tile_start = tile * PEAK_TILE_COLUMNS;
+        let cached = cache.lock().ok().and_then(|mut guard| {
+            let pos = guard.entries.iter().position(|(key, _)| matches(key, tile))?;
+            let hit = guard.entries.remove(pos);
+            let peaks = Arc::clone(&hit.1);
+            guard.entries.push(hit);
+            Some(peaks)
+        });
+        let peaks = match cached {
+            Some(peaks) => peaks,
+            None => {
+                let tile_end = tile_start.saturating_add(PEAK_TILE_COLUMNS).min(slice.total);
+                let peaks = Arc::new(peak_range(buf, part.clone(), slice.total, tile_start, tile_end, slice.mirrored));
+                if let Ok(mut guard) = cache.lock() {
+                    if let Some(pos) = guard.entries.iter().position(|(key, _)| matches(key, tile)) {
+                        guard.entries.remove(pos);
+                    }
+                    while guard.entries.len() >= limit {
+                        guard.entries.remove(0);
+                    }
+                    guard.entries.push(((name.to_owned(), revision, channel, frames.start, frames.end, slice.total, slice.mirrored, tile), Arc::clone(&peaks)));
+                }
+                peaks
+            }
+        };
+        out.push(PeakTile { start: tile_start, peaks });
+    }
+    out
+}
+
+/// The visible column slice of `rect` inside `clip_x` (expanded by 1 pt for edge strokes).
+/// Takes the scroll-independent logical `width` in `f64` so panning does not change `total` via
+/// `f32` rounding of `rect.right() - rect.left()`, and computes offsets in `f64` so columns past
+/// `f32`'s exact integer limit (`2^24`) stay exact.
+pub(crate) fn visible_slice(clip_x: egui::Rangef, rect: Rect, width: f64, mirrored: bool) -> Option<PeakSlice> {
+    let seen = clip_x.expand(1.0).intersection(rect.x_range());
+    if seen.min >= seen.max || !(width.is_finite() && width > 0.0) {
+        return None;
+    }
+    let total = (width.ceil().max(1.0) as u64).max(1);
+    let start = ((f64::from(seen.min) - f64::from(rect.left())).floor().max(0.0) as u64).min(total);
+    let end = ((f64::from(seen.max) - f64::from(rect.left())).ceil().max(0.0) as u64).min(total);
+    (start < end).then_some(PeakSlice { total, start, end, mirrored })
+}
+
+/// Screen x coordinate of column `col` of `rect`, computed in `f64` so
+/// adjacent columns remain one point apart even past `f32`'s exact integer limit (`2^24`).
+fn slice_column_x(rect: Rect, col: u64) -> f32 {
+    (f64::from(rect.left()) + col as f64) as f32
+}
+
 /// Paints `peaks` as a waveform across `rect`, a column a point from the left edge, or from the right edge back when
 /// `mirrored` (the samples as they play reversed), in the ink of the surface it is painted on. Columns outside the
 /// painter's clip are skipped.
@@ -88,6 +235,25 @@ pub(crate) fn waveform_from(cx: &ContentPainterCx<'_>, rect: Rect, peaks: &[(f32
         let px = if mirrored { rect.right() - 1.0 - x as f32 } else { rect.left() + x as f32 };
         seen.contains(px).then(|| line(px, *peak))
     }));
+}
+
+/// Paints precomputed `tiles` covering `slice` across `rect`, one column per on-screen point.
+/// Used when `rect` is wider than the cached full-clip peak table so zoomed-in clips stay detailed
+/// across their entire length while reusing cached overlapping tiles during smooth scrolling.
+pub(crate) fn waveform_slice(cx: &ContentPainterCx<'_>, rect: Rect, slice: PeakSlice, tiles: &[PeakTile]) {
+    let line = column(cx, rect);
+    for tile in tiles {
+        let tile_end = tile.start.saturating_add(tile.peaks.len() as u64);
+        let vis_start = slice.start.max(tile.start);
+        let vis_end = slice.end.min(tile_end);
+        if vis_start >= vis_end {
+            continue;
+        }
+        cx.painter.extend((vis_start..vis_end).filter_map(|col| {
+            let peak = tile.peaks.get((col - tile.start) as usize)?;
+            Some(line(slice_column_x(rect, col), *peak))
+        }));
+    }
 }
 
 /// Paints across `rect` what a player that does not go straight through a sample plays of it, whose [`waveform_from`]
@@ -783,4 +949,60 @@ fn the_analyser_receives_a_live_spectrum_while_open() {
     );
     rig.run("view.closePlugins", json!({}));
     assert!(rig.app().heard.spectra.is_empty(), "closing the analyser stops asking for bins");
+}
+
+#[test]
+fn waveform_slice_columns_stay_one_point_apart_past_f32_integer_limit() {
+    // A clip whose start lies 20 million points left of the viewport (past f32's 2^24 exact-integer limit).
+    let rect = Rect::from_min_max(pos2(-20_000_000.0, 0.0), pos2(5_000_000.0, 40.0));
+    let clip_x = egui::Rangef::new(100.0, 200.0);
+    let slice = visible_slice(clip_x, rect, 25_000_000.0, false).expect("visible slice");
+    assert!(slice.start > 16_777_216, "start {} must exceed f32's exact integer limit", slice.start);
+    let xs: Vec<f32> = (slice.start..slice.end).map(|col| slice_column_x(rect, col)).collect();
+    assert!(xs.len() >= 100);
+    for pair in xs.windows(2) {
+        assert_eq!(pair[1] - pair[0], 1.0, "adjacent columns collapsed or gapped: {pair:?}");
+    }
+}
+
+#[test]
+fn visible_slice_keeps_total_stable_while_panning() {
+    // 200 s at 120 BPM (38,400 ticks) at a fractional zoom where `rect.right() - rect.left()` in f32
+    // can flip across an integer boundary while panning from tick 4,100 to 4,106.
+    let drawn = 38_400.0f64;
+    let ppt = 0.165f64;
+    let logical_width = drawn * ppt;
+    let expected_total = logical_width.ceil() as u64;
+    let lane_origin = 180.3f64;
+    let clip_x = egui::Rangef::new(lane_origin as f32, (lane_origin + 1200.0) as f32);
+    let mut totals = Vec::new();
+    for tick in 4_100..=4_106 {
+        let left = (lane_origin - f64::from(tick) * ppt) as f32;
+        let rect = Rect::from_min_size(pos2(left, 0.0), egui::vec2(logical_width as f32, 40.0));
+        let slice = visible_slice(clip_x, rect, logical_width, false).expect("visible slice");
+        totals.push(slice.total);
+    }
+    assert!(totals.iter().all(|&t| t == expected_total), "tile key total must not drift while panning: {totals:?}");
+}
+
+#[test]
+fn peak_range_maps_late_columns_without_u64_overflow() {
+    // 1,000 frames with a loud tail in the last 100 frames; total_columns * frames exceeds u64::MAX.
+    let frames = 1_000usize;
+    let total_columns = 20_000_000_000_000_000u64;
+    assert!(u128::from(total_columns - 1) * frames as u128 > u128::from(u64::MAX));
+    let sound = (0..frames).map(|i| if i >= 900 { 0.75 } else { 0.1 }).collect();
+    let buf = AudioBuffer { sample_rate: 48_000, channels: vec![sound] };
+
+    let tail = peak_range(&buf, (0, 0..frames), total_columns, total_columns - 4, total_columns, false);
+    assert_eq!(tail.len(), 4);
+    assert!(tail.iter().all(|&(_, hi)| (hi - 0.75).abs() < 1e-6), "expected tail amplitude: {tail:?}");
+
+    let head_reversed = peak_range(&buf, (0, 0..frames), total_columns, 0, 4, true);
+    assert_eq!(head_reversed.len(), 4);
+    assert!(head_reversed.iter().all(|&(_, hi)| (hi - 0.75).abs() < 1e-6), "reversed head should map to tail: {head_reversed:?}");
+
+    let tail_reversed = peak_range(&buf, (0, 0..frames), total_columns, total_columns - 4, total_columns, true);
+    assert_eq!(tail_reversed.len(), 4);
+    assert!(tail_reversed.iter().all(|&(_, hi)| (hi - 0.1).abs() < 1e-6), "reversed tail should map to head: {tail_reversed:?}");
 }

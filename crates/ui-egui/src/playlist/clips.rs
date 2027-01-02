@@ -49,6 +49,10 @@ const MAX_COLUMNS: usize = 4096;
 /// At most four MiB of peak pairs per playlist viewport. A collision replaces
 /// the previous entry. The derived store compares the full sample key on every read.
 const WAVE_SLOTS: u64 = 128;
+/// Maximum number of `PEAK_TILE_COLUMNS`-wide tiles retained for zoomed clips.
+/// At 256 columns × 8 bytes per pair, 2,048 tiles cap memory at four MiB while
+/// retaining overlapping tiles for many simultaneous visible wide clips.
+const WAVE_TILE_CAPACITY: usize = 2048;
 /// How far a group's bracket rises at each end, as a share of the clip picture's height.
 const BRACKET_LEG: f32 = 0.25;
 /// The hint of an automation clip under the pencil: it is drawn in, not moved about.
@@ -110,6 +114,12 @@ impl Sample {
         let id = egui::Id::unique("playlist.waveform").with(slot);
         Some(plots::kept_peaks(ctx, id, (name, self.revision), self.part.clone(), &self.buffer, columns))
     }
+
+    fn slice_tiles(&self, ctx: &egui::Context, project: &Project, slice: plots::PeakSlice) -> Option<Vec<plots::PeakTile>> {
+        let name = project.channels.get(self.channel)?.plugin.sample.as_str();
+        let id = egui::Id::unique("playlist.waveform.slice");
+        Some(plots::kept_peak_tiles(ctx, id, (name, self.revision), self.part.clone(), &self.buffer, slice, WAVE_TILE_CAPACITY))
+    }
 }
 
 /// One placement of an automation clip. Hold its sampled trace only for this pass,
@@ -129,6 +139,8 @@ pub(super) struct ClipLaneData<'a> {
     project: &'a Project,
     revision: u64,
     track: usize,
+    /// Scroll-independent horizontal zoom, in points per tick.
+    ppt: f64,
     shown: Vec<Shown>,
     lines: Vec<Curve>,
     /// The strip's tool: under the pencil an automation clip is drawn in.
@@ -272,17 +284,36 @@ impl ClipLaneData<'_> {
                 }
                 None => (ticks, ticks, clip.audio.reversed, (lead(clip, ticks), clip.len as f32)),
             };
-            let inner = Rect::from_min_size(pos2(picture.left() - lead * ppt, picture.top()), vec2((drawn * ppt).max(1.0), picture.height()));
+            // Use the target f64 zoom when steady (so panning never jitters the cutoff or
+            // `slice.total` via f32 rounding of `picture.width()`), and follow the frame's eased
+            // zoom while a zoom animation is still moving clip edges toward the target.
+            let frame_ppt = f64::from(ppt);
+            let target_ppt = self.ppt;
+            let tol = (picture.left().abs().max(picture.right().abs()).max(1.0) as f64 * f64::from(f32::EPSILON) * 4.0) / clip.len.max(1) as f64;
+            let stable_ppt =
+                if target_ppt.is_finite() && target_ppt > 0.0 && (frame_ppt - target_ppt).abs() <= tol.max(target_ppt * 1e-5) { target_ppt } else { frame_ppt };
+            let logical_width = (f64::from(drawn) * stable_ppt).max(1.0);
+            let inner = Rect::from_min_size(pos2(picture.left() - lead * ppt, picture.top()), vec2(logical_width as f32, picture.height()));
             // (One that starts past the end of the sample plays none of it, either way round. One
             // that goes round a loop can have had its first pass trimmed off.)
-            if (looping.is_some() || ((clip.offset as f32) < ticks && shown > 0.0))
-                && let Some(peaks) = sample.peaks(cx.painter.ctx(), self.project, inner.width())
-            {
+            if looping.is_some() || ((clip.offset as f32) < ticks && shown > 0.0) {
                 if let Some(looping) = looping {
-                    plots::waveform_along(cx, picture, &peaks, |x| looping.at(looping.along(self.project, f64::from(x / ppt))));
+                    if let Some(peaks) = sample.peaks(cx.painter.ctx(), self.project, inner.width()) {
+                        plots::waveform_along(cx, picture, &peaks, |x| looping.at(looping.along(self.project, f64::from(x / ppt))));
+                    }
                 } else {
                     let played = Rect::from_x_y_ranges(picture.left()..=picture.left() + shown * ppt, picture.y_range());
-                    cx.clipped(played, |cx| plots::waveform_from(cx, inner, &peaks, mirrored));
+                    if logical_width > MAX_COLUMNS as f64 {
+                        cx.clipped(played, |cx| {
+                            if let Some(slice) = plots::visible_slice(cx.painter.clip_rect().x_range(), inner, logical_width, mirrored)
+                                && let Some(tiles) = sample.slice_tiles(cx.painter.ctx(), self.project, slice)
+                            {
+                                plots::waveform_slice(cx, inner, slice, &tiles);
+                            }
+                        });
+                    } else if let Some(peaks) = sample.peaks(cx.painter.ctx(), self.project, inner.width()) {
+                        cx.clipped(played, |cx| plots::waveform_from(cx, inner, &peaks, mirrored));
+                    }
                 }
             }
         }
@@ -357,7 +388,14 @@ pub(super) fn by_track(project: &Project, tracks: usize) -> Vec<Vec<usize>> {
 /// and "(frozen)" suffixes, in its own colour, faint when it or its track is muted; an audio clip
 /// with its sample and its handles; an automation clip with its curve, from where the clip's
 /// trim puts the curve's start on the song's axis.
-pub(super) fn lane_data<'a>(session: &loopcraft_engine::Session, project: &'a Project, revision: u64, track: usize, indices: &[usize]) -> ClipLaneData<'a> {
+pub(super) fn lane_data<'a>(
+    session: &loopcraft_engine::Session,
+    project: &'a Project,
+    revision: u64,
+    track: usize,
+    indices: &[usize],
+    ppt: f64,
+) -> ClipLaneData<'a> {
     // A muted group mutes its tracks, unless a solo of the track holds.
     let track_muted = !project.track_audible(track);
     // A folded group's tracks show no clips.
@@ -392,7 +430,7 @@ pub(super) fn lane_data<'a>(session: &loopcraft_engine::Session, project: &'a Pr
         }
     }
     let tool = session.view.arrange.tool;
-    ClipLaneData { project, revision, track, shown, lines, tool, crossings }
+    ClipLaneData { project, revision, track, ppt, shown, lines, tool, crossings }
 }
 
 /// Where automation clip `clip` puts its curve's start on the lane's axis: the clip's start less
@@ -1548,6 +1586,64 @@ mod reversed_tests {
     }
 
     #[test]
+    fn zoomed_playlist_clip_paints_waveform_columns_beyond_max_columns() {
+        // 8 seconds at 8,000 Hz (1,536 ticks at 120 BPM): quiet first half, loud second half.
+        let frames = 64_000usize;
+        let sound: Vec<f32> = (0..frames)
+            .map(|i| {
+                let amp = if i < frames / 2 { 0.15 } else { 0.85 };
+                if i & 1 == 0 { amp } else { -amp }
+            })
+            .collect();
+        let mean = |xs: &[f32]| xs.iter().copied().sum::<f32>() / xs.len().max(1) as f32;
+
+        for reversed in [false, true] {
+            let mut session = Session::default();
+            session.view.browser = false;
+            session.add_sample("two_halves", AudioBuffer { sample_rate: 8000, channels: vec![sound.clone()] });
+            let made = session.execute("channel.add", &json!({"kind": "sampler", "sample": "two_halves"})).unwrap();
+            let ch = made["channel"].as_u64().unwrap_or(session.project.channels.len() as u64 - 1) as usize;
+            Arc::make_mut(&mut session.project).tempo = 120.0;
+            session.execute("playlist.addClip", &json!({"audio": ch, "track": 0, "start": 0, "len": 1536})).unwrap();
+            if reversed {
+                session.execute("playlist.clipProps", &json!({"clip": 0, "reversed": true})).unwrap();
+            }
+            let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+            // 6 points/tick -> 9,216 points wide (> 2 * MAX_COLUMNS).
+            let pps = 6.0 / crate::grid::tick(1.0).seconds();
+
+            let paint_heights = |rig: &mut crate::rig::Rig, start_tick: u32| -> Vec<f32> {
+                rig.h.state_mut().playlist.view = craft::timeline::TimeView::new(crate::grid::at(start_tick), pps);
+                rig.frames(2);
+                let clip = rig.rect("playlist.clip.0");
+                let (left, right) = (clip.left() + 4.0, clip.right() - 4.0);
+                rig.painted()
+                    .iter()
+                    .filter_map(|painted| match painted.shape {
+                        egui::Shape::LineSegment { points: [a, b], .. } if a.x == b.x && a.x > left && a.x < right && clip.contains(a) && clip.contains(b) => {
+                            Some((b.y - a.y).abs())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+
+            let early = paint_heights(&mut rig, 0);
+            assert!(1536.0 * rig.app().playlist.px_per_tick() > super::MAX_COLUMNS as f32 * 2.0, "clip must exceed MAX_COLUMNS");
+            // Tick 1,000 lies at 6,000 points into the clip, well beyond MAX_COLUMNS (4,096).
+            let late = paint_heights(&mut rig, 1000);
+            assert!(early.len() > 100, "reversed={reversed}: early viewport painted {} columns", early.len());
+            assert!(late.len() > 100, "reversed={reversed}: late viewport past MAX_COLUMNS painted {} columns", late.len());
+            let (early_mean, late_mean) = (mean(&early), mean(&late));
+            if reversed {
+                assert!(early_mean > late_mean * 2.5, "reversed clip should be louder early ({early_mean}) than late ({late_mean})");
+            } else {
+                assert!(late_mean > early_mean * 2.5, "forward clip should be louder late ({late_mean}) than early ({early_mean})");
+            }
+        }
+    }
+
+    #[test]
     fn a_reversed_clip_whose_sampler_moves_its_pitch_is_not_drawn_round_its_loop() {
         use sampler::{LFO_PITCH, LFO_RATE, LOOP, LOOP_END, LOOP_START, PITCH_DECAY, PITCH_ENV};
         // Where it is in its loop depends on how its pitch has moved, which the drawing does not follow.
@@ -1831,7 +1927,7 @@ fn playlist_curves_sample_only_requested_placements_and_follow_their_trim() {
         |start| Clip { track: 0, start, len: 96, offset: 12, source: ClipSource::Automation { index: 0 }, muted: false, group: 0, audio: Default::default() };
     let curve = AutomationClip { points: vec![AutoPoint::at(0, 0.2), AutoPoint::at(120, 0.8)], ..AutomationClip::default() };
     let project = Project { clips: vec![placement(960), placement(24)], automation: vec![curve], ..Project::default() };
-    let lane = lane_data(&session, &project, session.revision, 0, &[0, 1]);
+    let lane = lane_data(&session, &project, session.revision, 0, &[0, 1], 1.0);
     let sampled = || lane.lines.iter().filter(|curve| curve.line.get().is_some()).count();
     assert!(lane.hint_of(ClipId(0)).is_some());
     assert_eq!(sampled(), 0);
@@ -1879,6 +1975,136 @@ fn playlist_waveforms_reuse_peaks_until_the_audio_or_resolution_changes() {
     let opened = read(session, 8.0);
     assert_ne!(opened, replaced);
     assert_ne!(opened, narrow);
+}
+
+#[test]
+fn zoomed_playlist_waveforms_reuse_visible_peaks_until_revision_changes() {
+    use loopcraft_engine::Session;
+
+    let mut session = Session::default();
+    session.view.browser = false;
+    let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+    let ctx = rig.h.ctx.clone();
+    let audio = |amplitude| AudioBuffer { sample_rate: 8000, channels: vec![vec![amplitude; 256]] };
+    {
+        let s = &mut rig.h.state_mut().session;
+        s.add_sample("long", audio(0.25));
+        s.execute("channel.add", &json!({"kind": "sampler", "sample": "long", "at": 0})).unwrap();
+    }
+    let tile = plots::PEAK_TILE_COLUMNS;
+    let total = tile * (WAVE_TILE_CAPACITY as u64 + 100);
+    let slice = plots::PeakSlice { total, start: tile * 10, end: tile * 10 + tile * 3, mirrored: false };
+    let read = |rig: &crate::rig::Rig, slice| {
+        let s = &rig.app().session;
+        let sample = Sample::of(s, &s.project, s.project.channels[0].id).unwrap();
+        sample.slice_tiles(&ctx, &s.project, slice).unwrap()
+    };
+
+    let first = read(&rig, slice);
+    assert_eq!(first.len(), 3);
+    rig.frames(3);
+    let after_redraws = read(&rig, slice);
+    assert_eq!(first.len(), after_redraws.len());
+    for (a, b) in first.iter().zip(&after_redraws) {
+        assert!(Arc::ptr_eq(&a.peaks, &b.peaks), "repeated redraws at fixed zoom and scroll must reuse tiles");
+    }
+
+    // Smooth scrolling by 1 column reuses every overlapping tile without rescanning.
+    let nudged = plots::PeakSlice { start: slice.start + 1, end: slice.end + 1, ..slice };
+    let nudged_tiles = read(&rig, nudged);
+    for prev in &first {
+        let found = nudged_tiles.iter().find(|t| t.start == prev.start).expect("overlapping tile remains present");
+        assert!(Arc::ptr_eq(&prev.peaks, &found.peaks), "1-column smooth scroll must reuse overlapping tile at {}", prev.start);
+    }
+
+    // Scrolling across a tile boundary reuses overlapping tiles and computes exact peaks for the new edge.
+    let shifted = plots::PeakSlice { start: slice.start + tile / 2, end: slice.end + tile / 2, ..slice };
+    let shifted_tiles = read(&rig, shifted);
+    assert_eq!(shifted_tiles.len(), 4);
+    for prev in &first {
+        let found = shifted_tiles.iter().find(|t| t.start == prev.start).expect("overlapping tile present after shift");
+        assert!(Arc::ptr_eq(&prev.peaks, &found.peaks), "overlapping tile at {} must be reused when scrolling", prev.start);
+    }
+    let newly_exposed = shifted_tiles.last().unwrap();
+    let expected = plots::peak_range(
+        &AudioBuffer { sample_rate: 8000, channels: vec![vec![0.25; 256]] },
+        (0, 0..256),
+        total,
+        newly_exposed.start,
+        newly_exposed.start + tile,
+        false,
+    );
+    assert_eq!(*newly_exposed.peaks, expected, "newly exposed tile must carry the expected peaks");
+
+    // LRU promotion: inserting A and B, promoting A, then inserting WAVE_TILE_CAPACITY - 1 other tiles retains A and evicts B.
+    let tile_a = plots::PeakSlice { start: tile * 50, end: tile * 50 + 1, ..slice };
+    let tile_b = plots::PeakSlice { start: tile * 51, end: tile * 51 + 1, ..slice };
+    let a = read(&rig, tile_a).pop().unwrap();
+    let b = read(&rig, tile_b).pop().unwrap();
+    let _ = read(&rig, tile_a);
+    for i in 0..(WAVE_TILE_CAPACITY as u64 - 1) {
+        let start = tile * (60 + i);
+        let _ = read(&rig, plots::PeakSlice { start, end: start + 1, ..slice });
+    }
+    assert!(Arc::ptr_eq(&a.peaks, &read(&rig, tile_a).pop().unwrap().peaks), "LRU hit must promote tile A past WAVE_TILE_CAPACITY - 1 inserts");
+    assert!(!Arc::ptr_eq(&b.peaks, &read(&rig, tile_b).pop().unwrap().peaks), "unpromoted tile B must be evicted once capacity is exceeded");
+
+    // Re-populate `slice` and confirm it is a live cache hit before testing revision invalidation.
+    let before_replace = read(&rig, slice);
+    assert!(
+        before_replace.iter().zip(read(&rig, slice)).all(|(prev, now)| Arc::ptr_eq(&prev.peaks, &now.peaks)),
+        "target slice must be a live cache hit before revision replacement"
+    );
+
+    // Changing the sample revision refreshes the cached tiles.
+    rig.h.state_mut().session.add_sample("long", audio(0.75));
+    rig.frames(1);
+    let refreshed = read(&rig, slice);
+    assert!(!Arc::ptr_eq(&before_replace[0].peaks, &refreshed[0].peaks), "changing the sample revision must refresh visible tiles");
+    assert_ne!(before_replace[0].peaks, refreshed[0].peaks);
+}
+
+#[test]
+fn zoomed_playlist_waveforms_retain_tiles_across_multiple_long_samples() {
+    use loopcraft_engine::Session;
+
+    let mut session = Session::default();
+    session.view.browser = false;
+    let sample_count = 24usize;
+    let tile = plots::PEAK_TILE_COLUMNS;
+    let slice = plots::PeakSlice { total: tile * 32, start: tile * 4, end: tile * 10, mirrored: false };
+    let mut channel_ids = Vec::with_capacity(sample_count);
+    for i in 0..sample_count {
+        let name = format!("stem_{i}");
+        let amp = 0.1 + 0.03 * i as f32;
+        session.add_sample(&name, AudioBuffer { sample_rate: 8000, channels: vec![vec![amp; 256]] });
+        let made = session.execute("channel.add", &json!({"kind": "sampler", "sample": name})).unwrap();
+        let ch_idx = made["channel"].as_u64().unwrap_or(session.project.channels.len() as u64 - 1) as usize;
+        channel_ids.push(session.project.channels[ch_idx].id);
+    }
+    let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+    let ctx = rig.h.ctx.clone();
+    let read_all = |rig: &crate::rig::Rig| -> Vec<Vec<plots::PeakTile>> {
+        let s = &rig.app().session;
+        channel_ids
+            .iter()
+            .map(|&id| {
+                let sample = Sample::of(s, &s.project, id).unwrap();
+                sample.slice_tiles(&ctx, &s.project, slice).unwrap()
+            })
+            .collect()
+    };
+
+    // 24 samples × 6 tiles = 144 tiles (> 128 legacy slots, well within WAVE_TILE_CAPACITY).
+    let first = read_all(&rig);
+    rig.frames(3);
+    let second = read_all(&rig);
+    for (prev_tiles, next_tiles) in first.iter().zip(&second) {
+        assert_eq!(prev_tiles.len(), 6);
+        for (a, b) in prev_tiles.iter().zip(next_tiles) {
+            assert!(Arc::ptr_eq(&a.peaks, &b.peaks), "unchanged visible waveform tiles must stay cached across redraws");
+        }
+    }
 }
 
 /// Two loop passes played from one capture (a full disk): each clip draws its own pass, from the
