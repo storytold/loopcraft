@@ -12,7 +12,16 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+static EDIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic sequence number shared by live MIDI edits and plugin-editor edits so a plugin that
+/// buffers both can apply whichever happened last for each parameter.
+pub fn next_edit_seq() -> u64 {
+    EDIT_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 use loopcraft_project::{Format, Hosted as Entry, Project};
 
@@ -170,6 +179,12 @@ pub trait Plugin: Send {
     /// what does not fit, and one that holds fewer points a parameter than it is handed keeps
     /// its last value.
     fn automate(&mut self, _changes: &[Change]) {}
+    /// Like [`Plugin::automate`], with a [`next_edit_seq`] sequence number per entry (`0` for
+    /// automation curves) so plugins that also queue editor edits keep the newer change per
+    /// parameter.
+    fn automate_ordered(&mut self, changes: &[Change], _seqs: &[u64]) {
+        self.automate(changes);
+    }
 }
 
 pub type Shared = Arc<Mutex<Box<dyn Plugin>>>;
@@ -215,6 +230,207 @@ impl Sent {
     pub fn of(&self, uid: u64) -> &[Change] {
         let (from, to) = (self.uids.partition_point(|of| *of < uid), self.uids.partition_point(|of| *of <= uid));
         self.changes.get(from..to).unwrap_or(&[])
+    }
+}
+
+/// Most live hosted-plugin parameter changes kept before the plugins take them (and most handed
+/// to one plugin in a single block, matching the plugin host's buffer).
+const MAX_EDITS: usize = 512;
+
+/// One-shot live parameter changes (from MIDI controller links) waiting for each installed plugin's
+/// next processed block, with a reusable buffer for merging them with [`Sent`]. Room is made up
+/// front so the audio thread never allocates.
+pub(crate) struct Edits {
+    pending: Vec<(u64, Change, u64)>,
+    batch: Vec<Change>,
+    batch_seqs: Vec<u64>,
+    revision: u64,
+}
+
+impl Default for Edits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Edits {
+    pub(crate) fn new() -> Self {
+        Edits { pending: Vec::with_capacity(MAX_EDITS), batch: Vec::with_capacity(MAX_EDITS), batch_seqs: Vec::with_capacity(MAX_EDITS), revision: 0 }
+    }
+
+    /// Notes the latest value (0–1) for parameter `id` of plugin `uid`; replaces an earlier
+    /// undelivered change for the same parameter so sweeps never lose their final position.
+    /// Returns `false` if `value` is not finite or the pending queue is full for a new parameter.
+    pub(crate) fn set(&mut self, uid: u64, id: u32, value: f32) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        let change = Change { id, at: 0, value: value.clamp(0.0, 1.0) };
+        let seq = next_edit_seq();
+        if let Some((_, existing, existing_seq)) = self.pending.iter_mut().find(|(u, c, _)| *u == uid && c.id == id) {
+            *existing = change;
+            *existing_seq = seq;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else if self.pending.len() < self.pending.capacity() {
+            self.pending.push((uid, change, seq));
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether `(uid, id)` can be accepted without overflowing `pending` once `extra`
+    /// `(uid, id, value)` entries (such as a running script's outbox) are counted.
+    pub(crate) fn can_set_with(&self, uid: u64, id: u32, extra: &[(u64, u32, f32)]) -> bool {
+        if self.pending.iter().any(|(u, c, _)| *u == uid && c.id == id) || extra.iter().any(|&(u, param, _)| u == uid && param == id) {
+            return true;
+        }
+        let mut distinct = self.pending.len();
+        for (i, &(u, param, _)) in extra.iter().enumerate() {
+            let in_pending = self.pending.iter().any(|(pu, pc, _)| *pu == u && pc.id == param);
+            let seen_before = extra.iter().take(i).any(|&(eu, eparam, _)| eu == u && eparam == param);
+            if !in_pending && !seen_before {
+                distinct += 1;
+            }
+        }
+        distinct < self.pending.capacity()
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Returns the changes and matching sequence numbers for `uid` in this block: `sent` alone
+    /// (with empty sequences) when no live edit waits for `uid`, otherwise `sent` (`seq = 0`)
+    /// followed by the pending live edits (which are cleared as they are taken).
+    pub(crate) fn take_for<'a>(&'a mut self, uid: u64, sent: &'a [Change]) -> (&'a [Change], &'a [u64]) {
+        if !self.pending.iter().any(|(u, _, _)| *u == uid) {
+            return (sent, &[]);
+        }
+        self.batch.clear();
+        self.batch_seqs.clear();
+        let cap = self.batch.capacity();
+        for change in sent.iter().take(cap).copied() {
+            self.batch.push(change);
+            self.batch_seqs.push(0);
+        }
+        let before = self.pending.len();
+        let mut i = 0;
+        while i < self.pending.len() {
+            let Some(&(u, change, seq)) = self.pending.get(i) else { break };
+            if u != uid {
+                i += 1;
+                continue;
+            }
+            if self.batch.len() < cap {
+                self.batch.push(change);
+                self.batch_seqs.push(seq);
+                self.pending.remove(i);
+            } else if let Some(at) = self.batch.iter().rposition(|c| c.id == change.id) {
+                if let (Some(slot), Some(slot_seq)) = (self.batch.get_mut(at), self.batch_seqs.get_mut(at)) {
+                    *slot = change;
+                    *slot_seq = seq;
+                }
+                self.pending.remove(i);
+            } else if let Some(evict) = self.batch_seqs.iter().rposition(|&s| s == 0) {
+                self.batch.remove(evict);
+                self.batch_seqs.remove(evict);
+                self.batch.push(change);
+                self.batch_seqs.push(seq);
+                self.pending.remove(i);
+            } else {
+                // Every slot holds a live edit already; keep this one pending for the next block.
+                i += 1;
+            }
+        }
+        if self.pending.len() != before {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        (&self.batch, &self.batch_seqs)
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn has_pending_for(&self, uid: u64) -> bool {
+        self.pending.iter().any(|(u, _, _)| *u == uid)
+    }
+
+    pub(crate) fn pending_uids(&self) -> Vec<u64> {
+        let mut uids = Vec::new();
+        for (uid, _, _) in &self.pending {
+            if !uids.contains(uid) {
+                uids.push(*uid);
+            }
+        }
+        uids
+    }
+
+    pub(crate) fn pending_snapshot(&self) -> Vec<(u64, u32, f32, u64)> {
+        self.pending.iter().map(|&(uid, c, seq)| (uid, c.id, c.value, seq)).collect()
+    }
+
+    pub(crate) fn restore(&mut self, uid: u64, id: u32, value: f32, seq: u64) {
+        if !value.is_finite() {
+            return;
+        }
+        if !self.pending.iter().any(|(u, c, _)| *u == uid && c.id == id) && self.pending.len() < self.pending.capacity() {
+            self.pending.push((uid, Change { id, at: 0, value: value.clamp(0.0, 1.0) }, seq));
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Drops edits for plugins that are no longer in `project` or whose loaded copy in `hosts`
+    /// belongs to another plugin under the same uid.
+    pub(crate) fn retain_active(&mut self, project: &Project, hosts: &Hosts) {
+        let before = self.pending.len();
+        self.pending.retain(|(uid, _, _)| {
+            let entry = project
+                .channels
+                .iter()
+                .filter_map(|ch| ch.plugin.hosted.as_deref())
+                .chain(project.mixer.iter().flat_map(|ins| &ins.effects).filter_map(|slot| slot.plugin.hosted.as_deref()))
+                .find(|h| h.uid == *uid);
+            entry.is_some_and(|h| hosts.get(*uid).is_none() || hosts.plays(h))
+        });
+        if self.pending.len() != before {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn held(&self) -> usize {
+        self.pending.capacity() + self.batch.capacity() + self.batch_seqs.capacity()
+    }
+}
+
+/// Automation changes and optional live MIDI edits for one block of [`crate::fx::FxChain`].
+pub(crate) struct BlockChanges<'a> {
+    sent: &'a Sent,
+    edits: Option<&'a mut Edits>,
+}
+
+impl<'a> BlockChanges<'a> {
+    pub(crate) fn sent(sent: &'a Sent) -> Self {
+        Self { sent, edits: None }
+    }
+
+    pub(crate) fn with_edits(sent: &'a Sent, edits: &'a mut Edits) -> Self {
+        Self { sent, edits: Some(edits) }
+    }
+
+    pub(crate) fn has_pending(&self, uid: u64) -> bool {
+        self.edits.as_deref().is_some_and(|edits| edits.has_pending_for(uid))
+    }
+
+    pub(crate) fn take_for(&mut self, uid: u64) -> (&[Change], &[u64]) {
+        let sent = self.sent.of(uid);
+        match self.edits.as_deref_mut() {
+            Some(edits) => edits.take_for(uid, sent),
+            None => (sent, &[]),
+        }
     }
 }
 

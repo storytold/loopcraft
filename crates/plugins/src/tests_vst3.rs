@@ -930,6 +930,31 @@ fn a_parameter_changed_more_often_than_its_queue_holds_ends_at_its_last_value() 
 }
 
 #[test]
+fn deferred_older_editor_edit_does_not_overwrite_newer_live_edit_and_newer_editor_edit_wins() {
+    let _module = module();
+    let (mut synth, edits) = crate::vst3::load_with_edits(Path::new("stand.vst3"), &hex(&SYNTH.map(|b| b as std::ffi::c_char)), &[], 48000.0, 512).unwrap();
+    let note = [Note { at: 0, key: 60, vel: 1.0, note_id: 0, touch: Touch::Key }];
+    let old_seq = loopcraft_audio::hosted::next_edit_seq();
+    edits.lock().unwrap().push((GAIN, 0.25, old_seq));
+    let midi_seq = loopcraft_audio::hosted::next_edit_seq();
+    synth.automate_ordered(&[Change { id: GAIN, at: 0, value: 0.75 }], &[midi_seq]);
+    let (mut l, mut r) = (vec![0.0; 16], vec![0.0; 16]);
+    // Hold the editor-edit lock during block 1 to simulate a `try_lock` miss.
+    let guard = edits.lock().unwrap();
+    synth.process(&note, &Transport::default(), &mut l, &mut r);
+    drop(guard);
+    assert!((l[15] - 1.5).abs() < 1e-6, "block 1 applies controller gain 0.75 * 2: {}", l[15]);
+    // Block 2 drains the deferred older editor edit (0.25) and must skip it.
+    synth.process(&[], &Transport::default(), &mut l, &mut r);
+    assert!((l[15] - 1.5).abs() < 1e-6, "stale deferred editor edit must not overwrite 0.75: {}", l[15]);
+    // Block 3 delivers a genuinely newer editor edit (0.5 -> gain 1.0).
+    let new_seq = loopcraft_audio::hosted::next_edit_seq();
+    edits.lock().unwrap().push((GAIN, 0.5, new_seq));
+    synth.process(&[], &Transport::default(), &mut l, &mut r);
+    assert!((l[15] - 1.0).abs() < 1e-6, "newer editor edit must take effect: {}", l[15]);
+}
+
+#[test]
 fn separate_jumps_past_what_a_queue_holds_keep_their_frames() {
     let _module = module();
     let mut synth = copy(&SYNTH, &[]);

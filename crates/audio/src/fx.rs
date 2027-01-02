@@ -428,6 +428,23 @@ impl FxChain {
         tempo: f32,
         song: Song,
     ) -> bool {
+        self.process_at_with_edits(effects, l, r, key, impulses, hosts, crate::hosted::BlockChanges::sent(sent), transports, sr, tempo, song)
+    }
+
+    pub(crate) fn process_at_with_edits(
+        &mut self,
+        effects: &[EffectSlot],
+        l: &mut [f32],
+        r: &mut [f32],
+        key: &[Vec<f32>; 2],
+        impulses: &Impulses,
+        hosts: &Hosts,
+        mut hosted_changes: crate::hosted::BlockChanges<'_>,
+        transports: &[(usize, crate::hosted::Transport)],
+        sr: f32,
+        tempo: f32,
+        song: Song,
+    ) -> bool {
         let made = self.sync(effects, sr);
         // Whether the sidechain bus is nothing at all: asked at most once a block.
         let mut bus = None;
@@ -436,13 +453,17 @@ impl FxChain {
             if !slot.enabled {
                 continue;
             }
+            let has_pending_edit =
+                kind == PluginKind::HostedEffect && slot.plugin.hosted.as_deref().is_some_and(|h| hosts.plays(h) && hosted_changes.has_pending(h.uid));
             // Smart disable: silence in and, for long enough, silence out is passed through as it
             // is, and the first block with sound in it is processed whole. The effect's memory
             // stays as it was (a free-running LFO stands still meanwhile).
             // A Lo-Fi with hiss or crackle sounds on its own while the song runs: it wakes as the
             // song starts, whatever comes in.
+            // A hosted effect with a pending MIDI controller edit wakes too so the edit lands on
+            // the next block even while stopped.
             if slot.smart_disable {
-                if !silent(l, r) || (kind == PluginKind::LoFi && crate::lofi::LoFi::sounds(&slot.plugin, &song)) {
+                if has_pending_edit || !silent(l, r) || (kind == PluginKind::LoFi && crate::lofi::LoFi::sounds(&slot.plugin, &song)) {
                     *quiet = 0;
                 } else if *quiet >= sleep_after(slot, sr) && !state.letting_go() {
                     state.let_go();
@@ -457,7 +478,7 @@ impl FxChain {
             let idle = nothing(l) && nothing(r) && *bus.get_or_insert_with(|| key.iter().all(|side| nothing(side)));
             if !idle {
                 *rest = Rest::of(state, false);
-            } else if rest.asleep && mix.is_finite() && cost::may_rest() {
+            } else if !has_pending_edit && rest.asleep && mix.is_finite() && cost::may_rest() {
                 state.pass(l.len());
                 *quiet = if slot.smart_disable { quiet.saturating_add(l.len()) } else { 0 };
                 continue;
@@ -471,11 +492,12 @@ impl FxChain {
                     // One that is not loaded, or that its editor holds this block, passes the sound through.
                     let shared = slot.plugin.hosted.as_deref().and_then(|h| hosts.get(h.uid));
                     let Some(Ok(mut plugin)) = shared.map(|shared| shared.try_lock()) else { continue };
-                    // What automation sends it, for the block it processes now.
+                    // What automation and live MIDI links send it, for the block it processes now.
                     // (Only for the plugin they were meant for, as for an instrument.)
-                    let sent = slot.plugin.hosted.as_deref().filter(|h| hosts.plays(h)).map_or(&[][..], |h| sent.of(h.uid));
-                    if !sent.is_empty() {
-                        plugin.automate(sent);
+                    let hosted = slot.plugin.hosted.as_deref().filter(|h| hosts.plays(h));
+                    let (changes, seqs) = hosted.map_or((&[][..], &[][..]), |h| hosted_changes.take_for(h.uid));
+                    if !changes.is_empty() {
+                        plugin.automate_ordered(changes, seqs);
                     }
                     if mix < 1.0 {
                         for (keep, side) in dry.iter_mut().zip([&*l, &*r]) {

@@ -795,6 +795,7 @@ fn installed(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, tag: &str, hoste
     let (ids, names): (Vec<u32>, Vec<String>) =
         hosts.params_of(hosted).unwrap_or_default().iter().filter(|param| param.automatable).map(|param| (param.id, param.name.clone())).unzip();
     let automate = format!("{tag}.automate");
+    let link = format!("{tag}.link");
     let _ = widgets::built_apart(|| Stack::new().pad(Pad::Regular)).show(ui, |ui, _| {
         Text::new(hosted.name.clone()).role(TypeRole::Title).show(ui);
         Text::new(made.clone()).shade(Shade::Muted).show(ui);
@@ -821,6 +822,25 @@ fn installed(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, tag: &str, hoste
             if let Some(&param) = picked.and_then(|n| ids.get(n)) {
                 let target = plugin_param_target(&app.session.project, place, param);
                 app.exec("automation.add", json!({"target": target, "place": true}));
+            }
+            let link_list = Button::new("Link to controller…")
+                .trailing_icon(Icon::Down.id())
+                .popup(PopupKind::Menu)
+                .automation_key(link.clone())
+                .sizing(Sizing::FillWidth)
+                .tooltip("Link a MIDI controller to one of the plugin's parameters")
+                .show(ui);
+            let mut linked = None;
+            let _ = Menu::new("Link to controller").opened_by(&link_list.response, Trigger::Press).show(ui, |ui, _| {
+                for (n, name) in names.iter().enumerate() {
+                    if MenuItem::new(name.clone()).automation_key(format!("{link}.{n}")).show(ui).ran {
+                        linked = Some(n);
+                    }
+                }
+            });
+            if let Some(&param) = linked.and_then(|n| ids.get(n)) {
+                let target = plugin_param_target(&app.session.project, place, param);
+                app.exec("controller.learn", json!({"target": target}));
             }
         }
         let button = Button::new(if open { "Editor shown" } else { "Show editor" })

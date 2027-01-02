@@ -540,6 +540,12 @@ pub struct Session {
     pub(crate) taps: Vec<f64>,
     /// The revision the recovery copy holds.
     pub(crate) autosaved: Option<u64>,
+    /// `(revision, hosted_edits_revision)` if the last recovery copy was written while live hosted
+    /// edits were still pending delivery.
+    pub(crate) autosaved_pending: Option<(u64, u64)>,
+    /// `(path, mark)` of the last saved or backed-up compact project JSON for deduplicating
+    /// unchanged timed backups across repeated pending MIDI edits.
+    pub(crate) backed_up: Option<(String, (usize, u64))>,
     /// The recovery copy this session wrote, and the one it offered that waits for an answer, with the
     /// project in it.
     pub(crate) copy: Option<autosave::RecoveryCopy>,
@@ -553,6 +559,8 @@ pub struct Session {
     pub(crate) unkept_editors: std::collections::BTreeSet<u64>,
     /// Whether plugins' own editors changed something that made no revision yet.
     pub(crate) uncounted_edits: bool,
+    /// True while running a save command whose renderer still held undelivered hosted MIDI edits.
+    pub(crate) pending_save_unsaved: bool,
     /// Notes cut or copied in the piano roll.
     pub(crate) clipboard: Vec<loopcraft_project::Note>,
     /// The steps of a channel rack row taken by `step.copyRow`.
@@ -653,12 +661,15 @@ impl Session {
             last_drag: None,
             taps: Vec::new(),
             autosaved: None,
+            autosaved_pending: None,
+            backed_up: None,
             copy: None,
             offered: None,
             stale_copies: Vec::new(),
             shown_editors: std::collections::BTreeSet::new(),
             unkept_editors: std::collections::BTreeSet::new(),
             uncounted_edits: false,
+            pending_save_unsaved: false,
             clipboard: Vec::new(),
             steps: None,
             clips: arrange::Clipboard::default(),
@@ -733,7 +744,8 @@ impl Session {
         let renumbered = std::mem::replace(&mut self.metered, self.mixer_edits) != self.mixer_edits;
         // Staged again while what it was staged from was swapped out meanwhile (plugins the worker
         // finished loading, which plan other delays; a device that opened at another rate).
-        let (stretched, impulses, (hosts, rate), _replaced) = loop {
+        let keep_pruned = self.scripts.running();
+        let (stretched, impulses, (hosts, rate), pruned, _replaced) = loop {
             let (basis, pos) = self.with_renderer(|r| (r.basis(), r.pos_ticks()));
             // shortcut: the loop marker ahead is looked for here, after a command; a song left to wrap
             // round by itself past its last loop marker passes the first until the next command.
@@ -757,7 +769,16 @@ impl Session {
                 if renumbered {
                     r.forget_peaks();
                 }
-                Some((r.stretched(), r.impulses(), (r.hosts(), r.sample_rate()), (r.install(staged), r.set_bank(bank.clone()))))
+                let pruned = if keep_pruned {
+                    let hosts = r.hosts();
+                    r.pending_hosted_snapshot()
+                        .into_iter()
+                        .filter(|(uid, _, _, _)| !project.hosted().any(|h| h.uid == *uid && (hosts.get(*uid).is_none() || hosts.plays(h))))
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                Some((r.stretched(), r.impulses(), (r.hosts(), r.sample_rate()), pruned, (r.install(staged), r.set_bank(bank.clone()))))
             });
             if let Some(installed) = installed {
                 break installed;
@@ -765,6 +786,9 @@ impl Session {
             // (The stale staging goes here, off the renderer's lock.)
             drop(staged);
         };
+        if !pruned.is_empty() {
+            self.scripts.pruned_hosted.extend(pruned);
+        }
         if !stretched.fits(&project, &bank) || !impulses.fits(&project, &bank) || !hosts.fits(&project, rate) {
             stretch::restretch(&self.restretch, &self.renderer, project, bank);
         }
@@ -1084,6 +1108,7 @@ impl Session {
         self.dirty = false;
         // The work it replaces was saved or discarded: its recovery copy goes with it.
         self.clear_autosave();
+        self.note_backed_up();
         self.controllers.forget();
         (self.pattern, self.channel, self.insert, self.song_mode, self.loop_range) = (0, 0, 0, false, None);
         self.together.clear();
@@ -1370,7 +1395,10 @@ impl Session {
         // command is compared with: what is saved is no edit, but later undo steps, copies and
         // saves start from it.
         let mut unstored = self.project.clone();
-        let too_large = if commands::saves(self, id, params) { hosting::store_states(self) } else { Vec::new() };
+        let is_save = commands::saves(self, id, params);
+        let pending_hosted = if is_save { self.pending_hosted_uids() } else { Vec::new() };
+        self.pending_save_unsaved = !pending_hosted.is_empty();
+        let too_large = if is_save { hosting::store_states(self) } else { Vec::new() };
         let (mut before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
@@ -1388,6 +1416,7 @@ impl Session {
         }
         autoedit::leaving(self, id, params);
         let mut result = (cmd.run)(self, params);
+        self.pending_save_unsaved = false;
         // (An undo or redo is asked about before its step: [`Self::step_history`].)
         if result.is_ok() && cmd.history && !Arc::ptr_eq(&before, &self.project) {
             result = self.may_bring_in(&before, self.project.plugins()).and(result);
@@ -1491,9 +1520,25 @@ impl Session {
             }
         }
         self.sync();
-        // A plugin whose state is too large to keep is named: the file has the one it was last saved with.
-        let failed = failed.into_iter().chain(hosting::too_large_warnings(&self.project, &too_large, "file")).chain(std::mem::take(&mut self.unkept)).collect();
+        // A plugin whose state is too large to keep (or still has an undelivered MIDI edit) is named.
+        let failed = failed
+            .into_iter()
+            .chain(hosting::too_large_warnings(&self.project, &too_large, "file"))
+            .chain(hosting::pending_edit_warnings(&self.project, &pending_hosted))
+            .chain(std::mem::take(&mut self.unkept))
+            .collect();
         result.map(|value| with_warnings(value, failed))
+    }
+
+    /// Plugin uids with undelivered live MIDI edits in either the renderer or the running script.
+    pub(crate) fn pending_hosted_uids(&self) -> Vec<u64> {
+        let mut uids = self.with_renderer(|r| r.pending_hosted_uids());
+        for &(uid, _, _) in &self.scripts.hosted_outbox {
+            if !uids.contains(&uid) {
+                uids.push(uid);
+            }
+        }
+        uids
     }
 
     /// The engine half of the control protocol (`engine.execute`, `engine.actWithin`,

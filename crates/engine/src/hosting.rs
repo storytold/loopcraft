@@ -295,6 +295,15 @@ pub(crate) fn too_large_warnings(project: &loopcraft_project::Project, unkept: &
     named.map(|(h, why)| unkept_warning(&h.name, *why, kept)).collect()
 }
 
+/// A warning for each plugin of `project` whose uid still holds an undelivered live MIDI edit.
+pub(crate) fn pending_edit_warnings(project: &loopcraft_project::Project, uids: &[u64]) -> Vec<String> {
+    project
+        .hosted()
+        .filter(|h| uids.contains(&h.uid))
+        .map(|h| format!("{}: pending MIDI controller edit has not reached the plugin yet (enable the effect or unbypass its track before saving)", h.name))
+        .collect()
+}
+
 /// The warning for the plugin `name`, whose current state `kept` could not have for `why`.
 fn unkept_warning(name: &str, why: Unkept, kept: &str) -> String {
     let why = match why {

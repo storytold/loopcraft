@@ -324,8 +324,8 @@ impl IHostApplicationTrait for Host {
     }
 }
 
-/// What the editor changed, for the next block to hand the component: (parameter, value 0..1).
-type Edits = Arc<Mutex<Vec<(ParamID, ParamValue)>>>;
+/// What the editor changed, for the next block to hand the component: (parameter, value 0..1, sequence).
+pub(crate) type Edits = Arc<Mutex<Vec<(ParamID, ParamValue, u64)>>>;
 
 /// The host's side of a controller: its editor's edits, on their way to the component.
 struct Handler {
@@ -346,13 +346,15 @@ impl IComponentHandlerTrait for Handler {
 
     unsafe fn performEdit(&self, id: ParamID, value: ParamValue) -> tresult {
         let mut edits = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
-        match edits.iter().position(|(at, _)| *at == id) {
+        let seq = loopcraft_audio::hosted::next_edit_seq();
+        match edits.iter().position(|(at, _, _)| *at == id) {
             Some(i) => {
                 if let Some(edit) = edits.get_mut(i) {
                     edit.1 = value;
+                    edit.2 = seq;
                 }
             }
-            None if edits.len() < MAX_EDITS => edits.push((id, value)),
+            None if edits.len() < MAX_EDITS => edits.push((id, value, seq)),
             None => {}
         }
         kResultOk
@@ -1362,8 +1364,13 @@ pub struct Vst3 {
     changes: ComWrapper<Changes>,
     /// The parameter changes it reports in a block.
     reported: ComWrapper<Changes>,
-    /// The parameter changes of the next block.
+    /// The parameter changes of the next block and their sequence numbers (`0` for curves).
     pending: Vec<Change>,
+    pending_seqs: Vec<u64>,
+    /// Reusable buffer for editor edits drained during `process`: `(id, value, seq, applied)`.
+    editor_edits: Vec<(ParamID, ParamValue, u64, bool)>,
+    /// Highest live edit sequence already applied per parameter in `Instance::params`.
+    applied_seqs: Vec<u64>,
     /// The value (0..1) each of its parameters was last sent, in the order of `Instance::params`:
     /// where a change jumps from.
     last: Vec<ParamValue>,
@@ -1389,12 +1396,25 @@ pub fn load(path: &Path, id: &str, state: &[u8], rate: f32, max_block: usize) ->
     })?
 }
 
+#[cfg(test)]
+pub(crate) fn load_with_edits(path: &Path, id: &str, state: &[u8], rate: f32, max_block: usize) -> Result<(Box<dyn Played>, Edits), String> {
+    let (path, id, state) = (path.to_path_buf(), id.to_string(), state.to_vec());
+    main_thread::run(move || {
+        let module = Module::open(&path)?;
+        let instrument = module.plugins.iter().find(|d| d.id == id).is_some_and(|d| d.instrument);
+        let instance = Instance::new(&module, &id, &state, rate, max_block, instrument)?;
+        let edits = instance.edits.clone();
+        Ok((Box::new(Vst3::new(instance, instrument, rate, max_block)) as Box<dyn Played>, edits))
+    })?
+}
+
 impl Vst3 {
     fn new(instance: Instance, instrument: bool, rate: f32, max_block: usize) -> Vst3 {
         let ins = instance.ins.first().copied().unwrap_or(0).max(0) as usize;
         let outs = instance.outs.first().copied().unwrap_or(0).max(0) as usize;
         let handle = NEXT.fetch_add(1, Ordering::Relaxed);
         let last = instance.values.clone();
+        let applied_seqs = vec![0; last.len()];
         let instance = Arc::new(instance);
         INSTANCES.lock().unwrap_or_else(PoisonError::into_inner).push((handle, Arc::downgrade(&instance)));
         let room = |n: usize| (0..n).map(|_| vec![0.0; max_block]).collect::<Vec<_>>();
@@ -1408,6 +1428,9 @@ impl Vst3 {
             changes: Changes::new(),
             reported: Changes::new(),
             pending: Vec::with_capacity(MAX_EDITS),
+            pending_seqs: Vec::with_capacity(MAX_EDITS),
+            editor_edits: Vec::with_capacity(MAX_EDITS),
+            applied_seqs,
             last,
             input: room(ins),
             extra: room(outs.saturating_sub(2)),
@@ -1415,6 +1438,11 @@ impl Vst3 {
             out_ptrs: Vec::with_capacity(outs.max(2)),
         }
     }
+}
+
+/// Returns whether a deferred editor edit with `edit_seq` is older than `applied_seq`.
+fn applied_blocks_edit(applied_seq: u64, edit_seq: u64) -> bool {
+    applied_seq > edit_seq
 }
 
 /// Where the song is, as VST3 tells a plugin playing at `rate`: its tempo, signature, play state
@@ -1499,25 +1527,55 @@ impl Played for Vst3 {
                 }
             }));
         }
-        // The edits its editor made since the last block, at its start.
+        // The edits its editor made since the last block, ordered against live controller edits by
+        // sequence number so the latest edit for each parameter wins at frame 0 (and a deferred
+        // editor edit older than an already-applied live edit is skipped).
         self.changes.clear();
+        self.editor_edits.clear();
         if let Ok(mut edits) = instance.edits.try_lock() {
-            for (id, value) in edits.drain(..) {
-                if let Some(queue) = self.changes.queue(id).and_then(|at| self.changes.queues.get(at)) {
-                    queue.jump(0, value, value);
+            for (id, value, seq) in edits.drain(..) {
+                let stale = instance
+                    .params
+                    .binary_search_by_key(&id, |p| p.id)
+                    .ok()
+                    .and_then(|at| self.applied_seqs.get(at))
+                    .is_some_and(|&applied| applied_blocks_edit(applied, seq));
+                if !stale {
+                    self.editor_edits.push((id, value, seq, false));
                 }
-                if let Ok(at) = instance.params.binary_search_by_key(&id, |p| p.id)
-                    && let Some(was) = self.last.get_mut(at)
-                {
+            }
+        }
+        let apply_editor = |changes: &ComWrapper<Changes>, last: &mut [ParamValue], applied_seqs: &mut [u64], id: ParamID, value: ParamValue, seq: u64| {
+            if let Some(queue) = changes.queue(id).and_then(|at| changes.queues.get(at)) {
+                queue.jump(0, value, value);
+            }
+            if let Ok(at) = instance.params.binary_search_by_key(&id, |p| p.id) {
+                if let Some(was) = last.get_mut(at) {
                     *was = value;
                 }
+                if let Some(applied) = applied_seqs.get_mut(at) {
+                    *applied = (*applied).max(seq);
+                }
+            }
+        };
+        let superseded_by_pending = |id: ParamID, edit_seq: u64| {
+            self.pending.iter().enumerate().any(|(i, c)| c.id == id && self.pending_seqs.get(i).copied().is_none_or(|ps| ps == 0 || ps > edit_seq))
+        };
+        for &mut (id, value, edit_seq, ref mut applied) in &mut self.editor_edits {
+            if superseded_by_pending(id, edit_seq) {
+                apply_editor(&self.changes, &mut self.last, &mut self.applied_seqs, id, value, edit_seq);
+                *applied = true;
             }
         }
         // The automation's, on the block's frames, to the parameters it may change. A change is a
         // jump: the value it comes from stays to the frame before (a plugin that ramps between
         // points would otherwise start toward it early).
         let end = frames as int32 - 1;
-        for c in self.pending.drain(..) {
+        for (i, c) in self.pending.drain(..).enumerate() {
+            let pending_seq = self.pending_seqs.get(i).copied().unwrap_or(0);
+            if pending_seq != 0 && self.editor_edits.iter().any(|&(id, _, es, _)| id == c.id && es > pending_seq) {
+                continue;
+            }
             let Ok(at) = instance.params.binary_search_by_key(&c.id, |p| p.id) else { continue };
             if !c.value.is_finite() || !instance.params[at].automatable {
                 continue;
@@ -1528,6 +1586,17 @@ impl Played for Vst3 {
             }
             if let Some(was) = self.last.get_mut(at) {
                 *was = value;
+            }
+            if pending_seq != 0
+                && let Some(applied) = self.applied_seqs.get_mut(at)
+            {
+                *applied = (*applied).max(pending_seq);
+            }
+        }
+        self.pending_seqs.clear();
+        for &(id, value, edit_seq, applied) in &self.editor_edits {
+            if !applied {
+                apply_editor(&self.changes, &mut self.last, &mut self.applied_seqs, id, value, edit_seq);
             }
         }
         // Room for the changes it reports (its meters, say), which are not read yet.
@@ -1647,9 +1716,17 @@ impl Played for Vst3 {
     }
 
     fn automate(&mut self, changes: &[Change]) {
+        self.automate_ordered(changes, &[]);
+    }
+
+    fn automate_ordered(&mut self, changes: &[Change], seqs: &[u64]) {
         self.pending.clear();
+        self.pending_seqs.clear();
         let room = self.pending.capacity();
         self.pending.extend(changes.iter().take(room).copied());
+        for i in 0..self.pending.len() {
+            self.pending_seqs.push(seqs.get(i).copied().unwrap_or(0));
+        }
     }
 }
 

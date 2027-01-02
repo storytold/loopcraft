@@ -806,6 +806,7 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     // What the plugins' own editors changed since they loaded, as Save keeps it, in a copy: the
     // open project is not edited (no undo step, no unsaved work).
     let mut project = (*s.project).clone();
+    let pending = s.pending_hosted_uids();
     let (_, too_large) = s.with_renderer(|r| r.hosts()).store_or_name(&mut project);
     let bytes = serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?;
     if replace {
@@ -814,7 +815,8 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
         // Not asked to replace: it never writes over a file, not even one that came just now.
         to.write_new(&bytes).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { refused(&name) } else { to.failed(e) })?;
     }
-    let warnings = crate::hosting::too_large_warnings(&project, &too_large, "template");
+    let mut warnings = crate::hosting::too_large_warnings(&project, &too_large, "template");
+    warnings.extend(crate::hosting::pending_edit_warnings(&project, &pending));
     Ok(crate::with_warnings(json!({"template": name, "replaced": replaced}), warnings))
 }
 

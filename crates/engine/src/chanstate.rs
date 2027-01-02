@@ -43,11 +43,14 @@ fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
     let i = index(p, "channel", s.channel)?;
     let mut state = Channel::default();
     let mut src = s.project.channels.get(i).ok_or_else(|| missing("channel", i))?.clone();
-    let unkept = crate::hosting::copied(s, &mut src.plugin, "file");
+    let pending = s.pending_hosted_uids();
+    let uids: Vec<u64> = src.plugin.hosted.as_deref().map(|h| h.uid).filter(|u| pending.contains(u)).into_iter().collect();
+    let mut warnings = crate::hosting::pending_edit_warnings(&s.project, &uids);
+    warnings.extend(crate::hosting::copied(s, &mut src.plugin, "file"));
     adopt(&mut state, src);
     let json = serde_json::to_vec_pretty(&state).map_err(|e| Error::Io(e.to_string()))?;
     s.destination(&path)?.write(&json)?;
-    Ok(crate::with_warnings(json!({"path": path}), unkept.into_iter().collect()))
+    Ok(crate::with_warnings(json!({"path": path}), warnings))
 }
 
 fn load_state(s: &mut Session, p: &Value) -> Result<Value> {

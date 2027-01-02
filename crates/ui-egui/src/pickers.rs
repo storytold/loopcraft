@@ -522,6 +522,16 @@ pub(crate) mod tests {
         assert_eq!(project.automation.last().unwrap().target, Target::ChannelPluginParam { channel: id, id: 159 });
         let index = project.automation.len() - 1;
         assert!(project.clips.iter().any(|clip| clip.source == ClipSource::Automation { index }), "and lies on the playlist");
+        // Linking to a MIDI controller lists the same parameters and queues controller learn.
+        let link = format!("plugin.Channel({channel}).link");
+        rig.click(&link);
+        rig.click(&format!("{link}.1"));
+        let waiting = rig.app().session.controllers.learning.front().unwrap();
+        assert_eq!(waiting.target, Target::ChannelPluginParam { channel: id, id: 12 });
+        assert!(rig.app().session.controllers.switches.midi_remote);
+        let linked = rig.run("controller.input", json!({"cc": 74, "value": 0.65}));
+        assert_eq!(linked["linked"], json!(true));
+        assert_eq!(linked["target"], json!({"type": "channel-plugin-param", "channel": id, "id": 12}));
     }
 
     #[test]

@@ -699,7 +699,7 @@ impl Prefs {
         self.midi_rack_preview = self.midi_rack_preview.min(16);
         self.controllers.timecode_fps = loopcraft_midi::sync::Rate::of(self.controllers.timecode_fps).fps();
         // As `controller.link` keeps them: one parameter per controller and one controller per
-        // parameter (the last named wins), and none that a MIDI controller cannot drive.
+        // parameter (the last named wins), and none for an installed plugin.
         let drivable = |global: &GlobalLink| {
             let l = &global.link;
             l.channel <= 15 && l.cc <= PITCH_BEND && !matches!(l.target, Target::ChannelPluginParam { .. } | Target::EffectPluginParam { .. })

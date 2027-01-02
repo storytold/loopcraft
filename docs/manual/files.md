@@ -28,8 +28,12 @@ project file dropped on the window (or opened from the [browser](browser.md)) an
 from File settings. With unsaved changes each of them asks first: **Save** (and then goes ahead,
 unless the save was cancelled or failed), **Don't save** or **Cancel**. A save that warns (an installed
 plugin whose current settings it could not keep) stops there instead: the project stays open, saved,
-with the warning in the hint bar, and choosing the command again goes ahead. This is so whether
-Save writes in place or first asks where. A take still being recorded ends before the question and
+with the warning in the hint bar, and choosing the command again goes ahead. If the warning says a
+pending MIDI controller edit has not reached an installed plugin yet (for example on a disabled
+effect or bypassed mixer track), the project stays unsaved and keeps its recovery copy until the
+effect is enabled or unbypassed and processed; saving again afterward saves that value, clears the
+unsaved mark and removes the recovery copy. This is so whether Save writes in place or first asks
+where. A take still being recorded ends before the question and
 counts as a change, also a note whose key is still down. Edits in the
 [audio editor](audio-editor.md) that are not applied yet count as one too: **Save** applies them, and
 nothing is written for them before that.
@@ -55,8 +59,8 @@ goes into the user data folder instead, so save early.
   Projects of the same name in different folders each keep their own, and only backups LoopCraft
   made are ever removed: other files in the folder are left alone.
 - **Recovery copy.** While a project has unsaved changes, a copy is written to the user data folder
-  every fifteen seconds (the interval is in the same window). A save, a clean exit or a new project
-  removes it. On macOS, ⌘Q, **Quit** in the Dock and logging out don't ask about unsaved work, so
+  every fifteen seconds (the interval is in the same window). A save without pending MIDI edits to
+  unprocessed installed plugins, a clean exit or a new project removes it. On macOS, ⌘Q, **Quit** in the Dock and logging out don't ask about unsaved work, so
   they leave the copy there. If it is still there at the next start, LoopCraft offers to recover it. Closing that
   question with Escape keeps the copy, and the next start asks again; **Recover** puts a new copy in its
   place, and **Discard** deletes it.

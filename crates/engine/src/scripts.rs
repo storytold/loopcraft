@@ -104,9 +104,20 @@ pub struct Console {
     /// state the saves it ran stored: where its one undo step starts. One per script, however
     /// many times it saves.
     pub(crate) bases: Vec<Arc<loopcraft_project::Project>>,
+    /// Live hosted parameter edits queued during running scripts; flushed only when the outermost
+    /// script succeeds so a failing script never mutates an active plugin.
+    pub(crate) hosted_outbox: Vec<(u64, u32, f32)>,
+    /// Pre-existing pending live hosted edits pruned by `Session::sync` while a script runs,
+    /// restored if the script rolls back.
+    pub(crate) pruned_hosted: Vec<(u64, u32, f32, u64)>,
+    /// Recorded automation points for hosted parameters deferred until the outermost script succeeds.
+    pub(crate) hosted_auto: Vec<(loopcraft_project::Target, f32, f64)>,
 }
 
 impl Console {
+    pub(crate) fn running(&self) -> bool {
+        self.depth > 0
+    }
     /// The lines that ran, oldest first.
     pub fn entries(&self) -> &VecDeque<Entry> {
         &self.entries
@@ -510,6 +521,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let (before, selected, undo, redo) = (s.project.clone(), (s.pattern, s.channel, s.insert), s.undo.clone(), s.redo.clone());
     let (pattern_ids, bank) = (s.pattern_ids.clone(), s.bank.clone());
     let (program, pending) = (s.controllers.program, s.controllers.outbox.len());
+    let hosted_pending = s.scripts.hosted_outbox.len();
+    let pruned_pending = s.scripts.pruned_hosted.len();
+    let hosted_auto_pending = s.scripts.hosted_auto.len();
     let (armed, track_edits, mixer_edits) = (s.view.arrange.armed, s.track_edits, s.mixer_edits);
     let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
     let vars = s.scripts.vars.clone();
@@ -541,6 +555,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             s.view.arrange.armed = armed;
             s.controllers.program = program;
             s.controllers.outbox.truncate(pending);
+            s.scripts.hosted_outbox.truncate(hosted_pending);
+            s.scripts.hosted_auto.truncate(hosted_auto_pending);
             s.scripts.vars = vars;
             // Putting back mixer tracks the script renumbered renumbers them again: the meters'
             // peaks gathered meanwhile, and those selected together, are by the script's order.
@@ -549,10 +565,41 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 s.mixer_edits = s.mixer_edits.wrapping_add(1);
             }
             s.sync();
+            let pruned: Vec<_> = s.scripts.pruned_hosted.drain(pruned_pending..).collect();
+            if !pruned.is_empty() {
+                let hosts = s.with_renderer(|r| r.hosts());
+                let active: Vec<u64> = s.project.hosted().filter(|h| hosts.get(h.uid).is_none() || hosts.plays(h)).map(|h| h.uid).collect();
+                s.with_renderer(|r| {
+                    for (uid, id, value, seq) in pruned {
+                        if active.contains(&uid) {
+                            r.restore_hosted_param(uid, id, value, seq);
+                        }
+                    }
+                });
+            }
             return Err(failed(s, fault));
         }
     };
     let result = runner.vars.get("result").cloned();
+    if s.scripts.depth == 0 {
+        s.scripts.pruned_hosted.clear();
+        if !s.scripts.hosted_outbox.is_empty() {
+            let queued = std::mem::take(&mut s.scripts.hosted_outbox);
+            let hosts = s.with_renderer(|r| r.hosts());
+            let active: Vec<u64> = s.project.hosted().filter(|h| hosts.plays(h)).map(|h| h.uid).collect();
+            s.with_renderer(|r| {
+                for (uid, id, level) in queued {
+                    if active.contains(&uid) {
+                        r.set_hosted_param(uid, id, level);
+                    }
+                }
+            });
+        }
+        if !s.scripts.hosted_auto.is_empty() {
+            let queued_auto = std::mem::take(&mut s.scripts.hosted_auto);
+            crate::autoedit::flush_hosted_recording(s, queued_auto);
+        }
+    }
     if typed {
         s.scripts.vars = runner.vars;
     }

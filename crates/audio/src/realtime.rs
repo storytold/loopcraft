@@ -592,6 +592,9 @@ impl Renderer {
             self.rehost(hosts);
             staged.live = hosted::set_live(&self.hosts);
         }
+        if staged.project.is_some() || staged.hosts.is_some() {
+            self.hosted_edits.retain_active(&self.project, &self.hosts);
+        }
         // The notes the Envelope Controllers hear are kept only while there is one, and those of
         // a channel that is gone are heard no more.
         if let Some((enveloping, ids)) = &staged.rack {
@@ -660,7 +663,7 @@ impl Renderer {
             + self.waiting.capacity()
             + self.later.capacity()
             + self.struck.capacity();
-        scratch + notes + self.fx.capacity() + self.peaks.capacity() + self.scope.capacity()
+        scratch + notes + self.fx.capacity() + self.peaks.capacity() + self.scope.capacity() + self.hosted_edits.held()
     }
 
     /// Forgets the meters' peaks: they are kept by mixer track place, and the tracks were renumbered.

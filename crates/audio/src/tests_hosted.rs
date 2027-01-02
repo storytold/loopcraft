@@ -1486,3 +1486,171 @@ fn the_copy_of_the_plugin_a_uid_named_before_does_not_store_its_state_in_the_new
     assert_eq!(r.hosts().store(&mut stored), 0);
     assert_eq!(stored.channels[0].plugin.hosted.as_ref().unwrap().state_bytes(), vec![9], "the new one keeps its own state");
 }
+
+#[test]
+fn live_hosted_param_edits_deliver_once_while_stopped_coalesce_and_merge_with_curves() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip};
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("knobs", 140), true);
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("knobs", 141), false), ..EffectSlot::default() });
+    let channel = p.channels[0].id;
+    p.automation.push(AutomationClip {
+        target: Target::ChannelPluginParam { channel, id: 4 },
+        points: vec![AutoPoint::at(0, 0.25), AutoPoint::at(768, 0.25)],
+        ..AutomationClip::default()
+    });
+    p.clips.push(Clip {
+        track: 0,
+        start: 0,
+        len: 768,
+        offset: 0,
+        source: ClipSource::Automation { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    });
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    let mut out = vec![0.0; 2 * 256];
+    let change = |id: u32, value: f32| hosted::Change { id, at: 0, value };
+
+    // Rapid sweeps while stopped coalesce to the latest finite value (clamped to 0–1) and deliver once.
+    r.set_hosted_param(140, 4, 0.2);
+    r.set_hosted_param(140, 4, f32::NAN);
+    r.set_hosted_param(140, 4, 1.5);
+    r.set_hosted_param(141, 5, 0.6);
+    r.render(&mut out);
+    assert_eq!(turned(140), vec![vec![change(4, 1.0)]]);
+    assert_eq!(turned(141), vec![vec![change(5, 0.6)]]);
+    // Next block sends nothing more, so turning a knob inside the plugin's own editor sticks.
+    r.render(&mut out);
+    assert!(turned(140).is_empty() && turned(141).is_empty());
+
+    // While playing, a live edit merges after the curve in the same automate call.
+    r.mode = PlayMode::Song;
+    r.play();
+    r.set_hosted_param(140, 4, 0.8);
+    r.render(&mut out);
+    assert_eq!(turned(140), vec![vec![change(4, 0.25), change(4, 0.8)]]);
+
+    // Held plugin lock defers the edit until the lock is released.
+    let shared = r.hosts().get(140).unwrap().clone();
+    let guard = shared.lock().unwrap();
+    r.set_hosted_param(140, 6, 0.4);
+    r.render(&mut out);
+    drop(guard);
+    assert!(turned(140).is_empty(), "a locked copy receives nothing this block");
+    r.render(&mut out);
+    assert_eq!(turned(140), vec![vec![change(4, 0.25), change(6, 0.4)]]);
+}
+
+#[test]
+fn stale_live_hosted_param_edits_are_dropped_when_a_plugin_is_replaced_or_removed() {
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("knobs", 142), true);
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000.0);
+    r.set_hosted_param(142, 4, 0.7);
+    let new = Entry { path: "other.clap".into(), ..entry("knobs", 142) };
+    p.channels[0].plugin = Plugin::of_hosted(new.clone(), true);
+    r.set_project(Arc::new(p.clone()));
+    let hosts = r.hosts();
+    drop(r.set_hosts(Arc::new(Hosts::build(&p, 8000.0, &hosts))));
+    let mut out = vec![0.0; 2 * 256];
+    r.render(&mut out);
+    assert!(turned(142).is_empty(), "an edit for the previous plugin never reaches the replacement");
+
+    // Removing the hosted plugin also drops queued edits.
+    r.set_hosted_param(142, 4, 0.9);
+    p.channels[0].plugin = Plugin::new(PluginKind::TripleOsc);
+    r.set_project(Arc::new(p));
+    r.render(&mut out);
+    assert!(turned(142).is_empty());
+}
+
+#[test]
+fn pending_hosted_edits_report_their_uids_and_carry_edit_sequence_order() {
+    let mut p = project();
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("knobs", 143), false), enabled: false, ..EffectSlot::default() });
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000.0);
+    let mut out = vec![0.0; 2 * 256];
+    let before = hosted::next_edit_seq();
+    r.set_hosted_param(143, 4, 0.5);
+    assert!(r.has_pending_hosted_edits());
+    assert_eq!(r.pending_hosted_uids(), vec![143]);
+    r.render(&mut out);
+    assert!(r.has_pending_hosted_edits(), "disabled effect keeps the edit pending");
+    p.mixer[0].effects[0].enabled = true;
+    r.set_project(Arc::new(p));
+    r.render(&mut out);
+    assert!(!r.has_pending_hosted_edits() && r.pending_hosted_uids().is_empty());
+
+    // Sequence numbers distinguish older live edits from later editor edits (and curves use 0).
+    let mut edits = hosted::Edits::new();
+    let mut sent = hosted::Sent::with_capacity(1);
+    sent.push(143, hosted::Change { id: 4, at: 0, value: 0.25 });
+    edits.set(143, 4, 0.6);
+    let after = hosted::next_edit_seq();
+    let (changes, seqs) = edits.take_for(143, sent.of(143));
+    assert_eq!(changes.len(), 2);
+    assert_eq!(seqs.first().copied(), Some(0));
+    assert!(seqs.get(1).copied().is_some_and(|seq| seq > before && seq < after));
+}
+
+#[test]
+fn a_pending_live_edit_wakes_a_smart_disabled_hosted_effect_on_silent_input() {
+    let mut p = project();
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("knobs", 144), false), smart_disable: true, ..EffectSlot::default() });
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    let mut out = vec![0.0; 2 * 256];
+    // Render enough silence for smart disable to put the effect to sleep.
+    for _ in 0..200 {
+        r.render(&mut out);
+    }
+    assert!(turned(144).is_empty());
+    r.set_hosted_param(144, 4, 0.42);
+    assert!(r.has_pending_hosted_edits());
+    r.render(&mut out);
+    assert!(!r.has_pending_hosted_edits());
+    assert_eq!(turned(144), vec![vec![hosted::Change { id: 4, at: 0, value: 0.42 }]]);
+}
+
+#[test]
+fn full_batch_preserves_all_live_edits_and_replaces_last_matching_curve_entry() {
+    let mut sent = hosted::Sent::with_capacity(512);
+    for step in 0..512 {
+        sent.push(145, hosted::Change { id: 4, at: 0, value: if step < 256 { 0.1 } else { 0.9 } });
+    }
+    let mut edits = hosted::Edits::new();
+    edits.set(145, 4, 0.6);
+    edits.set(145, 5, 0.7);
+    edits.set(145, 6, 0.8);
+    let (changes, seqs) = edits.take_for(145, sent.of(145));
+    assert_eq!(changes.len(), 512);
+    let last_of = |id: u32| changes.iter().rfind(|c| c.id == id).map(|c| c.value);
+    assert_eq!(last_of(4), Some(0.6), "live edit replaces the last matching curve entry, not the first");
+    assert_eq!(last_of(5), Some(0.7), "first overflow live edit is not overwritten by the second");
+    assert_eq!(last_of(6), Some(0.8));
+    assert_eq!(seqs.iter().filter(|&&s| s != 0).count(), 3);
+    assert!(!edits.has_pending());
+}
+
+#[test]
+fn pending_queue_full_rejects_new_param_and_allows_updating_existing() {
+    let mut edits = hosted::Edits::new();
+    for id in 0..512 {
+        assert!(edits.set(146, id, 0.5), "slot {id} should be accepted");
+    }
+    let rev = edits.revision();
+    assert!(!edits.set(146, 512, 0.5), "513th distinct pending parameter must be rejected");
+    assert_eq!(edits.revision(), rev);
+    assert!(!edits.can_set_with(146, 512, &[]));
+    assert!(edits.can_set_with(146, 0, &[]));
+    assert!(edits.set(146, 0, 0.9), "updating an existing pending parameter must still succeed");
+    assert_eq!(edits.revision(), rev + 1);
+    assert!(!edits.set(146, 0, f32::NAN));
+    let rev_before_take = edits.revision();
+    let _ = edits.take_for(999, &[]);
+    assert_eq!(edits.revision(), rev_before_take, "taking for an unrelated uid leaves revision unchanged");
+    let (taken, _) = edits.take_for(146, &[]);
+    assert_eq!(taken.len(), 512);
+    assert!(edits.revision() > rev_before_take, "removing pending edits advances revision");
+}

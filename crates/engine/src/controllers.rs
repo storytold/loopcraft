@@ -243,6 +243,9 @@ pub struct Controllers {
     /// Program changes in command order, each with the port selected when it was requested.
     #[serde(skip)]
     pub outbox: Vec<(String, ProgramChange)>,
+    /// Whether the most recent `controller.input` rejected an eligible hosted parameter edit (e.g. full queue).
+    #[serde(skip)]
+    pub(crate) last_hosted_rejected: bool,
 }
 
 /// How the learn queue handles an incoming hardware control.
@@ -414,6 +417,27 @@ pub(crate) fn moved(s: &Session, id: &str, p: &Value) -> Option<Target> {
         return None;
     }
     linked(&s.project, source).map(|l| l.target)
+}
+
+/// What the controller `source` moved `target` to (0–1) when `id` is `controller.input` and
+/// remote control is on, for recording a linked installed plugin's parameter (which keeps no value
+/// in the project).
+pub(crate) fn moved_level(s: &Session, id: &str, p: &Value, target: &Target) -> Option<f32> {
+    if id != "controller.input" || !s.controllers.switches.midi_remote {
+        return None;
+    }
+    let source = source(p).ok()?;
+    if s.controllers.detected == Some(source) {
+        return None;
+    }
+    let link = linked(&s.project, source)?;
+    if link.target != *target {
+        return None;
+    }
+    if s.project.plugin_param(target).is_some() && s.controllers.last_hosted_rejected {
+        return None;
+    }
+    Some(link.mapping.apply(need(p, "value").ok()? as f32))
 }
 
 /// A preference link remembers which built-in plugin parameter occupied its target index.
@@ -610,20 +634,17 @@ fn multilink(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// The target a command names, checked against the project. A MIDI controller does not drive an
-/// installed plugin's parameter: its moves are written into the project, which keeps no value
-/// for one ([`loopcraft_project::Project::plugin_param`]).
-fn target(s: &Session, p: &Value) -> Result<(Target, String)> {
+/// The target a command names, checked against the project. A global link cannot target an
+/// installed plugin's parameter, because its numeric parameter ids belong to that specific plugin.
+fn target(s: &Session, p: &Value, global: bool) -> Result<(Target, String)> {
     let target = parse_target(p)?;
-    let label = midi_target_label(s, &target)?;
+    let label = midi_target_label(s, &target, global)?;
     Ok((target, label))
 }
 
-fn midi_target_label(s: &Session, target: &Target) -> Result<String> {
-    if matches!(target, Target::ChannelPluginParam { .. } | Target::EffectPluginParam { .. }) {
-        return Err(Error::BadParam(
-            "a MIDI controller cannot drive an installed plugin's parameter: use an automation clip, or a Peak or Envelope Controller".into(),
-        ));
+fn midi_target_label(s: &Session, target: &Target, global: bool) -> Result<String> {
+    if global && matches!(target, Target::ChannelPluginParam { .. } | Target::EffectPluginParam { .. }) {
+        return Err(Error::BadParam("an installed plugin's parameter can only be linked inside the project, not globally".into()));
     }
     Ok(describe(s, target)?.0)
 }
@@ -645,9 +666,9 @@ fn learn(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if flag(p, "accept")? == Some(true) {
         let link = s.controllers.detected().ok_or_else(|| Error::NotFound("no controller has been detected for a parameter waiting".into()))?;
-        let label = target(s, &json!({"target": link.target}))?.1;
         let source = (link.channel, link.cc);
         let global = s.controllers.learning.front().is_some_and(|waiting| waiting.global);
+        let label = target(s, &json!({"target": link.target}), global)?.1;
         let (at, warning) = connect(s, link, global)?;
         let c = &mut s.controllers;
         c.learning.pop_front();
@@ -659,8 +680,8 @@ fn learn(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Ok(warned(out, warning));
     }
-    let (target, label) = if p.get("target").is_some() { target(s, p)? } else { target(s, &json!({"target": last_tweaked(s)?}))? };
     let global = flag(p, "global")?.unwrap_or(false);
+    let (target, label) = if p.get("target").is_some() { target(s, p, global)? } else { target(s, &json!({"target": last_tweaked(s)?}), global)? };
     let c = &mut s.controllers;
     // Asked for by name: the next controller is the one, even the one that was just linked.
     (c.switches.midi_remote, c.learned) = (true, None);
@@ -718,8 +739,8 @@ fn take<T>(links: &mut Vec<T>, i: usize) -> Result<T> {
 }
 
 fn link(s: &mut Session, p: &Value) -> Result<Value> {
-    let ((target, label), (channel, cc)) = (target(s, p)?, source(p)?);
     let global = flag(p, "global")?.unwrap_or(false);
+    let ((target, label), (channel, cc)) = (target(s, p, global)?, source(p)?);
     let (at, warning) = connect(s, ControllerLink { channel, cc, target, mapping: Mapping::Default }, global)?;
     let out = if global { json!({"link": at, "label": label, "global": true}) } else { json!({"link": at, "label": label}) };
     Ok(warned(out, warning))
@@ -742,7 +763,7 @@ fn regroup(s: &mut Session, p: &Value) -> Result<Value> {
     let global = flag(p, "global")?.ok_or_else(|| Error::BadParam("'global' (true or false: the list the link goes to) is required".into()))?;
     if global {
         let link = s.project.controllers.get(i).cloned().ok_or_else(|| missing("controller link", i))?;
-        midi_target_label(s, &link.target)?;
+        midi_target_label(s, &link.target, true)?;
         let (at, warning) = connect(s, link, true)?;
         take(&mut s.edit().controllers, i)?;
         return Ok(warned(json!({"link": at, "global": true}), warning));
@@ -770,23 +791,74 @@ fn set_mapping(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn input(s: &mut Session, p: &Value) -> Result<Value> {
+    s.controllers.last_hosted_rejected = false;
     let ((channel, cc), value) = (source(p)?, need(p, "value")? as f32);
     if !s.controllers.switches.midi_remote {
         return Ok(json!({"ignored": true}));
     }
-    let warning = match s.controllers.learn(&s.project, (channel, cc)) {
+    let outcome = s.controllers.learn(&s.project, (channel, cc));
+    let learned_project = matches!(outcome, Learn::Link(_, false));
+    let warning = match outcome {
         Learn::Detected => return Ok(json!({"linked": false})),
         Learn::Link(link, global) => connect(s, link, global)?.1,
         Learn::Pass => Value::Null,
     };
     let Some(link) = linked(&s.project, (channel, cc)) else {
+        if learned_project {
+            s.dirty = true;
+            s.revision += 1;
+            s.autosaved = None;
+            s.autosaved_pending = None;
+        }
         return Ok(warned(json!({"linked": false}), warning));
     };
     let (target, level) = (link.target, link.mapping.apply(value));
-    s.edit().apply_automation(&target, level);
-    // Not an undo step (see the module notes) unless automation records it, but still a change worth saving.
-    s.dirty = true;
-    Ok(warned(json!({"linked": true, "target": target}), warning))
+    let moved = if let Some((uid, id)) = s.project.plugin_param(&target) {
+        let hosted = match target {
+            Target::ChannelPluginParam { channel, .. } => s.project.channels.iter().find(|c| c.id == channel).and_then(|c| c.plugin.hosted.as_deref()),
+            Target::EffectPluginParam { insert, slot, .. } => {
+                s.project.mixer.get(insert).and_then(|m| m.effects.get(slot)).and_then(|fx| fx.plugin.hosted.as_deref())
+            }
+            _ => None,
+        };
+        let hosts = s.with_renderer(|r| r.hosts());
+        let allowed =
+            hosted.is_some_and(|h| hosts.plays(h) && hosts.params_of(h).is_some_and(|params| params.iter().any(|param| param.id == id && param.automatable)));
+        let accepted = if allowed {
+            if s.scripts.running() {
+                let ok = level.is_finite() && s.with_renderer(|r| r.can_set_hosted_param(uid, id, &s.scripts.hosted_outbox));
+                if ok {
+                    s.scripts.hosted_outbox.push((uid, id, level));
+                }
+                ok
+            } else {
+                s.with_renderer(|r| r.set_hosted_param(uid, id, level))
+            }
+        } else {
+            false
+        };
+        if accepted {
+            s.revision += 1;
+            s.autosaved = None;
+            s.autosaved_pending = None;
+        } else if allowed {
+            s.controllers.last_hosted_rejected = true;
+        }
+        accepted
+    } else {
+        s.edit().apply_automation(&target, level);
+        true
+    };
+    if moved || learned_project {
+        // Not an undo step (see the module notes) unless automation records it, but still a change worth saving.
+        s.dirty = true;
+        if learned_project && !moved {
+            s.revision += 1;
+            s.autosaved = None;
+            s.autosaved_pending = None;
+        }
+    }
+    Ok(warned(json!({"linked": moved, "target": target}), warning))
 }
 
 #[cfg(test)]
@@ -1380,7 +1452,7 @@ mod tests {
         let master = Target::InsertVolume { insert: 0 };
         run(&mut s, "controller.link", json!({"global": true, "target": master, "cc": 20}));
         let error = s.execute("controller.global", &json!({"global": true, "link": 0})).unwrap_err();
-        assert!(error.to_string().contains("a MIDI controller cannot drive"));
+        assert!(error.to_string().contains("can only be linked inside the project"));
         assert_eq!(s.project.controllers, [imported]);
         crate::prefs::reload();
         assert_eq!(
@@ -1407,6 +1479,38 @@ mod tests {
             crate::prefs::global_links(),
             [GlobalLink::new(&s.project, ControllerLink { channel: 0, cc: 8, target: Target::ChannelVolume { channel: 3 }, mapping: Mapping::Default })]
         );
+    }
+
+    #[test]
+    fn installed_plugin_parameters_link_per_project_and_record_automation_but_refuse_global_links() {
+        let mut project = Project::default();
+        project.channels[0].plugin =
+            loopcraft_project::Plugin::of_hosted(loopcraft_project::Hosted { name: "Keys".into(), uid: 8, ..Default::default() }, true);
+        project.mixer[0].effects.push(loopcraft_project::EffectSlot {
+            plugin: loopcraft_project::Plugin::of_hosted(loopcraft_project::Hosted { name: "Verb".into(), uid: 9, ..Default::default() }, false),
+            ..loopcraft_project::EffectSlot::default()
+        });
+        let channel = project.channels[0].id;
+        let synth_param = Target::ChannelPluginParam { channel, id: 40 };
+        let fx_param = Target::EffectPluginParam { insert: 0, slot: 0, id: 12 };
+        let mut s = Session::new(project);
+
+        assert!(s.execute("controller.link", &json!({"target": synth_param, "cc": 20, "global": true})).is_err());
+        assert!(s.execute("controller.learn", &json!({"target": fx_param, "global": true})).is_err());
+        run(&mut s, "controller.link", json!({"target": synth_param, "cc": 20}));
+        run(&mut s, "controller.set", json!({"link": 0, "mapping": "inverted"}));
+        run(&mut s, "controller.learn", json!({"target": fx_param}));
+        assert_eq!(run(&mut s, "controller.input", json!({"cc": 21, "value": 0.4}))["target"], json!(fx_param));
+        assert_eq!(s.project.controllers.len(), 2);
+
+        // Moving a linked hosted parameter while recording automation writes the mapped value.
+        run(&mut s, "options.recordAutomation", json!({"on": true}));
+        run(&mut s, "transport.mode", json!({"song": true}));
+        run(&mut s, "transport.record", json!({"on": true}));
+        run(&mut s, "transport.play", json!({}));
+        run(&mut s, "controller.input", json!({"cc": 20, "value": 0.25}));
+        let curve = s.project.automation.iter().find(|a| a.target == synth_param).unwrap();
+        assert!((curve.points[0].value - 0.75).abs() < 1e-4, "inverted mapping: {:?}", curve.points);
     }
 
     #[test]

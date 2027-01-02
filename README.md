@@ -245,8 +245,8 @@ window is covered step by step in the [user manual](docs/manual/README.md).
   a screen reader its role, name and value. High contrast, reduce motion and interface scale follow the
   system's own settings, or are set in the settings ([`docs/accessibility.md`](docs/accessibility.md)).
 
-**What's missing:** many more instruments and effects, MIDI controller links to installed plugins' parameters, signed
-installers and a hosted web app. If something on that list matters to you, [tell us](https://discord.gg/artcraft):
+**What's missing:** many more instruments and effects, signed installers and a hosted web app.
+If something on that list matters to you, [tell us](https://discord.gg/artcraft):
 it changes what we build next.
 
 **Workspace:** `crates/{dsp, midi, project, audio, audiofile, engine, automation, plugins, ui-egui}` and

@@ -1166,12 +1166,22 @@ pub(crate) fn follow(s: &mut Session, id: &str, p: &Value, before: &Arc<Project>
                 targets.push(target);
             }
         }
-        let mut levels: Vec<(Target, f32, bool)> = targets.into_iter().filter_map(|t| Some((t.clone(), s.project.automation_level(&t)?, false))).collect();
+        let mut levels: Vec<(Target, f32, bool)> = targets
+            .into_iter()
+            .filter_map(|t| {
+                let level = s.project.automation_level(&t).or_else(|| controllers::moved_level(s, id, p, &t))?;
+                Some((t, level, false))
+            })
+            .collect();
         levels.extend(played(s, id, p).map(|(target, level)| (target, level, true)));
         // The pitch wheel let go: its middle is written, however small the last bend was.
         let at_rest = id == "channel.bend" && num(p, "amount").filter(|a| a.is_finite()).unwrap_or(0.0) == 0.0;
         let looped = !levels.is_empty() && song < s.live.automation.at;
         for (target, level, played) in levels {
+            if s.scripts.running() && s.project.plugin_param(&target).is_some() {
+                s.scripts.hosted_auto.push((target, level, song));
+                continue;
+            }
             // A curve that cannot be written (it is full of points) never takes the move back with it, and a
             // move too small for a point of its own still belongs to the pass; a fader or a linked controller
             // moved where none of the target's clips plays only moves the parameter.
@@ -1208,6 +1218,20 @@ pub(crate) fn follow(s: &mut Session, id: &str, p: &Value, before: &Arc<Project>
     }
     // What a stop held up to there is part of the step the pass wrote last.
     (flushed.map_or(key, |last| last.or_else(|| Some(format!("automation.record:{pass}")))), failed)
+}
+
+/// Applies recorded automation points for hosted plugin parameters that were deferred until the
+/// outermost script succeeded.
+pub(crate) fn flush_hosted_recording(s: &mut Session, entries: Vec<(Target, f32, f64)>) {
+    for (target, level, song) in entries {
+        if s.project.plugin_param(&target).is_none() {
+            continue;
+        }
+        let kept = s.project.clone();
+        if write(s, &target, level, None, song, (false, false)).is_err() {
+            s.project = kept;
+        }
+    }
 }
 
 /// Another project: the editor and the properties were the old one's, and so was the pass.

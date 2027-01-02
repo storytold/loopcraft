@@ -716,6 +716,8 @@ pub struct Renderer {
     live: Option<Live>,
     /// What automation sends installed plugins in the block being rendered ([`Live::sent`]).
     sent: hosted::Sent,
+    /// One-shot live parameter changes (from MIDI controller links) waiting for each installed plugin.
+    hosted_edits: hosted::Edits,
     /// What goes to a MIDI output port, at its frame ([`midiout`]).
     midi_out: midiout::MidiOut,
     /// Scratch for the channels of a reversed clip's voice in that block ([`Live::then`]).
@@ -991,6 +993,7 @@ impl Renderer {
             then: None,
             driven: Vec::new(),
             sent: hosted::Sent::default(),
+            hosted_edits: hosted::Edits::new(),
             midi_out: midiout::MidiOut::new(loopcraft_project::PPQ),
             mix: Scratch::default(),
             peaks: Vec::new(),
@@ -1603,6 +1606,44 @@ impl Renderer {
         let vel = if pressure.is_finite() { pressure.clamp(0.0, 1.0) } else { 0.0 };
         let (key, touch) = key.map_or((0, Touch::ChannelPressure), |key| (key.min(127), Touch::Pressure));
         self.touch(channel, Note { at: 0, key, vel, note_id: -1, touch });
+    }
+
+    /// Sends a one-shot parameter change (0–1) to the installed plugin `uid` on its next processed
+    /// block, replacing any earlier undelivered change for the same parameter. Returns `false` if
+    /// `value` is not finite or the pending queue is full for a new parameter.
+    pub fn set_hosted_param(&mut self, uid: u64, id: u32, value: f32) -> bool {
+        self.hosted_edits.set(uid, id, value)
+    }
+
+    /// Whether a live edit for `(uid, id)` can be accepted alongside queued `extra` entries
+    /// (such as a running script's outbox) without overflowing the pending queue.
+    pub fn can_set_hosted_param(&self, uid: u64, id: u32, extra: &[(u64, u32, f32)]) -> bool {
+        self.hosted_edits.can_set_with(uid, id, extra)
+    }
+
+    /// Whether any live hosted-plugin parameter edit is still waiting for a processed block.
+    pub fn has_pending_hosted_edits(&self) -> bool {
+        self.hosted_edits.has_pending()
+    }
+
+    /// The plugin uids that still have undelivered live MIDI parameter edits.
+    pub fn pending_hosted_uids(&self) -> Vec<u64> {
+        self.hosted_edits.pending_uids()
+    }
+
+    /// Monotonic counter bumped whenever the pending hosted-edit queue changes (queued, delivered, or pruned).
+    pub fn hosted_edits_revision(&self) -> u64 {
+        self.hosted_edits.revision()
+    }
+
+    /// Snapshot of pending live hosted edits `(uid, param_id, value, seq)` for rollback off the audio thread.
+    pub fn pending_hosted_snapshot(&self) -> Vec<(u64, u32, f32, u64)> {
+        self.hosted_edits.pending_snapshot()
+    }
+
+    /// Restores a previously pruned pending live hosted edit if no newer entry for `(uid, id)` exists.
+    pub fn restore_hosted_param(&mut self, uid: u64, id: u32, value: f32, seq: u64) {
+        self.hosted_edits.restore(uid, id, value, seq);
     }
 
     fn touch(&mut self, channel: usize, note: Note) {
@@ -3111,9 +3152,11 @@ impl Renderer {
                 Some(Ok(mut plugin)) => {
                     // (Only for the plugin they were meant for: not to one the channel named before
                     // under the same uid, which plays on until the new one is loaded.)
-                    let sent = ch.plugin.hosted.as_deref().filter(|h| self.hosts.plays(h)).map_or(&[][..], |h| self.sent.of(h.uid));
-                    if !sent.is_empty() {
-                        plugin.automate(sent);
+                    let hosted = ch.plugin.hosted.as_deref().filter(|h| self.hosts.plays(h));
+                    let sent = hosted.map_or(&[][..], |h| self.sent.of(h.uid));
+                    let (changes, seqs) = hosted.map_or((&[][..], &[][..]), |h| self.hosted_edits.take_for(h.uid, sent));
+                    if !changes.is_empty() {
+                        plugin.automate_ordered(changes, seqs);
                     }
                     let [l, r] = &mut self.hosted_out;
                     for side in [&mut *l, &mut *r] {
@@ -3565,14 +3608,26 @@ impl Renderer {
         }
 
         self.fx.resize_with(inserts, FxChain::default);
-        let (impulses, hosts, sent, transports) = (&*self.impulses, &*self.hosts, &self.sent, &self.transports[..]);
+        let (impulses, hosts, sent, edits, transports) = (&*self.impulses, &*self.hosts, &self.sent, &mut self.hosted_edits, &self.transports[..]);
         let mut unstaged = 0;
         let mut strip = |index: usize, buf: &mut [Vec<f32>; 2], key: &[Vec<f32>; 2], fx: &mut FxChain, peak: &mut [f32; 2]| {
             let Some(ins) = mixer.get(index) else { return };
             let [l, r] = buf;
             // A bypassed chain is passed over whole: its effects keep their memory for when it is back.
             if !ins.bypass {
-                unstaged += u32::from(fx.process_at(&ins.effects, l, r, key, impulses, hosts, sent, transports, self.sample_rate, tempo, song));
+                unstaged += u32::from(fx.process_at_with_edits(
+                    &ins.effects,
+                    l,
+                    r,
+                    key,
+                    impulses,
+                    hosts,
+                    hosted::BlockChanges::with_edits(sent, edits),
+                    transports,
+                    self.sample_rate,
+                    tempo,
+                    song,
+                ));
             }
             // Before the pan, so pan still means the left and right of the screen.
             if ins.swap {
