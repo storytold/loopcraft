@@ -73,15 +73,19 @@ header is a click to select it and a double-click to open it for editing.
 
 With the bricks area focused (click it, or Tab to it), it has the same grid cursor as the clip
 tracks. Arrow keys move the cursor by a grid cell and between pattern rows; Ctrl with Left/Right
-goes a bar, and Page Up/Down, Home and End move between rows. Return or Insert places a brick at
-the cursor when the cell is empty. Delete or Backspace removes the topmost brick under the cursor,
-and Alt+Left/Right moves it one grid step without snapping it again; Ctrl+Alt+Left/Right goes a
-bar, and the cursor goes with the brick. When no brick is under the cursor, those move keys move
-only the cursor. A brick cannot leave its pattern row, so Alt+Up/Down do nothing in the bricks
-area: they are not remapped to moving or reordering patterns. These are the playlist grid commands
-in the shortcuts, so a rebound grid key works here too. The cursor's pattern and bar/beat position
-are read out as its value, and each brick is exposed with its pattern name, start, whole-pattern
-length and mute state.
+goes a bar, and Page Up/Down, Home and End move between rows. Clicking a brick with Draw, Paint,
+Select or Slice selects it; clicking empty lane space with those tools lets it go. Return or Insert
+selects the brick under the cursor, or places a brick when the cell is empty. Delete or Backspace
+removes the selected brick if there is one, else the topmost brick under the cursor. Alt+Left/Right
+moves the selected brick, or else the brick under the cursor, one grid step without snapping it
+again; Ctrl+Alt+Left/Right goes a bar, and the cursor goes with the brick. A selected brick stays
+the keyboard's target when it moves behind another brick. When no brick is selected or under the
+cursor, those move keys move only the cursor. A brick cannot leave its pattern row, so Alt+Up/Down
+do nothing in the bricks area: they are not remapped to moving or reordering patterns. These are
+the playlist grid commands in the shortcuts, so a rebound grid key works here too. The cursor's
+pattern and bar/beat position are read out as its value, and each brick is exposed with its
+pattern name, start, whole-pattern length, mute and selected state. The cursor ring shows only
+after keyboard focus, as in the clip grid; clicking the area focuses it without showing the ring.
 
 The bricks play alongside the clips. **Patterns ▸ Turn pattern bricks into clips** puts each
 pattern's bricks on an empty track of its own, whole and with their mute state, and removes the

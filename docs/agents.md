@@ -440,8 +440,8 @@ again. A request that was taken on may take up to 30 s to answer. The headless M
   a panel's controls; in the rack, the pads, the playlist's pattern list and track headers and the
   mixer the arrows go from cell to cell; on the grid of the piano roll, the playlist or the
   pattern-bricks area they move a cursor (it is the UI's own, not part of `engine.inspect`),
-  `Enter` writes a note or places a clip or brick there and `Delete` removes it. Record is
-  `Shift+R`, Step edit `Ctrl+E`.
+  `Enter` writes a note, places a clip, or selects or places a brick there and `Delete` removes
+  it. Record is `Shift+R`, Step edit `Ctrl+E`.
 - What the playlist grid's keys do to clips are commands of their own (`playlist.cursorPlace`,
   `playlist.cursorDelete`, `playlist.cursorEarlier`/`Later`/`Up`/`Down`,
   `playlist.cursorEndLater`/`EndEarlier`, `playlist.cursorStartEarlier`/`StartLater`): each takes
@@ -451,12 +451,16 @@ again. A request that was taken on may take up to 30 s to answer. The headless M
   `playlist.grid`: their shortcuts work only while the playlist's tracks (`playlist.tracks`)
   or its pattern bricks (`playlist.patternBricks`) have the keyboard, and `options.shortcut` takes a combination
   only from a command of the same scope.
-- While the pattern-bricks area has the keyboard, those grid commands act on the topmost brick
-  under its own cursor (`playlist.patternBricks`): place adds a brick when its cell is empty,
-  Delete removes a brick, and the earlier/later moves (and their Ctrl+Alt bar moves) move one
-  brick through `playlist.addBrick`, `playlist.moveBrick` and `playlist.removeBricks`. The brick
-  cursor is UI state; the engine's `playlist.cursor*` commands still edit clip selections. The
-  trim commands and `playlist.cursorUp`/`Down` do nothing to bricks.
+- While the pattern-bricks area has the keyboard, those grid commands act on its selected brick
+  if there is one, else on the topmost brick under its own cursor (`playlist.patternBricks`).
+  Clicking a brick with Draw, Paint, Select or Slice selects it; place selects the brick under
+  the cursor or adds one when its cell is empty; Delete removes the selected brick or the
+  topmost under the cursor; and the earlier/later moves (and their Ctrl+Alt bar moves) move the
+  selected brick or the topmost under the cursor through `playlist.addBrick`,
+  `playlist.moveBrick` and `playlist.removeBricks`. The brick cursor and selection are UI state,
+  and the selection stays with a brick when it moves behind another; the engine's
+  `playlist.cursor*` commands still edit clip selections. The trim commands and
+  `playlist.cursorUp`/`Down` do nothing to bricks.
 - The performance monitor's read-outs are controls of their own: `performance.load`,
   `performance.peak`, `performance.voices`, `performance.output`, `performance.contended` and
   `performance.allocations`. `ui.widgets` gives their places and their values, the hint bar says

@@ -403,6 +403,13 @@ pub(crate) struct View {
     pub(super) bricks_cursor: (Tick, usize),
     /// Whether the bricks area held key focus in the last pass.
     pub(super) bricks_focused: bool,
+    /// Whether the bricks area's cursor ring is shown (keyboard focus, as clips do).
+    pub(super) bricks_ringed: bool,
+    /// The brick picked by the pointer or Enter, valid for the bricks of `bricks_held`.
+    pub(super) bricks_selected: Option<usize>,
+    /// The project whose bricks `bricks_selected` names: kept by the commands that change them
+    /// while leaving the brick in place, so anything else (undo, a command elsewhere) lets it go.
+    bricks_held: Held,
     /// The height the resize handle gave the bricks area; `None` is the default five rows.
     pub(super) bricks_height: Option<f32>,
     pub(super) brick_drag: Option<bricks::Drag>,
@@ -465,6 +472,9 @@ impl Default for View {
             bricks_scroll: 0.0,
             bricks_cursor: (Tick::ZERO, 0),
             bricks_focused: false,
+            bricks_ringed: false,
+            bricks_selected: None,
+            bricks_held: Held::default(),
             bricks_height: None,
             brick_drag: None,
             brick_sweep: widgets::Sweep::default(),
@@ -544,6 +554,14 @@ impl LoopcraftApp {
             }
             self.playlist.clip_menu = None;
         }
+        Some(result)
+    }
+
+    /// Runs a brick command and keeps the brick selection pointing at the same bricks through a
+    /// move or mute. Commands that remove bricks clear it at their call site.
+    pub(crate) fn brick_command(&mut self, command: &str, params: Value) -> Option<Value> {
+        let result = self.exec(command, params)?;
+        self.playlist.bricks_held.keep(&self.session.project);
         Some(result)
     }
 
@@ -722,6 +740,10 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     if app.playlist.held.stale(&project, |then, now| then.clips == now.clips) {
         app.playlist.selected.clear();
         app.playlist.clip_menu = None;
+    }
+    // The brick selection names a brick by index: it holds while the bricks are the same ones.
+    if app.playlist.bricks_held.stale(&project, |then, now| then.bricks == now.bricks) {
+        app.playlist.bricks_selected = None;
     }
     // Patterns ▸ Select in playlist: the engine names the clips, the selection is kept here.
     if let Some(clips) = app.session.view.composer.select.take() {
@@ -945,6 +967,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                             let show_bricks = prefs::pattern_bricks() || !project.bricks.is_empty();
                             if !show_bricks {
                                 app.playlist.bricks_focused = false;
+                                app.playlist.bricks_ringed = false;
                             }
                             let header_extent = header.extent();
                             let app_cell = RefCell::new(&mut *app);
@@ -2025,8 +2048,15 @@ mod tests {
         assert_eq!(tree.role_of(node), Some(Role::LIST_ITEM));
         assert!(tree.name_of(node).is_some());
         assert!(tree.value_of(node).is_some_and(|value| value.ends_with("whole pattern")));
+        assert_eq!(tree.selected_of(node), Some(false), "the cursor alone does not select the brick");
         let spoken = rig.value("playlist.patternBricks").unwrap_or_default();
         assert!(spoken.contains("bar 1"), "the cursor is spoken: {spoken}");
+        rig.key("Enter");
+        rig.frames(2);
+        assert_eq!(rig.app().playlist.bricks_selected, Some(0), "Enter selects the brick at the cursor");
+        let tree = rig.tree();
+        let node = tree.find_key("playlist.patternBricks.brick0").into_iter().next().expect("the selected brick is exposed");
+        assert_eq!(tree.selected_of(node), Some(true), "the selected brick is exposed as selected");
 
         // A brick cannot leave its pattern row, so Alt+Down is a no-op rather than a pattern reorder.
         let patterns = rig.app().session.project.patterns.len();
@@ -2034,6 +2064,7 @@ mod tests {
         rig.frames(2);
         assert_eq!(rig.focused().as_deref(), Some("playlist.patternBricks"), "Alt+Down leaves the focus where it was");
         assert!(rig.app().playlist.bricks_focused);
+        assert_eq!(rig.app().playlist.bricks_selected, Some(0), "Alt+Down leaves the selection");
         assert_eq!(rig.app().session.project.patterns.len(), patterns);
         assert_eq!(rig.app().playlist.bricks_cursor.1, 0);
         assert_eq!(rig.app().session.project.bricks[0].start, 7);
@@ -2047,7 +2078,7 @@ mod tests {
         // The brick under the cursor is selected for assistive technology.
         let tree = rig.tree();
         let node = tree.find_key("playlist.patternBricks.brick0").into_iter().next().expect("the moved brick is still exposed");
-        assert_eq!(tree.selected_of(node), Some(true), "the brick under the cursor is selected for assistive technology");
+        assert_eq!(tree.selected_of(node), Some(true), "the selection stays with the moved brick for assistive technology");
         let name = rig.app().session.project.patterns[0].name.clone();
         let spoken = rig.value("playlist.patternBricks").unwrap_or_default();
         let place = spoken.strip_prefix(&format!("{name}, ")).expect("the cursor names the pattern and place");
@@ -2066,6 +2097,55 @@ mod tests {
         rig.frames(2);
         assert_eq!(rig.app().session.project.bricks.len(), before);
         assert_eq!(rig.app().session.project.bricks[0].start, moved);
+        assert_eq!(rig.app().playlist.bricks_selected, None);
+    }
+
+    /// The pointer picks a brick without depending on stacking order: a picked brick stays the
+    /// keyboard's target when it moves behind a later brick, as a selected clip does.
+    #[test]
+    fn a_mouse_selected_brick_stays_the_keyboard_target_under_another() {
+        let mut session = Session::default();
+        session.view.arrange.tool = Tool::Draw;
+        session.view.arrange.snap = Some(Snap::Step);
+        session.execute("playlist.addBrick", &json!({"pattern": 0, "start": 0, "snap": false})).unwrap();
+        session.execute("playlist.addBrick", &json!({"pattern": 0, "start": 96, "snap": false})).unwrap();
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        rig.run("view.playlist", json!({"open": true}));
+        rig.frames(2);
+        let (first, second) = (rig.rect("playlist.patternBricks.brick0"), rig.rect("playlist.patternBricks.brick1"));
+        rig.click_at(Pos2::new((first.left() + second.left()) * 0.5, first.center().y), json!({}));
+        rig.frames(2);
+        assert_eq!(rig.app().playlist.bricks_selected, Some(0), "the pointer picked the exposed brick");
+        let starts = |rig: &Rig| rig.app().session.project.bricks.iter().map(|brick| brick.start).collect::<Vec<_>>();
+        for _ in 0..4 {
+            press(&mut rig, "ArrowRight", &["alt"]);
+            rig.frames(2);
+        }
+        assert_eq!(starts(&rig), [96, 96], "the picked brick has moved under the later brick");
+        assert_eq!(rig.app().playlist.bricks_selected, Some(0), "the selection survives the overlapping move");
+        press(&mut rig, "ArrowRight", &["alt"]);
+        rig.frames(2);
+        assert_eq!(starts(&rig), [120, 96], "the selected brick, not the one above the cursor, moves next");
+    }
+
+    /// The keyboard cursor ring follows the clip grid's focus visibility: a pointer press focuses
+    /// the area and hides the ring; keyboard navigation shows it again.
+    #[test]
+    fn the_brick_cursor_ring_shows_only_with_keyboard_focus() {
+        let mut session = Session::default();
+        session.view.arrange.tool = Tool::Draw;
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        rig.run("view.playlist", json!({"open": true}));
+        rig.run("playlist.addBrick", json!({"pattern": 0, "start": 0}));
+        rig.frames(2);
+        let (area, brick) = (rig.rect("playlist.patternBricks"), rig.rect("playlist.patternBricks.brick0"));
+        rig.click_at(Pos2::new(area.right() - 20.0, brick.center().y), json!({}));
+        rig.frames(2);
+        assert!(rig.app().playlist.bricks_focused, "the pointer press focuses the bricks area");
+        assert!(!rig.app().playlist.bricks_ringed, "the pointer press does not show the keyboard cursor ring");
+        rig.key("ArrowLeft");
+        rig.frames(2);
+        assert!(rig.app().playlist.bricks_ringed, "keyboard navigation shows the cursor ring, as in the clip grid");
     }
 
     #[test]
