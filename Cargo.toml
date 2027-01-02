@@ -37,6 +37,8 @@ craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "538365
 craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b", features = ["decode", "pcm-encode", "flac-encode", "mp3-encode"] }
 craft-sf2 = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
 craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+# The suite's design-system checker; `cargo xtask widgets` only.
+craft-design-lint = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

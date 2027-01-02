@@ -129,7 +129,7 @@ cargo run --release -p loopcraft -- --demo --control 9878           # + JSON con
 cargo run --release -p loopcraft-cli -- render --demo -o first-light.wav   # render without a window
 cargo run --release -p loopcraft-cli -- mcp                         # MCP server (stdio)
 cd apps/loopcraft-web && trunk build --release                      # web build (docs/web.md)
-cargo xtask ci                                                      # fmt, clippy, tests, layering, assets, wasm, parity
+cargo xtask ci                                                      # fmt, clippy, tests, layering, assets, widgets, wasm, parity
 ```
 
 Press <kbd>Space</kbd> to play. A few keys worth knowing: <kbd>F5</kbd> playlist, <kbd>F6</kbd> channel
