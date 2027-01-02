@@ -500,49 +500,68 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let mut project = (*s.project).clone();
     let (_, too_large) = s.with_renderer(|r| r.hosts()).store_or_name(&mut project);
     let mut entries: Vec<(String, Vec<u8>)> = vec![(PROJECT_ENTRY.to_string(), Vec::new())];
-    // original path → packaged name: a sample several channels share is packed once.
-    let mut packed = std::collections::HashMap::<String, String>::new();
+    // (original path, is_font) → packaged name: sharing a path between a SoundFont and a sampler
+    // must keep each plugin's own asset bytes.
+    let mut packed = std::collections::HashMap::<(String, bool), String>::new();
     // A plugin whose state is more than a project keeps goes with the one it kept last.
     let mut warnings = crate::hosting::too_large_warnings(&project, &too_large, "package");
-    for sample in samplers(&mut project) {
-        if let Some(name) = packed.get(sample.as_str()) {
-            sample.clone_from(name);
-            continue;
-        }
-        // File names come from the user's disk: keep only what every file system and unzipper accepts.
-        let mut file: String = Path::new(sample.as_str())
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("sample")
-            .chars()
-            .map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' })
-            .collect();
-        if let Err(refused) = s.may_export(sample) {
-            warnings.push(format!("{refused} (left out of the package)"));
-            continue;
-        }
-        // The file as it is on disk. A sample that only lives in memory (the web app), or whose
-        // file has gone since it was loaded, or may not be read, is written as it was loaded.
-        let from_disk = s.may_read(sample.as_str()).map_err(|e| e.to_string()).and_then(|()| crate::read_file(sample.as_str()).map_err(|e| e.to_string()));
-        let bytes = from_disk.or_else(|unread| {
-            file += ".wav";
-            loaded_wav(s, sample).unwrap_or(Err(unread))
-        });
-        let bytes = match bytes {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                warnings.push(format!("{sample}: {e} (left out of the package)"));
+    for plugin in project.plugins_mut() {
+        let is_font = plugin.kind == loopcraft_project::PluginKind::SoundFont;
+        for sample in plugin.files_mut() {
+            if let Some(name) = packed.get(&(sample.clone(), is_font)) {
+                sample.clone_from(name);
                 continue;
             }
-        };
-        let mut name = format!("{SAMPLES}{file}");
-        let mut copy = 1;
-        while entries.iter().any(|(used, _)| *used == name) {
-            copy += 1;
-            name = format!("{SAMPLES}{copy}_{file}");
+            // File names come from the user's disk: keep only what every file system and unzipper accepts.
+            let mut file: String = Path::new(sample.as_str())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("sample")
+                .chars()
+                .map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' })
+                .collect();
+            if let Err(refused) = s.may_export(sample) {
+                warnings.push(format!("{refused} (left out of the package)"));
+                continue;
+            }
+            // An asset loaded from memory uses its in-memory bytes instead of resolving against disk.
+            // A disk sample whose file has gone since it was loaded, or may not be read, falls back too.
+            let mut from_memory = |unread: String| {
+                if is_font {
+                    s.soundfont_bytes(sample).map(|bytes| bytes.to_vec()).ok_or(unread)
+                } else if let Some(bytes) = s.sample_bytes(sample) {
+                    Ok(bytes.to_vec())
+                } else {
+                    if !file.to_ascii_lowercase().ends_with(".wav") {
+                        file += ".wav";
+                    }
+                    loaded_wav(s, sample).unwrap_or(Err(unread))
+                }
+            };
+            let bytes = if s.is_memory_asset(sample) {
+                from_memory(crate::UNLOADED_MEMORY_ASSET.into())
+            } else {
+                s.may_read(sample.as_str())
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| crate::read_file(sample.as_str()).map_err(|e| e.to_string()))
+                    .or_else(from_memory)
+            };
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    warnings.push(format!("{sample}: {e} (left out of the package)"));
+                    continue;
+                }
+            };
+            let mut name = format!("{SAMPLES}{file}");
+            let mut copy = 1;
+            while entries.iter().any(|(used, _)| *used == name) {
+                copy += 1;
+                name = format!("{SAMPLES}{copy}_{file}");
+            }
+            entries.push((name.clone(), bytes));
+            packed.insert((std::mem::replace(sample, name.clone()), is_font), name);
         }
-        entries.push((name.clone(), bytes));
-        packed.insert(std::mem::replace(sample, name.clone()), name);
     }
     if let Some((_, json)) = entries.first_mut() {
         *json = serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?;

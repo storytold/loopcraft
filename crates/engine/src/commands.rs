@@ -560,20 +560,51 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
         return crate::package::open_zip(s, p, crate::package::MAX_PACKAGE_BYTES);
     }
     let bytes = s.read_file(path)?;
-    let project = Project::from_json(&bytes).map_err(|e| Error::Io(format!("{path} is not a LoopCraft project: {e}")))?;
+    let warnings = open_project_from_bytes(s, path, &bytes, Some(path), recovery)?;
+    Ok(json!({"warnings": warnings}))
+}
+
+pub(crate) fn open_project_from_bytes(s: &mut Session, name: &str, bytes: &[u8], path: Option<&str>, recovery: bool) -> Result<Vec<String>> {
+    if bytes.len() as u64 > crate::MAX_FILE_BYTES {
+        return Err(Error::Io(format!("{name}: the file is too large to load")));
+    }
+    let project = Project::from_json(bytes).map_err(|e| Error::Io(format!("{name} is not a LoopCraft project: {e}")))?;
     // Saving over a newer file would lose what this version left out of it: it opens untitled, so
     // a save asks where to.
     let newer = project.version > loopcraft_project::VERSION || project.read_in_part.is_some();
-    let mut warnings = if recovery { s.open_recovery_file(project)? } else { s.replace_project(project, (!newer).then(|| path.to_string()))? };
+    let project_path = path.filter(|_| !newer).map(str::to_string);
+    let mut warnings = if recovery { s.open_recovery_file(project)? } else { s.replace_project(project, project_path)? };
     if newer {
         warnings.push("it opens untitled, so that saving does not replace the newer file".into());
     }
     if recovery {
         warnings.push("it is a recovery copy and opens untitled: save it to a file of its own".into());
-    } else {
+    } else if let Some(path) = path {
         prefs::remember(s, path);
     }
-    Ok(json!({"warnings": warnings}))
+    Ok(warnings)
+}
+
+impl Session {
+    /// Opens a project from JSON `bytes` (e.g. from a browser file pick or drop) without setting a
+    /// filesystem path.
+    pub fn open_project_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<Vec<String>> {
+        let warnings = open_project_from_bytes(self, name, bytes, None, false)?;
+        self.finish_project_open();
+        Ok(warnings)
+    }
+
+    /// Serializes the open project as JSON bytes (pretty-printed, as `file.save` writes it),
+    /// collecting current installed-plugin states from a clone without mutating the session.
+    /// Returns `(bytes, warnings)`.
+    pub fn project_json_bytes(&self) -> Result<(Vec<u8>, Vec<String>)> {
+        let mut project = (*self.project).clone();
+        let (_, too_large) = self.with_renderer(|r| r.hosts()).store_or_name(&mut project);
+        let mut warnings = crate::hosting::too_large_warnings(&project, &too_large, "file");
+        warnings.extend(self.memory_asset_save_warnings(&project));
+        let bytes = serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?;
+        Ok((bytes, warnings))
+    }
 }
 
 /// Never falls back to the open project's own file, as [`file_save`] does without a path.
@@ -631,7 +662,7 @@ fn finish_save(s: &mut Session, path: String, mut out: Value) -> Value {
     s.clear_autosave();
     prefs::remember(s, &path);
     out["path"] = json!(path);
-    out
+    crate::with_warnings(out, s.memory_asset_save_warnings(&s.project))
 }
 
 fn file_import_sample(s: &mut Session, p: &Value) -> Result<Value> {
