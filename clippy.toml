@@ -63,6 +63,9 @@ disallowed-methods = [
     { path = "egui::Color32::from_hex", reason = "take colours from tokens", allow-invalid = true },
     { path = "egui::Rgba::from_rgb", reason = "take colours from tokens", allow-invalid = true },
     { path = "egui::Rgba::from_rgba_unmultiplied", reason = "take colours from tokens", allow-invalid = true },
+    # LoopCraft's own entries: the Color32 constructors the suite's list leaves out.
+    { path = "egui::Color32::from_rgba_unmultiplied_const", reason = "take colours from tokens; for alpha use Color32::gamma_multiply on a token colour" },
+    { path = "egui::Color32::from_additive_luminance", reason = "take colours from tokens" },
     # LoopCraft's own entries: text goes through the shared text components, so it takes the theme's type roles and inks
     # and is named in the accessibility tree.
     { path = "egui::Ui::label", reason = "use craft_ui::display::Text, or craft_ui::text::SelectableText for text to copy" },
