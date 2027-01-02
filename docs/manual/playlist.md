@@ -78,6 +78,9 @@ With any tool:
   <kbd>Ctrl</kbd>+<kbd>B</kbd> duplicates them to the right; <kbd>Delete</kbd> removes them.
   A paste lands at the playhead and keeps the clips' places among themselves. The topmost one goes
   on the topmost selected clip's track; with no clip selected, on the track under the pointer.
+  Clips copied in one song paste into another only where that song has what they play (the same
+  pattern or curve on the same instruments, layers and effects, or the same channel with the same take of the same
+  sample); the rest are left out.
   <kbd>Shift</kbd>+drag anywhere on the ruler to set the repeat spacing for the selected clips.
   For example, select a one-bar clip at bar 3, mark four bars elsewhere on the ruler, then press
   <kbd>Ctrl</kbd>+<kbd>B</kbd> twice. The copies start at bars 7 and 11.
