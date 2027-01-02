@@ -1050,7 +1050,8 @@ impl Session {
         // Whatever the project came from, it is held to what the commands keep true of it.
         let mut warnings = project.sanitise();
         autoedit::restore_placement_modes(&mut project);
-        self.perform = perform::State::default();
+        // What a switch of arrangement in the script running took of a take stays, should it fail.
+        self.perform = perform::State { held: self.perform.held.take(), ..perform::State::default() };
         self.live.start = 0.0;
         self.with_renderer(|r| {
             r.perform(false, 0.0);
@@ -1387,6 +1388,7 @@ impl Session {
             from_base = true;
         }
         autoedit::leaving(self, id, params);
+        let split = perform::leaving(self, id, params);
         let mut result = (cmd.run)(self, params);
         // (An undo or redo is asked about before its step: [`Self::step_history`].)
         if result.is_ok() && cmd.history && !Arc::ptr_eq(&before, &self.project) {
@@ -1411,6 +1413,7 @@ impl Session {
             self.pattern_ids = pattern_ids;
             // So do the edits in the audio editor, and what was cut or copied there.
             (self.editing.work, self.editing.clipboard, self.view.audio_editor) = editor;
+            perform::restored(self, split);
             return result;
         }
         // A script running starts its one step from what was saved too, the states it loaded aside.
@@ -1491,6 +1494,7 @@ impl Session {
             }
         }
         self.sync();
+        perform::resumed(self, split);
         // A plugin whose state is too large to keep is named: the file has the one it was last saved with.
         let failed = failed.into_iter().chain(hosting::too_large_warnings(&self.project, &too_large, "file")).chain(std::mem::take(&mut self.unkept)).collect();
         result.map(|value| with_warnings(value, failed))
