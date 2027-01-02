@@ -219,7 +219,10 @@ pub const CORE: &[Command] = &[
     cmd("pattern.moveDown", "Move down", "Patterns/Move down", "", "pattern?", |s, p| pattern_move(s, p, false)),
     cmd("pattern.transpose", "Transpose", "", "", "pattern?, patterns?, semitones", pattern_transpose),
     cmd("pattern.randomColor", "Random color", "Patterns/Random color", "", "pattern?", pattern_random_color),
-    cmd("pattern.splitByChannel", "Split by channel", "Patterns/Split by channel", "", "pattern?", pattern_split),
+    cmd("pattern.splitByChannel", "Split by channel", "Patterns/Split by channel", "", "pattern?", |s, p| pattern_split(s, p, false)),
+    cmd("pattern.splitByChannelAndPlace", "Split by channel and place", "Patterns/Split by channel and place", "", "pattern?", |s, p| {
+        pattern_split(s, p, true)
+    }),
     cmd("pattern.clone", "Clone", "Patterns/Clone", "Ctrl+B", "pattern?", pattern_clone),
     cmd("pattern.remove", "Delete", "Patterns/Delete", "", "pattern?", pattern_remove),
     cmd("pattern.clear", "Clear", "Patterns/Clear", "", "pattern?", pattern_clear),
@@ -1603,9 +1606,13 @@ fn pattern_random_color(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// One new pattern per channel that has notes; playlist clips of the original are left alone.
-fn pattern_split(s: &mut Session, p: &Value) -> Result<Value> {
+/// One new pattern per channel that has notes. The original stays; with `place`, each of its clips
+/// in the playlist gives way to one clip per new pattern, at the same time, on lanes from its own
+/// track down. The first takes the original's place in the clip list and the others go at its end,
+/// so every other clip keeps its index.
+fn pattern_split(s: &mut Session, p: &Value, place: bool) -> Result<Value> {
     let source = pattern_mut(s, p)?.clone();
+    let was = ClipSource::Pattern { index: index(p, "pattern", s.pattern)? };
     let project = s.edit();
     let mut made = Vec::new();
     for (id, notes) in source.notes.iter().filter(|(_, notes)| !notes.is_empty()) {
@@ -1613,7 +1620,66 @@ fn pattern_split(s: &mut Session, p: &Value) -> Result<Value> {
         project.patterns.push(Pattern { name, color: source.color, notes: [(*id, notes.clone())].into_iter().collect(), bars: source.bars });
         made.push(project.patterns.len() - 1);
     }
-    Ok(json!({"patterns": made}))
+    let mut placed = 0;
+    // (A pattern with no notes makes nothing to put in its clips' place: they stay.)
+    if place && !made.is_empty() {
+        let at: Vec<usize> = (0..project.clips.len()).filter(|i| project.clips.get(*i).is_some_and(|c| c.source == was)).collect();
+        for i in at {
+            let Some(clip) = project.clips.get(i).cloned() else { continue };
+            // A frozen track's pattern clips are out of sight and silent: what took their place would be too.
+            if clip.frozen_original() {
+                return Err(Error::BadParam(format!(
+                    "track {} is frozen: unfreeze it (playlist.unfreezeTrack) to place the channels of its clips",
+                    clip.track
+                )));
+            }
+            for (k, &index) in made.iter().enumerate() {
+                // Each channel's clip stands by itself: out of the original's group, so it is edited alone.
+                let split = Clip { track: split_lane(project, &clip)?, source: ClipSource::Pattern { index }, group: 0, ..clip.clone() };
+                match project.clips.get_mut(i).filter(|_| k == 0) {
+                    Some(slot) => *slot = split,
+                    None => project.clips.push(split),
+                }
+                placed += 1;
+            }
+        }
+    }
+    Ok(json!({"patterns": made, "clips": placed}))
+}
+
+/// The track a clip split from `clip` goes on: the first from `clip`'s own down that is not
+/// locked, sounds as that one does, is in sight when that one is (not folded away in its group)
+/// and holds nothing else while the clip plays (the original's clips are on their way out);
+/// failing that, a track added at the end that sounds as it does without ending a solo. An error
+/// when there is neither.
+fn split_lane(project: &mut Project, clip: &Clip) -> Result<usize> {
+    let audible = project.track_audible(clip.track);
+    let folded = |t: usize| project.group_of(t).is_some_and(|g| g.folded);
+    let clear = |t: usize| !project.clips.iter().any(|c| c.track == t && c.source != clip.source && c.start < clip.end() && c.end() > clip.start);
+    let open = (clip.track..project.tracks.len()).find(|t| {
+        project.tracks.get(*t).is_some_and(|track| !track.locked) && project.track_audible(*t) == audible && (!folded(*t) || folded(clip.track)) && clear(*t)
+    });
+    if let Some(track) = open {
+        return Ok(track);
+    }
+    if project.tracks.len() >= loopcraft_project::MAX_TRACKS {
+        return Err(Error::BadParam(format!(
+            "no free track for a channel's clip at tick {}: the playlist holds at most {} tracks; clear or delete a track below it",
+            clip.start,
+            loopcraft_project::MAX_TRACKS
+        )));
+    }
+    // A solo holds only while every other track is muted: a new track that sounds would end it.
+    let tracks = &project.tracks;
+    let solo = tracks.iter().enumerate().any(|(i, t)| t.soloed && tracks.iter().enumerate().all(|(j, other)| j == i || other.muted));
+    if audible && solo {
+        return Err(Error::BadParam(format!(
+            "no free track below track {} that plays as it does for a channel's clip at tick {}: end the solo or clear a track below it",
+            clip.track, clip.start
+        )));
+    }
+    project.tracks.push(Track { muted: !audible, ..Track::default() });
+    Ok(project.tracks.len() - 1)
 }
 
 fn playlist_reset_empty(s: &mut Session, _: &Value) -> Result<Value> {

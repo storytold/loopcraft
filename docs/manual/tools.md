@@ -103,7 +103,9 @@ between taps. Taps more than two seconds apart start again.
 
 **New pattern**, **Find next empty** (<kbd>F4</kbd>; <kbd>Ctrl</kbd>+<kbd>F4</kbd> without naming),
 **Find first empty** (<kbd>Shift</kbd>+<kbd>F4</kbd>), **Insert one**, **Move up**, **Move down**,
-**Random color**, **Split by channel** (one new pattern per channel that plays in it), **Clone** (<kbd>Ctrl</kbd>+<kbd>B</kbd>), **Delete**, **Clear**, the
+**Random color**, **Split by channel** (one new pattern per channel that plays in it), **Split by
+channel and place** (the same, with the new patterns' clips in place of the original's in the
+playlist), **Clone** (<kbd>Ctrl</kbd>+<kbd>B</kbd>), **Delete**, **Clear**, the
 [render commands](files.md#export), **Set time signature** (typed as "3/4"), **Select in playlist**
 and **Open in project browser**.
 
