@@ -1,0 +1,14 @@
+# craft-design-lint baseline: finding counts per file and rule.
+# `cargo xtask widgets` fails when a count rises; after removing findings, lower it with `cargo xtask widgets --write`.
+
+["crates/ui-egui/src/looks.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/pickers.rs"]
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/settings.rs"]
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/theme.rs"]
+"raw-colour/const" = 2
