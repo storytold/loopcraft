@@ -19,12 +19,15 @@ concurrency:
 
 jobs:
   sonarcloud:
-    # Tracked at @main so org-wide CI improvements propagate without PR churn.
-    uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
+    # Pinned, as it receives the SonarCloud credentials.
+    uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@83d5525c6d9744339e5d6c6a7ee88ab51f577a27 # main
     # Rust coverage runs its instrumented build with CRAFT_HOSTILE_DIVISOR=8, which the fuzz test's
     # render budget reads (crates/engine/tests/fuzz/main.rs).
     with:
       sampled-rust-tests: true
       # Same craft-fonts commit as ci.yml, so the coverage tests lay out text with the faces the gate uses.
       fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
-    secrets: inherit
+    # Only what the shared workflow declares: the signing and dispatch secrets stay here.
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_CLOUD_PAT: ${{ secrets.SONAR_CLOUD_PAT }}
