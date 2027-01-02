@@ -18,7 +18,7 @@ Each row is a channel: one instrument. From left to right:
 | First knob | Pan |
 | Second knob | Volume |
 | Number box | The mixer track the channel plays into. Drag up or down, or turn the wheel over it. Hold <kbd>Shift</kbd> as you drag for finer control. **—** is the master |
-| Name | Click to open the instrument's window. Drag up or down to move the row. Right-click for the menu |
+| Name | Click to open the instrument's window. Drag up or down to move the row. Drag a loaded sampler's name to the Playlist to place an audio clip. Right-click for the menu |
 | Thin bar | Selects the channel |
 | Small light in the name | Lit while the channel plays: its own notes, the steps of its arpeggio, its echoes, and the notes of a channel it is [layered](#layers) under. It fades out rather than snapping off |
 | Steps | Sixteen steps a bar in 4/4 |

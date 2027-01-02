@@ -525,6 +525,32 @@ impl LoopcraftApp {
         Some(result)
     }
 
+    // Commands queued in this pass (including Undo) run after the drop preview.
+    // Do not resolve a rack index in a different version of the song.
+    fn commit_playlist_drop(&mut self, payload: &DragPayload, track: usize, start: u32, linked: Option<usize>) {
+        if let DragPayload::Channel { sampler: Some(source), .. } = payload
+            && *source != (self.desk.project_generation(), self.session.revision)
+        {
+            return;
+        }
+        if let Some((command, params)) = linked.map_or_else(|| payload.on_playlist(track, start), |insert| payload.on_mixer(insert)) {
+            self.exec(command, params);
+        }
+    }
+
+    /// Keyboard and menu equivalent of dragging a sampler from the rack onto a lane.
+    pub(crate) fn place_sample_at_cursor(&mut self, channel: usize) {
+        let Some(track) = self.playlist.visible_cursor_track(&self.session.project) else {
+            self.status.clear();
+            self.notice = "Unfold a Playlist track group to place the sample".into();
+            return;
+        };
+        let start = ticks(self.playlist.cursor.0);
+        if self.clip_command("playlist.addClip", json!({"audio": channel, "track": track, "start": start})).is_some() {
+            self.notice = format!("Placed audio clip on Playlist track {} at tick {start}", track + 1);
+        }
+    }
+
     /// Places the picker's choice (the selected pattern, or an automation clip) on a track.
     pub(crate) fn place_clip(&mut self, track: usize, start: u32, drag: Option<&str>) -> Option<usize> {
         let mut params = json!({"track": track, "start": start});
@@ -762,6 +788,18 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // Where a drop would land: the grid line under the pointer over a lane, else (over a header)
     // the playhead in song mode or the song's start.
     let landing: Cell<Option<(usize, u32, Option<usize>)>> = Cell::new(None);
+    let preview = |track: TrackId, start: u32, linked: Option<usize>| {
+        landing.set(Some((track.0 as usize, start, linked)));
+        Some(DropPreview::outline(track, TimeRange::from_bounds(at(start), at(start.saturating_add(bar)))))
+    };
+    let desktop = |hover: &DropHover<'_, craft::ui::contract::OsFiles>| {
+        let track = hover.track?;
+        if !hover.in_lane {
+            return None;
+        }
+        DragPayload::desktop_audio(hover.payload)?;
+        preview(track, ticks(hover.at), None)
+    };
     let rule = |hover: &DropHover<'_, DragPayload>| -> Option<DropPreview> {
         let track = hover.track?;
         let start = if hover.in_lane {
@@ -771,6 +809,12 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         } else {
             0
         };
+        // A channel index may belong to a different sample after a reorder or a project switch.
+        if let DragPayload::Channel { sampler: Some(source), .. } = hover.payload
+            && *source != song
+        {
+            return None;
+        }
         let linked = if !hover.in_lane && hover.payload.on_playlist(track.0 as usize, start).is_none() {
             let insert = project.tracks.get(track.0 as usize)?.insert?;
             hover.payload.on_mixer(insert)?;
@@ -779,15 +823,14 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             hover.payload.on_playlist(track.0 as usize, start)?;
             None
         };
-        landing.set(Some((track.0 as usize, start, linked)));
-        Some(DropPreview::outline(track, TimeRange::from_bounds(at(start), at(start.saturating_add(bar)))))
+        preview(track, start, linked)
     };
 
     let mut fired: Vec<Fired> = Vec::new();
     let mut stack_out: Option<CollectionResponse<TrackId, craft::timeline::ui::stack::TrackEvent>> = None;
     let mut ruler_out: Option<TimelineRulerResponse> = None;
     let mut rows = Vec::new();
-    let mut dropped: Option<craft::timeline::ui::TimelineDrop<DragPayload>> = None;
+    let mut dropped = None;
     let mut view = app.playlist.view;
     let mut cursor = app.playlist.cursor;
     let mut scroll = app.playlist.track_scroll;
@@ -993,8 +1036,13 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                             // The layer lies over the panes: its drop target is its own rect.
                             let layer = TimelineDropLayer::new(&rule, area, &shown, &targets, &overlay).show_at(ui, area);
                             // A release goes to one run of the body.
-                            if layer.drop.is_some() {
-                                dropped = layer.drop;
+                            if let Some(drop) = layer.drop {
+                                dropped = Some(drop.payload);
+                            }
+                            // The OS sends a different payload from a drag inside the app.
+                            let files = TimelineDropLayer::new(&desktop, area, &shown, &targets, &overlay).show_at(ui, area);
+                            if let Some(drop) = files.drop {
+                                dropped = DragPayload::desktop_audio(&drop.payload);
                             }
                             rows=shown;
                             stack_out = Some(out);
@@ -1055,10 +1103,8 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     {
         reveal_cell(&mut app.playlist, ui, grid, &*divisions, &Tracks::new(&infos).groups(&groups));
     }
-    if let (Some(drop), Some((track, start, linked))) = (dropped, landing.get())
-        && let Some((command, params)) = linked.map_or_else(|| drop.payload.on_playlist(track, start), |insert| drop.payload.on_mixer(insert))
-    {
-        app.exec(command, params);
+    if let (Some(drop), Some((track, start, linked))) = (dropped, landing.get()) {
+        app.commit_playlist_drop(&drop, track, start, linked);
     }
     if let Some((grid, stack)) = grid.zip(stack_response.as_ref()) {
         middle_drag(app, ui, &project, &rows, grid, stack.layer_id, end);

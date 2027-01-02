@@ -30,13 +30,15 @@ use craft::timeline::ui::{TransportBar, TransportButton};
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::{Button, ButtonFrame, FILLED, IconButton, SwitchTones};
 use craft::ui::contract::{
-    Bind, Gap, LeastWidth, LiveRoom, MemoProps, MemoView, Pad, PadEdges, Props as _, Show as _, ShowContainer as _, Sizing, ThemeScope, TooltipSpec, WrapWidth,
+    Bind, Gap, LeastWidth, LiveRoom, MemoProps, MemoView, Pad, PadEdges, Politeness, Props as _, Show as _, ShowContainer as _, Sizing, ThemeScope,
+    TooltipSpec, WrapWidth,
 };
 use craft::ui::controls::disclosure::{DisclosureGlyph, DropdownArrow};
 use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::layout::RowUnitCount;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::notices::{Notice, NoticeIcon, NoticeLayout};
 use craft::ui::primitives::HAlign;
 use craft::ui::runtime::env::{Env, WheelScope, with_env};
 use craft::ui::runtime::frame::request_repaint;
@@ -998,11 +1000,25 @@ fn hint(app: &mut LoopcraftApp, ui: &mut Ui) {
         } else {
             // Plain tips feed this well instead of opening popups. The well itself needs a
             // separate place to read the full warning when the desk cuts its line short.
-            text.tooltip(TooltipSpec::new(hint.clone()).independent_rich_content()).show_with_tip(ui, |ui| {
+            let tip = TooltipSpec::new(hint.clone()).independent_rich_content();
+            let full = |ui: &mut Ui| {
                 Stack::new().surface(SurfaceKind::Raised).pad(Pad::Control).wrap_width(WrapWidth::Dialog).show(ui, |ui, _| {
                     Text::new(hint.clone()).show(ui);
                 });
-            });
+            };
+            if app.status.is_empty() {
+                // The command can finish in a different panel from the one with keyboard focus.
+                Notice::new(Tone::Neutral, hint.clone())
+                    .layout(NoticeLayout::Line)
+                    .icon(NoticeIcon::None)
+                    .announce(Politeness::Polite)
+                    .automation_key("hint")
+                    .sizing(Sizing::FillWidth)
+                    .tooltip(tip)
+                    .show_with_tip(ui, full);
+            } else {
+                text.tooltip(tip).show_with_tip(ui, full);
+            }
         }
     });
 }

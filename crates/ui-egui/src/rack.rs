@@ -340,6 +340,8 @@ fn sounding(session: &Session, tick: f64) -> Vec<u32> {
 /// What the rack's controls asked for in one pass, run once the pass's controls are all shown (a body that runs
 /// twice, measuring first, asks twice; only the run that counts is applied).
 enum Act {
+    /// Places the loaded sampler on the Playlist at its keyboard cursor.
+    PlaceSample(usize),
     /// Runs a command.
     Run(&'static str, Value),
     /// Selects channel `channel` and opens the instrument of the channel with id `id`.
@@ -361,6 +363,7 @@ fn apply(app: &mut LoopcraftApp, ui: &Ui, acts: Vec<Act>) {
     }
     for act in acts {
         match act {
+            Act::PlaceSample(channel) => app.place_sample_at_cursor(channel),
             Act::Run(command, params) => {
                 app.exec(command, params);
             }
@@ -505,6 +508,7 @@ struct RackView<'a> {
     session: &'a Session,
     project: Arc<Project>,
     revision: u64,
+    song: (u64, u64),
     pattern: usize,
     /// The channels on show, by index.
     rows: Vec<usize>,
@@ -547,7 +551,7 @@ fn routing_field(insert: usize, last: usize) -> NumberField<'static> {
 }
 
 impl<'a> RackView<'a> {
-    fn of(session: &'a Session, ui: &Ui, lit: &'a [u32], graph: bool, kind: Graph) -> Self {
+    fn of(session: &'a Session, generation: u64, ui: &Ui, lit: &'a [u32], graph: bool, kind: Graph) -> Self {
         let tokens = &Env::of(ui).tokens;
         let control = tokens.size.control.md;
         // Reserve room for the controls and a run of steps before the name takes its full width.
@@ -569,6 +573,7 @@ impl<'a> RackView<'a> {
             session,
             pattern,
             revision: session.rack_revision,
+            song: (generation, session.revision),
             rows: shown(session),
             name_width: LeastWidth::Points(width as u16),
             name_offset,
@@ -725,7 +730,7 @@ pub(super) fn show(app: &mut LoopcraftApp, ui: &mut Ui, model: PanelModel, light
             // Keep one line below the tab. A long user-defined group can scroll sideways.
             built_apart(|| Row::new().fill_width().gap(Gap::Tight).scroll(Scroll::horizontal()).center_line()).show(ui, |ui, _| show_tools(app, ui));
         }
-        let view = RackView::of(&app.session, ui, lights, app.rack_graph, app.rack_graph_kind);
+        let view = RackView::of(&app.session, app.desk.project_generation(), ui, lights, app.rack_graph, app.rack_graph_kind);
         // The rows scroll both ways (a long row of steps is reached sideways, and steps out of sight are not described);
         // the footer stays at the panel's foot, in reach however short the window.
         let rows = Stack::new().fill().pad(ROW_INSET).pad_edges(PadEdges::Block).scroll(Scroll::both()).show(ui, |ui, _| {
@@ -1118,7 +1123,7 @@ const LOAD_ERROR: Variant = Variant::Custom(craft::theme::CustomVariant::new::<c
 }));
 
 /// The channel button of row `i`: a click selects the channel and opens its instrument, a drag moves the row where
-/// the line shows (a `RowMove` drag that the rack's grid takes), and a right-click opens the row menu.
+/// the line shows (a channel drag the rack takes), and a right-click opens the row menu.
 fn channel_button(ui: &mut Ui, view: &RackView<'_>, i: usize, ch: &Channel) -> Vec<Act> {
     let mut acts = Vec::new();
     // Give Button the final opaque face so it can choose a contrasting label.
@@ -1132,7 +1137,12 @@ fn channel_button(ui: &mut Ui, view: &RackView<'_>, i: usize, ch: &Channel) -> V
     } else {
         face
     };
-    let hint = "Channel: click to open the instrument, drag up or down to move it, right-click for more";
+    let sampler = ch.plugin.kind == PluginKind::Sampler && view.session.sample(&ch.plugin.sample).is_some();
+    let hint = if sampler {
+        "Channel: click to open the instrument, drag to the Playlist to place the sample, drag within the rack to move the row, right-click for more"
+    } else {
+        "Channel: click to open the instrument, drag up or down to move it, right-click for more"
+    };
     let name = if let Some(why) = load_problem(view.session, &ch.plugin) {
         // Keep the channel action, focus and drag target. The mark also reads without colour.
         Button::new(format!("! {}, channel {} — Open instrument — {why}", ch.name, i + 1))
@@ -1150,7 +1160,7 @@ fn channel_button(ui: &mut Ui, view: &RackView<'_>, i: usize, ch: &Channel) -> V
     .sizing(Sizing::FillWidth)
     .align(HAlign::Start)
     .selected(view.channel == i)
-    .drag_source(RowMove(i), DragPreview::Named(ch.name.clone().into()))
+    .drag_source(DragPayload::Channel { index: i, sampler: sampler.then_some(view.song) }, DragPreview::Named(ch.name.clone().into()))
     .automation_key(format!("rack.{i}.name"));
     // The current channel and the multi-selection are independent.
     let name = if view.channel == i { name.trailing_icon(Icon::Left.id()) } else { name };
@@ -1161,9 +1171,10 @@ fn channel_button(ui: &mut Ui, view: &RackView<'_>, i: usize, ch: &Channel) -> V
     let menu = format!("rack.{i}.menu");
     let picked = Menu::context(format!("{}, channel {}", ch.name, i + 1), &name.response)
         .automation_key(menu.clone())
-        .show(ui, |ui, _| row_menu(ui, view, i, ch, &menu));
+        .show(ui, |ui, _| row_menu(ui, view, i, ch, &menu, sampler));
     match picked.inner.flatten() {
         Some(RowPick::Run(command, params)) => acts.push(Act::Menu { channel: i, command, params }),
+        Some(RowPick::PlaceSample) => acts.push(Act::PlaceSample(i)),
         Some(RowPick::Rack(command, params)) => acts.push(Act::Run(command, params)),
         Some(RowPick::Rename) => acts.push(Act::Ask { title: "Rename channel", text: ch.name.clone(), command: "channel.set", params: json!({"channel": i}) }),
         Some(RowPick::NewGroup) => {
@@ -1176,6 +1187,7 @@ fn channel_button(ui: &mut Ui, view: &RackView<'_>, i: usize, ch: &Channel) -> V
 
 /// What the row menu picked.
 enum RowPick {
+    PlaceSample,
     /// A command on the row's channel, which is selected first.
     Run(&'static str, Value),
     /// A command on the rack as a whole, run with the selection as it is.
@@ -1224,13 +1236,16 @@ fn input_menu(ui: &mut Ui, i: usize, ch: &Channel, menu: &str) -> Option<RowPick
 }
 
 /// The rows of channel `i`'s menu `menu`; the item picked.
-fn row_menu(ui: &mut Ui, view: &RackView<'_>, i: usize, ch: &Channel, menu: &str) -> Option<RowPick> {
+fn row_menu(ui: &mut Ui, view: &RackView<'_>, i: usize, ch: &Channel, menu: &str, sampler: bool) -> Option<RowPick> {
     let project = &view.project;
     let targets = view.targets(i);
     let mut picked = None;
     let item = |ui: &mut Ui, key: &str, label: &str| MenuItem::new(label.to_string()).automation_key(format!("{menu}.{key}")).show(ui).ran;
     if item(ui, "rename", "Rename…") {
         picked = Some(RowPick::Rename);
+    }
+    if sampler && item(ui, "placeSample", "Place sample at Playlist cursor") {
+        picked = Some(RowPick::PlaceSample);
     }
     if let Some(color) = widgets::color_menu(ui, menu, ch.color) {
         picked = Some(RowPick::Run("channel.set", json!({"channels": targets, "color": color})));
@@ -1390,10 +1405,6 @@ fn footer(ui: &mut Ui, tail: usize) -> Vec<Act> {
     menu.inner.flatten().into_iter().chain(inserted).collect()
 }
 
-/// A row dragged by its channel button: the channel's index.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct RowMove(usize);
-
 /// A drop the rack takes: where it shows and the command it runs.
 #[derive(Clone, Debug)]
 struct Dropped {
@@ -1430,9 +1441,7 @@ impl RowDrop {
             return None;
         }
         let (owner, zone) = (response.id.with("drop"), DropZone::new(ui.layer_id(), self.reach));
-        let payload = drag::zone_target::<DragPayload, _>(ui, owner, zone, self);
-        let moved = drag::zone_target::<RowMove, _>(ui, owner, zone, self);
-        payload.or(moved).map(|dropped| Act::Run(dropped.command, dropped.params))
+        drag::zone_target::<DragPayload, _>(ui, owner, zone, self).map(|dropped| Act::Run(dropped.command, dropped.params))
     }
 
     /// How far down the row `y` is, 0 at its top and 1 at its bottom.
@@ -1457,28 +1466,17 @@ impl DropTarget<DragPayload> for RowDrop {
     /// Onto the middle of a row that plays such a file, else on the nearer line as a new channel. Both numbers the
     /// payload gets are channel indices: with channels 0, 3 and 5 on show, the middle of the third row is channel 5.
     fn accept(&self, payload: &DragPayload, at: Pos2, _: DropOperation) -> Option<Dropped> {
+        if let DragPayload::Channel { index, .. } = *payload {
+            // The moved row leaves the rack before it goes back in. Its own two edges are no-ops.
+            let (to, y) = self.line(at.y);
+            let to = if to > index { to - 1 } else { to };
+            return (to != index).then(|| Dropped { mark: self.line_mark(y), command: "channel.move", params: json!({"channel": index, "to": to}) });
+        }
         let into = (0.25..0.75).contains(&self.along(at.y)) && self.kind.is_some_and(|kind| payload.loads_into(kind));
         let (index, y) = self.line(at.y);
         let (command, params) = payload.on_rack(into.then_some(self.channel), index)?;
         let mark = if into { DropMark::Into(self.rect.intersect(self.reach)) } else { self.line_mark(y) };
         Some(Dropped { mark, command, params })
-    }
-
-    fn mark(&self, drop: &Dropped) -> DropMark {
-        drop.mark
-    }
-}
-
-impl DropTarget<RowMove> for RowDrop {
-    type Drop = Dropped;
-
-    /// On the nearer line; the line right over or under the moved row itself moves nothing and takes no drop. Rows 0 to
-    /// 3 on show, row 0 let go under the third goes to index 2: after the rows that were under it move up.
-    fn accept(&self, payload: &RowMove, at: Pos2, _: DropOperation) -> Option<Dropped> {
-        let from = payload.0;
-        let (to, y) = self.line(at.y);
-        let to = if to > from { to - 1 } else { to };
-        (to != from).then(|| Dropped { mark: self.line_mark(y), command: "channel.move", params: json!({"channel": from, "to": to}) })
     }
 
     fn mark(&self, drop: &Dropped) -> DropMark {

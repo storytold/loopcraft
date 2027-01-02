@@ -1,4 +1,4 @@
-//! What is dragged out of the browser, and what letting go of it does where.
+//! What is dragged out of the browser or channel rack, and what letting go of it does where.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::LoopcraftApp;
 
-/// What is dragged out of the browser (what a drop of each does where is in the impl below).
+/// What is dragged out of the browser or channel rack (what a drop of each does where is in the impl below).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DragPayload {
     /// A file on disk: its path and kind.
@@ -16,6 +16,9 @@ pub(crate) enum DragPayload {
     Plugin(PluginKind),
     /// A preset of a plugin kind, by name.
     Preset(PluginKind, String),
+    /// A channel button moves its row in the rack. Only a loaded sampler can also
+    /// place a clip, and its index belongs to the song and edit it came from.
+    Channel { index: usize, sampler: Option<(u64, u64)> },
     /// A pattern of the project, by index.
     Pattern(usize),
     /// An automation clip of the project, by index.
@@ -45,6 +48,17 @@ pub(crate) fn open_file(app: &mut LoopcraftApp, path: &str, kind: &str) {
 
 /// What letting go of a drag does, by where: the command and its parameters, or nothing.
 impl DragPayload {
+    /// Take one local audio file. Other drops still belong to the window's file handler.
+    pub(crate) fn desktop_audio(files: &craft::ui::contract::OsFiles) -> Option<Self> {
+        let [file] = files.files.as_slice() else { return None };
+        let path = file.path.as_deref()?;
+        let kind = loopcraft_engine::library::kind_of(path);
+        if kind != "audio" {
+            return None;
+        }
+        Some(Self::File(path.to_str()?.to_owned(), kind.into()))
+    }
+
     /// The import of a MIDI file dropped where it adds channels (the rack, the playlist): the
     /// project keeps its tempo. Nothing for anything else.
     fn midi(&self, place: Value) -> Option<(&'static str, Value)> {
@@ -123,6 +137,7 @@ impl DragPayload {
         match self {
             DragPayload::File(_, kind) if kind == "midi" => self.midi(json!({"tick": tick, "track": track})),
             DragPayload::File(path, kind) if kind == "audio" => Some(("record.import", json!({"path": path, "tick": tick, "track": track}))),
+            DragPayload::Channel { index, sampler: Some(_) } => Some(("playlist.addClip", json!({"audio": index, "track": track, "start": tick}))),
             DragPayload::Pattern(pattern) => Some(("playlist.addClip", json!({"pattern": pattern, "track": track, "start": tick}))),
             DragPayload::Automation(automation) => Some(("playlist.addClip", json!({"automation": automation, "track": track, "start": tick}))),
             _ => None,
