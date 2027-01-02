@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use loopcraft_audio::Renderer;
 use loopcraft_project::{NOTE_COLORS, Note, PPQ, STEP, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,6 +32,32 @@ pub const PIANO_ROLL: &str = "pianoRoll";
 pub const COMMANDS: &[Command] = &[
     cmd("piano.scale", "Piano roll scale", "", "", "scale? (scale name or off), root? (0–11), draw?, midi?, typing? (snap to scale)", set_scale),
     cmd("piano.snap", "Piano roll snap", "", "", crate::arrange::SNAP_PARAMS, |s, p| crate::arrange::set_snap(&mut s.view.piano.snap, p)),
+    crate::commands::no_history(cmd(
+        "pianoRoll.scrub",
+        "Audition notes",
+        "",
+        "",
+        "channel?, pattern?, tick, index? (only this note at the tick). Returns indexes and crossed attacks in travel order. Send stop:true to release the notes",
+        scrub,
+    )),
+    scoped(
+        PIANO_ROLL,
+        crate::commands::no_history(cmd("pianoRoll.scrubTool", "Scrub notes", "", "Y", "on? (toggle when omitted)", |s, p| {
+            let on = flag(p, "on")?.unwrap_or(!s.view.piano.scrub);
+            s.view.piano.scrub = on;
+            if !on {
+                stop_scrub(s);
+            }
+            Ok(json!({"on":on}))
+        })),
+    ),
+    scoped(
+        PIANO_ROLL,
+        crate::commands::no_history(cmd("pianoRoll.leftResize", "Resize notes from the left", "", "Ctrl+Alt+Home", "on? (toggle when omitted)", |s, p| {
+            let on = flag(p, "on")?.unwrap_or_else(|| !crate::prefs::resize_notes_from_left());
+            crate::prefs::set(s, &json!({"resize_notes_from_left":on}))
+        })),
+    ),
     cmd(
         "note.quantize",
         "Quantize notes",
@@ -323,6 +350,113 @@ impl Rng {
 
 pub(crate) fn bad(message: String) -> Error {
     Error::BadParam(message)
+}
+
+/// The last position within one score. The renderer owns the voices, so a
+/// scrub never has to play or release keys through the recording path.
+pub(crate) struct Scrub {
+    id: u32,
+    pattern: usize,
+    tick: Tick,
+    indexes: Vec<usize>,
+}
+
+impl Scrub {
+    /// Return the number of crossed notes played, or None for a fresh start.
+    fn play(&self, r: &mut Renderer, channel: usize, notes: &[Note], last: Option<&Self>, taps: &[(Tick, &Note)]) -> Option<usize> {
+        let here = self.indexes.iter().filter_map(|&i| Some((i, notes.get(i)?)));
+        // The output can reopen while we scan the score. Check and start
+        // the voices under one lock so a held chord never loses a member.
+        let Some(last) = last.filter(|_| r.is_scrubbing()) else {
+            r.stop_scrub();
+            r.scrub_on(channel, &[], here);
+            return None;
+        };
+        if taps.is_empty() && last.indexes == self.indexes {
+            return Some(0);
+        }
+        if last.indexes.iter().any(|i| self.indexes.binary_search(i).is_err()) {
+            r.keep_scrub(self.id, &self.indexes);
+        }
+        let added = here.filter(|(i, _)| last.indexes.binary_search(i).is_err());
+        if taps.is_empty() && added.clone().next().is_none() {
+            return Some(0);
+        }
+        Some(r.scrub_on(channel, taps, added))
+    }
+}
+
+impl Session {
+    /// A scrub can be active over a rest. Stop, seek and reopening the
+    /// output end it even if the pointer is still down in the roll.
+    pub fn is_scrubbing(&self) -> bool {
+        self.scrubbing.is_some() && self.with_renderer(|r| r.is_scrubbing())
+    }
+}
+
+pub(crate) fn stop_scrub(s: &mut Session) {
+    if s.scrubbing.take().is_some() {
+        s.with_renderer(|r| r.stop_scrub());
+    }
+}
+
+fn scrub(s: &mut Session, p: &Value) -> Result<Value> {
+    if flag(p, "stop")? == Some(true) {
+        stop_scrub(s);
+        return Ok(json!({"indexes":[], "attacks":[], "crossed":false}));
+    }
+    let (ch, pattern) = (index(p, "channel", s.channel)?, index(p, "pattern", s.pattern)?);
+    let id = s.project.channels.get(ch).ok_or_else(|| missing("channel", ch))?.id;
+    let notes = s.project.patterns.get(pattern).ok_or_else(|| missing("pattern", pattern))?.notes.get(&id).map_or(&[][..], Vec::as_slice);
+    let tick = crate::commands::maybe_tick(p, "tick")?.ok_or_else(|| bad("'tick' is required".into()))?;
+    let solo = p.get("index").filter(|v| !v.is_null()).map(|_| crate::commands::need_index(p, "index")).transpose()?;
+    if let Some(i) = solo
+        && notes.get(i).is_none()
+    {
+        return Err(missing("note", i));
+    }
+    let last = s.scrubbing.as_ref().filter(|last| (last.id, last.pattern) == (id, pattern));
+    let from = last.map_or(tick, |last| last.tick);
+    // Reserve one voice per pitch at the destination. The other half of
+    // the renderer's voice budget can play notes crossed between frames.
+    const MAX_CROSSED: usize = 128;
+    let mut passed = BTreeMap::new();
+    let mut limited = false;
+    let mut keys = [None; 128];
+    for (i, n) in notes.iter().enumerate() {
+        if n.muted || n.slide || n.vel <= 0. || solo.is_some_and(|only| only != i) {
+            continue;
+        }
+        let Some(key) = keys.get_mut(usize::from(n.key)) else { continue };
+        let end = n.start.saturating_add(n.len);
+        if n.start <= tick && tick < end {
+            *key = Some(i);
+        } else if solo.is_none() && from.min(tick) < n.start && end <= from.max(tick) {
+            // On a backwards sweep the right edge is the first one heard.
+            let distance = if tick > from { n.start.saturating_sub(from) } else { from.saturating_sub(end) };
+            passed.insert((distance, n.key), i);
+            if passed.len() > MAX_CROSSED {
+                passed.pop_last();
+                limited = true;
+            }
+        }
+    }
+    let mut held: Vec<_> = keys.into_iter().flatten().collect();
+    held.sort_unstable();
+    let position = Scrub { id, pattern, tick, indexes: held };
+    let taps: Vec<_> = passed.iter().filter_map(|(&(distance, _), &i)| Some((distance, notes.get(i)?))).collect();
+    let heard = s.with_renderer(|r| position.play(r, ch, notes, last, &taps));
+    let limited = heard.is_some_and(|count| limited || count < passed.len());
+    let attacks: Vec<_> = passed.into_values().take(heard.unwrap_or_default()).collect();
+    let mut indexes = position.indexes.clone();
+    indexes.extend_from_slice(&attacks);
+    indexes.sort_unstable();
+    let mut reply = json!({"indexes":indexes, "attacks":attacks, "crossed":!attacks.is_empty()});
+    if limited {
+        reply["warning"] = json!("Too many notes crossed at once. Scrub more slowly to hear every attack.");
+    }
+    s.scrubbing = Some(position);
+    Ok(reply)
 }
 
 /// A number in `min..=max`; `default` when left out.
@@ -1127,6 +1261,20 @@ fn transpose(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(change(notes, &indexes, |n| n.key = (i64::from(n.key) + by).clamp(0, 127) as u8))
 }
 
+/// Move a copy as a unit. The roll previews the same interval that `note.duplicate`
+/// can apply to every member, even at the beginning of the pattern or the last key.
+pub fn shift_copies(notes: &mut [Note], mut dt: i64, mut dk: i64) {
+    for n in notes.iter() {
+        let (start, key) = (i64::from(n.start), i64::from(n.key));
+        dt = dt.clamp(-start, MAX_TICK - start);
+        dk = dk.clamp(-key, 127 - key);
+    }
+    for n in notes {
+        n.start = to_tick(i64::from(n.start) + dt);
+        n.key = (i64::from(n.key) + dk).clamp(0, 127) as u8;
+    }
+}
+
 fn set_length(s: &mut Session, p: &Value) -> Result<Value> {
     let len = ranged(p, "len", 1.0, MAX_TICK as f64, None)? as u32;
     let (notes, indexes) = picked(s, p)?;
@@ -1296,6 +1444,8 @@ pub struct State {
     pub dialog: Option<Dialog>,
     /// What the pointer does on the grid.
     pub tool: crate::views::Tool,
+    /// Audition notes under the pointer, temporarily setting the edit tool aside.
+    pub scrub: bool,
     /// The highlighted scale, by its name in [`SCALES`]; empty for none.
     pub scale: String,
     /// The highlighted scale's root, 0 (C) to 11 (B).
@@ -1327,6 +1477,7 @@ impl Default for State {
             range: None,
             dialog: None,
             tool: crate::views::Tool::default(),
+            scrub: false,
             scale: String::new(),
             root: 0,
             ghosts: true,
@@ -1576,6 +1727,179 @@ mod tests {
         for id in ["channel.fillSteps", "channel.step", "note.add", "note.remove", "note.props", "note.glue", "pianoRoll.moveRight", "record.pass", "edit.undo"]
         {
             assert!(edited.contains(id), "{id} did not edit the project: {edited:?}");
+        }
+    }
+
+    #[test]
+    fn scrub_sustains_each_chord_once_and_releases_independently_of_other_inputs() {
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind":"triple-osc","at":0}));
+        run(&mut s, "channel.select", json!({"channel":0}));
+        for key in [60, 64, 67, 69, 71] {
+            run(&mut s, "note.add", json!({"start":96,"key":key,"len":96,"slide":key==67,"vel":if key==69 {0.} else {0.6}}));
+        }
+        run(&mut s, "note.mute", json!({"indexes":[4],"muted":true}));
+        let steps = s.history().0.len();
+        let snapshot = s.project.clone();
+        run(&mut s, "channel.noteOn", json!({"key":60}));
+        for tick in [100, 124, 158, 128] {
+            let playing = run(&mut s, "pianoRoll.scrub", json!({"tick":tick}));
+            assert_eq!(playing["indexes"], json!([0, 1]));
+            assert_eq!(s.with_renderer(|r| r.voice_count()), 3);
+        }
+        assert!(s.execute("pianoRoll.scrub", &json!({"tick":"invalid"})).is_err());
+        assert_eq!(s.with_renderer(|r| r.voice_count()), 3);
+        run(&mut s, "pianoRoll.scrub", json!({"stop":true}));
+        let voices = s.with_renderer(|r| {
+            let mut samples = vec![0.; 9600];
+            for _ in 0..20 {
+                r.render(&mut samples);
+            }
+            r.voice_count()
+        });
+        assert_eq!(voices, 1);
+        assert_eq!(s.project, snapshot);
+        assert_eq!(s.history().0.len(), steps);
+    }
+
+    #[test]
+    fn scrub_ends_when_an_edit_or_a_change_of_instrument_invalidates_the_audition() {
+        for (command, params) in [
+            ("channel.select", json!({"channel":1})),
+            ("note.remove", json!({"index":0})),
+            ("transport.stop", json!({})),
+            ("transport.panic", json!({})),
+            ("transport.mode", json!({})),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "channel.add", json!({"kind":"triple-osc","at":0}));
+            run(&mut s, "channel.select", json!({"channel":0}));
+            run(&mut s, "note.add", json!({"start":0,"key":60,"len":72}));
+            run(&mut s, "pianoRoll.scrub", json!({"tick":24}));
+            assert!(s.with_renderer(|r| r.voice_count()) > 0);
+            run(&mut s, command, params);
+            let playing = s.with_renderer(|r| {
+                let mut audio = vec![0.; 9600];
+                for _ in 0..16 {
+                    r.render(&mut audio);
+                }
+                r.voice_count()
+            });
+            assert_eq!(playing, 0, "a held voice survived {command}");
+            assert!(!s.is_scrubbing(), "the old audition survived {command}");
+            if command.starts_with("transport.") {
+                run(&mut s, "pianoRoll.scrub", json!({"tick":25}));
+                assert!(s.with_renderer(|r| r.voice_count()) > 0, "the same note must sound again after {command}");
+            }
+        }
+    }
+
+    #[test]
+    fn scrub_restarts_the_same_note_after_the_output_reopens() {
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind":"triple-osc","at":0}));
+        run(&mut s, "channel.select", json!({"channel":0}));
+        run(&mut s, "note.add", json!({"start":0,"key":60,"len":72}));
+        run(&mut s, "pianoRoll.scrub", json!({"tick":24}));
+        let rate = s.with_renderer(|r| r.sample_rate());
+        assert!(s.with_renderer(|r| r.voice_count()) > 0);
+        for next in [rate, rate * 2.] {
+            let staged = s.with_renderer(|r| r.basis()).retune(next);
+            drop(s.with_renderer(|r| r.install(staged)));
+            assert_eq!(s.with_renderer(|r| r.voice_count()), 0);
+            assert!(!s.is_scrubbing());
+            run(&mut s, "pianoRoll.scrub", json!({"tick":25}));
+            assert!(s.with_renderer(|r| r.voice_count()) > 0);
+        }
+    }
+
+    #[test]
+    fn scrub_restarts_the_whole_chord_if_the_output_reopens_during_a_move() {
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind":"triple-osc","at":0}));
+        run(&mut s, "channel.select", json!({"channel":0}));
+        for (start, key) in [(0, 60), (48, 64)] {
+            run(&mut s, "note.add", json!({"start":start,"key":key,"len":96}));
+        }
+        run(&mut s, "pianoRoll.scrub", json!({"tick":24}));
+        assert_eq!(s.with_renderer(|r| r.voice_count()), 1);
+        let last = s.scrubbing.as_ref().unwrap();
+        let notes = &s.project.patterns[0].notes[&last.id];
+        let chord = Scrub { id: last.id, pattern: 0, tick: 60, indexes: vec![0, 1] };
+        // Reopen after locating the chord but before handing it to the renderer.
+        let (basis, rate) = s.with_renderer(|r| (r.basis(), r.sample_rate()));
+        let staged = basis.retune(rate);
+        drop(s.with_renderer(|r| r.install(staged)));
+        let heard = s.with_renderer(|r| chord.play(r, 0, notes, Some(last), &[]));
+        assert_eq!(s.with_renderer(|r| r.voice_count()), chord.indexes.len());
+        assert!(heard.is_none(), "a new output starts at the chord");
+    }
+
+    #[test]
+    fn scrub_limits_a_dense_sweep_and_preserves_the_destination() {
+        let mut s = Session::default();
+        let notes: Vec<_> = (1..=600).map(|start| Note { key: 60, start, len: 1, ..Note::default() }).collect();
+        let id = s.project.channels[0].id;
+        s.edit().patterns[0].notes.insert(id, notes);
+        run(&mut s, "pianoRoll.scrub", json!({"tick":0}));
+        let out = run(&mut s, "pianoRoll.scrub", json!({"tick":600}));
+        let hits = out["attacks"].as_array().unwrap();
+        assert!(!hits.is_empty() && hits.len() < 599);
+        assert!(out["warning"].is_string());
+        assert!(out["indexes"].as_array().unwrap().contains(&json!(599)));
+        run(&mut s, "transport.panic", json!({}));
+        let restart = run(&mut s, "pianoRoll.scrub", json!({"tick":1}));
+        assert_eq!(restart["indexes"], json!([0]));
+        assert_eq!(restart["attacks"], json!([]));
+        assert!(restart.get("warning").is_none(), "a new scrub has no prior sweep to truncate");
+    }
+
+    #[test]
+    fn scrub_retriggers_each_crossed_pitch_in_travel_order_even_when_landing_on_it() {
+        for (from, to, crossed, held) in [(10, 74, [2, 0, 1], 3), (100, 22, [3, 1, 0], 2)] {
+            let mut s = Session::default();
+            run(&mut s, "channel.add", json!({"kind":"triple-osc","at":0}));
+            run(&mut s, "channel.select", json!({"channel":0}));
+            // The order of insertion differs from both directions of travel.
+            for start in [40, 54, 20, 72] {
+                run(&mut s, "note.add", json!({"start":start,"len":6,"key":60}));
+            }
+            run(&mut s, "pianoRoll.scrub", json!({"tick":from}));
+            let passed = run(&mut s, "pianoRoll.scrub", json!({"tick":to}));
+            assert_eq!(passed["indexes"], json!([0, 1, 2, 3]));
+            assert_eq!(passed["attacks"], json!(crossed));
+            let still = run(&mut s, "pianoRoll.scrub", json!({"tick":to}));
+            assert_eq!(still["indexes"], json!([held]));
+            assert_eq!(still["crossed"], false);
+            let after = s.with_renderer(|r| {
+                let mut samples = vec![0.; 9600];
+                for _ in 0..16 {
+                    r.render(&mut samples);
+                }
+                r.voice_count()
+            });
+            assert_eq!(after, 1, "only the note under the pointer should remain");
+        }
+    }
+
+    #[test]
+    fn scrub_hears_notes_crossed_between_two_positions_in_either_direction() {
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind":"triple-osc","at":0}));
+        run(&mut s, "channel.select", json!({"channel":0}));
+        run(&mut s, "note.add", json!({"start":96, "key":60, "len":4, "pan":-1.0}));
+        run(&mut s, "pianoRoll.scrub", json!({"tick":80}));
+        for tick in [132, 80] {
+            let passed = run(&mut s, "pianoRoll.scrub", json!({"tick":tick}));
+            assert_eq!(passed["indexes"], json!([0]));
+            assert_eq!(passed["crossed"], true);
+            let (left, right) = s.with_renderer(|r| {
+                let mut samples = vec![0.; 4800];
+                r.render(&mut samples);
+                samples.as_chunks::<2>().0.iter().fold((0., 0.), |(l, r), [left, right]| (l + left.abs(), r + right.abs()))
+            });
+            assert!(left > right && left.is_finite(), "scrub respects the note's pan");
+            assert_eq!(run(&mut s, "pianoRoll.scrub", json!({"tick":tick}))["indexes"], json!([]));
         }
     }
 

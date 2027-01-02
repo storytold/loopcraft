@@ -936,11 +936,12 @@ impl LoopcraftApp {
         if !raw.focused {
             raw.events.append(&mut self.waiting_input);
         }
+        self.note_wheel(ctx, raw);
         self.piano.read_stretch_key(&raw.events);
         let recording = self.session.view.settings == Some(prefs::Tab::Keyboard) && self.settings.recording_shortcut();
         // Craft delivers a shared chord to the first capture. Over the roll its colour
         // command comes before Quantize even if the playlist still has keyboard focus.
-        self.piano.capture_color_shortcut(ctx, &self.keymap, &raw.events, self.session.view.piano_roll && !recording);
+        self.piano.capture_shortcuts(ctx, &self.keymap, &raw.events, self.session.view.piano_roll && !recording, self.session.typing_keyboard);
         self.playlist.capture_quantize(ctx, &self.keymap);
         // Key dispatch can consume Escape before a surface sees its held pointer.
         // Observe it without taking it from the focused control or an open dialog.
@@ -2104,9 +2105,10 @@ impl LoopcraftApp {
 
     /// Ends the typing keyboard's notes in a frame without a pass, which a hidden window gets
     /// ([`Self::typing_keyboard`] does it in a pass).
-    fn typing_keyboard_without_a_pass(&mut self, ctx: &egui::Context) {
+    fn release_keys_without_a_pass(&mut self, ctx: &egui::Context) {
         // A pass moves the context's time to the frame's.
         if ctx.input(|i| i.time) < self.now {
+            self.cancel_roll_drag();
             let changes = self.typing.without_a_pass(self.session.typing_keyboard, self.now);
             self.play_typed(ctx, changes);
         }
@@ -2226,7 +2228,7 @@ impl LoopcraftApp {
         // must follow every window above, and resolves Escape, closing the unfocused editors and
         // the window keys' toggles from it.
         dock::Desk::settle(self, ui);
-        self.release_ghost(ui);
+        self.release_previews(ui);
     }
 
     /// One pass of the root window: the typing keyboard, then the window shell with the desk bar
@@ -2318,7 +2320,7 @@ impl eframe::App for LoopcraftApp {
             self.send_program_changes();
             self.record_pass();
             self.keyboards();
-            self.typing_keyboard_without_a_pass(ctx);
+            self.release_keys_without_a_pass(ctx);
             self.midi_output(self.now);
             self.record_audio();
             plugin::follow_windows(self);

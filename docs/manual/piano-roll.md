@@ -1,7 +1,7 @@
 # Piano roll
 
-What you can do here: write and edit the notes of one channel in one pattern, with six tools, chord
-stamps, a scale to snap to, a menu of note tools and a lane for velocity, pan, fine pitch and the filter.
+Write, edit and audition the notes of one channel in one pattern. Use the grid for timing and pitch,
+the keys on the left to try a sound, and the lane under the grid for velocity and other note controls.
 
 Open it with <kbd>F7</kbd>, with **Piano roll** in a channel's menu in the rack, or by clicking a
 channel's note miniature. It edits the selected channel in the selected pattern.
@@ -12,7 +12,7 @@ channel's note miniature. It edits the selected channel in the selected pattern.
 
 | Control | What it does |
 |---|---|
-| Six tool buttons | Draw, paint, delete, mute, select, slice |
+| Seven tool buttons | Draw, paint, delete, mute, select, slice, scrub |
 | **Slide**, **Porta** | The notes the draw and paint tools lay down are slide notes, or portamento notes (see [Portamento notes](#portamento-notes)). One at a time; with both off they lay down plain notes |
 | Color swatch | The current note color (see [Note colors](#note-colors)): the notes drawn, painted and stamped take it. Click for the next of the 16, right-click for the one before |
 | Snap box | The grid notes are drawn and moved on in the piano roll: **Main** (the default) follows the toolbar's snap and shows it, or pick a grid of its own (Line, Step, Beat, Bar, none, Half beat, 1/6 step, 1/4 step, 1/3 step, 1/2 step, 1/6 beat, 1/4 beat or 1/3 beat) that leaves the toolbar and the playlist as they are. The grid draws its lines, and **Line** follows the zoom (quarter steps zoomed right in, steps as the piano roll opens, then beats, bars and runs of bars zoomed out). A new grid, picked or Line's at a new zoom, is the length of the next notes drawn, until you draw or resize a note to another length |
@@ -21,7 +21,7 @@ channel's note miniature. It edits the selected channel in the selected pattern.
 | **Snap** | Notes drawn and moved land on the tinted scale. Right-click for notes played on a MIDI keyboard or the typing keyboard |
 | **Ghosts** and the padlock | Show the pattern's other channels faintly behind the grid. With the padlock off, a click on a ghost note switches to its channel |
 | **Stamp** | A chord, or a run up the scale, that the draw tool lays down |
-| **View** | Zoom to the pattern or the selection, keyboard range, taller or shorter keys, velocity shading, clear the time selection |
+| **View** | Zoom to the pattern or the selection, keyboard range, taller or shorter keys, velocity shading, resizing from the left, clear the time selection |
 | **Tools** | The note tools |
 
 Choose **View ▸ Keyboard range** to fit 25, 49, 61, 76 or 88 keys to the height of the grid.
@@ -33,12 +33,36 @@ or moving the keyboard cursor beyond the range also leaves the preset.
 
 | Tool | What it does |
 |---|---|
-| Draw | Click to add a note. Drag a note to move it, drag its right edge to resize it. Right-click a note to delete it; with any tool, drag with the right button to delete every note you pass over |
+| Draw | Click to add a note. Drag a note to move it or its right edge to resize it. Right-click a note to delete it. Drag with the right button to erase a run of notes |
 | Paint | Drag to lay down a run of notes on the snap grid |
 | Delete | Click or drag over notes to remove them |
 | Mute | Click a note to silence it or bring it back |
 | Select | Drag a box around notes; click one to pick it |
 | Slice | Click a note to cut it in two. Drag up or down across a chord to cut the notes in the visible pitch rows you cross. The cuts land at the same tick and undo together |
+| Scrub | Press a note to hear it alone. Drag across the grid in either direction to hear the notes together. Release to stop |
+
+### Draw, copy and move
+
+To **draw to length**, choose Draw, hold <kbd>Shift</kbd> and drag to the right from an empty cell.
+The pitch stays where you started. Release at the end you want. The next click uses that length.
+This works with a stamp too. Hold <kbd>Alt</kbd> for an end between grid lines.
+
+To **copy**, hold <kbd>Shift</kbd> **before** you press the body of a note, then drag. Grab a
+selected note to copy the whole selection. The copies keep their pitches while you hold
+<kbd>Shift</kbd>. Release the key while dragging to transpose them together. Release the mouse
+to select the copies, or press <kbd>Esc</kbd> to cancel. A Shift-click without a drag adds the
+note to the selection or takes it out.
+
+To move a note in just one direction, press the body of the note **first**, then hold a key as you drag.
+Hold <kbd>Shift</kbd> to move it earlier or later at the same pitch. Hold <kbd>Ctrl</kbd>
+(<kbd>Cmd</kbd> on macOS) to change pitch while keeping the exact start, even between grid lines.
+The same applies to a selection. Release the key during the drag to move freely again.
+
+The strip beside **Tools** shows pitch, position and length. It tells you which axis is locked
+as you move a note. When you work on a group, it shows how many notes you selected and the
+values for the note you grabbed.
+
+### Resize
 
 With Draw, Paint or Select, the pointer over a note's right edge turns into a left-right arrow: drag
 it to change the note's length. The new length shows see-through, ending on the grid line nearest
@@ -47,7 +71,11 @@ or shorter by as much, and no note gets shorter than one grid cell (<kbd>Alt</kb
 go on the grid line you began on, or press <kbd>Esc</kbd>, and nothing changes. The whole drag is one
 undo step.
 
-With notes selected, a round handle sits on the ruler where the selection ends. Drag it to stretch
+To move the start while keeping the end fixed, turn on **View ▸ Resize notes from the left**
+(<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Home</kbd>) and drag the left edge. This setting starts
+off. Each selected note keeps its own end. Hold <kbd>Alt</kbd> to trim between grid lines.
+
+With notes selected, a small handle sits on the ruler where the selection ends. Drag it to stretch
 or squeeze the selection as a phrase: from the earliest selected start, the gaps between the notes
 and their lengths scale together, so the rhythm keeps its shape. The handle ends on the grid line
 nearest the pointer (<kbd>Alt</kbd> ignores snap) and the phrase is never shorter than one grid cell.
@@ -55,7 +83,29 @@ Let go where you began, or press <kbd>Esc</kbd>, and nothing changes. The whole 
 With the keyboard on the handle (<kbd>Tab</kbd> to it), <kbd>Left</kbd> and <kbd>Right</kbd> move the
 phrase's end a grid cell (with <kbd>Ctrl</kbd> a bar), each press an undo step of its own.
 
-Click a key at the left to hear it.
+### Audition
+
+Click a key at the left to hear it. For a phrase, choose **Scrub** (the speaker button) or
+press <kbd>Y</kbd> while the typing keyboard is off. Press empty space to hear every sounding
+pitch at that time, or press a single note to isolate it. Move left or right to follow the music.
+Short notes you pass over play in order, including repeated hits on the same pitch. Notes
+you reach together sound as a chord. Pause over a note to sustain it.
+The ruler marker, underlined notes and lit keys follow what you hear. Muted notes and slide
+notes make no sound of their own. Release the button or press <kbd>Esc</kbd> to stop.
+
+With Draw, hold <kbd>Alt</kbd> and drag with the **right** button to scrub without switching
+tools. With Scrub selected and focus on the grid, move the cursor with the arrow keys to hear
+each position. Press <kbd>Y</kbd> again to return to your previous tool.
+
+For automation, send `pianoRoll.scrub` a `tick` and optionally an `index` to isolate one note.
+The reply lists the sounding note indexes in `indexes` and the notes crossed between positions
+in `attacks`, in the order you passed them. A jump can preview up to 128 crossed notes.
+Layered plugins may play fewer because each layer needs a voice. LoopCraft reserves space
+for the destination and warns you if it skips passing notes. Move more slowly to hear the
+whole passage. Send `{"stop":true}` to release the voices and cancel pending attacks.
+Scrubbing leaves playback, recording and undo alone.
+
+### Navigation
 
 Drag with the middle mouse button to move around the grid. With <kbd>Ctrl</kbd> held, dragging up
 makes the keys taller and down shorter; with <kbd>Alt</kbd>, up zooms in time and down zooms out.
@@ -90,6 +140,11 @@ With notes selected:
 - <kbd>Ctrl</kbd>+<kbd>A</kbd> selects all, <kbd>Ctrl</kbd>+<kbd>I</kbd> inverts the selection.
 
 Undo clears the selection.
+
+For automation, give `note.duplicate` the note `indexes` and a signed `dstart` in ticks or
+`dkey` in semitones, or both. The copies stop together at the first boundary they reach.
+Omit both to repeat the phrase as before. To trim from the left, `pianoRoll.startEarlier`
+and `pianoRoll.startLater` accept an `amount` in ticks. It defaults to one grid step.
 
 ## Time selection
 
@@ -239,12 +294,19 @@ color 1. Scripts give colors as 0 to 15 (`note.color`, `note.selectColor`, and `
 
 ## The event lane
 
-The strip under the grid shows one stem per note. Drag a stem's handle up or down. To give several
+The strip under the grid shows one stem per note. The horizontal line shows how long the note
+lasts. Drag a stem's handle up or down. To give several
 notes one value, hold Shift, press at that height and drag across them: every stem the pointer
 crosses takes the value where you pressed, and one undo puts them all back. The button at the
 strip's left chooses what the stems show (**Velocity**, **Pan**, **Fine pitch**, **Filter cutoff**,
 **Resonance** or **Release**) and offers **LFO…** and
 **Scale levels…** to shape them across many notes.
+
+Hold <kbd>Alt</kbd> and turn the wheel over a note or a stem to adjust the current control.
+It starts on **Velocity**. Add <kbd>Ctrl</kbd> (<kbd>Cmd</kbd> on macOS) for fine adjustments.
+On a selected note the same adjustment applies to the selection, preserving differences until
+a value reaches its limit. One undo reverses a continuous turn. Over an empty row,
+<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+wheel changes the key height instead.
 
 Notes are shaded by velocity; **View ▸ Velocity shading** switches that off.
 

@@ -1131,6 +1131,186 @@ fn a_sub_frame_arpeggio_step_leaves_the_hosted_instrument_silent() {
 }
 
 #[test]
+fn a_scrub_sweep_retriggers_the_same_pitch_in_order_across_audio_blocks() {
+    for (rate, block, gate) in [(8000., 11, 1.), (48000., 64, 1.), (48000., 2048, 1.), (48000., 2048, 2.)] {
+        let mut p = project();
+        p.channels[0].settings.gate = gate;
+        let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), rate);
+        let notes = [0.3, 0.6, 0.2, 0.8].map(|vel| Placed { key: 60, vel, ..Placed::default() });
+        r.scrub_on(0, &[(0, &notes[0]), (3, &notes[1]), (7, &notes[2])], std::iter::once((3, &notes[3])));
+        let mut output = vec![0.; (rate * 0.2) as usize];
+        for chunk in output.chunks_mut(2 * block) {
+            r.render(chunk);
+        }
+        // The test instrument holds the note's velocity. An attack must be
+        // separated from the one before it and the final note must stay on.
+        let mut last = 0.;
+        let mut attacks = Vec::new();
+        for &v in output.iter().step_by(2) {
+            if v > 0. && last == 0. {
+                attacks.push(v);
+            }
+            last = v;
+        }
+        assert_eq!(attacks.len(), notes.len(), "{rate} Hz, {block} frames, gate {gate}: {attacks:?}");
+        for (level, note) in attacks.iter().zip(&notes) {
+            assert!((level / last - note.vel / notes[3].vel).abs() < 1e-4);
+        }
+        r.stop_scrub();
+        r.render(&mut output);
+        assert!(output.iter().all(|&sample| sample == 0.));
+    }
+}
+
+#[test]
+fn a_scrub_chord_starts_before_its_arpeggios_and_releases_them_together() {
+    for hosted in [true, false] {
+        let mut p = project();
+        if !hosted {
+            p.channels[0].plugin = Plugin::new(PluginKind::TripleOsc);
+        }
+        p.channels[0].settings.arp = 1.;
+        let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 48000.);
+        let chord = [60, 64, 67].map(|key| Placed { key, vel: 0.4, ..Placed::default() });
+        r.scrub_on(0, &[], chord.iter().enumerate());
+        let mut block = [0.; 128];
+        r.render(&mut block);
+        let plugins = r.pending.iter().filter(|p| p.started).map(|p| p.played);
+        let owners = plugins.chain(r.voices.iter().filter(|v| v.delay == 0).map(|v| v.played));
+        for i in 0..chord.len() {
+            assert!(owners.clone().flatten().any(|k| matches!(k.source, LiveSource::Scrub(index) if index == i)), "chord member {i} missing (hosted {hosted})");
+        }
+        r.stop_scrub();
+        let mut tail = vec![0.; 9600];
+        for _ in 0..20 {
+            r.render(&mut tail);
+        }
+        assert!(r.pending.is_empty() && r.voices.is_empty() && r.waiting.is_empty());
+        assert!(tail.iter().all(|&sample| sample == 0.));
+    }
+}
+
+#[test]
+fn a_dense_scrub_leaves_room_for_every_layer_at_the_destination() {
+    let mut p = project();
+    let mut layer = p.channels[0].clone();
+    layer.id = p.channels.iter().map(|ch| ch.id).max().unwrap() + 1;
+    layer.plugin = Plugin::of_hosted(entry("held", 146), true);
+    p.channels[0].settings.layer.push(layer.id);
+    p.channels.push(layer);
+    let note = Placed { key: 60, vel: 0.2, ..Placed::default() };
+    let taps: Vec<_> = (0..128).map(|tick| (tick, &note)).collect();
+    for split in [0, taps.len() / 2, taps.len()] {
+        let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 48000.);
+        // The landing can arrive with the taps or in a later pointer update
+        // before the audio thread has had a chance to play any of them.
+        let mut heard = r.scrub_on(0, &taps[..split], std::iter::empty());
+        heard += r.scrub_on(0, &taps[split..], std::iter::once((128, &note)));
+        let mut out = [0.; 4096];
+        r.render(&mut out);
+        r.render(&mut out);
+        assert_eq!(r.pending.iter().filter(|p| p.gate.is_infinite()).count(), 2, "both layers should sustain after {split} early taps");
+        assert!(out.iter().any(|&x| x > 0.));
+        assert!(heard > 0 && heard < taps.len(), "report the truncated sweep");
+        r.stop_scrub();
+        r.render(&mut out);
+        assert!(out.iter().all(|&sample| sample == 0.));
+    }
+}
+
+#[test]
+fn a_burst_of_scrub_updates_keeps_chords_together_and_distinct_from_later_hits() {
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("pulse", 145), true);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 48000.);
+    let root = Placed { key: 60, ..Placed::default() };
+    let third = Placed { key: 64, ..Placed::default() };
+    // The interface may deliver several jumps before the next callback.
+    for _ in 0..3 {
+        r.scrub_on(0, &[(1, &root), (1, &third), (2, &root), (3, &root), (4, &root)], std::iter::empty());
+    }
+    let mut out = vec![0.; 9600];
+    r.render(&mut out);
+    let hits: Vec<_> = out.iter().step_by(2).copied().filter(|x| *x > 0.).collect();
+    assert_eq!(hits.len(), 3 * 4, "{hits:?}");
+    for group in hits.as_chunks::<4>().0 {
+        assert!(group[1..].iter().all(|single| (group[0] - 2. * single).abs() < 1e-4), "{group:?}");
+    }
+}
+
+#[test]
+fn separate_scrub_jumps_on_one_pitch_do_not_stack_the_preview_levels() {
+    for lead in [0, 64, 512] {
+        let mut r = Renderer::new(Arc::new(project()), Arc::new(SampleBank::new()), 48000.);
+        let note = Placed { key: 60, vel: 0.2, ..Placed::default() };
+        let mut audio = Vec::new();
+        for _ in 0..4 {
+            r.scrub_on(0, &[(1, &note)], std::iter::empty());
+            let mut block = vec![0.; lead * 2];
+            if lead > 0 {
+                r.render(&mut block);
+            }
+            audio.extend(block);
+        }
+        let mut rest = vec![0.; 12000];
+        r.render(&mut rest);
+        audio.extend(rest);
+        let levels: Vec<_> = audio.iter().step_by(2).copied().filter(|x| *x > 0.).collect();
+        assert!(!levels.is_empty());
+        assert!(levels.iter().all(|x| (x - levels[0]).abs() < 1e-5), "overlapping taps with {lead} frames between updates");
+    }
+}
+
+#[test]
+fn a_scrub_landing_passed_before_playback_gets_one_attack_and_no_sustain() {
+    for first in [false, true] {
+        let p = project();
+        let id = p.channels[0].id;
+        let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 48000.);
+        let note = Placed { key: 60, ..Placed::default() };
+        let earlier = [(1, &note)];
+        // Land on a short note, then move on before even one audio sample.
+        r.scrub_on(0, if first { &earlier } else { &[] }, std::iter::once((1, &note)));
+        r.keep_scrub(id, &[]);
+        r.scrub_on(0, &[(1, &note)], std::iter::empty());
+        let mut out = vec![0.; 14400];
+        r.render(&mut out);
+        let attacks = out.iter().step_by(2).copied().fold((0, 0.), |(n, prev), v| (n + usize::from(v > 0. && prev == 0.), v));
+        assert_eq!(attacks, (2 + usize::from(first), 0.), "preceded by a crossed note: {first}");
+    }
+}
+
+#[test]
+fn stopping_a_scrub_cancels_queued_attacks_and_keeps_the_live_key() {
+    let mut r = Renderer::new(Arc::new(project()), Arc::new(SampleBank::new()), 48000.);
+    let note = Placed { key: 60, vel: 0.7, ..Placed::default() };
+    r.strike_on(0, note.key, 0.1, 1);
+    let mut block = [0.; 64];
+    r.render(&mut block);
+    let live = block[0];
+    r.scrub_on(0, &[(0, &note), (8, &note), (16, &note)], std::iter::empty());
+    r.render(&mut block);
+    assert!(block[0] > live);
+    r.stop_scrub();
+    let mut rest = vec![0.; 12000];
+    r.render(&mut rest);
+    assert!(live > 0. && rest.iter().all(|&v| v == live));
+}
+
+#[test]
+fn reopening_the_output_releases_a_held_scrub_on_a_hosted_instrument() {
+    let mut r = Renderer::new(Arc::new(project()), Arc::new(SampleBank::new()), 48000.);
+    let note = Placed { key: 60, vel: 0.7, ..Placed::default() };
+    r.scrub_on(0, &[], std::iter::once((0, &note)));
+    let mut block = [0.; 64];
+    r.render(&mut block);
+    assert!(block[0] > 0.);
+    r.set_sample_rate(r.sample_rate());
+    r.render(&mut block);
+    assert!(block.iter().all(|&sample| sample == 0.));
+}
+
+#[test]
 fn hosted_strikes_on_the_same_pitch_release_independently() {
     let mut r = Renderer::new(Arc::new(project()), Arc::new(SampleBank::new()), 8000.0);
     let mut out = [0.0; 128];

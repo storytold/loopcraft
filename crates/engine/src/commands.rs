@@ -252,7 +252,14 @@ pub const CORE: &[Command] = &[
     )),
     cmd("note.removeMany", "Delete notes", "", "", "channel?, pattern?, indexes? (all when omitted)", note_remove_many),
     cmd("note.stacked", "Find stacked duplicates", "", "", "channel?, pattern?", note_stacked),
-    cmd("note.duplicate", "Duplicate notes", "", "Ctrl+D", "channel?, pattern?, indexes?, offset? (ticks; the notes' own span when omitted)", note_duplicate),
+    cmd(
+        "note.duplicate",
+        "Duplicate notes",
+        "",
+        "Ctrl+D",
+        "channel?, pattern?, indexes?, offset? (default the notes' own span) or dstart?, dkey? (signed ticks and semitones from the originals)",
+        note_duplicate,
+    ),
     cmd("edit.copy", "Copy", "Edit/Copy", "Ctrl+C", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, false)),
     cmd("edit.cut", "Cut", "Edit/Cut", "Ctrl+X", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, true)),
     cmd("edit.paste", "Paste", "Edit/Paste", "Ctrl+V", "channel?, pattern?, start? (ticks; the copied position when omitted)", paste_notes),
@@ -643,6 +650,7 @@ fn file_import_sample(s: &mut Session, p: &Value) -> Result<Value> {
 // ---- transport ----
 
 fn transport(s: &mut Session, play: Option<bool>) -> Result<Value> {
+    crate::pianoroll::stop_scrub(s);
     let mode = s.play_mode();
     let playing = s.with_renderer(|r| {
         if play.unwrap_or(!r.playing) {
@@ -663,6 +671,7 @@ fn transport(s: &mut Session, play: Option<bool>) -> Result<Value> {
 
 fn transport_seek(s: &mut Session, p: &Value) -> Result<Value> {
     let tick = need(p, "tick")?.clamp(0.0, f64::from(MAX_TICK));
+    crate::pianoroll::stop_scrub(s);
     s.live.start = tick;
     s.with_renderer(|r| r.jump(tick));
     Ok(Value::Null)
@@ -1692,12 +1701,24 @@ fn note_stacked(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn note_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let notes = notes_mut(s, p)?;
-    let picked: Vec<Note> = note_indexes(p, notes.len())?.into_iter().filter_map(|i| notes.get(i).cloned()).collect();
-    let (first, last) = picked.iter().fold((u32::MAX, 0), |(a, b), n| (a.min(n.start), b.max(n.start.saturating_add(n.len))));
-    // By default the copy follows the original, on the step grid.
-    let offset = tick(p, "offset").unwrap_or_else(|| last.saturating_sub(first).div_ceil(STEP).max(1).saturating_mul(STEP));
+    let mut picked: Vec<Note> = note_indexes(p, notes.len())?.into_iter().filter_map(|i| notes.get(i).cloned()).collect();
+    let (dt, dk) = (maybe_num(p, "dstart")?, maybe_num(p, "dkey")?);
+    let offset = maybe_tick(p, "offset")?;
+    if dt.is_some() || dk.is_some() {
+        if offset.is_some() {
+            return Err(Error::BadParam("Use either 'offset' or 'dstart' and 'dkey' for a copy".into()));
+        }
+        crate::pianoroll::shift_copies(&mut picked, dt.unwrap_or_default() as i64, dk.unwrap_or_default() as i64);
+    } else {
+        // By default the copy follows the original, on the step grid.
+        let (first, last) = picked.iter().fold((u32::MAX, 0), |(a, b), n| (a.min(n.start), b.max(n.start.saturating_add(n.len))));
+        let offset = offset.unwrap_or_else(|| last.saturating_sub(first).div_ceil(STEP).max(1).saturating_mul(STEP));
+        for n in &mut picked {
+            n.start = n.start.saturating_add(offset).min(MAX_TICK);
+        }
+    }
     let from = notes.len();
-    notes.extend(picked.into_iter().map(|n| Note { start: n.start.saturating_add(offset).min(MAX_TICK), ..n }));
+    notes.extend(picked);
     Ok(json!({"indexes": (from..notes.len()).collect::<Vec<_>>()}))
 }
 

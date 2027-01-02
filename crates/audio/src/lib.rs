@@ -32,6 +32,7 @@ mod pdc;
 pub mod perform;
 pub mod realtime;
 mod rounds;
+mod scrub;
 mod sculpt;
 mod slicer;
 mod stretch;
@@ -54,6 +55,7 @@ pub use realtime::{Basis, Callback, Snapshot, Staged};
 /// How many levels a spectrum analyser reports ([`Renderer::spectrum`], [`Snapshot::spectra`]).
 pub const SPECTRUM_BINS: usize = analyser::SIZE / 2;
 use realtime::{Live, Scratch};
+pub use scrub::SCRUB_PREVIEW_SECS;
 pub use sculpt::pitch_moves;
 pub use slicer::{SLICE_KEYS, slices};
 pub use stretch::{Reading, Stretched};
@@ -692,6 +694,8 @@ pub struct Renderer {
     /// frame, so each voice finds its own at once.
     by_voice: Vec<usize>,
     elapsed: u64,
+    /// End of the burst between scrub positions. A scrub over a rest is still active.
+    scrub_until: Option<u64>,
     /// What notes became that waits for its frame, earliest first, with room for [`MAX_WAITING`]
     /// made before the first block, and the order the next one is made in; and the frames of the
     /// block being rendered (0 between blocks).
@@ -934,12 +938,28 @@ impl Load {
     }
 }
 
-/// The original rack instrument and physical strike owning a live voice.
+/// The original rack instrument and input owning a live voice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LiveKey {
     channel: u32,
-    key: u8,
-    strike: u64,
+    source: LiveSource,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LiveSource {
+    Key {
+        key: u8,
+        strike: u64,
+    },
+    /// A sustained destination, by note index.
+    Scrub(usize),
+    /// The last tap may ring until another sweep reaches the same pitch.
+    Ringing(u8),
+    Crossed,
+}
+
+fn scrub_voice(played: Option<LiveKey>) -> bool {
+    played.is_some_and(|key| !matches!(key.source, LiveSource::Key { .. }))
 }
 
 impl Renderer {
@@ -976,6 +996,7 @@ impl Renderer {
             handoffs: Vec::with_capacity(MAX_HANDOFFS),
             by_voice: Vec::with_capacity(MAX_HANDOFFS),
             elapsed: 0,
+            scrub_until: None,
             waiting: std::collections::BinaryHeap::with_capacity(MAX_WAITING),
             made: 0,
             cut: None,
@@ -1292,6 +1313,7 @@ impl Renderer {
     }
 
     fn release_all(&mut self) {
+        self.scrub_until = None;
         // What an arpeggio or an echo had still to play is never heard.
         self.retain_voices(|v| v.delay == 0);
         self.handoffs.clear();
@@ -1454,9 +1476,15 @@ impl Renderer {
 
     /// Start a strike whose release key can differ from its sounding pitch.
     pub fn hold_strike(&mut self, channel: usize, key: u8, vel: f32, hold: u8, strike: u64) {
+        let Some(ch) = self.project.channels.get(channel) else { return };
+        let note = Played { key, vel, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, release: 0.0, len: f64::INFINITY, seed: u32::from(key), porta: false };
+        let owner = LiveKey { channel: ch.id, source: LiveSource::Key { key: hold, strike } };
+        self.with_live_channels(|r, channels, tps| r.hold_live(channels, channel, tps, std::iter::once((note, owner, 0))));
+    }
+
+    fn with_live_channels<T>(&mut self, play: impl FnOnce(&mut Self, &[Channel], f64) -> T) -> T {
         let (project, tps) = (self.project.clone(), self.ticks_per_sample(self.block_tempo()));
         self.chord.clear();
-        let note = Played { key, vel, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, release: 0.0, len: f64::INFINITY, seed: u32::from(key), porta: false };
         // A key struck while automation plays starts as the song's notes do, with what the curves
         // under the playhead set (a recorded pitch wheel among them), read there now: what the last
         // block read may be from before a seek or an edit.
@@ -1478,13 +1506,29 @@ impl Renderer {
             .filter(|c| c.len() == project.channels.len())
             .or(bent.as_ref())
             .unwrap_or(&project.channels);
-        if let Some(ch) = channels.get(channel) {
-            self.events.clear();
-            channel::expand(channels, channel, &note, &self.chord, &mut self.events);
-            self.play_events(channels, note.seed, 0, tps, Some(LiveKey { channel: ch.id, key: hold, strike }), false);
-        }
+        let result = play(self, channels, tps);
         self.live = live;
         self.unwrite_without_curves();
+        result
+    }
+
+    fn hold_live(&mut self, channels: &[Channel], channel: usize, tps: f64, strikes: impl Iterator<Item = (Played, LiveKey, usize)>) {
+        for (note, owner, at) in strikes {
+            self.events.clear();
+            channel::expand(channels, channel, &note, &self.chord, &mut self.events);
+            // A passing note has a deadline. Even a layer with a long gate
+            // must release in time for the next attack on this pitch.
+            if note.len.is_finite() {
+                self.events.retain_mut(|event| {
+                    event.len = event.len.min(note.len - event.at);
+                    event.len > 0.
+                });
+            }
+            // Start the whole chord before later steps of any one pitch
+            // can fill the plugin queue or steal another pitch's voice.
+            let played = Some(owner);
+            self.play_events(channels, note.seed, at, tps, played, scrub_voice(played));
+        }
     }
 
     pub fn note_off(&mut self, channel: usize, key: u8) {
@@ -1493,7 +1537,7 @@ impl Renderer {
 
     pub fn strike_off(&mut self, channel: usize, key: u8, strike: u64) {
         let Some(ch) = self.project.channels.get(channel) else { return };
-        let played = Some(LiveKey { channel: ch.id, key, strike });
+        let played = Some(LiveKey { channel: ch.id, source: LiveSource::Key { key, strike } });
         self.let_go(|held| held == played);
     }
 
@@ -1523,7 +1567,7 @@ impl Renderer {
         self.waiting.retain(|w| !held(w.played));
         // Cancel its pending legato notes before they can start a replacement voice.
         self.handoffs.retain(|h| h.note.is_none_or(|again| !held(again.played)));
-        for v in self.voices.iter_mut().filter(|v| held(v.played) && v.gate.is_infinite()) {
+        for v in self.voices.iter_mut().filter(|v| held(v.played) && (v.gate.is_infinite() || scrub_voice(v.played))) {
             v.release(false);
         }
     }
@@ -1928,10 +1972,10 @@ impl Renderer {
         // On channels with portamento or a voice limit what it becomes waits for its frame ([`Waiting`]), to
         // be started in order with all else as the stretch is played. A key pressed between
         // blocks starts what starts with it at once.
-        let start = self.elapsed + at as u64;
-        let now = if self.horizon > 0 { start } else { start + 1 };
+        let start = self.elapsed.saturating_add(at as u64);
+        let now = if self.horizon > 0 { start } else { self.elapsed.saturating_add(1) };
         for e in &events {
-            let frame = start + (e.at / tps) as u64;
+            let frame = start.saturating_add((e.at / tps) as u64);
             // What a voice draws at random it draws from the note it comes from, and where in that it is.
             let (gate, seed) = (e.len / tps, seed.wrapping_add(e.at as u32));
             match channels.get(e.channel).filter(|ch| defer || waits(ch)) {
@@ -1952,19 +1996,7 @@ impl Renderer {
         let channel = written.channel as usize;
         let Some(n) = notes.get(written.index as usize).filter(|_| channels.get(channel).is_some()) else { return };
         let tone = |m: &loopcraft_project::Note| Tone { cutoff: m.cutoff, resonance: m.resonance, release: m.release, porta: m.porta, ..Tone::of(m.key) };
-        // The seed of a random arpeggio is where the note is written.
-        let note = Played {
-            key: n.key,
-            vel: n.vel,
-            pan: n.pan,
-            fine: n.fine.clamp(-100.0, 100.0) / 100.0,
-            cutoff: n.cutoff,
-            resonance: n.resonance,
-            release: n.release,
-            len: f64::from(n.len.max(1)),
-            seed: n.start.wrapping_mul(131).wrapping_add(written.id),
-            porta: n.porta,
-        };
+        let note = Played::written(n, written.id);
         let clip = written.clip.and_then(|(i, onset)| Some((self.project.clips.get(i)?, onset)));
         self.events.clear();
         let mut chord = std::mem::take(&mut self.chord);

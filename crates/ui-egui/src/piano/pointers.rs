@@ -2,7 +2,7 @@
 //! it actually touched. Craft handles the ordinary note edits, keyboard and audition.
 use super::*;
 use craft::behavior::{CursorIcon, CursorPriority};
-use craft::ui::value_drag::Slider;
+use craft::ui::value_drag::{Slider, SliderThumb};
 use loopcraft_engine::pianoroll::stretched;
 
 /// A placement by Draw: one note, or all the notes of the stamp.
@@ -17,20 +17,14 @@ pub(super) struct NewNotes {
 pub(super) fn carry_draw(app: &mut LoopcraftApp, out: &mut PianoRollOutput, in_key: impl Fn(u8) -> u8) {
     let Some(placed) = app.piano.placed.take() else { return };
     let ctx = out.response.ctx.clone();
-    let cancel = app.gesture_escape || app.session.view.piano.tool != Tool::Draw;
+    let cancel = app.gesture_escape || app.session.view.piano.scrub || app.session.view.piano.tool != Tool::Draw;
     app.piano.placed = placed.follow(&ctx, app.session.revision, cancel, |placed, drag, pos, dx, held| {
         if (placed.channel, placed.pattern) != (app.session.channel, app.session.pattern) {
             return app.session.revision;
         }
         let step = if craft::ui::runtime::pointer::mods(&ctx).alt { 1 } else { snap_step(app, app.session.project.bar_ticks()) };
         let start = grid::snap(placed.start as f32 + dx / app.piano.px_per_tick() + step as f32 / 2., step.max(1));
-        let key = (0..=127)
-            .filter_map(|k| {
-                let row = out.key_row(k)?;
-                Some((k, (pos.y - pos.y.clamp(row.min, row.max)).abs()))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map_or(placed.key, |(key, _)| in_key(key));
+        let key = app.piano.painted.as_ref().and_then(|grid| grid.key(pos.y)).map_or(placed.key, &in_key);
         let project = &app.session.project;
         let current = project
             .channels
@@ -55,7 +49,7 @@ pub(super) enum Drag {
     Select { origin: Pos2 },
 }
 
-/// The primary button pressed on a note's right edge: a resize begins from it once the pointer
+/// The primary button pressed on a note's edge: a resize begins from it once the pointer
 /// crosses a grid line (or drags), on the notes as they were when it landed.
 #[derive(Clone)]
 pub(super) struct EdgePress {
@@ -64,6 +58,10 @@ pub(super) struct EdgePress {
     tick: f32,
     /// The note it landed on, by index.
     index: usize,
+    /// The shared roll previews the end edge. For the start, keep the
+    /// pending movement and minimum length until release.
+    edge: Edge,
+    trim: Option<(i64, u32)>,
     /// Pressed with Ctrl: a drag from it selects, not resizes, but let go where it was pressed it
     /// is still a click on the note, by the modifiers it is let go with. With Shift too, the box
     /// adds to the selection instead of replacing it.
@@ -81,12 +79,69 @@ pub(super) struct EdgePress {
     notes: (u32, Vec<Note>),
 }
 
-/// How far into a note from its right end a press resizes it rather than moves it, in points.
+/// How far into a note from its end a press resizes it, in points.
 const EDGE: f32 = 5.;
 
-/// Whether `x` lies on the right edge of the note drawn in `rect`, where a press resizes it.
-fn on_edge(rect: Rect, x: f32) -> bool {
-    x > rect.right() - EDGE
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Start,
+    End,
+}
+
+/// Preserve the existing right edge and a body to grab on short notes.
+fn edge_at(rect: Rect, x: f32, allow_left: bool) -> Option<Edge> {
+    if x > rect.right() - EDGE {
+        Some(Edge::End)
+    } else if allow_left && x < rect.left() + (rect.width() - EDGE).min(2. * EDGE) * 0.5 {
+        Some(Edge::Start)
+    } else {
+        None
+    }
+}
+
+impl EdgePress {
+    pub(super) fn trimmed(&self) -> Option<(Note, usize)> {
+        let (by, cell) = self.trim?;
+        let mut note = self.notes.1.get(self.index)?.clone();
+        loopcraft_engine::gridkeys::trim_note(&mut note, by, cell);
+        Some((note, self.group.len()))
+    }
+
+    pub(super) fn trimming(&self) -> &[usize] {
+        if self.trim.is_some() { &self.group } else { &[] }
+    }
+
+    fn shift(&self, tick: u32, cell: u32) -> Option<(i64, u32)> {
+        let crossed = tick != grid::snap(self.tick + cell as f32 / 2., cell);
+        let note = self.notes.1.get(self.index)?;
+        (self.edge == Edge::Start && !self.ctrl && crossed).then(|| (i64::from(tick.min(MAX_TICK)) - i64::from(note.start), cell))
+    }
+
+    pub(super) fn preview(&self, rolled: &mut [PianoNote], notes: &[Note], within: (u32, usize)) {
+        let Some((by, cell)) = self.trim.filter(|_| (self.notes.0, self.within.1) == within && self.notes.1 == notes) else { return };
+        for &i in &self.group {
+            if let (Some(mut note), Some(item)) = (notes.get(i).cloned(), rolled.get_mut(i)) {
+                loopcraft_engine::gridkeys::trim_note(&mut note, by, cell);
+                (item.start, item.len) = (at(note.start), at(note.len));
+            }
+        }
+    }
+
+    fn commit_trim(&self, app: &mut LoopcraftApp, by: i64, cell: u32) {
+        let Some(grabbed) = self.notes.1.get(self.index) else { return };
+        let command = if by < 0 { "pianoRoll.startEarlier" } else { "pianoRoll.startLater" };
+        let params = json!({"channel":self.within.0, "pattern":self.within.1, "indexes":self.group,
+            "start":grabbed.start, "key":grabbed.key, "amount":by.unsigned_abs(), "grid":cell});
+        if let Some(result) = app.exec(command, params) {
+            app.piano.select(self.selected.clone(), &app.session.project);
+            if let Some(n) = shown(&app.session.project, self.within.1, self.notes.0).and_then(|row| row.get(self.index)) {
+                app.piano.note_len = n.len;
+            }
+            if result["changed"] == 0 {
+                app.notice = "Cannot trim further".into();
+            }
+        }
+    }
 }
 
 /// A drag of the stretch handle at the end of the selection, as the press found the notes.
@@ -151,9 +206,83 @@ fn commit_stretch(app: &mut LoopcraftApp, channel: usize, indexes: &[usize], end
     app.exec("note.stretch", json!({"channel": channel, "indexes": indexes, "end": end.min(MAX_TICK), "shortest": shortest}));
 }
 
+/// Ctrl at press starts a box. Ctrl added later constrains an ordinary move.
+/// A new press in the release frame already belongs to the next gesture.
+pub(super) fn selecting(view: &View, ui: &Ui) -> bool {
+    let press = ui.input(|i| {
+        i.raw.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers } => {
+                Some(modifiers.command && view.painted.as_ref().is_some_and(|grid| grid.bounds.contains(*pos)))
+            }
+            _ => None,
+        })
+    });
+    press.unwrap_or(view.band_base.is_some())
+}
+
+/// Compute the box against the rows on screen, including a fitted keyboard.
+/// The preview uses the last layout, the release uses the freshly painted one.
+fn select_band(view: &mut View, project: &Arc<Project>, pattern: usize, channel: u32, band: Rect) {
+    let (Some((keep, held)), Some(grid)) = (&mut view.band_base, &view.painted) else { return };
+    if held.stale(project, |a, b| shown(a, pattern, channel) == shown(b, pattern, channel)) {
+        keep.clear();
+    }
+    let mut rows = [false; 128];
+    for &(key, y) in &grid.rows {
+        if let Some(picked) = rows.get_mut(usize::from(key)) {
+            *picked = band.y_range().intersects(y);
+        }
+    }
+    let x = |tick| grid.axis.x_of(at(tick), grid.bounds.left());
+    let notes = shown(project, pattern, channel).map_or(&[][..], Vec::as_slice);
+    view.selected.clear();
+    view.selected.extend(notes.iter().enumerate().filter_map(|(i, n)| {
+        let inside = rows.get(usize::from(n.key)) == Some(&true) && x(n.start) <= band.right() && x(n.start.saturating_add(n.len)) >= band.left();
+        (keep.contains(&i) || inside).then_some(i)
+    }));
+}
+
+pub(super) fn preview_band(view: &mut View, ui: &Ui, project: &Arc<Project>, pattern: usize, channel: u32) {
+    if let Some(Drag::Select { origin }) = view.drag
+        && let Some(to) = ui.input(|i| i.pointer.interact_pos().filter(|_| i.pointer.primary_down() && i.focused && !i.key_pressed(Key::Escape)))
+        && origin.distance(to) > ui.ctx().options(|o| o.input_options.max_click_dist)
+    {
+        select_band(view, project, pattern, channel, Rect::from_two_pos(origin, to));
+    }
+}
+
+/// Update a held gesture before painting so the notes and their level
+/// handles track this frame's pointer. The release itself carries the
+/// final modifiers and is always resolved against the new layout.
+pub(super) fn prepare(app: &mut LoopcraftApp, ui: &Ui, notes: &[Note]) -> Option<(u8, Option<u64>)> {
+    let (pos, mods) = ui.input(|i| (i.pointer.interact_pos(), i.modifiers));
+    let pos = pos?;
+    if app.piano.edge_press.is_some()
+        && let Some(grid) = &app.piano.painted
+    {
+        let cell = if mods.alt { 1 } else { snap_step(app, app.session.project.bar_ticks()).max(1) };
+        let tick = grid::snap(grid.tick(pos.x) + cell as f32 / 2., cell);
+        if let Some(press) = &mut app.piano.edge_press {
+            press.trim = press.shift(tick, cell);
+        }
+    }
+    let mut draft = app.piano.draft.take()?;
+    let heard = draft.follow(app, notes, ui.ctx(), pos, mods);
+    app.piano.draft = Some(draft);
+    heard
+}
+
 /// Settle grid and lane gestures. Only a plain secondary click released
 /// on an empty cell asks for the note tools.
-pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutput, ruler: Rect, area: Rect, axis: &TimeAxis) -> bool {
+pub(super) fn apply(
+    app: &mut LoopcraftApp,
+    ui: &mut Ui,
+    out: &mut PianoRollOutput,
+    ruler: Rect,
+    area: Rect,
+    axis: &TimeAxis,
+    prepared: Option<(u8, Option<u64>)>,
+) -> bool {
     let project = app.session.project.clone();
     let (channel, pattern) = (app.session.channel, app.session.pattern);
     let Some(ch) = project.channels.get(channel) else { return false };
@@ -179,7 +308,10 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
         let y = grid.top() + (top - f32::from(n.key)) * row;
         Rect::from_min_max(pos2(x_of(n.start as f32), y), pos2(x_of(n.start.saturating_add(n.len) as f32), y + row))
     };
-    let tool = app.session.view.piano.tool;
+    let scrubbing = scrub::pointer(app, ui, &resp, notes, note_rect, tick_of);
+    let listening = app.session.view.piano.scrub;
+    let tool = if listening { Tool::Draw } else { app.session.view.piano.tool };
+    let allow_left = prefs::resize_notes_from_left();
     let bar = project.bar_ticks();
     let step = snap_step(app, bar);
     let snap_with = |alt: bool| if alt { 1 } else { step };
@@ -187,11 +319,14 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
     let modifiers = ui.input(|i| i.modifiers);
     let escaped = app.gesture_escape || ui.input(|i| i.key_pressed(Key::Escape) || !i.focused);
     let buttons: &[PointerButton] = if tool == Tool::Delete { &[PointerButton::Secondary, PointerButton::Primary] } else { &[PointerButton::Secondary] };
-    for press in widgets::Sweep::presses_on(ui, &resp, buttons).into_iter().filter(|p| !p.modifiers.command) {
+    for press in widgets::Sweep::presses_on(ui, &resp, buttons).into_iter().filter(|p| !scrubbing && !p.modifiers.command) {
         app.piano.stroke = app.piano.stroke.wrapping_add(1);
         app.piano.sweep.press(ui, press, format!("erase:{}", app.piano.stroke));
     }
-    let (sweeps, clicked, right) = app.piano.sweep.take(ui, &resp, app.gesture_escape);
+    // Keep cancelled sweeps until their own button comes up. A scrub
+    // can finish first, and the later release must not become a click.
+    let cancel_sweep = app.gesture_escape || scrubbing;
+    let (sweeps, clicked, right) = app.piano.sweep.take(ui, &resp, cancel_sweep);
     if tool == Tool::Delete || !sweeps.is_empty() || app.piano.sweep.at().is_some() {
         out.erase.clear();
     }
@@ -208,7 +343,7 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
     // deletes only on release, when we know it did not become a sweep.
     let delete = clicked.filter(|_| tool == Tool::Delete && !modifiers.command);
     let mut right_empty = false;
-    if let Some(at) = right.or(delete) {
+    if let Some(at) = right.or(delete).filter(|_| !scrubbing) {
         let live = shown(&app.session.project, pattern, ch.id).map_or(&[][..], Vec::as_slice);
         if let Some(i) = live.iter().rposition(|n| note_rect(n).contains(at)) {
             // Right-click removes the selection. A Delete-tool click takes
@@ -225,7 +360,7 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
     let name = kind.names().1;
     // The lane's value at height `y`. Near the centre line, pan and pitch settle on it.
     let frac_at = |y: f32| {
-        let frac = ((lane.bottom() - y) / lane.height().max(f32::EPSILON)).clamp(0.0, 1.0);
+        let frac = app.piano.lane_scale.level((lane.bottom() - y) / lane.height().max(f32::EPSILON));
         if kind.bipolar() && (frac - 0.5).abs() < 0.05 { 0.5 } else { frac }
     };
     // Pressed with Shift, a drag sweeps: every note whose handle its path crosses, up to where it
@@ -240,8 +375,8 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
         }
     }
     // A sweep's release is no click: only the click `take` tells of edits a single note.
-    let (all_swept, click, _) = app.piano.lane_sweep.take(ui, &resp, app.gesture_escape);
-    if (app.piano.lane_shift && click.is_none()) || !all_swept.is_empty() {
+    let (all_swept, click, _) = app.piano.lane_sweep.take(ui, &resp, cancel_sweep);
+    if scrubbing || (app.piano.lane_shift && click.is_none()) || !all_swept.is_empty() {
         out.level = None;
     }
     // The stretch of `a`..`b` the pointer spent in the lane's height, as the span of x it covered there.
@@ -291,13 +426,17 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
     // Craft can finish a drag on the same pass as the next press. That
     // commit still belongs to the press that preceded the new one.
     let finishing_claim = app.piano.claimed && matches!(out.edit, Some(EditEvent::Commit { .. }));
-    let mut edge_used = app.piano.edge_press.is_some() || app.piano.band_base.is_some();
+    let mut began_band = false;
+    let mut edge_used = app.piano.edge_press.is_some() || app.piano.band_base.is_some() || app.piano.draft.is_some();
     let mut stretch_used = app.piano.stretching.is_some();
     let mut requested = None;
     let selected: Vec<_> = app.piano.selected.iter().filter_map(|&i| notes.get(i).cloned()).collect();
     let end = phrase_end(&selected);
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let mut shown_end = end;
+    if let Some(draft) = app.piano.draft.as_ref().filter(|draft| draft.selects() && draft.live(app)) {
+        shown_end = phrase_end(draft.preview());
+    }
     if let Some(stretch) = &mut app.piano.stretching {
         let cell = snap_with(modifiers.alt);
         stretch.pending = pointer.map(|p| nearest_on(p.x, cell)).filter(|&tick| tick != nearest_on(stretch.at, cell)).map(|tick| (tick, cell));
@@ -311,6 +450,7 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
         let cell = tool_grid(app, &project);
         let label = readout::beat_place(shown_end.unwrap_or(end), project.beat_ticks(), bar);
         let slider = Slider::new(Bind::given(f64::from(end)), 0.0..=f64::from(MAX_TICK))
+            .thumb(SliderThumb::Tab)
             .automation_key("piano.stretch")
             .label("Stretch selection")
             .value_text(label)
@@ -342,6 +482,17 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
             }
         }
     }
+    if scrubbing {
+        app.piano.claimed = true;
+        out.edit = None;
+        out.audition = None;
+        out.open = None;
+        out.select = None;
+        out.ghost = None;
+        out.place.clear();
+        out.erase.clear();
+        return false;
+    }
     let max_click = ui.ctx().options(|o| o.input_options.max_click_dist);
     for (at, pressed, mods) in events {
         if pressed {
@@ -362,26 +513,44 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
             let live = shown(&app.session.project, pattern, ch.id).map_or(&[][..], Vec::as_slice);
             if mods.command {
                 edge_used = true;
+                began_band = true;
                 let selection = if mods.shift { app.piano.selected.iter().copied().collect() } else { HashSet::new() };
                 let mut held = Held::default();
                 held.keep(&app.session.project);
                 app.piano.band_base = Some((selection, held));
                 app.piano.drag = Some(Drag::Select { origin: at });
             }
-            if !matches!(tool, Tool::Draw | Tool::Paint | Tool::Select) {
+            if listening || !matches!(tool, Tool::Draw | Tool::Paint | Tool::Select) {
                 continue;
             }
-            let Some((index, n)) = live.iter().enumerate().rev().find(|(_, n)| note_rect(n).contains(at)) else { continue };
-            if !on_edge(note_rect(n), at.x) {
-                app.piano.move_anchor = Some((index as u64, n.key));
+            let Some((index, n)) = live.iter().enumerate().rev().find(|(_, n)| note_rect(n).contains(at)) else {
+                if tool == Tool::Draw
+                    && mods.shift
+                    && !mods.command
+                    && let Some(&(t, key, _)) = out.place.first()
+                {
+                    app.piano.draft = Some(Draft::draw(app, at, ticks(t), key));
+                    edge_used = true;
+                }
                 continue;
-            }
+            };
+            let Some(edge) = edge_at(note_rect(n), at.x, allow_left) else {
+                if mods.shift && !mods.command {
+                    app.piano.draft = Some(Draft::copy(app, at, index));
+                    edge_used = true;
+                    continue;
+                }
+                app.piano.move_anchor = Some(MoveAnchor { id: index as u64, key: n.key, shift_at_press: mods.shift, released: None });
+                continue;
+            };
             let selected = app.piano.pressed(index, mods.shift);
             let group = if selected.contains(&index) { selected.clone() } else { vec![index] };
             app.piano.edge_press = Some(EdgePress {
                 at,
                 tick: tick_of(at.x),
                 index,
+                edge,
+                trim: None,
                 ctrl: mods.command,
                 double: out.open == Some(index as u64),
                 within: (channel, pattern),
@@ -391,6 +560,17 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
             });
             edge_used = true;
         } else {
+            if let Some(mut drag) = app.piano.draft.take() {
+                if !escaped && drag.live(app) && drag.follow(app, notes, ui.ctx(), at, mods).is_some() {
+                    drag.finish(app, notes);
+                }
+                out.audition = Some(None);
+                continue;
+            }
+            // The roll may commit a pass later, after the modifier has come up.
+            if let Some(anchor) = &mut app.piano.move_anchor {
+                anchor.released = Some(mods);
+            }
             let cell = snap_with(mods.alt);
             let tick = nearest_on(at.x, cell);
             let live = shown(&app.session.project, pattern, ch.id).map_or(&[][..], Vec::as_slice);
@@ -401,15 +581,10 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
             }
             let live = shown(&app.session.project, pattern, ch.id).map_or(&[][..], Vec::as_slice);
             let boxed = if let Some(Drag::Select { origin }) = app.piano.drag.take()
-                && let Some((mut keep, mut held)) = app.piano.band_base.take()
-                && origin.distance(at) > ui.ctx().options(|o| o.input_options.max_click_dist)
+                && origin.distance(at) > max_click
                 && !escaped
             {
-                if held.stale(&app.session.project, |a, b| shown(a, pattern, ch.id) == shown(b, pattern, ch.id)) {
-                    keep.clear();
-                }
-                let band = Rect::from_two_pos(origin, at);
-                app.piano.selected = live.iter().enumerate().filter(|(i, n)| keep.contains(i) || note_rect(n).intersects(band)).map(|(i, _)| i).collect();
+                select_band(&mut app.piano, &app.session.project, pattern, ch.id, Rect::from_two_pos(origin, at));
                 out.select = None;
                 out.place.clear();
                 out.edit = None;
@@ -417,6 +592,7 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
             } else {
                 false
             };
+            app.piano.band_base = None;
             if let Some(press) = app
                 .piano
                 .edge_press
@@ -424,7 +600,9 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
                 .filter(|press| !escaped && !boxed && press.within == (channel, pattern) && press.notes.0 == ch.id && press.notes.1 == live)
             {
                 let crossed = tick != grid::snap(press.tick + cell as f32 / 2., cell);
-                if !press.ctrl && crossed {
+                if let Some((by, cell)) = press.shift(tick, cell) {
+                    press.commit_trim(app, by, cell);
+                } else if !press.ctrl && crossed {
                     let held = press.group.iter().filter_map(|&i| Some((i, press.notes.1.get(i)?.clone()))).collect::<Vec<_>>();
                     app.piano.selected = press.selected;
                     commit_resize(app, channel, &held, press.index, tick, cell);
@@ -439,13 +617,26 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
             }
         }
     }
+    if let Some(mut drag) = app.piano.draft.take() {
+        out.audition = Some(None);
+        if !escaped
+            && drag.live(app)
+            && ui.input(|i| i.pointer.primary_down())
+            && let Some(pos) = pointer
+            && let Some(hear) = prepared.or_else(|| drag.follow(app, notes, ui.ctx(), pos, modifiers))
+        {
+            out.audition = Some(Some(hear));
+            craft::ui::runtime::cursor::request(ui.ctx(), drag.cursor().into(), CursorPriority::Drag);
+            app.piano.draft = Some(drag);
+        }
+    }
     if escaped {
         app.piano.edge_press = None;
         app.piano.stretching = None;
         app.piano.drag = None;
         app.piano.band_base = None;
     }
-    if let Some(press) = &app.piano.edge_press
+    if let Some(press) = &mut app.piano.edge_press
         && !press.ctrl
         && ui.input(|i| {
             i.pointer.interact_pos().is_some_and(|pos| press.at.distance(pos) > max_click || nearest_on(press.at.x, step) != nearest_on(pos.x, step))
@@ -453,17 +644,21 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
     {
         app.piano.drag = Some(Drag::Resize);
     }
-    // Where a press would resize (a note's right edge, with Draw, Paint or Select and without
+    if app.piano.edge_press.as_ref().is_some_and(|p| p.edge == Edge::Start && !p.ctrl) && matches!(app.piano.drag, Some(Drag::Resize)) {
+        out.audition = Some(None);
+    }
+    // Where a press would resize (a note's edge, with Draw, Paint or Select and without
     // Ctrl, which selects), the pointer is the left-right arrow, and it stays so while held.
     // The roll's own hover and drag pointers (the hand) give way to it.
     let hovered_edge = || {
         let Some(at) = ui.input(|i| i.pointer.hover_pos().filter(|_| !i.pointer.any_down())) else { return false };
         let live = shown(&app.session.project, pattern, ch.id).map_or(&[][..], Vec::as_slice);
-        matches!(tool, Tool::Draw | Tool::Paint | Tool::Select)
+        !listening
+            && matches!(tool, Tool::Draw | Tool::Paint | Tool::Select)
             && !modifiers.command
             && grid.intersect(ui.clip_rect()).contains(at)
             && ui.ctx().layer_id_at(at) == Some(resp.layer_id)
-            && live.iter().rev().find(|n| note_rect(n).contains(at)).is_some_and(|n| on_edge(note_rect(n), at.x))
+            && live.iter().rev().find(|n| note_rect(n).contains(at)).is_some_and(|n| edge_at(note_rect(n), at.x, allow_left).is_some())
     };
     let priority = if app.piano.edge_press.as_ref().is_some_and(|press| !press.ctrl) {
         Some(CursorPriority::Drag)
@@ -473,18 +668,16 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
     if let Some(priority) = priority {
         craft::ui::runtime::cursor::request(ui.ctx(), CursorIcon::ResizeHorizontal.into(), priority);
     }
-    // Keep the additive box live for shortcuts while held. Discard only its
-    // saved indexes if the note list changes underneath the pointer.
+    // A single pass may contain both the first press and the first move.
     if let Some(Drag::Select { origin }) = app.piano.drag
-        && let Some((keep, held)) = &mut app.piano.band_base
         && let Some(to) = pointer.filter(|at| origin.distance(*at) > max_click)
     {
-        if held.stale(&app.session.project, |a, b| shown(a, pattern, ch.id) == shown(b, pattern, ch.id)) {
-            keep.clear();
-        }
         let band = Rect::from_two_pos(origin, to);
-        let live = shown(&app.session.project, pattern, ch.id).map_or(&[][..], Vec::as_slice);
-        app.piano.selected = live.iter().enumerate().filter(|(i, n)| keep.contains(i) || note_rect(n).intersects(band)).map(|(i, _)| i).collect();
+        if began_band {
+            select_band(&mut app.piano, &app.session.project, pattern, ch.id, band);
+        }
+        guides::selection_box(ui, grid.intersect(app.piano.grid_clip), band);
+        craft::ui::runtime::cursor::request(ui.ctx(), CursorIcon::Crosshair.into(), CursorPriority::Drag);
         out.select = None;
         out.edit = None;
         out.place.clear();
