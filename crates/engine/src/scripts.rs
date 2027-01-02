@@ -483,6 +483,10 @@ fn source(s: &Session, p: &Value) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| Error::Io(format!("{shown}: not a text file")))
 }
 
+/// Runs the script that `p` names (its text, a file, or a saved name). All or nothing: when a line fails, the project,
+/// its file, history, sample files, track armed state and queued jump go back to what they were before the script ran.
+/// The rollback covers the cached samples and the session's state only: a file a command already wrote to disk (an export
+/// over an existing sample file, for one) stays written when a later line fails.
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let text = source(s, p)?;
     let typed = flag(p, "typed")? == Some(true);
@@ -510,6 +514,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let (before, selected, undo, redo) = (s.project.clone(), (s.pattern, s.channel, s.insert), s.undo.clone(), s.redo.clone());
     let (pattern_ids, bank) = (s.pattern_ids.clone(), s.bank.clone());
     let (program, pending) = (s.controllers.program, s.controllers.outbox.len());
+    let jump = s.with_renderer(|r| (r.jump_target(), r.queue_by_block(), r.block_jump_moves(), r.wraps(), r.queued_from(), r.command_moves()));
+    let (take_grants, marker_grants, replacements) = (s.take_grants.clone(), s.marker_grants.clone(), s.replacements);
+    let record_pending = s.with_renderer(|r| r.record_pending());
+    let let_go_before = std::mem::take(&mut s.record_let_go);
     let (armed, track_edits, mixer_edits) = (s.view.arrange.armed, s.track_edits, s.mixer_edits);
     let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
     let vars = s.scripts.vars.clone();
@@ -520,6 +528,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     s.scripts.depth += 1;
     s.scripts.bases.push(before.clone());
     let outcome = runner.block(s, &script.lines);
+    // What replacements since the script began let go of is for a failure to put back; an outer script keeps it too.
+    // The outer script keeps its own first replacement's marker if it had one, else this script's.
+    let inner = s.record_let_go.take();
+    let let_go = inner.unwrap_or(false);
+    s.record_let_go = let_go_before.or(inner);
     s.scripts.depth -= 1;
     let base = s.scripts.bases.pop().unwrap_or_else(|| before.clone());
     for entry in &runner.entries {
@@ -536,6 +549,17 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             let mut restored = before;
             crate::hosting::carry_removed(s, &base, &mut restored);
             (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (restored, selected, undo, redo, None, path);
+            if s.replacements != replacements {
+                // Replacing the project cleared the folders its takes were held to: they go back to what the script found,
+                // never wider than the caller's own folders. A narrowing that fails leaves the takes nothing.
+                s.take_grants = match s.grants.clone() {
+                    Some(grants) => Some(crate::narrowed(take_grants.as_ref(), &grants).unwrap_or_default()),
+                    None => take_grants,
+                };
+                s.marker_grants = marker_grants;
+                // The pending Record marker the replacement let go of is the one the script found.
+                s.with_renderer(|r| r.set_record_pending(record_pending || let_go));
+            }
             s.pattern_ids = pattern_ids;
             s.restore_files(bank);
             s.view.arrange.armed = armed;
@@ -549,6 +573,34 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 s.mixer_edits = s.mixer_edits.wrapping_add(1);
             }
             s.sync();
+            // A jump the script queued stays queued as it was before it ran: the playhead goes to the same line.
+            // Only while playback has not changed the queue itself: a jump it queued or made is its own, and stays as it is.
+            s.with_renderer(|r| {
+                let (queued, by_block, moves, wraps, from, commands) = jump;
+                // A jump a Jump marker of the restored project queued, and playback still waits on, is playback's own: it stays.
+                let from_marker = r.queued_from().is_some_and(|(at, to)| {
+                    s.project.markers.iter().any(|m| m.kind == loopcraft_project::MarkerKind::Jump && f64::from(m.tick) == at && f64::from(m.to) == to)
+                });
+                // The line it waits for must be the one the restored project gives its marker: a quantisation the script changed
+                // would have the same marker wait for another line.
+                let restored_line = r.queued_from().map(|(at, _)| s.project.jumps.next(&s.project.bars(), at));
+                let same_line = r.jump_target().zip(restored_line).is_some_and(|((line, _), restored)| (line - restored).abs() < 1e-9);
+                if r.queue_by_block() && from_marker && same_line {
+                    return;
+                }
+                // The queue goes back to what it was before the script. Nothing is put back once playback has acted on the queue
+                // since: a jump it made may come from a marker the script has taken back, so it is dropped. A wrap round a loop
+                // does not touch the queue, so a queue the caller set keeps waiting as it is, unless the script itself changed it.
+                // A saved line already behind the playhead is not put back. A jump playback queued is not kept: the marker it came
+                // from is reverted with the project.
+                if r.block_jump_moves() != moves {
+                    r.restore_jump(None, by_block, from);
+                } else if r.wraps() != wraps && r.command_moves() == commands {
+                    // Playback went round; the queue is where it was.
+                } else {
+                    r.restore_jump(queued.filter(|(line, _)| *line > r.pos_ticks()), by_block, from);
+                }
+            });
             return Err(failed(s, fault));
         }
     };

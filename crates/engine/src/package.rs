@@ -573,10 +573,14 @@ fn read_package(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Opens a zipped package as the project: its samples are unpacked into a folder of their own beside it, and the
+/// project replaces the current one (refused over an open take before anything is read or unpacked).
 pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let path = path_of(p)?;
     let io = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
     s.may_read(path)?;
+    // Refused before anything is unpacked or forgotten: a replacement that the take forbids must leave no file behind.
+    s.may_replace()?;
     let bytes = read_package(Path::new(path), limit).map_err(|e| io(&e))?;
     let mut archive = zip::open_validated(&bytes).map_err(|e| io(&e))?;
     let json = archive.read(PROJECT_ENTRY).map_err(|e| io(&e))?.ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?;
@@ -620,9 +624,22 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
     drop(bytes);
     // A path read before in this session may hold other bytes now: the folder it was in can have
     // been removed, and this open made a new one by the same name.
+    // (The bank as it was before, so that a refused replacement leaves the project its samples: see `forget_files`.)
+    let bank_before = s.bank.clone();
     s.forget_files(&unpacked);
     // Save asks for a place: the package itself is not a project file to overwrite.
-    let warnings = s.replace_project(project, None)?;
+    // A take that began while the package was read can refuse the replacement now: what was unpacked stays where it is, and
+    // the refusal says where.
+    let warnings = match s.replace_project(project, None) {
+        Ok(warnings) => warnings,
+        Err(e) => {
+            s.bank = bank_before;
+            return Err(match &folder {
+                Some(folder) => Error::Io(format!("{e}; what it unpacked is left in {folder}")),
+                None => e,
+            });
+        }
+    };
     Ok(json!({"folder": folder, "samples": unpacked.len(), "warnings": warnings}))
 }
 
@@ -902,6 +919,35 @@ mod tests {
             assert_eq!(open()["folder"], dir.join("song_unpacked_5").to_str().unwrap());
             assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// File ▸ Open of a zip, refused under an open take, keeps the sample the project plays cached and unchanged.
+    #[test]
+    fn a_zip_opened_through_file_open_keeps_the_sample_the_project_plays_when_it_is_refused() {
+        let dir = temp("zip-file-open-refused");
+        let path = dir.join("song.zip");
+        let first = encode_wav(&tone(220.0), WavFormat::Pcm16);
+        package_of(&path, &[("samples/a.wav", first.as_slice())]);
+        let mut s = Session::default();
+        // File ▸ Open hands a zip to the package open: the project now plays the sample it unpacked.
+        run(&mut s, "file.open", json!({"path": path}));
+        let i = s.project.channels.iter().position(|ch| ch.plugin.sample.ends_with("a.wav")).unwrap();
+        let sample = s.project.channels[i].plugin.sample.clone();
+        let heard = s.sample(&sample).unwrap().channels.clone();
+        assert_eq!(heard, loopcraft_audiofile::decode(first, Some("wav")).unwrap().channels);
+        // Another package under the same name, opened while a take is open: refused before anything is unpacked or forgotten,
+        // so the sample the project plays stays cached, unchanged, at the path it has.
+        let second = encode_wav(&tone(330.0), WavFormat::Pcm16);
+        package_of(&path, &[("samples/a.wav", second.as_slice())]);
+        s.hold_to(Some(crate::Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap()));
+        s.set_take_open(true);
+        let refused = s.execute("file.open", &json!({"path": path}));
+        assert!(refused.is_err(), "the replacement is refused under an open take");
+        assert!(s.sample(&sample).is_some_and(|audio| audio.channels == heard), "the cached sample the project plays is kept");
+        assert_eq!(s.project.channels[i].plugin.sample, sample, "the channel still plays the same file");
+        s.set_take_open(false);
+        s.hold_to(None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1371,6 +1417,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// An export, whole mix, stems or song, names each installed plugin it could not load and would have heard, once.
     #[test]
     fn an_export_names_the_installed_plugins_that_did_not_load() {
         let (mut s, dir) = demo();
@@ -1404,6 +1451,11 @@ mod tests {
         // Nor is an effect that is switched off.
         run(&mut s, "mixer.effect", json!({"insert": 1, "slot": slot, "enabled": false}));
         assert!(loop_export(&mut s, &dir.join("off.wav"), json!({})).is_empty());
+        // A song export is rendered the same way: the effect on a track that reaches the output is named there too.
+        run(&mut s, "mixer.effect", json!({"insert": 1, "slot": slot, "enabled": true}));
+        let song = export(&mut s, "file.export", &dir.join("song.wav"), &[json!({"mode": "song", "sample_rate": 8000, "tail_mode": "cut"})]);
+        let song: Vec<&str> = song["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(song.iter().any(|w| w.contains("Big Verb") && w.contains("passes through") && says_why(w)), "{song:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2195,5 +2247,63 @@ mod tests {
             assert!(peak > 0.01 && off < peak * 1e-3, "{name}: the stems differ from the mix by {off} (peak {peak}): {stems}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// A package with samples is not opened over an open take: the refusal comes before anything is unpacked.
+    #[test]
+    fn a_package_is_refused_over_an_open_take_before_anything_is_unpacked() {
+        let dir = temp("zip-take-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tone.wav"), encode_wav(&tone(220.0), WavFormat::Pcm16)).unwrap();
+        let mut s = Session::default();
+        sampler(&mut s, dir.join("tone.wav").to_str().unwrap(), 0);
+        let out = run(&mut s, "file.exportZip", json!({"path": dir.join("song").to_str().unwrap()}));
+        let zip_path = out["path"].as_str().unwrap().to_owned();
+        let mut t = Session::default();
+        t.hold_to(Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap()));
+        t.set_take_open(true);
+        let refused = t.execute("file.openZip", &json!({"path": zip_path})).unwrap_err().to_string();
+        assert!(refused.contains("take is open"), "{refused}");
+        assert!(!dir.join("song_unpacked").exists(), "nothing is unpacked over a take");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pattern render that leaves out an installed instrument says so in what it returns, with the audio it makes:
+    /// the instrument's channel is silent in that audio.
+    /// A freeze and a consolidate say which instrument they left out, as a pattern render does.
+    #[test]
+    fn a_freeze_and_a_consolidate_say_which_instrument_they_left_out() {
+        let dir = temp("bounce-warning");
+        let cases = [("playlist.freezeTrack", json!({"track": 0, "tail": 0})), ("playlist.consolidate", json!({"track": 0, "clips": [0], "effects": true}))];
+        for (id, params) in cases {
+            let mut s = Session::default();
+            run(&mut s, "file.openDemo", json!({}));
+            lead(&mut s, true);
+            run(&mut s, "playlist.addClip", json!({"track": 0, "start": 0}));
+            let mut params = params;
+            if id == "playlist.consolidate" {
+                params["clips"] = json!([s.project.clips.len() - 1]);
+            }
+            s.path = Some(dir.join("song.loopproj").to_str().unwrap().to_owned());
+            let out = run(&mut s, id, params);
+            let text = out["warnings"].to_string();
+            assert!(text.contains("Lead") && text.contains("Surge XT"), "{id}: {out}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pattern render says which instrument it left out, when the instrument does not load here.
+    #[test]
+    fn a_pattern_render_says_which_instrument_it_left_out() {
+        let dir = temp("pattern-warning");
+        // The demo song plays its notes, so the render is audible: the new-project template's pattern is empty.
+        let mut s = Session::default();
+        run(&mut s, "file.openDemo", json!({}));
+        lead(&mut s, true);
+        s.path = Some(dir.join("song.loopproj").to_str().unwrap().to_owned());
+        let out = s.execute("pattern.render", &json!({"pattern": 0})).unwrap();
+        let warnings: Vec<String> = out["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
+        assert!(warnings.iter().any(|w| w.contains("Lead") && w.contains("Surge XT")), "{out}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1219,6 +1219,34 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A mixer state kept in a folder of its own, loaded into a project given by a relative path, gives its installed effect a new uid.
+    #[test]
+    fn a_mixer_state_kept_in_its_own_folder_gives_the_installed_effect_it_loads_a_uid_of_its_own() {
+        use loopcraft_project::{Format, Hosted};
+        let dir = std::env::temp_dir().join(format!("loopcraft-mixstate-uid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        // The state names an installed effect whose loaded copy had uid 77.
+        let installed = Hosted {
+            format: Format::Clap,
+            path: dir.join("verb.clap").to_str().unwrap().into(),
+            id: "verb".into(),
+            name: "Verb".into(),
+            uid: 77,
+            ..Hosted::default()
+        };
+        let saved = Insert { effects: vec![EffectSlot { plugin: Plugin::of_hosted(installed, false), ..EffectSlot::default() }], ..Insert::default() };
+        let state = dir.join("verb.loopmix");
+        std::fs::write(&state, serde_json::to_vec(&saved).unwrap()).unwrap();
+        // The project is given as a relative path, so the folder of the project is not the folder of the state.
+        let mut s = Session { path: Some("song.loopproj".into()), ..Session::default() };
+        assert_eq!(run(&mut s, "mixer.loadState", json!({"insert": 2, "path": state.to_str().unwrap()}))["effects"], json!(1));
+        let hosted = s.project.mixer[2].effects[0].plugin.hosted.as_deref().unwrap();
+        assert!(hosted.uid != 0 && hosted.uid != 77, "the loaded copy has a uid of its own, not the state's ({})", hosted.uid);
+        assert!(s.project.uids_given(), "every installed copy in the project has a uid of its own");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_track_state_is_copied_saved_and_loaded_without_its_routing() {
         let mut s = Session::default();

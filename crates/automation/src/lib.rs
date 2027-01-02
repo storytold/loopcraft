@@ -24,10 +24,11 @@ pub trait Backend {
 pub struct Headless(pub Session);
 
 impl Backend for Headless {
+    /// Runs `method` on the headless session: a command by its id, or one of the protocol's own methods.
     fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         self.0
             .control(method, params)
-            .unwrap_or_else(|| Err(format!("'{method}' needs the running app: start `loopcraft --control 9878`, then use `loopcraft-cli mcp --bridge 9878 --control-token <the token it printed>`")))
+            .unwrap_or_else(|| Err(format!("'{method}' needs the running app: start `loopcraft --control 9878`, then use `loopcraft-cli mcp --automation-read-root <folder> --automation-write-root <folder> --bridge 9878 --control-token <the token it printed>`")))
     }
 }
 

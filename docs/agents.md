@@ -44,9 +44,20 @@ in `recordings/` beside it. These are held to the roots like the files you name:
   whatever the roots.
 - LoopCraft's own preferences, browser library and backups are still written, but only the user can
   change `backup_folder`, `backups_keep`, `recent_projects` and `reopen_last`, also by `options.reset`.
-  What an agent opens or saves does not go on the list of recent projects. A save over a file
-  outside the read roots keeps no backup if the backup folder is in a read or write root, and the
-  answer says so.
+  What an agent opens or saves does not go on the list of recent projects. A save over a project the agent
+  may read keeps a backup of what it replaces in `backup_folder`. A project outside the read roots keeps no
+  backup while the backup folder is in a read or write root; the save goes on, and its answer's `warning`
+  says why and names the remedy: save under a new name. `backup_folder` is a saved user preference, so
+  changing it also changes the desktop app.
+- While a take is open or armed, a confined request may not replace the project (`file.new`, `file.open`
+  and the like are refused): the take is committed to the project it started in. A take is held to the
+  folders of the confined command that started playback or changed what playback reaches (the markers, the
+  loop, song mode, the jump quantization, a seek or a queued jump, also while paused), and each later confined
+  command only narrows them. A command that is not confined begins a take with those folders still in force.
+  The folders end when Record is disarmed, so a pause does not end them; an open take keeps them until it is
+  committed or let go, even after Record is disarmed. A marker arm of Record with audio off
+  keeps its folders for the take that audio starts later, even when audio is then enabled by a command that
+  is not confined.
 
 Over the bridge the app does these checks, for clicks, keys and screenshots as well; an app too old
 to do so refuses the request. While clicks and keys play, the same holds for what the user does. What waits

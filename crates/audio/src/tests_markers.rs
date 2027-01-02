@@ -138,6 +138,7 @@ fn live_playback_jumps_to_the_frame_pauses_stops_and_starts_recording() {
     assert_eq!((r.playing, r.pos_ticks()), (false, 0.0));
 }
 
+/// A jump asked for while the song plays waits for its line; stopped, it is made at once, and a seek drops one that waits.
 #[test]
 fn a_jump_asked_for_while_the_song_plays_waits_for_its_line() {
     let mut p = song(Vec::new());
@@ -159,4 +160,88 @@ fn a_jump_asked_for_while_the_song_plays_waits_for_its_line() {
     r.seek(200.0);
     play(&mut r, BAR);
     assert!((r.pos_ticks() - 584.0).abs() < 1.0, "{}", r.pos_ticks());
+}
+
+/// A stop the audio block makes at a stop marker moves the song, and no caller asked for it: the command count stays,
+/// and a seek a caller makes counts.
+#[test]
+fn a_stop_the_audio_block_makes_is_not_a_command_move() {
+    let mut r = live(song(vec![marker(1.0, MarkerKind::Stop, 0)]));
+    let (seeks, moves) = (r.seek_count(), r.command_moves());
+    play(&mut r, BAR + 4000);
+    assert_eq!((r.playing, r.pos_ticks()), (false, 0.0));
+    assert!(r.seek_count() > seeks, "the stop marker seeks");
+    assert_eq!(r.command_moves(), moves, "a stop the block made is not a command's move");
+    r.seek(10.0);
+    assert_eq!(r.command_moves(), moves + 1, "a seek a caller asks for is a command's move");
+}
+
+/// A queued jump the audio block makes is counted as made, and is not a command's move.
+#[test]
+fn a_queued_jump_the_block_makes_is_counted_as_made() {
+    let mut p = song(Vec::new());
+    p.jumps = Quantize::Bar;
+    let mut r = live(p);
+    play(&mut r, 4000);
+    r.jump(3.0 * 384.0);
+    let (changes, moves) = (r.block_jump_moves(), r.command_moves());
+    play(&mut r, BAR);
+    assert_eq!(r.block_jump_moves(), changes + 1, "the block made the queued jump");
+    assert_eq!(r.command_moves(), moves, "the jump the block made is not a command's move");
+}
+
+/// A stop marker the block reaches while a jump is queued cancels that jump, and the block's change to the queue is
+/// counted, so a script that queued the jump does not put it back when it fails.
+#[test]
+fn a_stop_marker_the_block_reaches_cancels_a_queued_jump_and_counts_it() {
+    let mut p = song(vec![marker(0.25, MarkerKind::Stop, 0)]);
+    p.jumps = Quantize::Bar;
+    let mut r = live(p);
+    r.seek(10.0);
+    r.jump(3.0 * 384.0);
+    assert!(r.jump_target().is_some(), "the jump waits for its bar line");
+    let changes = r.block_jump_moves();
+    play(&mut r, BAR);
+    assert_eq!((r.playing, r.jump_target()), (false, None), "the stop marker stopped playback and cancelled the jump");
+    assert_eq!(r.block_jump_moves(), changes + 1, "the block's cancellation of the queue is counted");
+}
+
+/// Playback going round its loop is a wrap, counted as such. Playing on inside the loop is not.
+#[test]
+fn a_loop_wrap_is_counted_and_playing_on_is_not() {
+    let mut r = live(song(Vec::new()));
+    r.set_loop(Some((0, 384)));
+    let before = r.wraps();
+    play(&mut r, 4000);
+    assert_eq!(r.wraps(), before, "playing on inside the loop is not a wrap");
+    play(&mut r, BAR);
+    assert_eq!(r.wraps(), before + 1, "going round the loop is one wrap");
+}
+
+/// A jump a marker queues is playback's own until a caller changes the queue, and a caller's change makes it the caller's.
+#[test]
+fn a_jump_the_block_queues_is_playbacks_own_until_a_caller_changes_it() {
+    let mut p = song(vec![marker(0.25, MarkerKind::Jump, 3 * 384)]);
+    p.jumps = Quantize::Bar;
+    let mut r = live(p);
+    // The marker (tick 96) is reached at frame 3840 and its jump waits for bar 1, which is not reached until frame 15360.
+    play(&mut r, 4000);
+    assert!(r.jump_target().is_some() && r.queue_by_block(), "the block queued the marker's jump");
+    r.seek(10.0);
+    assert!(!r.queue_by_block(), "a caller's seek makes the queue the caller's");
+}
+
+/// A jump playback queued, put back after a caller cleared it, is still playback's own.
+#[test]
+fn a_restored_jump_keeps_the_owner_it_was_saved_with() {
+    let mut p = song(vec![marker(0.25, MarkerKind::Jump, 3 * 384)]);
+    p.jumps = Quantize::Bar;
+    let mut r = live(p);
+    play(&mut r, 4000);
+    let (saved, by_block) = (r.jump_target(), r.queue_by_block());
+    assert!(saved.is_some() && by_block, "the block queued the marker's jump");
+    r.seek(10.0);
+    let from = r.queued_from();
+    r.restore_jump(saved, by_block, from);
+    assert!(r.queue_by_block(), "the restored jump is playback's own");
 }

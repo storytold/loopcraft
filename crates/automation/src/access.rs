@@ -20,15 +20,33 @@ impl Scoped {
     }
 }
 
+/// Parameter names that name a file or folder. A request may hold one only at the top level, where a command takes it and
+/// [`check`] resolves it (see [`PATHS`]); anywhere else, it is refused, so a command cannot read or write a path this check
+/// never saw.
+const FILE_KEYS: &[&str] =
+    &["path", "sample", "soundfont", "folder", "out", "file", "dir", "output", "backup_folder", "plugin_folders", "add", "recent_projects"];
+
+/// The first of [`FILE_KEYS`] in `value` that is not a top-level path [`check`] resolves, at any depth.
+fn unchecked_file_key(value: &Value, top_level: bool) -> Option<&'static str> {
+    match value {
+        Value::Object(map) => map.iter().find_map(|(key, inner)| match FILE_KEYS.iter().copied().find(|file| *file == key.as_str()) {
+            Some(file) if !(top_level && PATHS.iter().any(|(checked, _)| *checked == file)) => Some(file),
+            _ => unchecked_file_key(inner, false),
+        }),
+        Value::Array(items) => items.iter().find_map(|item| unchecked_file_key(item, false)),
+        _ => None,
+    }
+}
+
 /// The parameters that [`check`] takes for the paths of files or folders.
 const PATHS: [(&str, Access); 5] =
     [("path", Access::Read), ("soundfont", Access::Read), ("sample", Access::Read), ("folder", Access::Read), ("out", Access::Write)];
 
-/// `params` with their relative paths made absolute.
+/// `params` with their relative paths made absolute. An empty path is not a path: it is left as it is.
 fn absolute(params: &Value) -> Value {
     let mut params = if params.is_null() { json!({}) } else { params.clone() };
     for (key, _) in PATHS {
-        let path = params[key].as_str().and_then(|path| std::path::absolute(path).ok());
+        let path = params[key].as_str().filter(|path| !path.is_empty()).and_then(|path| std::path::absolute(path).ok());
         if let Some(path) = path.as_deref().and_then(Path::to_str) {
             params[key] = json!(path);
         }
@@ -43,6 +61,7 @@ fn listed(folders: &[PathBuf]) -> Result<Value, String> {
 }
 
 impl Backend for Scoped {
+    /// Checks `method` (or the command of `engine.execute`) against the roots, then passes it on with the roots when the app or the session must check each file itself.
     fn call(&mut self, method: &str, request: &Value) -> Result<Value, String> {
         let (id, params) = match method {
             "engine.execute" => (request["command"].as_str().unwrap_or_default(), &request["params"]),
@@ -50,6 +69,10 @@ impl Backend for Scoped {
         };
         if id == "script.run" {
             return Err("Use the headless server for scripts. The running app cannot check each nested command against the bridge's file grants.".into());
+        }
+        // A library search is confined only through `engine.execute`, which hands the app or the headless session its roots.
+        if method != "engine.execute" && id == "browser.search" {
+            return Err("browser.search is run with engine.execute: a direct call would search outside the agent's read roots".into());
         }
         check(&self.roots, id, params)?;
         // The app runs in a folder of its own: it is given each path as it was checked here.
@@ -70,8 +93,52 @@ impl Backend for Scoped {
     }
 }
 
+/// Whether an empty `key` of command `id` clears what it names rather than naming a path.
+fn clears(id: &str, key: &str) -> bool {
+    id == "mixer.effect" && key == "sample"
+}
+
+/// The top-level file parameters (of [`PATHS`]) that command `id` takes. A command not listed takes none: one that carries
+/// any of them is refused. The list is the inventory the checks hold each command to; `plugin.addInstalled` takes none, since
+/// its `plugin` selector names an installed entry (see [`check`]).
+fn takes(id: &str) -> &'static [&'static str] {
+    match id {
+        "file.importMidi" | "view.midiImport" => &["path", "soundfont"],
+        "channel.add" | "mixer.effect" => &["sample"],
+        "audio.batch" => &["folder", "out"],
+        id if id.starts_with("file.export") => &["path", "out"],
+        "file.open"
+        | "file.openZip"
+        | "file.save"
+        | "file.saveAs"
+        | "file.importSample"
+        | "file.midiInfo"
+        | "record.import"
+        | "browser.addFolder"
+        | "browser.removeFolder"
+        | "browser.list"
+        | "browser.preview"
+        | "channel.sample"
+        | "channel.loadState"
+        | "mixer.loadState"
+        | "pads.load"
+        | "pads.fromFolder"
+        | "script.check"
+        | "ui.screenshot"
+        | "channel.saveState"
+        | "mixer.saveState" => &["path"],
+        _ => &[],
+    }
+}
+
 /// Whether an agent held to `roots` may run command `id` with `params`.
 pub fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
+    let listed_keys = takes(id);
+    for (key, _) in PATHS {
+        if !listed_keys.contains(&key) && !params[key].is_null() {
+            return Err(format!("{id} takes no '{key}' file here"));
+        }
+    }
     let write =
         id.starts_with("file.export") || matches!(id, "file.save" | "file.saveAs" | "ui.screenshot" | "preset.save" | "channel.saveState" | "mixer.saveState");
     if matches!(id, "file.save" | "file.saveAs") && !params["path"].is_string() {
@@ -85,7 +152,6 @@ pub fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
             | "file.recover"
             | "file.discardRecovery"
             | "file.backups"
-            | "browser.search"
             | "preset.save"
             | "script.save"
             | "script.list"
@@ -98,9 +164,21 @@ pub fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
     }
     for (key, access) in PATHS {
         let access = if key == "path" && write { Access::Write } else { access };
-        if let Some(path) = params[key].as_str() {
+        // An empty impulse response is cleared, not loaded: `mixer.effect` takes `sample: ""` for that.
+        if let Some(path) = params[key].as_str().filter(|path| !(path.is_empty() && clears(id, key))) {
             roots.check(Path::new(path), access).map_err(|e| e.to_string())?;
         }
+    }
+    // A stored plugin is selected by its format, path and id, and that path names an installed entry, not a file (`plugin.addInstalled`
+    // matches it against the installed list). Any other nested key is refused, whatever the command.
+    let mut scanned = params.clone();
+    if id == "plugin.addInstalled"
+        && let Some(named) = scanned.get_mut("plugin").and_then(Value::as_object_mut)
+    {
+        named.remove("path");
+    }
+    if let Some(file) = unchecked_file_key(&scanned, true) {
+        return Err(format!("{id} may not take '{file}' here: a file key is checked only at the top level, where the command takes it"));
     }
     Ok(())
 }
@@ -110,6 +188,68 @@ mod tests {
     use super::*;
     use crate::Headless;
     use loopcraft_engine::Session;
+
+    /// A file key is checked only where a command takes it at the top level. One that a request holds anywhere else is
+    /// refused, while an empty sample, a search and the commands that match stored names pass.
+    #[test]
+    fn a_file_key_elsewhere_in_a_request_is_refused_and_valid_keys_pass() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-automation-{}-file-keys", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        assert!(check(&roots, "file.open", &json!({"path": &dir})).is_ok(), "a top-level path in the roots");
+        assert!(check(&roots, "file.open", &json!({"path": &dir, "backup_folder": "/etc"})).is_err(), "an unchecked top-level key");
+        assert!(check(&roots, "transport.tempo", &json!({"bpm": 99, "nested": {"sample": "/etc/x.wav"}})).is_err(), "a key nested in a request");
+        assert!(check(&roots, "transport.tempo", &json!({"bpm": 99, "items": [{"folder": "/etc"}]})).is_err(), "a key inside a list");
+        assert!(check(&roots, "mixer.effect", &json!({"insert": 1, "slot": 0, "sample": ""})).is_ok(), "an empty sample clears an impulse response");
+        assert!(check(&roots, "browser.search", &json!({"query": "kick", "limit": 5})).is_ok(), "a search takes no path");
+        assert!(check(&roots, "plugin.addInstalled", &json!({"plugin": 2, "path": "stored name"})).is_err(), "a top-level path is not the selector");
+        assert!(
+            check(&roots, "plugin.addInstalled", &json!({"plugin": {"format": "vst3", "path": "stored name", "id": "x"}})).is_ok(),
+            "a stored plugin's path is matched, not opened"
+        );
+        assert!(check(&roots, "browser.removeFolder", &json!({"path": "/etc"})).is_err(), "a folder outside the roots is refused");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Each command takes only the file parameters it is listed with, at the top level; a nested file key is refused for every command.
+    #[test]
+    fn each_command_takes_only_its_listed_file_parameters() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-automation-{}-inventory", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        assert!(check(&roots, "file.open", &json!({"path": &dir})).is_ok(), "a listed path");
+        assert!(check(&roots, "mixer.layout", &json!({"layout": "wide", "path": &dir})).is_err(), "a command that takes no file refuses a top-level path");
+        assert!(check(&roots, "browser.list", &json!({"path": &dir, "out": &dir})).is_err(), "a listing takes no output folder");
+        assert!(check(&roots, "audio.batch", &json!({"folder": &dir, "out": &dir})).is_ok(), "a batch takes its folders");
+        assert!(check(&roots, "file.importMidi", &json!({"path": &dir, "soundfont": &dir})).is_ok(), "a MIDI import takes a SoundFont");
+        assert!(check(&roots, "browser.removeFolder", &json!({"path": &dir})).is_ok(), "a folder in the roots may be removed");
+        assert!(
+            check(&roots, "browser.removeFolder", &json!({"path": &dir, "items": [{"folder": "/etc"}]})).is_err(),
+            "a nested file key in a removal is refused"
+        );
+        assert!(check(&roots, "mixer.layout", &json!({"layout": "wide", "nested": {"path": "/etc"}})).is_err(), "a nested path is refused for any command");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A confined agent may search its library and clear an impulse response with an empty `sample`, but an empty path that
+    /// names a file is still refused.
+    #[test]
+    fn a_confined_agent_may_search_and_clear_an_impulse_response() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-automation-{}-empty-path", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        assert!(check(&roots, "browser.search", &json!({"query": "kick"})).is_ok());
+        let mut direct = Scoped::new(Box::new(Headless(Session::default())), roots.clone(), std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        assert!(direct.call("browser.search", &json!({"query": "kick"})).is_err(), "a direct search is refused");
+        assert!(check(&roots, "mixer.effect", &json!({"insert": 1, "slot": 0, "sample": ""})).is_ok());
+        assert_eq!(absolute(&json!({"sample": ""}))["sample"], json!(""), "an empty sample stays empty");
+        assert!(check(&roots, "mixer.effect", &json!({"insert": 1, "slot": 0, "sample": "/etc/ir.wav"})).is_err());
+        assert!(check(&roots, "file.recover", &json!({})).is_err(), "recovery stays with the user");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// They act on files in the user's data folder, for which there is no grant.
     #[test]

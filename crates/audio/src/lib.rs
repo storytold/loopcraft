@@ -660,6 +660,21 @@ pub struct Renderer {
     tps: f64,
     /// Reconstruct playback at a new start, including delayed notes.
     seeked: bool,
+    /// How many seeks moved the song position ([`Renderer::seek_count`]): playback itself does not count.
+    seeks: u64,
+    /// How many moves of the song position or queued jumps a caller asked for ([`Renderer::command_moves`]): a
+    /// stop marker or a jump the audio block makes does not count.
+    command_moves: u64,
+    /// Whether the audio block is running ([`Renderer::render`]): what it does is not a command's.
+    in_block: bool,
+    /// How many times the audio block changed the queued jump ([`Renderer::block_jump_moves`]).
+    block_jump_moves: u64,
+    /// How many times playback went round a loop or rolled over backwards (see [`Renderer::wraps`]).
+    wraps: u64,
+    /// Whether the queued jump was last set by playback (the block) rather than a caller (see [`Renderer::queue_by_block`]).
+    queue_by_block: bool,
+    /// The Jump marker (its tick, its target) that playback's queued jump came from, while it waits.
+    queued_from: Option<(f64, f64)>,
     /// Restart overlapping audio clips without reconstructing scheduled notes.
     refresh_audio: bool,
     /// Scheduled notes with their placement's song range and latest possible local note-off.
@@ -943,6 +958,7 @@ struct LiveKey {
 }
 
 impl Renderer {
+    /// A renderer that plays `project` with the sample bank `bank` at `sample_rate`, stopped and at the song's start.
     pub fn new(project: Arc<Project>, bank: Arc<SampleBank>, sample_rate: f32) -> Self {
         // Build the wavetables here, on the caller's thread, rather than on the first note in the audio callback.
         let _ = wavetable::level(0, 0.0);
@@ -963,6 +979,13 @@ impl Renderer {
             pos: 0.0,
             tps: 0.0,
             seeked: true,
+            seeks: 0,
+            command_moves: 0,
+            in_block: false,
+            block_jump_moves: 0,
+            wraps: 0,
+            queue_by_block: false,
+            queued_from: None,
             refresh_audio: false,
             carried: Vec::with_capacity(MAX_LATER),
             loop_range: None,
@@ -1193,10 +1216,22 @@ impl Renderer {
         self.pos
     }
 
+    /// Moves the song position to `tick` (clamped to zero), counting the seek (see [`Renderer::seek_count`]).
     pub fn seek(&mut self, tick: f64) {
+        self.seeks += 1;
+        if !self.in_block {
+            self.command_moves = self.command_moves.wrapping_add(1);
+        }
         self.move_playhead(self.pos, tick.max(0.0), false);
         self.seeked = true;
+        // A queued jump the block cancels (a stop marker seeks home) is a change it made to the queue.
+        // A stop the block makes counts whether or not a jump was queued: a saved queue is not put back over it.
+        if self.in_block {
+            self.block_jump_moves = self.block_jump_moves.wrapping_add(1);
+        }
         self.jump = None;
+        self.queue_by_block = self.in_block;
+        self.queued_from = None;
         self.ended_tempo = None;
         // The song clock is read off the tempo map again, even when the playhead lands where it was.
         self.clock_at = f64::NAN;
@@ -1214,10 +1249,19 @@ impl Renderer {
     pub fn jump(&mut self, tick: f64) {
         let line = self.project.jumps.next(&self.bars, self.pos);
         if self.playing && self.mode == PlayMode::Song && !self.performing() && line > self.pos {
+            self.command_moves = self.command_moves.wrapping_add(1);
+            self.queue_by_block = false;
+            self.queued_from = None;
             self.jump = Some((line, tick.max(0.0)));
         } else {
+            // A seek counts the move itself.
             self.seek(tick);
         }
+    }
+
+    /// Called when the renderer is taken back after a panic in the block: the block is not running.
+    pub fn recovered(&mut self) {
+        self.in_block = false;
     }
 
     /// Whether a record marker was passed since the last call: recording is to start.
@@ -1225,7 +1269,82 @@ impl Renderer {
         std::mem::take(&mut self.record)
     }
 
+    /// Sets whether a record marker is pending: a script that replaces the project and fails puts back the flag it found.
+    pub fn set_record_pending(&mut self, pending: bool) {
+        self.record = pending;
+    }
+
+    /// Whether a record marker was passed and no caller has taken it yet (see [`Renderer::take_record`]).
+    pub fn record_pending(&self) -> bool {
+        self.record
+    }
+
+    /// How many seeks have moved the song position. Playback advances the position on its own, so a command that
+    /// asks what it moved reads this count, not the position.
+    pub fn seek_count(&self) -> u64 {
+        self.seeks
+    }
+
+    /// How many times a caller moved the song position or queued or restored a jump. The audio block's own stops and
+    /// landed jumps are not counted, so a command can tell what it changed from what playback did meanwhile.
+    pub fn command_moves(&self) -> u64 {
+        self.command_moves
+    }
+
+    /// How many times the audio block changed the queued jump: queued one at a jump marker, or made one at its line. A
+    /// caller that puts a queued jump back checks this first, and leaves the queue as playback has it when it moved.
+    pub fn block_jump_moves(&self) -> u64 {
+        self.block_jump_moves
+    }
+
+    /// The Jump marker (its tick, its target) the queued jump came from, when playback queued it and it still waits.
+    pub fn queued_from(&self) -> Option<(f64, f64)> {
+        self.queued_from
+    }
+
+    /// Whether the queued jump, if any, was last set by playback rather than a caller: a caller's later change makes it the
+    /// caller's. A script that fails puts back only a jump a caller set, and keeps one playback set last.
+    pub fn queue_by_block(&self) -> bool {
+        self.queue_by_block
+    }
+
+    /// How many times playback itself moved the position backwards: round a loop or over a rollover. Playback that only
+    /// goes on, and a seek a caller makes, do not count. A script that queued a jump checks this before it puts the jump back:
+    /// a wrap can pass the jump's line.
+    pub fn wraps(&self) -> u64 {
+        self.wraps
+    }
+
+    /// The jump queued for its line and not yet made, as (the line, where it goes): a new jump queued while one waits
+    /// replaces it.
+    pub fn jump_target(&self) -> Option<(f64, f64)> {
+        self.jump
+    }
+
+    /// Puts back a queued jump as it was, with who set it (see [`Renderer::queue_by_block`]): a jump playback set stays
+    /// playback's own when a failed command puts it back.
+    pub fn restore_jump(&mut self, jump: Option<(f64, f64)>, by_block: bool, from: Option<(f64, f64)>) {
+        self.set_jump_target(jump);
+        self.queue_by_block = by_block;
+        self.queued_from = from;
+    }
+
+    /// Puts back the jump [`Renderer::jump_target`] reported, as it was (a command that failed queued or dropped it).
+    pub fn set_jump_target(&mut self, jump: Option<(f64, f64)>) {
+        if self.jump != jump {
+            self.command_moves = self.command_moves.wrapping_add(1);
+            self.queue_by_block = false;
+            self.queued_from = None;
+        }
+        self.jump = jump;
+    }
+
+    /// Starts playback from the song position. A start from rest is a caller's move (see [`Renderer::command_moves`]).
     pub fn play(&mut self) {
+        // Only a caller starts playback (the block pauses and stops, never starts), so a start from rest is a caller's move.
+        if !self.playing {
+            self.command_moves = self.command_moves.wrapping_add(1);
+        }
         self.recording_start = self.recording.then_some(self.pos);
         self.stopped_at = None;
         self.recording_move = None;
@@ -1759,6 +1878,9 @@ impl Renderer {
     fn act(&mut self, at: f64, marker: Option<usize>) {
         let Some((i, kind, to)) = marker.and_then(|i| self.project.markers.get(i).map(|m| (i, m.kind, f64::from(m.to)))) else {
             if let Some((_, to)) = self.jump.take() {
+                self.block_jump_moves = self.block_jump_moves.wrapping_add(1);
+                self.queue_by_block = true;
+                self.queued_from = None;
                 self.land(at, to);
             }
             return;
@@ -1767,7 +1889,14 @@ impl Renderer {
             MarkerKind::Jump => {
                 self.jumped |= bit(i);
                 let line = self.project.jumps.next(&self.bars, at);
-                if line > at { self.jump = Some((line, to)) } else { self.land(at, to) }
+                if line > at {
+                    self.jump = Some((line, to));
+                    self.block_jump_moves = self.block_jump_moves.wrapping_add(1);
+                    self.queue_by_block = true;
+                    self.queued_from = Some((at, to));
+                } else {
+                    self.land(at, to);
+                }
             }
             MarkerKind::Skip => {
                 let next = self.project.markers.iter().map(|m| f64::from(m.tick)).filter(|tick| *tick > at).reduce(f64::min);
@@ -1808,7 +1937,12 @@ impl Renderer {
         self.move_playhead(self.pos, to.max(0.0), false);
     }
 
+    /// Moves the playhead from `from` to `to`; `wrapped` when playback itself went round (a loop or a rollover), and a
+    /// backward move of that kind is counted ([`Renderer::wraps`]).
     fn move_playhead(&mut self, from: f64, to: f64, wrapped: bool) {
+        if wrapped && to < from {
+            self.wraps = self.wraps.wrapping_add(1);
+        }
         // A live strike's step is only waited for where the playhead was going: past this wrap, for one rounded into the next lap.
         self.live_strikes.retain_mut(|s| std::mem::replace(&mut s.4, false) && wrapped);
         if self.playing && self.recording && self.lead.is_some() {
@@ -2889,6 +3023,13 @@ impl Renderer {
     /// Renders the next block into interleaved stereo `out` (`out.len() / 2` frames). A warm
     /// renderer allocates nothing here (see [`realtime`]); what it does allocate it counts.
     pub fn render(&mut self, out: &mut [f32]) {
+        self.in_block = true;
+        self.render_in_block(out);
+        self.in_block = false;
+    }
+
+    /// The body of [`Renderer::render`], run while `in_block` is set.
+    fn render_in_block(&mut self, out: &mut [f32]) {
         // Where the playhead wraps or jumps inside `out`, one block ends and another starts: the
         // one after reads its tempo where the playhead lands, plays at it, and hands a hosted
         // plugin a block of its own that starts there.

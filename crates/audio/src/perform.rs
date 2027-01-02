@@ -91,7 +91,7 @@ impl Default for Perform {
 
 impl Renderer {
     /// Whether the song plays as it is performed: performance mode is on and the song plays.
-    pub(crate) fn performing(&self) -> bool {
+    pub fn performing(&self) -> bool {
         self.perform.on && self.mode == PlayMode::Song
     }
 

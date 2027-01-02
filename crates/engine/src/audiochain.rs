@@ -11,6 +11,7 @@
 //! when an undo needs it: every operation is a pure function of the audio before it, and what
 //! cannot be made again (a paste, an effect's render, a stroke of the pencil) carries its own audio.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -352,13 +353,10 @@ impl BatchJob {
         }
         let stem = file.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("audio");
         let name = |n: usize| self.out.join(if n == 1 { format!("{stem}.wav") } else { format!("{stem} {n}.wav") });
-        let path = (1..=999).map(name).find(|path| crate::recording::is_free(path)).ok_or("no free file name in the output folder")?;
-        if let Err(e) = std::fs::write(&path, encode_wav(&audio, WavFormat::Pcm24)) {
-            // A full disk leaves no half-written file behind.
-            let _ = std::fs::remove_file(&path);
-            return Err(e.to_string());
-        }
-        Ok(path.to_string_lossy().into_owned())
+        // Claimed exclusively, and removed again if the write fails (a full disk leaves no half-written file behind).
+        let mut reserved = crate::recording::Reserved::new((1..=999).map(name)).map_err(|e| format!("no free file name in the output folder: {e}"))?;
+        reserved.file().write_all(&encode_wav(&audio, WavFormat::Pcm24)).map_err(|e| e.to_string())?;
+        Ok(reserved.keep().to_string_lossy().into_owned())
     }
 }
 

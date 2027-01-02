@@ -447,6 +447,7 @@ impl RenderJob {
         Ok(None)
     }
 
+    /// Publishes what the job staged: the recording files, or the rendered file(s) once every name is checked.
     fn finish(&mut self) -> Result<Output> {
         if self.recording_options.is_some() {
             let mut recordings = Recordings { paths: std::mem::take(&mut self.temps), folder: self.folder.take().filter(|_| self.made_folder) };
@@ -475,7 +476,9 @@ impl RenderJob {
                 self.out.value = json!({"files": self.files});
             }
         }
-        if self.write.is_some() {
+        // Every render says what it left out, written or not: a pattern render or a bounce is heard, and a silent
+        // instrument there is as much a loss. The warnings of a render that loaded everything stay absent.
+        if self.write.is_some() || !self.unloaded.is_empty() {
             self.unloaded.sort_by_key(|(place, _)| *place);
             self.out.value["warnings"] = json!(unloaded(&self.source.project, &self.unloaded));
         }

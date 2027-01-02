@@ -105,6 +105,7 @@ impl Folders {
     }
 }
 
+/// An installed plugin is loaded for an agent only from the read roots, however the agent reaches it.
 #[test]
 fn an_installed_plugin_is_loaded_for_an_agent_only_from_the_read_roots() {
     scope::isolate();
@@ -114,7 +115,7 @@ fn an_installed_plugin_is_loaded_for_an_agent_only_from_the_read_roots() {
 
     // Left out of the project that the agent opens, for whoever acts next, until the user opens it.
     let row = Session::default().project.channels.len() + 1;
-    let next: [(&str, Value); 9] = [
+    let next: [(&str, Value); 10] = [
         ("transport.tempo", json!({"bpm": 99})),
         ("channel.clone", json!({"channel": row})),
         ("channel.remove", json!({"channel": row})),
@@ -123,6 +124,7 @@ fn an_installed_plugin_is_loaded_for_an_agent_only_from_the_read_roots() {
         ("mixer.pasteEffect", json!({"insert": 2})),
         ("mixer.addEffect", json!({"insert": 1, "kind": "delay"})),
         ("edit.undo", json!({})),
+        ("edit.redo", json!({})),
         ("file.export", json!({"path": folders.read.join("song.wav")})),
     ];
     for held in [true, false] {
@@ -166,6 +168,8 @@ fn an_installed_plugin_is_loaded_for_an_agent_only_from_the_read_roots() {
     nothing_loads_it_again(&folders, &song);
     a_bundle_is_loaded_with_the_file_inside_it(&folders);
     only_the_user_looks_for_plugins(&folders);
+    a_render_names_a_left_out_instrument_that_held_notes(&folders);
+    a_channel_state_is_held_to_its_plugin_folder_state_folder_and_loader_file(&folders, &song);
     std::fs::remove_dir_all(&folders.dir).unwrap();
 }
 
@@ -367,6 +371,7 @@ fn a_bundle_is_loaded_with_the_file_inside_it(folders: &Folders) {
 /// The folders each look for installed plugins was given.
 static LOOKED: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
 
+/// Only the user's own requests look for installed plugins: the folders each scan was given are recorded here.
 fn only_the_user_looks_for_plugins(folders: &Folders) {
     hosting::set_scanner(Box::new(|folders| LOOKED.lock().unwrap_or_else(PoisonError::into_inner).push(folders)));
     let looks = || std::mem::take(&mut *LOOKED.lock().unwrap_or_else(PoisonError::into_inner));
@@ -395,3 +400,120 @@ fn only_the_user_looks_for_plugins(folders: &Folders) {
         assert_eq!(looks(), [[inside]], "{command}");
     }
 }
+
+/// A render of an agent's project names the instrument it left out where that instrument held notes: the export is not
+/// silent about it, and the instrument is not loaded for it.
+fn a_render_names_a_left_out_instrument_that_held_notes(folders: &Folders) {
+    hosting::set_installed([&folders.near, &folders.far].into_iter().flat_map(|file| [found(file, true), found(file, false)]).collect());
+    let mut user = Session::default();
+    (0..4).for_each(|plugin| _ = run(&mut user, "plugin.addInstalled", json!({"plugin": plugin, "insert": 1})));
+    let row = Session::default().project.channels.len() + 1;
+    assert_eq!(Path::new(&user.project.channels[row].plugin.hosted.as_ref().unwrap().path), folders.far.as_path());
+    let instrument = user.project.channels[row].plugin.hosted.as_ref().unwrap().name.clone();
+    run(&mut user, "note.add", json!({"channel": row, "key": 60, "start": 0, "len": 96}));
+    let song = folders.read.join("noted.loopproj");
+    run(&mut user, "file.save", json!({"path": song}));
+    // The user's own loads are settled and drained first: the records are shared, and only the agent's count here.
+    _ = loads(&user, &folders.far);
+
+    let mut s = Session::default();
+    s.hold_to(folders.agent());
+    run(&mut s, "file.open", json!({"path": song}));
+    let out = run(&mut s, "file.export", json!({"path": folders.read.join("noted.wav"), "mode": "pattern"}));
+    // The warning for the channel names the instrument and says the channel is silent: an effect's warning does not.
+    let silent = |w: &str| w.contains(LEFT_OUT) && w.contains(&instrument) && w.contains("is silent in this render");
+    let named = out["warnings"].as_array().is_some_and(|warnings| warnings.iter().any(|w| w.as_str().is_some_and(silent)));
+    assert!(named, "the render names the instrument it left out: {out}");
+    assert_eq!(loads(&s, &folders.far), 0, "the left-out instrument is not loaded for the render");
+}
+
+/// A channel state is held to the plugin it names, the folder the state itself is in, and the loader file that is loaded.
+/// Each state here is in a folder the agent reads, so what refuses it is the plugin, not the state's own read. A relative
+/// plugin path names no folder; a plugin in a folder the agent cannot read is refused even from a state it can read; a
+/// bundle whose loader file is a link out of the read roots is refused; and a state that names an installed copy adopts it.
+fn a_channel_state_is_held_to_its_plugin_folder_state_folder_and_loader_file(folders: &Folders, song: &Value) {
+    let (read, near, far) = (&folders.read, &folders.near, &folders.far);
+    let extra = folders.dir.join("extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    // The saved far state, with its plugin path (and identity) replaced, written to `target`.
+    let write_state = |target: PathBuf, path: Value, uid: Option<Value>| {
+        let mut state: Value = serde_json::from_slice(&std::fs::read(read.join("far.loopchan")).unwrap()).unwrap();
+        state["plugin"]["hosted"]["path"] = path;
+        if let Some(uid) = uid {
+            state["plugin"]["hosted"]["uid"] = uid;
+        }
+        std::fs::write(&target, state.to_string()).unwrap();
+        target
+    };
+    // The copy of the near plugin that the song holds: its identity is what a state for it names.
+    let near_uid = {
+        let mut probe = Session::default();
+        run(&mut probe, "file.open", song.clone());
+        // The probe's own loads finish before it goes, and are drained, so none of them counts in a later check.
+        settle(&probe);
+        drop(LOADED.lock().unwrap_or_else(PoisonError::into_inner).drain(..));
+        probe.project.hosted().find(|hosted| Path::new(&hosted.path) == near).map(|hosted| json!(hosted.uid)).unwrap()
+    };
+
+    // A relative plugin path names no folder, whichever way it is spelled (a bare name, `./`, `../`, or a folder relative to
+    // the project directory): refused under grants, and the channel is kept each time.
+    for spelling in ["far.clap", "./far.clap", "../far/far.clap", "far/far.clap"] {
+        let relative = write_state(read.join("relative.loopchan"), json!(spelling), None);
+        let mut s = Session::default();
+        s.path = Some(read.join("song.loopproj").to_str().unwrap().to_owned());
+        s.hold_to(folders.agent());
+        let before = s.project.clone();
+        let refused = s.execute("channel.loadState", &json!({"channel": 0, "path": &relative}));
+        assert!(refused.unwrap_err().to_string().contains("outside the read root"), "a relative plugin path {spelling} is refused");
+        assert!(s.project == before, "the channel is kept for {spelling}");
+        assert_eq!(loads(&s, Path::new(spelling)), 0, "{spelling} is not loaded");
+    }
+
+    // A state in a folder of its own names the plugin in the read root. With only the state's folder granted, the plugin is
+    // refused; with both granted, it loads, and the channel adopts the copy's identity.
+    let from_extra = write_state(extra.join("near.loopchan"), json!(near), Some(near_uid.clone()));
+    let mut s = Session::default();
+    s.hold_to(Some(Roots::new(std::slice::from_ref(&extra), std::slice::from_ref(&extra)).unwrap()));
+    let refused = s.execute("channel.loadState", &json!({"channel": 0, "path": &from_extra}));
+    assert!(refused.unwrap_err().to_string().contains("outside the read root"), "the state's folder does not grant its plugin");
+    assert_eq!(loads(&s, near), 0, "the near plugin is not loaded from an unreadable folder");
+    let both = [read.clone(), extra.clone()];
+    let mut s = Session::default();
+    s.hold_to(Some(Roots::new(&both, &both).unwrap()));
+    run(&mut s, "channel.loadState", json!({"channel": 0, "path": &from_extra}));
+    assert!(loads(&s, near) > 0, "the plugin in a granted folder loads from a state in another granted folder");
+    // A loaded channel plays a copy of its own: the state's uid is dropped and the project gives it a new one (see
+    // `prune`), while the plugin it names is the one in the granted folder.
+    let adopted = s.project.channels[0].plugin.hosted.as_ref().unwrap();
+    assert!(Path::new(&adopted.path) == near && adopted.uid != 0, "the channel plays the plugin in the granted folder as a copy with a uid of its own");
+
+    // A bundle whose loader file is a link out of the read roots is refused.
+    a_bundle_whose_loader_file_is_a_link_out_of_the_roots_is_refused(folders, far);
+}
+
+/// A bundle whose loader file is a link out of the read roots: the file that loads is the one checked, so it is refused.
+#[cfg(unix)]
+fn a_bundle_whose_loader_file_is_a_link_out_of_the_roots_is_refused(folders: &Folders, far: &Path) {
+    let bundle = folders.read.join("held-bundle.clap");
+    std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+    std::os::unix::fs::symlink(far, bundle.join("Contents").join("code")).unwrap();
+    let state = folders.read.join("bundle.loopchan");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(folders.read.join("far.loopchan")).unwrap()).unwrap();
+    saved["plugin"]["hosted"]["path"] = json!(&bundle);
+    std::fs::write(&state, saved.to_string()).unwrap();
+    let mut s = Session::default();
+    s.hold_to(folders.agent());
+    let before = s.project.clone();
+    let refused = s.execute("channel.loadState", &json!({"channel": 0, "path": &state}));
+    assert!(refused.unwrap_err().to_string().contains("outside the read root"), "a bundle whose loader is a link out of the roots is refused");
+    assert!(s.project == before, "the channel is kept");
+    // `loads` clears the records it reads, so both paths are counted from one read of them.
+    settle(&s);
+    let loaded = std::mem::take(&mut *LOADED.lock().unwrap_or_else(PoisonError::into_inner));
+    let count = |path: &Path| loaded.iter().filter(|loaded| Path::new(loaded) == path).count();
+    assert_eq!((count(&bundle), count(far)), (0, 0), "neither the bundle nor its link's target is loaded");
+}
+
+/// Without links to a loader file there is nothing to check on this platform.
+#[cfg(not(unix))]
+fn a_bundle_whose_loader_file_is_a_link_out_of_the_roots_is_refused(_folders: &Folders, _far: &Path) {}

@@ -149,6 +149,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A channel state loaded into a channel keeps the keyboard it receives notes from.
     #[test]
     fn a_channel_state_leaves_the_keyboard_binding_where_it_is() {
         let dir = std::env::temp_dir().join(format!("loopcraft-chanstate-input-{}", std::process::id()));
@@ -174,6 +175,38 @@ mod tests {
         run(&mut s, "channel.loadState", json!({"channel": 1, "path": old.to_str().unwrap()}));
         run(&mut s, "channel.loadState", json!({"channel": 2, "path": old.to_str().unwrap()}));
         assert_eq!((&s.project.channels[1].input, &s.project.channels[2].input), (&None, &pads));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A state kept in a folder of its own, loaded into a project given by a relative path, gives its installed copy a new uid.
+    #[test]
+    fn a_channel_state_kept_in_its_own_folder_gives_the_installed_copy_it_loads_a_uid_of_its_own() {
+        use loopcraft_project::{Format, Hosted, Plugin};
+        let dir = std::env::temp_dir().join(format!("loopcraft-chanstate-uid-{}", std::process::id()));
+        let states = dir.join("states");
+        std::fs::create_dir_all(&states).unwrap();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        // The state, kept in a folder of its own, names an installed instrument whose loaded copy had a uid of the process's own.
+        let state_uid = crate::new_uid();
+        let installed = Hosted {
+            format: Format::Clap,
+            path: dir.join("far.clap").to_str().unwrap().into(),
+            id: "far".into(),
+            name: "Far".into(),
+            uid: state_uid,
+            ..Hosted::default()
+        };
+        let source = Channel { plugin: Plugin::of_hosted(installed, true), ..Channel::default() };
+        let state = states.join("far.loopchan");
+        std::fs::write(&state, serde_json::to_vec(&source).unwrap()).unwrap();
+        // The project is given as a relative path, so the folder of the project is not the folder of the state.
+        let mut s = Session { path: Some("song.loopproj".into()), ..Session::default() };
+        run(&mut s, "channel.add", json!({"kind": "pluck"}));
+        let i = s.channel;
+        run(&mut s, "channel.loadState", json!({"channel": i, "path": state.to_str().unwrap()}));
+        let hosted = s.project.channels[i].plugin.hosted.as_deref().unwrap();
+        assert!(hosted.uid != 0 && hosted.uid != state_uid, "the loaded copy has a uid of its own, not the state's ({})", hosted.uid);
+        assert!(s.project.uids_given(), "every installed copy in the project has a uid of its own");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

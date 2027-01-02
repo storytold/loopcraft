@@ -1821,6 +1821,7 @@ pub(crate) fn import_midi(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(done)
 }
 
+/// Imports the MIDI file at `path` as the options say: into a new project, into the open one, or into a pattern.
 fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
     let (mut smf, order) = load_in_order(s, path)?;
     let name = stem(path);
@@ -1852,12 +1853,25 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
     }
     let merged = parts.iter_mut().map(|part| part.settle(&feeds)).sum();
     r.lost("controller changes of MIDI channels merged into a channel that follows another's", merged);
+    // A new project replaces the open one, which a take or a script may refuse: that comes before the font is read or kept.
+    if o.mode == Mode::NewProject {
+        s.may_replace()?;
+    }
+    // The bank as it was before the font is read: a font the import reads and caches is dropped again if the replacement refuses.
+    let bank_before = s.bank.clone();
     let font = font(s, &o.soundfont)?;
     let file = Source { smf: &smf, name: &name, font: font.as_deref() };
     let made = if o.mode == Mode::NewProject {
         let mut project = Project { channels: Vec::new(), patterns: Vec::new(), title: name.clone(), ..prefs::new_project() };
         let made = place(&mut project, (parts, &feeds), &file, o, true, &mut r);
-        r.warnings.extend(s.replace_project(project, None)?);
+        let warnings = match s.replace_project(project, None) {
+            Ok(warnings) => warnings,
+            Err(e) => {
+                s.bank = bank_before;
+                return Err(e);
+            }
+        };
+        r.warnings.extend(warnings);
         // The file is a song: it plays as one.
         s.song_mode = true;
         made

@@ -54,6 +54,7 @@ fn kept(project: &Project) -> Option<Vec<u8>> {
     project.hosted().next().map(Hosted::state_bytes)
 }
 
+/// The template and the package keep an installed plugin state as a save does.
 #[test]
 fn the_template_and_the_package_keep_an_installed_plugins_state_as_save_does() {
     let root = std::env::temp_dir().join(format!("loopcraft-template-plugin-state-{}", std::process::id()));
@@ -61,7 +62,16 @@ fn the_template_and_the_package_keep_an_installed_plugins_state_as_save_does() {
     hosted::set_loader(Box::new(Loads));
 
     let mut project = Project::default();
-    project.channels[0].plugin = Plugin::of_hosted(Hosted { id: "synth".into(), name: "Synth".into(), uid: 7, ..Hosted::default() }, true);
+    project.channels[0].plugin = Plugin::of_hosted(
+        Hosted {
+            path: std::env::temp_dir().join("synth.clap").to_string_lossy().into_owned(),
+            id: "synth".into(),
+            name: "Synth".into(),
+            uid: 7,
+            ..Hosted::default()
+        },
+        true,
+    );
     let mut s = Session::new(project);
     s.execute("channel.select", &json!({"channel": 0})).unwrap();
     let uid = s.project.hosted().next().map_or(0, |h| h.uid);

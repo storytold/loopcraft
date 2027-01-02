@@ -99,8 +99,10 @@ fn writers(outside: &Path) -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// Commands that write files write only inside the write roots an agent holds.
 #[test]
 fn commands_write_only_in_the_write_roots() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let (inside, outside) = (dir.join("inside"), dir.join("outside"));
     for (command, params) in writers(&outside) {
@@ -167,6 +169,7 @@ fn naming(path: &Path) -> Value {
 /// One that writes with parameters as these has to have a row in [`writers`].
 #[test]
 fn every_command_that_writes_is_held_to_the_write_roots() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let (inside, outside) = (dir.join("inside"), dir.join("outside"));
     let ways = [json!({}), naming(&outside.join("new")), naming(&outside.join("song.zip")), json!({"kind": "sampler", "name": "Mine"})];
@@ -188,6 +191,7 @@ fn every_command_that_writes_is_held_to_the_write_roots() {
 /// Whose session it is, and whatever folders are granted.
 #[test]
 fn no_command_writes_over_a_recovery_copy() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     for (name, kept) in [("autosave-0123456789abcdef0123456789abcdef.loopproj", true), ("autosave.loopproj", true), ("song.loopproj", false)] {
         for held in [true, false] {
@@ -206,6 +210,7 @@ fn no_command_writes_over_a_recovery_copy() {
 /// Each reads a file it is given, or one it finds by a name.
 #[test]
 fn commands_read_only_in_the_read_roots() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let (inside, outside) = (dir.join("inside"), dir.join("outside"));
     let at = |name: &str| json!({"path": outside.join(name)});
@@ -282,6 +287,7 @@ enum Opened {
 /// go into what a command writes, from the agent's folders only, also where the user has them open.
 #[test]
 fn files_that_a_project_names_are_held_to_the_grants() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let [read, write, other] = ["read", "write", "other"].map(|name| dir.join(name));
     // What an agent's edits and takes are, in its write root, it may use while they are loaded.
@@ -339,6 +345,7 @@ fn files_that_a_project_names_are_held_to_the_grants() {
 /// Left in the project, a file that was not read for the agent would be by what loads files next.
 #[test]
 fn a_command_puts_no_file_from_outside_the_read_root_in_the_project() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let [read, other] = ["read", "other"].map(|name| dir.join(name));
     for folder in [&read, &other] {
@@ -402,6 +409,7 @@ fn a_command_puts_no_file_from_outside_the_read_root_in_the_project() {
 /// that opened another: each plays what it did.
 #[test]
 fn a_project_that_comes_back_plays_the_files_it_did() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let [read, other] = ["read", "other"].map(|name| dir.join(name));
     for folder in [&read, &other] {
@@ -440,6 +448,7 @@ fn a_project_that_comes_back_plays_the_files_it_did() {
 /// What an agent may not read is exported as it was loaded: what is in the file by now is not its to see.
 #[test]
 fn an_export_reads_no_file_from_outside_the_read_root() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let [read, write, out] = ["read", "write", "write/out"].map(|name| dir.join(name));
     let level = |wav: Vec<u8>| loopcraft_audiofile::decode(wav, Some("wav")).unwrap().channels[0][0];
@@ -478,6 +487,7 @@ fn an_export_reads_no_file_from_outside_the_read_root() {
 /// user's next project, nor where the user names it.
 #[test]
 fn a_file_left_out_for_an_agent_loads_where_the_user_names_it() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let [read, other] = ["read", "other"].map(|name| dir.join(name));
     [&read, &other].into_iter().for_each(|folder| std::fs::create_dir_all(folder).unwrap());
@@ -547,6 +557,7 @@ fn a_file_left_out_for_an_agent_loads_where_the_user_names_it() {
 /// The temporary file of what is written is beside it: for a write root itself, outside of it.
 #[test]
 fn a_file_is_not_written_where_a_folder_is() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let inside = dir.join("inside.loopproj");
     std::fs::create_dir_all(&inside).unwrap();
@@ -564,6 +575,7 @@ fn a_file_is_not_written_where_a_folder_is() {
 /// What is at a path is looked up only once the path is granted: it can be another computer's.
 #[test]
 fn a_path_outside_the_roots_is_refused_whatever_is_there() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let (inside, outside) = (dir.join("inside"), dir.join("outside"));
     for folder in [&inside, &outside] {
@@ -594,6 +606,7 @@ fn a_path_outside_the_roots_is_refused_whatever_is_there() {
 #[cfg(unix)]
 #[test]
 fn a_link_out_of_the_read_root_is_left_out_of_what_a_command_finds() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let (inside, outside) = (dir.join("inside"), dir.join("outside"));
     for folder in [&inside, &outside.join("deeper")] {
@@ -642,6 +655,7 @@ fn a_link_out_of_the_read_root_is_left_out_of_what_a_command_finds() {
 /// be allowed to read: then nothing tells it what is there, or whether what it names is.
 #[test]
 fn what_the_user_keeps_is_listed_only_from_the_read_root() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let inside = dir.join("inside");
     let named = |list: &Value| list.as_array().unwrap().iter().any(|entry| entry == "Mine" || entry["name"] == "Mine");
@@ -696,6 +710,7 @@ fn what_the_user_keeps_is_listed_only_from_the_read_root() {
 /// other folders of the user's is looked into for that.
 #[test]
 fn a_preset_is_looked_for_in_the_folder_of_its_plugin_alone() {
+    crate::scope::isolate();
     let presets = autosave::data_dir().unwrap().join("presets");
     let mut user = Session::default();
     run(&mut user, "channel.add", json!({"kind": "pluck"}));
@@ -733,6 +748,7 @@ fn a_preset_is_looked_for_in_the_folder_of_its_plugin_alone() {
 #[cfg(unix)]
 #[test]
 fn what_the_user_keeps_behind_a_link_is_not_listed() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let (data, outside) = (dir.join("inside"), dir.join("outside"));
     autosave::set_data_dir(data.clone());
@@ -790,6 +806,7 @@ fn what_the_user_keeps_behind_a_link_is_not_listed() {
 /// and a save makes and removes backups.
 #[test]
 fn only_the_user_chooses_what_the_next_start_opens_and_where_backups_go() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let (inside, outside) = (dir.join("inside"), dir.join("outside"));
     let grants = || Roots::new(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap();
@@ -851,6 +868,7 @@ fn only_the_user_chooses_what_the_next_start_opens_and_where_backups_go() {
 /// read, or have another read, in a folder of its own.
 #[test]
 fn a_backup_shows_an_agent_no_file_that_it_may_not_read() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let [read, write, shared, apart] = ["read", "write", "shared", "apart"].map(|name| dir.join(name));
     let grants = || Roots::new(&[read.clone(), shared.clone()], &[write.clone(), shared.clone()]).unwrap();
@@ -890,6 +908,7 @@ fn a_backup_shows_an_agent_no_file_that_it_may_not_read() {
 /// An earlier bridge names no write roots: what it runs with `engine.executeWithin` writes nothing.
 #[test]
 fn a_request_of_an_earlier_bridge_writes_nothing() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let inside = dir.join("inside");
     std::fs::create_dir_all(&inside).unwrap();
@@ -906,6 +925,7 @@ fn a_request_of_an_earlier_bridge_writes_nothing() {
 /// The audio editor too is as it was when a command is refused, or fails for a folder it cannot make.
 #[test]
 fn a_command_that_fails_leaves_the_audio_editor_as_it_was() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let (inside, outside) = (dir.join("inside"), dir.join("outside"));
     let commands = [
@@ -945,6 +965,7 @@ fn a_command_that_fails_leaves_the_audio_editor_as_it_was() {
 /// A render under way is held to what it was started under, whatever is in force when it ends.
 #[test]
 fn a_background_render_keeps_its_write_roots() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let (inside, outside) = (dir.join("inside"), dir.join("outside"));
     for held in [true, false] {
@@ -969,6 +990,7 @@ fn a_background_render_keeps_its_write_roots() {
 /// A take is held as what had it recorded was, though it begins later. Once begun it is kept.
 #[test]
 fn a_take_is_held_to_the_write_roots_it_was_asked_for_under() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let inside = dir.join("inside");
     std::fs::create_dir_all(&inside).unwrap();
@@ -1013,6 +1035,7 @@ fn a_take_is_held_to_the_write_roots_it_was_asked_for_under() {
 /// Another project is open by the time it ends.
 #[test]
 fn a_take_that_was_begun_is_kept_in_the_write_roots() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let (inside, outside) = (dir.join("inside"), dir.join("outside"));
     for held in [true, false] {
@@ -1041,6 +1064,7 @@ fn a_take_that_was_begun_is_kept_in_the_write_roots() {
 #[cfg(unix)]
 #[test]
 fn no_file_is_written_through_a_link() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let (inside, outside) = (dir.join("inside"), dir.join("outside"));
     let samples = inside.join("samples");
@@ -1083,6 +1107,7 @@ fn no_file_is_written_through_a_link() {
 #[cfg(unix)]
 #[test]
 fn a_new_version_takes_the_next_free_number() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let inside = dir.join("inside");
     std::fs::create_dir_all(&inside).unwrap();
@@ -1102,6 +1127,7 @@ fn a_new_version_takes_the_next_free_number() {
 #[cfg(unix)]
 #[test]
 fn a_kit_from_a_folder_leaves_out_links_that_lead_out_of_the_read_root() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     let [read, other] = ["read", "other"].map(|name| dir.join(name));
     for folder in [&read, &other] {
@@ -1122,6 +1148,7 @@ fn a_kit_from_a_folder_leaves_out_links_that_lead_out_of_the_read_root() {
 #[cfg(unix)]
 #[test]
 fn the_file_manager_shows_only_what_is_in_a_folder_in_the_read_root() {
+    crate::scope::isolate();
     let dir = autosave::data_dir().unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     let dir = dir.canonicalize().unwrap();
@@ -1153,4 +1180,626 @@ fn the_file_manager_shows_only_what_is_in_a_folder_in_the_read_root() {
         assert!(why.contains("outside the read root"), "{path}: {why}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A project outside the read folders gets no backup while the backup folder is inside the folders, and the warning names
+/// the save-as remedy and does not send the agent to the backup folder.
+#[test]
+fn a_project_outside_the_read_folders_gets_no_backup_without_a_backup_folder_remedy() {
+    crate::scope::isolate();
+    let dir = std::env::temp_dir().join(format!("loopcraft-backup-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (grant, elsewhere) = (dir.join("grant"), dir.join("elsewhere"));
+    std::fs::create_dir_all(&grant).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let existing = elsewhere.join("song.loopproj");
+    std::fs::write(&existing, b"{}").unwrap();
+    run(&mut Session::default(), "options.set", json!({"backup_folder": grant.to_str().unwrap(), "backups_keep": 5}));
+    let roots = Roots::required(std::slice::from_ref(&grant), &[grant.clone(), elsewhere.clone()]).unwrap();
+    let mut s = Session::default();
+    s.hold_to(Some(roots));
+    let saved = run(&mut s, "file.save", json!({"path": existing.to_str().unwrap()}));
+    let warning = saved["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("outside the read roots") && warning.contains("save under a new name"), "{saved}");
+    assert!(!warning.contains("backup_folder") && !warning.contains("options.set"), "{saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// While the desktop has a take open, a confined session may not replace its project: the take would be committed to
+/// another one. The refusal comes before anything changes, and ends with the take.
+#[test]
+fn a_confined_session_keeps_its_project_while_a_take_is_open() {
+    crate::scope::isolate();
+    let dir = std::env::temp_dir().join(format!("loopcraft-take-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let grant = dir.join("grant");
+    std::fs::create_dir_all(&grant).unwrap();
+    let roots = Roots::required(std::slice::from_ref(&grant), std::slice::from_ref(&grant)).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "mixer.set", json!({"insert": 1, "name": "Kept"}));
+    s.hold_to(Some(roots));
+    s.set_take_open(true);
+    let before = s.project.clone();
+    let refused = s.execute("file.new", &json!({})).unwrap_err();
+    assert!(format!("{refused:?}").contains("take is open"), "{refused:?}");
+    assert!(*s.project == *before, "the project is kept");
+    s.set_take_open(false);
+    s.execute("file.new", &json!({})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A marker arm of Record with audio off keeps the folders of the command that started playback. Audio enabled later,
+/// even by a command that is not confined, still has its take held to those folders.
+#[test]
+fn a_take_that_audio_starts_after_a_marker_arm_is_held_to_the_folders_that_armed_it() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let mut s = Session { path: Some(outside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(None);
+    s.record_at_marker().unwrap();
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    let refused = s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
+    assert!(refused, "the take is held to the folders that armed it");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A confined command that changes what playback reaches narrows the folders a take may use: a take that a later command
+/// lets begin is held to what both commands cover, so a second command cannot widen it.
+#[test]
+fn a_confined_command_that_changes_what_playback_reaches_narrows_the_take() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.mode", json!({"mode": "song"}));
+    // The wider folders begin the take; the take keeps only what the narrowing left.
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    s.hold_to(None);
+    // The record marker arms the take that the song plays into; the take keeps the narrowed folders.
+    s.record_at_marker().unwrap();
+    let refused = s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
+    assert!(refused, "the take is held to what both commands covered");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The audio block plays the song across a real stop marker: it stops the song there, and that stop is not a command's, so
+/// the take a confined command narrowed keeps exactly its folders through it, and a later confined command narrows nothing
+/// further.
+#[test]
+fn a_block_stop_at_a_stop_marker_leaves_the_take_as_the_command_made_it() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    // The song has a length past the stop marker, or it would end before reaching it.
+    run(&mut s, "marker.add", json!({"tick": 1920, "kind": "end"}));
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "stop"}));
+    run(&mut s, "transport.mode", json!({"mode": "song"}));
+    // Playback begins under both folders; a seek under `other` narrows the take to the folders both cover.
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 0}));
+    s.hold_to(None);
+    let narrowed = s.take_grants.as_ref().map(|held| held.write().to_vec());
+    // Roots hold canonical paths (a temporary folder may be reached through a link, or a `\\?\` prefix on Windows).
+    let other = std::fs::canonicalize(&other).unwrap();
+    assert!(narrowed.as_ref().is_some_and(|held| !held.is_empty() && held.iter().all(|p| p.starts_with(&other))), "{narrowed:?}");
+    // The audio block plays on to the stop marker, stops there, and no command made that stop.
+    let mut block = [0.0f32; 2 * 333];
+    let mut blocks = 0;
+    while s.with_renderer(|r| r.playing) && blocks < 4000 {
+        s.with_renderer(|r| r.render(&mut block));
+        blocks += 1;
+    }
+    assert!(!s.with_renderer(|r| r.playing), "the stop marker stopped the song");
+    assert_eq!(s.with_renderer(|r| r.pos_ticks()), 0.0, "the stop rewinds to the start");
+    assert_eq!(s.take_grants.as_ref().map(|held| held.write().to_vec()), narrowed, "the block's stop narrows no take");
+    // A confined command after the stop narrows nothing further: the take keeps what it had.
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 0}));
+    s.hold_to(None);
+    assert_eq!(s.take_grants.as_ref().map(|held| held.write().to_vec()), narrowed, "a later command narrows nothing more");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A confined change of the jump quantization while the song plays narrows the take: the quantization sets the line a jump
+/// marker lands on, so the desktop command that begins the take is held to the folders the change was made under.
+#[test]
+fn a_confined_jump_quantization_change_narrows_the_take() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "playlist.quantizeJumps", json!({"value": "bar"}));
+    s.hold_to(None);
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    s.record_at_marker().unwrap();
+    let refused = s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
+    assert!(refused, "the quantization change held the take to the other folders");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A take narrowed by a confined seek survives a pause and a desktop resume: the pause ends nothing, and the desktop command
+/// that restarts playback keeps the narrowed folders until Record is disarmed.
+#[test]
+fn a_take_narrowed_by_a_seek_survives_a_pause_and_a_desktop_resume() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 1600}));
+    s.hold_to(None);
+    s.with_renderer(|r| r.pause());
+    run(&mut s, "transport.play", json!({}));
+    s.record_at_marker().unwrap();
+    let refused = s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
+    assert!(refused, "the seek's narrowed folders still hold the take after a pause and a resume");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The engine's own pause is Stop (`transport.stop`), not the renderer's pause call: a plain stop with Record still armed
+/// keeps the narrowed folders of a confined seek, and a later play does too.
+#[test]
+fn a_take_narrowed_by_a_seek_survives_a_plain_stop_and_a_play() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 1600}));
+    s.hold_to(None);
+    // Record is armed when the plain stop comes: the take it will make keeps the seek's folders through the stop.
+    s.live.armed = true;
+    run(&mut s, "transport.stop", json!({}));
+    run(&mut s, "transport.play", json!({}));
+    s.record_at_marker().unwrap();
+    let refused = s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
+    assert!(refused, "the seek's narrowed folders still hold the take after a plain stop and a play");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Record disarmed while playback still runs keeps the folders a confined seek narrowed the takes to: playback can reach a
+/// Record marker that arms Record again and starts a take. A stop with Record off lets the folders go.
+#[test]
+fn a_disarm_while_playback_runs_keeps_the_folders_the_takes_are_held_to() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 1600}));
+    s.hold_to(None);
+    let held = |s: &Session| s.recording_grants().map(|grants| grants.write().to_vec());
+    let narrowed = held(&s);
+    assert!(narrowed.as_ref().is_some_and(|write| !write.is_empty()), "the seek narrowed the takes: {narrowed:?}");
+    run(&mut s, "transport.record", json!({"on": true}));
+    run(&mut s, "transport.record", json!({"on": false}));
+    assert!(s.with_renderer(|r| r.playing), "playback still runs");
+    assert_eq!(held(&s), narrowed, "disarmed while playback runs, the takes stay held to the seek's folders");
+    run(&mut s, "transport.stop", json!({}));
+    assert!(held(&s).is_none(), "a stop with Record off lets the takes go");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A project that replaces the one a take was narrowed in starts its takes free of the old folders: a confined seek had
+/// narrowed the take to its folder, and the replacement clears that.
+#[test]
+fn a_replaced_project_starts_its_takes_free_of_the_old_folders() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let inside = dir.join("inside");
+    std::fs::create_dir_all(&inside).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    s.hold_to(Some(Roots::new(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 0}));
+    s.hold_to(None);
+    assert!(s.take_grants.is_some(), "the confined seek narrowed the take");
+    run(&mut s, "file.new", json!({}));
+    assert!(s.take_grants.is_none(), "the new project's takes are not held to the old folders");
+}
+
+/// A desktop take's flag is a hold on the project while the take is open or Record is armed. Clearing the flag while
+/// Record stays armed keeps the hold and the take's folders; a disarmed take whose flag is still set keeps the hold
+/// until it is committed. (Pins the answers to the take-flag findings: see the gate notes.)
+#[test]
+fn the_take_flag_holds_the_project_until_the_take_ends_and_keeps_its_folders_while_armed() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let roots = Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+    let mut s = Session::default();
+    s.hold_to(Some(roots.clone()));
+    s.take_grants = Some(roots.clone());
+    s.live.armed = true;
+    s.set_take_open(true);
+    assert!(s.may_replace().is_err(), "an open take holds the project");
+    s.set_take_open(false);
+    assert!(s.may_replace().is_err(), "the armed Record still holds the project");
+    assert_eq!(s.take_grants.as_ref().map(|held| held.write().to_vec()), Some(roots.write().to_vec()), "the take keeps its folders while armed");
+    s.live.armed = false;
+    s.set_take_open(true);
+    assert!(s.may_replace().is_err(), "a disarmed take still holds the project until it is committed");
+    s.set_take_open(false);
+    assert!(s.may_replace().is_ok(), "once the take is over the project may be replaced");
+}
+
+/// A folder granted as a real folder that has since become a link is refused by a narrowing, not followed to where the
+/// link points: the take gets nothing rather than a folder it was never granted.
+#[cfg(unix)]
+#[test]
+fn a_narrowing_refuses_a_granted_folder_that_became_a_link() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, sub, outside) = (dir.join("inside"), dir.join("inside").join("sub"), dir.join("outside"));
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let held = Roots::new(std::slice::from_ref(&sub), std::slice::from_ref(&sub)).unwrap();
+    let granted = Roots::new(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap();
+    std::fs::remove_dir(&sub).unwrap();
+    std::os::unix::fs::symlink(&outside, &sub).unwrap();
+    assert!(crate::narrowed(Some(&held), &granted).is_err(), "the link is not followed to the folder it points to");
+}
+
+/// Playback that a jump moves on, with no command, leaves the playhead past the jump. That is playback's own move, not a
+/// command's: an unrelated confined command that runs after it does not narrow the take.
+/// The loop is the one loop marker's: a song loops from the marker before its loop marker to it, so the jump's landing at
+/// tick 600 lies inside it. (With a loop end before the landing, playback would wrap back before it.)
+#[test]
+fn a_loop_the_block_moved_the_playhead_into_does_not_narrow_a_take() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 1920, "kind": "end"}));
+    run(&mut s, "marker.add", json!({"tick": 100, "kind": "jump", "to": 600}));
+    run(&mut s, "marker.add", json!({"tick": 1440, "kind": "loop"}));
+    run(&mut s, "transport.mode", json!({"mode": "song"}));
+    // A confined seek under `other` narrows the take to the folders both cover.
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 0}));
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(None);
+    // The block plays past the jump at tick 100 and on to tick 600. No command asks for it.
+    let mut block = [0.0f32; 2 * 333];
+    s.with_renderer(|r| {
+        let mut blocks = 0;
+        while r.playing && r.pos_ticks() < 600.0 && blocks < 4000 {
+            r.render(&mut block);
+            blocks += 1;
+        }
+    });
+    assert!(s.with_renderer(|r| r.pos_ticks()) >= 600.0, "playback passed the jump");
+    let before = s.take_grants.as_ref().map(|held| held.write().to_vec());
+    assert!(before.as_ref().is_some_and(|held| !held.is_empty()), "{before:?}");
+    // An unrelated confined command under no folders at all: if it narrowed the take, the take would hold nothing.
+    s.hold_to(Some(Roots::default()));
+    run(&mut s, "mixer.set", json!({"insert": 1, "name": "Kept"}));
+    s.hold_to(None);
+    let after = s.take_grants.as_ref().map(|held| held.write().to_vec());
+    assert_eq!(after, before, "a command that changes nothing playback reaches does not narrow the take");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A take is committed under the folders it began under, narrowed by any command that narrowed the takes while it was
+/// open. Disarming Record does not lift that narrowing while the take is open, and ending the take does.
+#[test]
+fn a_take_commits_under_the_narrowing_made_while_it_was_open() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let wide = Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+    let mut s = Session { take_grants: Some(wide.clone()), ..Session::default() };
+    s.live.armed = true;
+    s.set_take_open(true);
+    // A confined command narrows the take while it is open, and Record is then disarmed.
+    s.take_grants = Some(Roots::default());
+    s.live.armed = false;
+    assert!(s.take_held_to(Some(&wide)).is_some_and(|held| held.write().is_empty()), "the commit keeps the narrowing");
+    // With no narrowing, the take commits under the folders it began under.
+    s.take_grants = Some(wide.clone());
+    assert!(s.take_held_to(Some(&wide)).is_some_and(|held| !held.write().is_empty()), "the commit keeps what it began with");
+    // Once the take is over, the folders go with it.
+    s.set_take_open(false);
+    assert!(s.take_grants.is_none(), "the folders go with the take once it is over");
+    assert!(s.take_held_to(Some(&wide)).is_some_and(|held| !held.write().is_empty()), "a later take begins under its own folders");
+}
+
+/// A take begun after playback stopped is held to the folders its playback narrowed it to, not to the folders the session
+/// holds at that moment.
+#[test]
+fn a_take_begun_after_playback_stopped_keeps_the_folders_it_was_held_to() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let inside = dir.join("begun-after-stop");
+    std::fs::create_dir_all(&inside).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    s.take_grants = Some(Roots::default());
+    assert!(s.take_file().is_err(), "a take begun now is held to the folders it was narrowed to");
+    s.take_grants = None;
+    assert!(s.take_file().is_ok(), "with nothing narrowed, the session's own folders hold it");
+    let _ = std::fs::remove_dir_all(&inside);
+}
+
+/// A marker edit made while paused narrows the takes too: playback resumes from where the markers put it.
+#[test]
+fn a_paused_loop_edit_narrows_the_takes_too() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let other = dir.join("paused-loop-other");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session::default();
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.loop", json!({"start": 384, "end": 768}));
+    s.hold_to(None);
+    assert!(s.take_grants.is_some(), "a paused loop edit narrows the takes");
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+/// A library search that arrives through `engine.actWithin` (the bridge's and the headless MCP's route for a confined
+/// `engine.execute`) lists only the entries inside the read roots, as the held session's search does.
+#[test]
+fn a_library_search_through_act_within_lists_only_the_read_roots() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("aw-inside"), dir.join("aw-outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(inside.join("near.wav"), b"").unwrap();
+    std::fs::write(outside.join("far.wav"), b"").unwrap();
+    let mut s = Session::default();
+    run(&mut s, "browser.addFolder", json!({"path": inside}));
+    run(&mut s, "browser.addFolder", json!({"path": outside}));
+    let request = json!({
+        "command": "browser.search",
+        "params": {"query": ".wav"},
+        "read_roots": [inside.to_str().unwrap()],
+        "write_roots": [inside.to_str().unwrap()],
+    });
+    let reply = s.control("engine.actWithin", &request).unwrap().unwrap();
+    let mut names: Vec<_> = reply["matches"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_owned()).collect();
+    names.sort();
+    assert_eq!(names, vec!["near.wav"], "the outside entry is not listed");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An explicit Stop while playback is already stopped releases the folders a paused confined command retained.
+#[test]
+fn a_stop_while_already_stopped_releases_the_takes_a_paused_edit_retained() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let other = dir.join("paused-stop-other");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session::default();
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.loop", json!({"start": 384, "end": 768}));
+    s.hold_to(None);
+    assert!(s.take_grants.is_some(), "a paused loop edit narrows the takes");
+    run(&mut s, "transport.stop", json!({}));
+    assert!(s.take_grants.is_none(), "an explicit stop while stopped lets the takes go");
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+/// A Stop that lands after the desktop took its frame snapshot and before capture starts keeps the take held to the folders
+/// its play was given: the capture is refused outside them, and nothing is written there.
+#[test]
+fn a_stop_between_the_frame_snapshot_and_capture_keeps_the_take_in_its_folders() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("snapshot-inside"), dir.join("snapshot-outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let mut s = Session { path: Some(outside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap()));
+    run(&mut s, "transport.record", json!({"on": true, "play": false}));
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    run(&mut s, "transport.play", json!({}));
+    // The desktop's frame: its snapshot is taken, then an unconfined Stop runs, then capture starts.
+    s.hold_to(None);
+    run(&mut s, "transport.stop", json!({}));
+    assert!(s.take_grants.is_some(), "a Stop while Record is armed keeps the take's folders");
+    assert!(s.take_file().is_err_and(|e| e.to_string().contains("outside the write root")), "the capture is refused outside them");
+    assert!(!outside.join("recordings").exists(), "nothing is written there");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Jump, Stop, Pause and Record, in the order a user makes them. The app has no command apart from Stop to pause, so Pause is
+/// a Stop here. The confined Play and Jump hold the take to its folders, and an unconfined arm of Record does not widen them.
+#[test]
+fn a_jump_stop_pause_and_record_sequence_keeps_the_take_in_the_confined_folders() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("sequence-inside"), dir.join("sequence-outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let mut s = Session { path: Some(outside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap()));
+    run(&mut s, "transport.record", json!({"on": true, "play": false}));
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    run(&mut s, "transport.play", json!({}));
+    run(&mut s, "transport.toMarker", json!({"delta": 1}));
+    s.hold_to(None);
+    run(&mut s, "transport.stop", json!({}));
+    assert!(s.take_grants.is_some(), "Stop with Record armed keeps the folders of the confined play and jump");
+    run(&mut s, "transport.record", json!({"on": true, "play": false}));
+    assert!(s.take_grants.is_some(), "an unconfined arm of Record does not widen them");
+    assert!(s.take_file().is_err_and(|e| e.to_string().contains("outside the write root")), "the capture is refused outside them");
+    assert!(!outside.join("recordings").exists(), "nothing is written there");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Arming Record holds the take it will make to the folders of the command that armed it.
+#[test]
+fn arming_record_holds_the_take_to_the_folders_of_the_command_that_armed_it() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let other = dir.join("arm-other");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session::default();
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.record", json!({"on": true, "play": false}));
+    s.hold_to(None);
+    assert!(s.take_grants.is_some(), "the take a confined command armed is held to its folders");
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+/// A stop a confined command makes, with Record off and no take open, lets the takes go: the stop's own seek home is not
+/// a reason to hold one.
+#[test]
+fn a_confined_stop_with_record_off_lets_the_takes_go() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let other = dir.join("stop-other");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "marker.add", json!({"tick": 1920, "kind": "end"}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    assert!(s.take_grants.is_some(), "a confined play holds the takes");
+    run(&mut s, "transport.stop", json!({}));
+    s.hold_to(None);
+    assert!(s.take_grants.is_none(), "a confined stop with Record off lets the takes go");
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+/// A confined agent granted only the drums folder of a library folder it may not read finds the drum files. The walk starts from
+/// the folder the agent may read, since it may not list the library folder that holds it; the library's own files stay out.
+#[test]
+fn a_library_search_reaches_a_permitted_subfolder_of_a_folder_it_may_not_read() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (library, drums) = (dir.join("lib-sub-root"), dir.join("lib-sub-root").join("drums"));
+    std::fs::create_dir_all(&drums).unwrap();
+    std::fs::write(drums.join("kick-permitted.wav"), b"").unwrap();
+    std::fs::write(library.join("snare-not-permitted.wav"), b"").unwrap();
+    let mut s = Session::default();
+    run(&mut s, "browser.addFolder", json!({"path": library}));
+    s.hold_to(Some(Roots::new(std::slice::from_ref(&drums), &[]).unwrap()));
+    let found = s.execute("browser.search", &json!({"query": ".wav"})).unwrap().to_string();
+    s.hold_to(None);
+    assert!(found.contains("kick-permitted.wav"), "the permitted drum file is found: {found}");
+    assert!(!found.contains("snare-not-permitted.wav"), "the library's own file is not listed: {found}");
+    std::fs::remove_dir_all(dir.join("lib-sub-root")).unwrap();
+}
+
+/// A Pause marker stops playback where it stands. Record disarmed there keeps the folders the takes are held to, since a later
+/// Play reaches the Record marker from that position. Space (`transport.toggle`) is a genuine Stop once Record is off, and lets them go.
+#[test]
+fn a_pause_marker_keeps_the_takes_folders_through_a_disarm_and_space_releases_them() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("pause-inside"), dir.join("pause-other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 1920, "kind": "end"}));
+    run(&mut s, "marker.add", json!({"tick": 480, "kind": "pause"}));
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    run(&mut s, "transport.mode", json!({"mode": "song"}));
+    // Record is armed under both folders; a seek under `other` narrows the take to it.
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.record", json!({"on": true, "play": false}));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 0}));
+    s.hold_to(None);
+    let narrowed = s.take_grants.as_ref().map(|held| held.write().to_vec());
+    assert!(narrowed.as_ref().is_some_and(|held| !held.is_empty()), "{narrowed:?}");
+    // The audio block plays on to the Pause marker and stops there, with no command made that stop.
+    let mut block = [0.0f32; 2 * 333];
+    let mut blocks = 0;
+    while s.with_renderer(|r| r.playing) && blocks < 4000 {
+        s.with_renderer(|r| r.render(&mut block));
+        blocks += 1;
+    }
+    let paused_at = s.with_renderer(|r| r.pos_ticks());
+    assert!(!s.with_renderer(|r| r.playing) && paused_at > 0.0 && paused_at < 960.0, "the pause marker paused the song at {paused_at}");
+    // Record disarmed while paused keeps the folders: resuming from there can still reach the Record marker.
+    run(&mut s, "transport.record", json!({"on": false}));
+    assert_eq!(s.take_grants.as_ref().map(|held| held.write().to_vec()), narrowed, "a disarm while paused keeps the takes' folders");
+    run(&mut s, "transport.play", json!({}));
+    let mut blocks = 0;
+    while s.with_renderer(|r| r.playing && r.pos_ticks() < 700.0) && blocks < 4000 {
+        s.with_renderer(|r| r.render(&mut block));
+        blocks += 1;
+    }
+    assert!(s.with_renderer(|r| r.playing), "playback runs again from the pause");
+    assert_eq!(s.take_grants.as_ref().map(|held| held.write().to_vec()), narrowed, "playing on keeps the folders");
+    // Space stops the song. With Record off, that is a genuine Stop, and it lets the takes' folders go.
+    run(&mut s, "transport.toggle", json!({}));
+    assert!(!s.with_renderer(|r| r.playing), "Space stopped the song");
+    assert!(s.take_grants.is_none(), "Space, a genuine Stop with Record off, releases the takes' folders");
+    std::fs::remove_dir_all(dir.join("pause-inside")).ok();
+    std::fs::remove_dir_all(dir.join("pause-other")).ok();
+}
+
+/// A Stop marker that the audio callback reaches between two `reach` snapshots is not a command change: the callback's Stop
+/// is not made by a command, so it must not count as one. The control makes a command's own move count as a change.
+#[test]
+fn a_stop_marker_reached_between_the_reach_snapshots_is_not_a_command_change() {
+    crate::scope::isolate();
+    let mut s = Session::default();
+    run(&mut s, "marker.add", json!({"tick": 480, "kind": "stop"}));
+    run(&mut s, "marker.add", json!({"tick": 1920, "kind": "end"}));
+    run(&mut s, "transport.mode", json!({"mode": "song"}));
+    run(&mut s, "transport.play", json!({}));
+    let before = s.reach();
+    assert!(before.playing, "the song plays before the Stop marker");
+    let mut block = [0.0f32; 2 * 333];
+    let mut blocks = 0;
+    while s.with_renderer(|r| r.playing) && blocks < 4000 {
+        s.with_renderer(|r| r.render(&mut block));
+        blocks += 1;
+    }
+    let now = s.reach();
+    assert!(!now.playing, "the Stop marker stopped the song");
+    assert!(!now.changed_by_command(&before), "a Stop the audio callback made is not a command's change");
+    let mut moved = before.clone();
+    moved.command_moves += 1;
+    assert!(moved.changed_by_command(&before), "a command that moves the playhead is a change");
 }

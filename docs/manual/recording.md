@@ -276,8 +276,9 @@ and `lsb?` 0–127), whether or not Enable MIDI output is on. Each change goes t
 when the command ran, in script order; one for another port goes there beside the selected port,
 which keeps its notes and sync. If a send to the other port fails, the status names the port
 and the rest of that patch is skipped. A failed script discards its pending changes. To send to
-hardware from MCP, start the desktop app with `--control <port>` and connect with
-`loopcraft-cli mcp --bridge <port>`. A headless session warns and queues nothing. The command
+hardware from MCP, start the desktop app with `--control <port> --control-token-file <file>` and connect with
+`loopcraft-cli mcp --automation-read-root <folder> --automation-write-root <folder> --bridge <port> --control-token-file <file>`
+(use the same token for both commands; without it the bridge cannot sign in). A headless session warns and queues nothing. The command
 warns if no port is selected or the host has yet to confirm that port opened. If you unplug a
 device after it opens, the warning may only appear after you rescan devices.
 

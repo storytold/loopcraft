@@ -65,7 +65,16 @@ impl Loader for Loads {
 /// it opened (the session gives it one of its own).
 fn playing(uid: u64) -> Session {
     let mut project = Project::default();
-    project.channels[0].plugin = Plugin::of_hosted(Hosted { id: "synth".into(), name: "Synth".into(), uid, ..Hosted::default() }, true);
+    project.channels[0].plugin = Plugin::of_hosted(
+        Hosted {
+            path: std::env::temp_dir().join("synth.clap").to_string_lossy().into_owned(),
+            id: "synth".into(),
+            name: "Synth".into(),
+            uid,
+            ..Hosted::default()
+        },
+        true,
+    );
     let mut s = Session::new(project);
     s.execute("channel.select", &json!({"channel": 0})).unwrap();
     let uid = s.project.hosted().next().map_or(0, |h| h.uid);

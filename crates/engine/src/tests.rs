@@ -979,6 +979,7 @@ fn stems_export_one_file_per_sounding_channel() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Every command that changes the project is labelled in the history, and the history can be walked back and forward.
 #[test]
 fn history_is_labelled_and_can_be_walked() {
     let mut s = Session::default();
@@ -995,7 +996,7 @@ fn history_is_labelled_and_can_be_walked() {
 
 /// The SoundFont writer of `loopcraft-audiofile`'s tests, to load a real file through a session.
 #[path = "../../audiofile/src/sf2_fixture.rs"]
-mod sf2_fixture;
+pub(crate) mod sf2_fixture;
 
 #[test]
 fn a_soundfont_file_loads_and_plays_its_zones_in_tune() {

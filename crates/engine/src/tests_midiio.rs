@@ -3430,6 +3430,7 @@ fn conflicting_oversized_shared_channel_curves_are_omitted_and_export_succeeds()
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Oversized controller curves that agree on a shared channel still count against the event limit.
 #[test]
 fn agreeing_oversized_shared_channel_curves_still_fail_event_limit() {
     let dir = folder("shared-oversized-agree");
@@ -3462,4 +3463,82 @@ fn agreeing_oversized_shared_channel_curves_still_fail_event_limit() {
     assert!(err.to_string().contains("events"), "{err}");
     assert_eq!(std::fs::read(&path).unwrap(), b"existing");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A new project that a take refuses keeps no SoundFont: the refusal comes before the font is read or kept.
+#[test]
+fn a_new_project_refused_by_a_take_keeps_no_soundfont() {
+    let dir = folder("refused-font");
+    let path = saved(&dir, "song.mid", &song());
+    let font = dir.join("missing.sf2").to_str().unwrap().to_owned();
+    let mut s = Session::default();
+    s.hold_to(Some(craft_mcp::roots::Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap()));
+    s.set_take_open(true);
+    let why = s.execute("file.importMidi", &json!({"path": path, "mode": "newProject", "soundfont": font})).unwrap_err().to_string();
+    assert!(why.contains("a take is open"), "the take refuses before the font is read: {why}");
+    assert!(s.soundfont(&font).is_none(), "a refused import keeps no font");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A confined import into a new project is refused while a take is open, through the view's choose-and-import and the file
+/// command, and leaves the project as it was. The file holds one part, so both reach the replacement.
+#[test]
+fn a_confined_midi_import_as_a_new_project_is_refused_while_a_take_is_open() {
+    let dir = folder("midi-new-project-refused");
+    let path = dir.join("one.mid");
+    std::fs::write(&path, raw_midi(96, &[vec![(0, &[0x90, 60, 100][..]), (96, &[0x80, 60, 0][..])]])).unwrap();
+    let mut s = Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), ..Session::default() };
+    s.hold_to(Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap()));
+    s.set_take_open(true);
+    let before = s.project.clone();
+    let chosen = s.execute("view.midiImport", &json!({"path": path.to_str().unwrap(), "mode": "newProject", "choose": true}));
+    assert!(chosen.is_err(), "the view's choose-and-import is refused: {chosen:?}");
+    assert!(std::sync::Arc::ptr_eq(&s.project, &before), "the view's import leaves the project it had");
+    let imported = s.execute("file.importMidi", &json!({"path": path.to_str().unwrap(), "mode": "newProject"}));
+    assert!(imported.is_err(), "the file command is refused: {imported:?}");
+    assert!(std::sync::Arc::ptr_eq(&s.project, &before), "the file command leaves the project it had");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A refused new-project import reads no SoundFont into the session, through either import path: the font it named is a
+/// real one, so an import that cached it first would have done so, and the project stays as it was.
+#[test]
+fn a_refused_new_project_import_caches_no_soundfont() {
+    let dir = folder("midi-new-project-font-refused");
+    let path = dir.join("one.mid");
+    std::fs::write(&path, raw_midi(96, &[vec![(0, &[0x90, 60, 100][..]), (96, &[0x80, 60, 0][..])]])).unwrap();
+    let font = dir.join("gm.sf2");
+    std::fs::write(&font, crate::tests::sf2_fixture::tiny()).unwrap();
+    let font_name = font.to_str().unwrap().to_string();
+    let mut s = Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), ..Session::default() };
+    s.hold_to(Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap()));
+    s.set_take_open(true);
+    let before = s.project.clone();
+    assert!(s.soundfont(&font_name).is_none(), "nothing is cached before the import");
+    let path = path.to_str().unwrap();
+    // The view only imports at once with `choose`: without it, it opens the dialog, which reads no font and refuses nothing.
+    for (id, params) in [
+        ("file.importMidi", json!({"path": path, "mode": "newProject", "soundfont": font_name})),
+        ("view.midiImport", json!({"path": path, "mode": "newProject", "soundfont": font_name, "choose": true})),
+    ] {
+        let imported = s.execute(id, &params);
+        assert!(imported.is_err(), "{id}: the refused import is an error: {imported:?}");
+        assert!(s.soundfont(&font_name).is_none(), "{id}: the refused import caches no font into the session");
+        assert!(std::sync::Arc::ptr_eq(&s.project, &before), "{id}: the project stays as it was");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import into a pattern is not a project replacement: it is allowed while a take is open.
+#[test]
+fn a_confined_midi_import_into_a_pattern_is_allowed_while_a_take_is_open() {
+    let dir = folder("midi-into-pattern-armed");
+    let path = dir.join("one.mid");
+    std::fs::write(&path, raw_midi(96, &[vec![(0, &[0x90, 60, 100][..]), (96, &[0x80, 60, 0][..])]])).unwrap();
+    let mut s = Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), ..Session::default() };
+    s.hold_to(Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap()));
+    s.set_take_open(true);
+    let imported = s.execute("file.importMidi", &json!({"path": path.to_str().unwrap(), "mode": "intoPattern"}));
+    assert!(imported.is_ok(), "an import into a pattern is not refused while a take is open: {imported:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

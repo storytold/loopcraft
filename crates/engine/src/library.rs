@@ -274,6 +274,11 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 /// the top first, and whether the walk stopped before it had seen everything.
 fn find_files(s: &Session, query: &str, limit: usize) -> (Vec<Value>, bool) {
     let mut queue: VecDeque<(PathBuf, usize)> = folders().into_iter().map(|f| (PathBuf::from(f), 0)).collect();
+    // A confined agent's read roots are walked from where they are too: a folder it may read inside a library folder it may
+    // not (whose entries it must not list) is reached from its own root, not only through its parent. Roots seen twice are read once.
+    if let Some(grants) = s.grants() {
+        queue.extend(grants.read().iter().map(|root| (root.clone(), 0)));
+    }
     let (mut found, mut budget, mut seen) = (Vec::new(), MAX_WALK, HashSet::new());
     while let Some((dir, depth)) = queue.pop_front() {
         if s.may_read(&dir).is_err() {

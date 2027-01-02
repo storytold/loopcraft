@@ -89,7 +89,13 @@ fn folder(name: &str) -> PathBuf {
 /// kept with the settings `state`.
 fn project(test: &str, state: &[u8]) -> Project {
     let plugin = |id: &str, uid| {
-        let mut hosted = Hosted { id: format!("{test}-{id}"), name: id.into(), uid, ..Hosted::default() };
+        let mut hosted = Hosted {
+            path: std::env::temp_dir().join(format!("{test}-{id}.clap")).to_string_lossy().into_owned(),
+            id: format!("{test}-{id}"),
+            name: id.into(),
+            uid,
+            ..Hosted::default()
+        };
         hosted.set_state(state);
         hosted
     };
@@ -185,13 +191,16 @@ fn undo_and_redo_keep_the_running_plugins_and_what_was_turned() {
     assert_eq!(heard(&s), both(b"turned"));
 }
 
+/// A plugin added where a deleted one stood is a new copy: it plays its defaults, not the deleted one's settings.
 #[test]
 fn a_plugin_added_in_place_of_a_deleted_one_is_not_taken_for_it() {
     folder("again");
     let mut s = Session::new(project("again", b"kept"));
     turn(&s, b"turned");
     let deleted = s.project.mixer[0].effects[0].plugin.hosted.clone().unwrap();
-    hosting::set_installed(vec![Found { id: deleted.id, name: deleted.name, ..Found::default() }]);
+    // The installed file is absolute, as every loaded plugin's file is: a relative or empty one is never given to the loader.
+    let path = std::env::temp_dir().join("again-verb.clap").to_string_lossy().into_owned();
+    hosting::set_installed(vec![Found { path, id: deleted.id, name: deleted.name, ..Found::default() }]);
     run(&mut s, "mixer.removeEffect", json!({"insert": 0, "slot": 0}));
     let added = run(&mut s, "plugin.addInstalled", json!({"plugin": 0, "insert": 0}));
     assert_ne!(added["uid"], deleted.uid);

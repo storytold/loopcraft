@@ -12,7 +12,7 @@ use destination::Destination;
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
 pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
 use loopcraft_dsp::{AudioBuffer, SoundFont};
-use loopcraft_project::{MarkerKind, Plugin, PluginKind, Project};
+use loopcraft_project::{Marker, MarkerKind, Plugin, PluginKind, Project, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -452,6 +452,89 @@ fn folders(p: &Value, key: &str) -> std::result::Result<Vec<std::path::PathBuf>,
     folders.ok_or_else(|| format!("'{key}' must be paths"))
 }
 
+/// What playback can reach: the markers, the song's end, the loop, whether it plays, song mode, the audio-record setting,
+/// the moves a command made of the song position or of its queued jump (see [`Renderer::command_moves`]), and the
+/// quantization that jumps wait for (it sets the line a jump marker lands on), and the time signature (the bar lines it
+/// sets are where those jumps wait). Playback advances the position on its own,
+/// so the position is not compared: a change that touches none of these (a mixer level, say) is not a change of reach.
+#[derive(Clone, PartialEq)]
+struct Reach {
+    markers: Vec<Marker>,
+    song_len: Tick,
+    loop_range: Option<(u32, u32)>,
+    playing: bool,
+    song_mode: bool,
+    record_audio: bool,
+    command_moves: u64,
+    jumps: loopcraft_project::perform::Quantize,
+    meter: (u32, u32),
+    /// Whether playback is in performance mode: a marker is not reached while it is (see [`Renderer::performing`]).
+    performing: bool,
+    /// Whether Record is armed: a command that arms it makes the take, so that take is held to the command's folders.
+    armed: bool,
+}
+
+impl Reach {
+    /// Whether `self`, read after a command, differs from `before` in a way only a command makes. The audio callback
+    /// plays the song on its own: it stops playback at a stop marker and clears a queued jump once it lands, but it never
+    /// starts playback, seeks or queues a jump. So a stop or a landed jump between the two snapshots is not a change of
+    /// reach (the renderer counts only the moves a caller asked for), and a command that changed nothing else does not
+    /// narrow the pending takes.
+    fn changed_by_command(&self, before: &Reach) -> bool {
+        self.markers != before.markers
+            || self.song_len != before.song_len
+            || self.loop_range != before.loop_range
+            || self.song_mode != before.song_mode
+            || self.record_audio != before.record_audio
+            || self.command_moves != before.command_moves
+            || (!before.playing && self.playing)
+            || self.jumps != before.jumps
+            || self.meter != before.meter
+            || self.performing != before.performing
+            || (!before.armed && self.armed)
+    }
+}
+
+/// The folders both lists cover: a folder of one that lies inside a folder of the other is kept, so a parent and its
+/// subfolder cover the subfolder.
+fn overlap(held: &[std::path::PathBuf], granted: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let mut both = Vec::new();
+    for g in granted {
+        for h in held {
+            if g.starts_with(h) {
+                both.push(g.clone());
+            } else if h.starts_with(g) {
+                both.push(h.clone());
+            }
+        }
+    }
+    both.sort();
+    both.dedup();
+    both
+}
+
+/// The folders a take may use once a command of `granted` has changed what playback reaches: those of `held` that
+/// `granted` also covers, or all of `granted` when nothing is held. A second command only narrows them, never widens.
+fn narrowed(held: Option<&Roots>, granted: &Roots) -> Result<Roots> {
+    let (read, write) = match held {
+        Some(held) => (overlap(held.read(), granted.read()), overlap(held.write(), granted.write())),
+        None => (granted.read().to_vec(), granted.write().to_vec()),
+    };
+    let narrow = Roots::new(&read, &write).map_err(|e| Error::BadParam(e.to_string()))?;
+    // Roots::new resolves each folder again, so a folder that has since become a link would come out as another folder.
+    // The narrowing keeps exactly the folders it was built from, or it is refused (the take then holds nothing).
+    let same = |made: &[std::path::PathBuf], kept: &[std::path::PathBuf]| {
+        let (mut made, mut kept) = (made.to_vec(), kept.to_vec());
+        made.sort();
+        kept.sort();
+        made == kept
+    };
+    if !same(narrow.read(), &read) || !same(narrow.write(), &write) {
+        return Err(Error::BadParam("a folder a take may use has changed since it was granted: the take may not use it".into()));
+    }
+    Ok(narrow)
+}
+
 /// An error where there are `grants` and they do not give `access` to `path`.
 pub(crate) fn granted(grants: Option<&Roots>, path: impl AsRef<std::path::Path>, access: Access) -> Result<()> {
     grants.map_or(Ok(()), |grants| grants.check(path.as_ref(), access).map(drop).map_err(|e| Error::BadParam(e.to_string())))
@@ -463,8 +546,16 @@ pub struct Session {
     /// The folders an agent may read from and write to. Every file is checked where a command opens
     /// it ([`Self::may_read`], [`Self::may_write`]), whether the command was given it or found it.
     grants: Option<Roots>,
-    /// Those of the last command that changed when audio is recorded: the take can begin much later.
+    /// Those of the last command that changed when audio is recorded, or what playback can reach while it plays (see
+    /// [`Self::reach`]): the take can begin much later. A confined command only narrows them.
     take_grants: Option<Roots>,
+    /// Whether the script's first replacement let go of a pending Record marker, the one the script found (see
+    /// [`Session::replace_project`]); `None` until a replacement. A later one replaces a project the script made, so it is not kept.
+    record_let_go: Option<bool>,
+    /// How many times the project has been replaced ([`Self::replace_project`]), so a script that fails can tell that it did.
+    replacements: u64,
+    /// The folders a marker arm of Record kept while it recorded no audio: the take that audio starts later is held to them.
+    marker_grants: Option<Roots>,
     /// Those of the last `file.exit`, for [`Self::take_exit`].
     pub(crate) exit_grants: Option<Roots>,
     /// Those of the last `tools.browserFind`, for [`Self::take_find`].
@@ -518,6 +609,9 @@ pub struct Session {
     pub typing_keyboard: bool,
     /// With Record armed, Play also captures the audio input into the playlist.
     pub record_audio: bool,
+    /// The desktop has a take open: its capture is still to be committed to the project it started in (see
+    /// [`Self::set_take_open`]). A confined replacement of the project is refused while it is open.
+    take_open: bool,
     /// The live audio input is passed on to the output (through the mixer track the
     /// preferences name). Never remembered: a microphone left open beside speakers feeds back.
     pub monitor_input: bool,
@@ -592,6 +686,16 @@ impl Default for Session {
     }
 }
 
+/// Locks the renderer for a caller. A block that panicked poisons the lock and leaves its flag set: the caller's moves are the
+/// caller's again, so a poisoned lock is recovered here, and every path that takes the renderer goes through this.
+pub(crate) fn lock_renderer(renderer: &Mutex<Renderer>) -> std::sync::MutexGuard<'_, Renderer> {
+    renderer.lock().unwrap_or_else(|poison| {
+        let mut guard = PoisonError::into_inner(poison);
+        guard.recovered();
+        guard
+    })
+}
+
 impl Session {
     pub fn new(project: Project) -> Self {
         // The user starts LoopCraft: the preferences are looked over against their scripts.
@@ -604,6 +708,7 @@ impl Session {
         Self::started(Project::default(), Some(grants))
     }
 
+    /// The session behind [`Self::new`] and [`Self::held`]: around `project`, held to `grants` when they are given.
     fn started(mut project: Project, grants: Option<Roots>) -> Self {
         autoedit::restore_placement_modes(&mut project);
         let project = adopted(project);
@@ -613,6 +718,9 @@ impl Session {
             command_guard: None,
             grants,
             take_grants: None,
+            replacements: 0,
+            record_let_go: None,
+            marker_grants: None,
             exit_grants: None,
             find_grants: None,
             viewer: None,
@@ -640,6 +748,7 @@ impl Session {
             loop_range: None,
             typing_keyboard: true,
             record_audio: false,
+            take_open: false,
             monitor_input: false,
             record: recopts::RecordOptions::default(),
             live: recopts::Live::default(),
@@ -684,7 +793,7 @@ impl Session {
     /// as long as this holds the renderer, so `f` reads, sets or swaps and leaves: what takes
     /// time or memory is made before and freed after (hand it out of `f` for that).
     pub fn with_renderer<T>(&self, f: impl FnOnce(&mut Renderer) -> T) -> T {
-        f(&mut self.renderer.lock().unwrap_or_else(PoisonError::into_inner))
+        f(&mut lock_renderer(&self.renderer))
     }
 
     /// Copy-on-write access for commands; [`Session::execute`] turns the change into an undo step.
@@ -746,6 +855,11 @@ impl Session {
                 r.set_monitor(monitor);
                 if recording != r.recording {
                     r.recording_end = (!recording && r.playing).then(|| r.pos_ticks());
+                    // A Record marker passed before Record was disarmed is not acted on: the take it would start has no folders
+                    // now. Cleared here, in the section that disarms, so a marker passed after it stays pending.
+                    if !recording {
+                        r.set_record_pending(false);
+                    }
                 }
                 if recording != r.recording || mode != r.mode {
                     r.recording_start = (recording && r.playing).then(|| r.pos_ticks());
@@ -1040,23 +1154,50 @@ impl Session {
         Ok(true)
     }
 
+    /// Whether the open project may be replaced now: the refusals [`Session::replace_project`] makes before it changes
+    /// anything. A caller that reads or keeps something for the new project asks first.
+    pub(crate) fn may_replace(&self) -> Result<()> {
+        // A take that is open or armed is committed to the project it started in, so a confined request may not replace
+        // that project (a take the user keeps would go into another one).
+        // A Record marker the block has passed but the desktop has not handled yet is a take too.
+        if self.grants.is_some() && (self.take_open || self.live.armed || self.with_renderer(|r| r.record_pending())) {
+            return Err(Error::Io(
+                "a take is open or armed, and it is committed to the project it started in: another project cannot be opened, created or recovered from a confined request until it ends".into(),
+            ));
+        }
+        if !self.scripts.bases.is_empty() {
+            self.may_load(self.project.plugins())?;
+        }
+        Ok(())
+    }
+
     /// Replaces the project (new, open): clears history and stops playback. Returns what had to be
     /// repaired in it and which of its samples did not load. An error, before anything changes, in
     /// a script whose failure would load a plugin of the open project again that it may not.
     pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Result<Vec<String>> {
-        if !self.scripts.bases.is_empty() {
-            self.may_load(self.project.plugins())?;
+        self.may_replace()?;
+        // The pending check and the stop are one renderer critical section: the block cannot pass a Record marker between them.
+        let passed = self.with_renderer(|r| {
+            if self.grants.is_some() && r.record_pending() {
+                return None;
+            }
+            r.perform(false, 0.0);
+            r.start = 0.0;
+            r.stop();
+            // A Record marker the old project's playback passed belongs to the project it replaces.
+            Some(r.take_record())
+        });
+        let Some(passed) = passed else {
+            return Err(Error::Io("a Record marker has just been passed: a confined request may not replace the project until it is handled".into()));
+        };
+        if self.record_let_go.is_none() {
+            self.record_let_go = Some(passed);
         }
         // Whatever the project came from, it is held to what the commands keep true of it.
         let mut warnings = project.sanitise();
         autoedit::restore_placement_modes(&mut project);
         self.perform = perform::State::default();
         self.live.start = 0.0;
-        self.with_renderer(|r| {
-            r.perform(false, 0.0);
-            r.start = 0.0;
-            r.stop();
-        });
         self.cancel_placing_jobs();
         self.metronome_insert = None;
         self.monitor_insert = None;
@@ -1080,6 +1221,10 @@ impl Session {
         self.view.composer.render = None;
         self.undo.clear();
         self.redo.clear();
+        // The folders the takes of the project it replaces were held to are its own: the new project's takes start free.
+        self.take_grants = None;
+        self.marker_grants = None;
+        self.replacements = self.replacements.wrapping_add(1);
         self.path = path;
         self.dirty = false;
         // The work it replaces was saved or discarded: its recovery copy goes with it.
@@ -1106,6 +1251,23 @@ impl Session {
     pub fn with_command_guard(mut self, guard: impl Fn(&str, &Value) -> Result<()> + Send + Sync + 'static) -> Self {
         self.command_guard = Some(Box::new(guard));
         self
+    }
+
+    /// Tells the session whether the desktop has a take open, whose capture is still to be committed to the project it
+    /// started in. A confined session refuses to replace the project meanwhile. Once the take is over with Record
+    /// disarmed, the folders it was held to go with it, unless playback still runs: a Record marker ahead can start a take.
+    pub fn set_take_open(&mut self, open: bool) {
+        let was_open = std::mem::replace(&mut self.take_open, open);
+        // A take that was open and is now over, with Record disarmed, playback stopped and no Record marker still ahead
+        // to start one, lets its folders go.
+        if was_open && !open && !self.live.armed && !self.with_renderer(|r| r.playing || r.record_pending()) {
+            self.take_grants = None;
+        }
+    }
+
+    /// Whether the desktop has a take open (see [`Self::set_take_open`]).
+    pub fn is_take_open(&self) -> bool {
+        self.take_open
     }
 
     /// Holds the files that commands read and write to `grants`, and leaves recovery copies to the
@@ -1252,14 +1414,21 @@ impl Session {
         Destination::new(path, self.grants())
     }
 
-    /// Whether a save over `path` may keep what is there as a backup: a command that may not read it
-    /// must not find it in the backup folder, if that is in its own folders.
+    /// Whether a save over `path` may keep a backup of what is there. A project the session may read is backed up; a
+    /// project outside the read roots gets no backup when the backup folder is in a read or write root, because the copy
+    /// would show or write what the session may not reach. A refusal is not a failed save: the save goes on without a
+    /// backup, and the warning names the remedy.
     pub(crate) fn may_back_up(&self, path: &str) -> Result<()> {
-        self.may_read(path).or_else(|refused| {
-            let kept = prefs::with(|p| p.workspace.backups_keep) > 0;
-            let within = |dir: std::path::PathBuf| self.may_read(&dir).is_ok() || self.may_write(&dir).is_ok();
-            if kept && workspace::backup_folder().is_some_and(within) { Err(refused) } else { Ok(()) }
-        })
+        if self.grants().is_none() {
+            return Ok(());
+        }
+        let Err(refused) = self.may_read(path) else { return Ok(()) };
+        let kept = prefs::with(|p| p.workspace.backups_keep) > 0;
+        let within = |dir: std::path::PathBuf| self.may_read(&dir).is_ok() || self.may_write(&dir).is_ok();
+        if kept && workspace::backup_folder().is_some_and(within) {
+            return Err(Error::BadParam(format!("its backup is not kept: the project is outside the read roots ({refused}); save under a new name instead")));
+        }
+        Ok(())
     }
 
     /// File > Exit was run as a command: that it was, once, and the grants it was run under.
@@ -1303,7 +1472,29 @@ impl Session {
     /// The song passed a record marker: Record is armed, under the grants of the command that made
     /// it so. A stop marker may have stopped the song since, and it stays stopped.
     pub fn record_at_marker(&mut self) -> Result<Value> {
+        // With audio off the arm takes no capture yet: the folders it was made under hold the take that audio starts later.
+        if !self.record_audio {
+            self.marker_grants = self.take_grants.clone();
+        }
         self.held_to(self.take_grants.clone(), |s| s.execute("transport.record", &json!({"on": true, "play": false})))
+    }
+
+    /// What playback can reach now (see [`Reach`]).
+    fn reach(&self) -> Reach {
+        let (playing, command_moves, performing) = self.with_renderer(|r| (r.playing, r.command_moves(), r.performing()));
+        Reach {
+            markers: self.project.markers.clone(),
+            song_len: self.project.song_len(),
+            loop_range: self.loop_range,
+            playing,
+            song_mode: self.song_mode,
+            record_audio: self.record_audio,
+            command_moves,
+            jumps: self.project.jumps,
+            meter: (self.project.beats_per_bar, self.project.beat_unit),
+            performing,
+            armed: self.live.armed,
+        }
     }
 
     /// Whether the song plays with audio recording armed.
@@ -1311,9 +1502,20 @@ impl Session {
         self.live.armed && self.record_audio && self.with_renderer(|r| r.playing)
     }
 
-    /// The grants for a take that begins now: those of the command that has it recorded.
-    pub(crate) fn recording_grants(&self) -> Option<&Roots> {
-        if self.records_audio() { &self.take_grants } else { &self.grants }.as_ref()
+    /// The grants for a take that begins now. A take already recording keeps its own folders, whatever command runs meanwhile.
+    /// Otherwise the grants in force, narrowed by the folders the takes are held to (see [`Self::take_held_to`]): playback
+    /// that a command stopped a moment before still holds it.
+    pub(crate) fn recording_grants(&self) -> Option<Roots> {
+        if self.records_audio() { self.take_grants.clone() } else { self.take_held_to(self.grants.as_ref()) }
+    }
+
+    /// The grants a take is committed under: those it began under (`begun`), narrowed by every command that narrowed the
+    /// takes while the take was open. Fails closed: a narrowing that cannot be made leaves the take nothing.
+    pub(crate) fn take_held_to(&self, begun: Option<&Roots>) -> Option<Roots> {
+        match &self.take_grants {
+            Some(now) => Some(narrowed(begun, now).unwrap_or_default()),
+            None => begun.cloned(),
+        }
     }
 
     /// An error where [`Self::hold_to`] leaves recovery copies to the user.
@@ -1339,9 +1541,69 @@ impl Session {
             check(id, params)?;
         }
         let (recorded, plan) = (self.records_audio(), self.recording_plan());
+        let reach = self.reach();
         let result = self.run(id, params);
-        if !recorded && self.recording_plan().is_some_and(|now| Some(now) != plan) {
-            self.take_grants = self.grants.clone();
+        let now = self.reach();
+        // Disarming Record keeps the folders the takes are held to: playback that is paused at a Pause marker, or stopped, can
+        // still be played on to a Record marker that arms Record again and starts a take, which must stay held. Only a genuine
+        // Stop lets them go (see `stopped` below), so a disarm never releases them.
+        if !recorded && self.recording_plan().is_some_and(|plan_now| Some(plan_now) != plan) {
+            // A take that begins is held to the folders of a confined command, and never wider than the ones already
+            // narrowed for it. A desktop command that begins it keeps those narrowed folders.
+            if let Some(grants) = self.grants.clone() {
+                match narrowed(self.take_grants.as_ref(), &grants) {
+                    Ok(narrow) => self.take_grants = Some(narrow),
+                    Err(_) => {
+                        // A narrowing that fails leaves the takes nothing, not the wider folders they had. The command's own
+                        // change is already made, so it is not undone: the takes hold nothing instead.
+                        self.take_grants = Some(Roots::default());
+                    }
+                }
+            }
+        }
+        // The folders that a marker arm kept hold the take that audio starts now (see `record_at_marker`), and go once Record is off.
+        if !recorded
+            && self.records_audio()
+            && let Some(folders) = self.marker_grants.take()
+        {
+            // Never wider than the take's folders now: a confined command since the arm may have narrowed them.
+            match narrowed(self.take_grants.as_ref(), &folders) {
+                Ok(narrow) => self.take_grants = Some(narrow),
+                Err(_) => {
+                    // A narrowing that fails leaves the takes nothing, not the wider folders they had.
+                    self.take_grants = Some(Roots::default());
+                }
+            }
+        }
+        if !self.live.armed {
+            self.marker_grants = None;
+        }
+        // A confined command that changes what playback reaches, or arms Record, narrows the takes it may start later. A seek,
+        // a queued jump or a marker edit counts while paused too: playback resumes from there.
+        // The Stop command (whether playback was running or already stopped, as after a paused edit), with Record off, no
+        // take open and no Record marker pending, leaves no folders behind: the
+        // stop's own seek home is not a reason to hold a take, so it narrows nothing and the takes let go of what they were
+        // held to. A stop the audio block makes while this command runs is not the command's, and keeps them.
+        // Space (`transport.toggle`) stops the same way when it stops playback.
+        let stopped = matches!(id, "transport.stop" | "transport.toggle")
+            && !now.playing
+            && !self.live.armed
+            && !self.take_open
+            && !self.with_renderer(|r| r.record_pending());
+        if stopped {
+            self.take_grants = None;
+        }
+        if let Some(grants) = self.grants.clone()
+            && !stopped
+            && now.changed_by_command(&reach)
+        {
+            match narrowed(self.take_grants.as_ref(), &grants) {
+                Ok(narrow) => self.take_grants = Some(narrow),
+                Err(_) => {
+                    // A narrowing that fails leaves the takes nothing, not the wider folders they had.
+                    self.take_grants = Some(Roots::default());
+                }
+            }
         }
         if result.is_ok() {
             controllers::tweaked(self, id, params);

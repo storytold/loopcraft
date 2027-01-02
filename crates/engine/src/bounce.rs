@@ -1,6 +1,7 @@
 //! Turning what plays into audio that can be arranged: rendering a pattern to a file and placing
 //! it as an audio clip. Also project templates and the project's own notes.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use loopcraft_audio::PlayMode;
@@ -150,6 +151,8 @@ fn render(s: &mut Session, p: &Value, id: &'static str, replace: bool) -> Result
     Ok(result)
 }
 
+/// Renders one pattern to a file in the project folder, or replaces its channel's clip with the audio. The result
+/// carries the plugins that were left out of the render as `warnings`, as a written export does.
 fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, master_fx: bool) -> Result<Value> {
     let pattern = index(p, "pattern", s.pattern)?;
     // History and pattern moves carry the identity. The snapshot checks for edits.
@@ -192,6 +195,7 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
         }
         RenderJob::audio(s, Source { project, bank: s.bank(), sample_rate, mode: PlayMode::Pattern(pattern), span: None, tail, seconds })
     })?;
+    let warnings = made.value["warnings"].clone();
     let Some(audio) = made.audio.pop() else { return Ok(made.value) };
     if audio.peak() < 1e-5 {
         return Err(Error::BadParam(format!("pattern '{name}' is silent: there is nothing to render")));
@@ -199,17 +203,16 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
     if replace && target_changed {
         let path = s.keep_wav(&audio, |n| format!("{} {n}.wav", safe_name(&name)))?;
         let warning = format!("The pattern changed while it was rendered: the playlist is left as it is, and the audio is kept in {path}");
-        return Ok(json!({"path": path, "replaced": 0, "warning": warning}));
+        return Ok(with_render_warnings(json!({"path": path, "replaced": 0, "warning": warning}), &warnings));
     }
     let dir = s.output_dir()?;
     let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
     std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     let stem = safe_name(&name);
-    let file = (1..10_000)
-        .map(|n| dir.join(if n == 1 { format!("{stem}.wav") } else { format!("{stem} {n}.wav") }))
-        .find(|f| crate::recording::is_free(f))
-        .ok_or_else(|| Error::Io(format!("{}: no free file name", dir.display())))?;
-    let path = file.to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", file.display())))?.to_string();
+    // The name is claimed now, exclusively: what is written later goes into this file, never into one that took its name since.
+    let mut reserved = crate::recording::Reserved::new((1..10_000).map(|n| dir.join(if n == 1 { format!("{stem}.wav") } else { format!("{stem} {n}.wav") })))
+        .map_err(|e| io(&dir, e))?;
+    let path = reserved.path().to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", dir.display())))?.to_string();
     let wav = encode_wav(&audio, WavFormat::Pcm24);
     s.add_sample(&path, audio);
 
@@ -246,9 +249,19 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
             project.clips.remove(extra);
         }
     }
-    // Written last: a render that is turned away leaves no file behind.
-    std::fs::write(&file, wav).map_err(|e| io(&file, e))?;
-    Ok(json!({"path": path, "channel": placed["channel"], "replaced": replaced}))
+    // Written last: a render that is turned away leaves no file behind (the reservation goes with it).
+    let at = reserved.path().to_path_buf();
+    reserved.file().write_all(&wav).map_err(|e| io(&at, e))?;
+    reserved.keep();
+    Ok(with_render_warnings(json!({"path": path, "channel": placed["channel"], "replaced": replaced}), &warnings))
+}
+
+/// `value`, with the `warnings` of the render it came from when there are any: what a render left out is said to its caller.
+fn with_render_warnings(mut value: Value, warnings: &Value) -> Value {
+    if !warnings.is_null() {
+        value["warnings"] = warnings.clone();
+    }
+    value
 }
 
 fn rate(p: &Value) -> u32 {
@@ -355,6 +368,7 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
     let effects = flag(p, "effects")?.unwrap_or(true);
     let label = format!("Consolidate {} clip{}", chosen.len(), if chosen.len() == 1 { "" } else { "s" });
     let mut made = bounce(s, p, "playlist.consolidate", label, &chosen, effects)?;
+    let warnings = made.value["warnings"].clone();
     let Some(audio) = made.audio.pop() else { return Ok(made.value) };
     if audio.peak() < 1e-5 {
         return Err(Error::BadParam("the clips are silent: there is nothing to consolidate".into()));
@@ -362,7 +376,8 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(places) = places(s, &chosen) else {
         let path = s.keep_wav(&audio, |n| format!("Consolidated {n}.wav"))?;
         let warning = format!("The clips changed while they were rendered: the playlist is left as it is, and the audio is kept in {path}");
-        return Ok(json!({"path": path, "replaced": 0, "warning": warning}));
+        // The plugins the render left out are still said: the WAV kept here is as incomplete as one that replaced the clips.
+        return Ok(with_render_warnings(json!({"path": path, "replaced": 0, "warning": warning}), &warnings));
     };
     fits_track(&s.project, track, &ClipSource::Audio { channel: u32::MAX })?;
     // Dry audio goes back through the mixer track its clips played through, when that is one track.
@@ -390,7 +405,10 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
         place += 1;
         !places.contains(&(place - 1))
     });
-    Ok(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "replaced": places.len()}))
+    Ok(with_render_warnings(
+        json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "replaced": places.len()}),
+        &warnings,
+    ))
 }
 
 /// Freezes a playlist track: renders its clips as a bounce does, through their channels and the
@@ -407,6 +425,7 @@ fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
     let span = chosen.iter().map(|c| c.start).min().zip(chosen.iter().map(Clip::end).max());
     let span = span.ok_or_else(|| Error::BadParam(format!("track {} has no sounding clips to freeze (or is frozen already)", track + 1)))?;
     let mut made = bounce(s, p, "playlist.freezeTrack", format!("Freeze track {}", track + 1), &chosen, true)?;
+    let warnings = made.value["warnings"].clone();
     let Some(audio) = made.audio.pop() else { return Ok(made.value) };
     if audio.peak() < 1e-5 {
         return Err(Error::BadParam(format!("track {} is silent: there is nothing to freeze", track + 1)));
@@ -430,7 +449,10 @@ fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(clip) = project.clips.last_mut() {
         clip.audio.frozen = id;
     }
-    Ok(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "frozen": places.len()}))
+    Ok(with_render_warnings(
+        json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "frozen": places.len()}),
+        &warnings,
+    ))
 }
 
 /// Replaces the frozen render with its originals in this arrangement. Other arrangements
@@ -558,17 +580,23 @@ fn copy_into(s: &Session, source: &str, dir: &Path) -> Option<PathBuf> {
     let path = Path::new(source);
     if s.may_read(source).is_err() {
         let wav = crate::package::loaded_wav(s, source)?.ok()?;
-        let target = free_place(dir, path.with_extension("wav").file_name()?.to_str()?)?;
-        return std::fs::write(&target, wav).ok().map(|()| target);
+        let mut target = free_place(dir, path.with_extension("wav").file_name()?.to_str()?)?;
+        target.file().write_all(&wav).ok()?;
+        return Some(target.keep());
     }
-    let target = free_place(dir, path.file_name().and_then(|n| n.to_str()).unwrap_or("sample.wav"))?;
+    let mut target = free_place(dir, path.file_name().and_then(|n| n.to_str()).unwrap_or("sample.wav"))?;
     // (Only a file is copied: a device of that name would never end.)
-    path.is_file().then(|| std::fs::copy(path, &target).ok()).flatten().map(|_| target)
+    if !path.is_file() {
+        return None;
+    }
+    let mut from = std::fs::File::open(path).ok()?;
+    std::io::copy(&mut from, target.file()).ok()?;
+    Some(target.keep())
 }
 
-/// Where a file `name` can be written in `dir`, with a number where there is one of that name.
-fn free_place(dir: &Path, name: &str) -> Option<PathBuf> {
-    (1..1000).map(|n| if n == 1 { dir.join(name) } else { dir.join(format!("{n}_{name}")) }).find(|t| crate::recording::is_free(t))
+/// Claims a new file in `dir` under the first free name for `name`, with a number where there is one of that name.
+fn free_place(dir: &Path, name: &str) -> Option<crate::recording::Reserved> {
+    crate::recording::Reserved::new((1..1000).map(|n| if n == 1 { dir.join(name) } else { dir.join(format!("{n}_{name}")) })).ok()
 }
 
 /// Removes sampler channels that nothing plays: no notes in any pattern, their own or those of a
@@ -1224,6 +1252,45 @@ mod tests {
         let dry = lens(&mut s, json!({"clips": [0], "sample_rate": 8000, "tail": 5, "effects": false}));
         assert!(dry.0 < rung.0, "{dry:?} {rung:?}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What a render left out is carried by the value a kept WAV returns: the kept branch of consolidate returns through it.
+    #[test]
+    fn a_kept_wav_carries_what_its_render_left_out() {
+        let warnings = json!(["channel \"Lead\": Surge XT is not loaded, so the channel is silent in this render"]);
+        let out = with_render_warnings(json!({"path": "Consolidated 1.wav", "replaced": 0}), &warnings);
+        assert!(out["warnings"].to_string().contains("Surge XT"), "the kept WAV names the plugin it left out: {out}");
+        assert_eq!(out["replaced"], json!(0), "{out}");
+    }
+
+    /// A generated file takes a free name exclusively: a link or a file at a name is never written through or over.
+    #[test]
+    fn a_reserved_output_name_is_never_written_through_a_link_or_over_a_file() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-reserved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("take 2.wav"), b"kept").unwrap();
+        // A dangling link where the first name would go: creating the file must not follow it to its target.
+        let elsewhere = dir.join("elsewhere.wav");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, dir.join("take.wav")).unwrap();
+        // Where links cannot be made, the first name is taken by a file instead: the same skip, on every platform.
+        #[cfg(not(unix))]
+        std::fs::write(dir.join("take.wav"), b"taken").unwrap();
+        let names = [dir.join("take.wav"), dir.join("take 2.wav"), dir.join("take 3.wav")];
+        let mut reserved = crate::recording::Reserved::new(names.into_iter()).unwrap();
+        assert_eq!(reserved.path(), dir.join("take 3.wav").as_path(), "the link and the file are skipped");
+        reserved.file().write_all(b"new").unwrap();
+        let kept = reserved.keep();
+        assert!(!elsewhere.exists(), "the link's target was not created");
+        assert_eq!(std::fs::read(dir.join("take 2.wav")).unwrap(), b"kept", "a file that took a name is not overwritten");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"new");
+        // A reservation that is dropped without being kept goes with it.
+        let dropped = crate::recording::Reserved::new(std::iter::once(dir.join("unkept.wav"))).unwrap();
+        let dropped_path = dropped.path().to_path_buf();
+        drop(dropped);
+        assert!(!dropped_path.exists(), "a turned-away render leaves no file");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

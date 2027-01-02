@@ -95,7 +95,7 @@ struct Made {
 /// the renderer has, or from `spare` when it was made at that rate.
 fn make(renderer: &Mutex<Renderer>, project: &Arc<Project>, bank: &Arc<SampleBank>, spare: Option<Spare>) -> Made {
     let (old, responses, loaded, rate) = {
-        let r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+        let r = crate::lock_renderer(renderer);
         (r.stretched(), r.impulses(), r.hosts(), r.sample_rate())
     };
     let (old, responses, base) = match spare.filter(|spare| spare.rate == rate) {
@@ -107,7 +107,7 @@ fn make(renderer: &Mutex<Renderer>, project: &Arc<Project>, bank: &Arc<SampleBan
     let hosts = if fresh { Arc::new(Hosts::build(project, rate, &base)) } else { loaded };
     // Plugins that were just loaded have said how late they are: the mixer's delays are planned
     // again with that, off the renderer's lock like any staging, and they are taken over with it.
-    let basis = fresh.then(|| renderer.lock().unwrap_or_else(PoisonError::into_inner).basis());
+    let basis = fresh.then(|| crate::lock_renderer(renderer).basis());
     let staged = basis.map(|basis| basis.stage_hosted(project.clone(), hosts.clone()));
     Made { project: project.clone(), bank: bank.clone(), rate, stretched, responses, hosts, staged }
 }
@@ -120,7 +120,7 @@ fn make(renderer: &Mutex<Renderer>, project: &Arc<Project>, bank: &Arc<SampleBan
 fn commit(queue: &Mutex<Restretch>, renderer: &Mutex<Renderer>, made: Made) {
     let hosts_changed = made.staged.is_some();
     let _replaced = {
-        let mut r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut r = crate::lock_renderer(renderer);
         let superseded = r.sample_rate() != made.rate || !Arc::ptr_eq(&r.project(), &made.project) || !Arc::ptr_eq(&r.bank(), &made.bank);
         if superseded || made.staged.as_ref().is_some_and(|staged| !r.current(staged)) {
             let (project, bank, stretched, impulses, hosts, rate) = (r.project(), r.bank(), r.stretched(), r.impulses(), r.hosts(), r.sample_rate());

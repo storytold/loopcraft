@@ -1834,8 +1834,10 @@ pub(crate) mod tests {
         assert!(!rendered(&mut s));
     }
 
+    /// The metronome returns to its track in the saved mixer order when the project reverts.
     #[test]
     fn metronome_reverts_with_the_saved_mixer_order() {
+        crate::scope::isolate();
         let mut s = Session::default();
         let dir = autosave::data_dir().unwrap();
         std::fs::create_dir_all(&dir).unwrap();
@@ -1891,8 +1893,10 @@ pub(crate) mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// A metronome chosen after an unsaved move reverts with its track.
     #[test]
     fn metronome_chosen_after_an_unsaved_move_reverts_with_its_track() {
+        crate::scope::isolate();
         let mut s = Session::default();
         let dir = autosave::data_dir().unwrap();
         std::fs::create_dir_all(&dir).unwrap();
@@ -1943,8 +1947,10 @@ pub(crate) mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// A pattern export leaves out the metronome routed to its own output.
     #[test]
     fn pattern_export_omits_the_routed_metronome() {
+        crate::scope::isolate();
         let mut s = Session::default();
         s.execute("note.add", &json!({"channel": 0, "start": 96, "key": 60, "len": 48})).unwrap();
         let path = autosave::data_dir().unwrap().join("metronome.wav");
