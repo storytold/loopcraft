@@ -27,6 +27,7 @@ use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout::{CellAlign, empty_cell};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::pickers::Select;
+use craft::ui::runtime::access::announce;
 use craft::ui::runtime::env::{Env, Label, RootEnv, system_text_scale};
 use craft::ui::style::{StyleCx, SurfaceKind};
 use craft::ui::text::{NumberFace, NumberField, SelectableText};
@@ -52,6 +53,8 @@ pub(crate) struct State {
     /// The audio settings last handed to the host, and what it opened (or why it could not).
     applied: Option<Value>,
     opened: Option<Result<String, String>>,
+    /// Refresh the readout at a human pace even while the meters repaint.
+    diagnostics: Option<(f64, crate::OutputDiagnostics)>,
     /// Whether the host is currently opening an audio output in the background.
     opening: bool,
     /// What the host delivers now comes from it alone, not from a change of settings the user
@@ -120,6 +123,7 @@ impl State {
             seen: Some(prefs::revision()),
             applied: None,
             opened: None,
+            diagnostics: None,
             opening: false,
             unasked: false,
             down: false,
@@ -283,6 +287,11 @@ pub(crate) fn follow(app: &mut LoopcraftApp) {
     app.settings.seen = Some(revision);
     let prefs = app.session.prefs();
     app.settings.autosave_secs = f64::from(prefs.autosave_secs);
+    if app.rec.measured_channel.is_some_and(|channel| channel != prefs.input_channel)
+        || app.rec.applied.is_some_and(|(trip, _)| trip.offset_ms() != prefs.record_offset_ms)
+    {
+        app.rec.invalidate_measurement();
+    }
     if (ports_changed || app.settings.midi_applied.as_ref() != Some(&prefs.midi_inputs))
         && let Some(midi) = app.settings.midi.as_mut()
     {
@@ -320,6 +329,7 @@ pub(crate) fn follow(app: &mut LoopcraftApp) {
         return;
     }
     let Some(host) = app.settings.host.as_mut() else { return };
+    app.rec.invalidate_measurement();
     app.settings.applied = Some(audio);
     app.settings.unasked = false;
     match host.start_apply(&prefs) {
@@ -354,6 +364,8 @@ fn delivered(app: &mut LoopcraftApp, opened: Result<String, String>) {
     }
     app.settings.opening = false;
     app.settings.unasked = true;
+    app.settings.diagnostics = None;
+    app.rec.invalidate_measurement();
     app.settings.opened = Some(opened);
 }
 
@@ -823,8 +835,15 @@ fn audio_page(app: &mut LoopcraftApp, ui: &mut Ui, current: &Value) {
     }
 }
 
+/// A one-frame delay can round to zero at ordinary audio rates.
+fn device_delay(timing: Option<crate::Latency>) -> String {
+    let Some(timing) = timing.filter(|d| d.frames > 0 && d.rate > 0) else { return "unavailable".to_owned() };
+    let ms = timing.secs() * 1000.;
+    if ms < 0.1 { "<0.1 ms".to_owned() } else { format!("{ms:.1} ms") }
+}
+
 /// What is actually open, which is not always what was asked for; under it, the input.
-fn opened(app: &LoopcraftApp, ui: &mut Ui) {
+fn opened(app: &mut LoopcraftApp, ui: &mut Ui) {
     let (text, tone) = match (&app.settings.host, &app.settings.opened) {
         (None, _) => ("This version of LoopCraft plays through the system's own output.\nAudio devices cannot be chosen here.".to_string(), None),
         (_, Some(Ok(opened))) => (opened.clone(), Some(Tone::Good)),
@@ -834,15 +853,26 @@ fn opened(app: &LoopcraftApp, ui: &mut Ui) {
     };
     let input = match (app.rec.input, app.recorder.is_some()) {
         (Some(input), _) if input.latency.rate == 0 => format!("Input: {} ch", input.channels),
-        (Some(input), _) => format!("Input: {} ch, {} Hz, about {:.1} ms latency", input.channels, input.latency.rate, input.latency.secs() * 1000.0),
+        (Some(input), _) => format!("Input: {} ch, {} Hz, delay {}", input.channels, input.latency.rate, device_delay(Some(input.latency))),
         (None, true) => "Input: none found".to_string(),
         (None, false) => String::new(),
+    };
+    let diagnostics = if let (Some(host), Some(Ok(_))) = (&app.settings.host, &app.settings.opened) {
+        if app.settings.diagnostics.is_none_or(|(next, _)| app.now >= next) {
+            app.settings.diagnostics = host.output_diagnostics().map(|stats| (app.now + 0.5, stats));
+        }
+        app.settings.diagnostics.map(|(next, stats)| {
+            ui.ctx().request_repaint_after_secs((next - app.now).max(0.) as f32);
+            stats
+        })
+    } else {
+        None
     };
     Stack::new()
         .surface(SurfaceKind::Well)
         .pad(Pad::Control)
         .fill_width()
-        .tooltip("The audio output that is open, and the input")
+        .tooltip("Output delay is the driver's estimate. If underruns keep increasing, try a larger buffer.")
         .automation_key("settings.audio.opened")
         .show(ui, |ui, _| {
             for (n, line) in text.lines().take(3).enumerate() {
@@ -855,10 +885,73 @@ fn opened(app: &LoopcraftApp, ui: &mut Ui) {
                 };
                 line.show(ui);
             }
+            if let Some(stats) = diagnostics {
+                let count = stats.underruns.map_or_else(|| "unavailable".to_owned(), |n| n.to_string());
+                let line = Text::new(format!("Driver output delay {}    Underruns {count}", device_delay(stats.delay)));
+                let line = if stats.underruns.is_some_and(|n| n > 0) { line.tone(Tone::Warn) } else { line };
+                line.show(ui);
+            }
             if !input.is_empty() {
                 Text::new(input.clone()).show(ui);
             }
         });
+}
+
+/// Keep the monitor and metronome in place through all stages of a measurement.
+fn round_trip_row(app: &mut LoopcraftApp, ui: &mut Ui, stored: f64) {
+    let height = Env::of(ui).tokens.size.control.md;
+    let taken = Row::new().fill_width().center_line().gap(Gap::Inline).least_height(LeastHeight::Points(height)).show(ui, |ui, _| {
+        if app.rec.measuring.is_some() {
+            Text::new("Listening for the sweep…").tone(Tone::Accent).show(ui);
+            return None;
+        }
+        if app.rec.analysis.is_some() {
+            Text::new("Finding the sweep in what was heard…").tone(Tone::Accent).show(ui);
+            return None;
+        }
+        if let Some(Err(why)) = &app.rec.measured {
+            use craft::ui::display::Elide;
+            Text::new(why.clone()).tone(Tone::Bad).sizing(Sizing::FillWidth).elide(Elide::End).tooltip(why.clone()).show(ui);
+        } else if let Some(trip) = app.rec.round_trip() {
+            let (measured, estimated) = (trip.measured_ms, trip.estimated_ms);
+            let offset = trip.offset_ms();
+            Text::new(format!("Measured {measured:.1} ms    Estimated {estimated:.1} ms")).automation_key("settings.audio.roundTrip").show(ui);
+            if app.rec.applied.is_some() {
+                Text::new("Offset applied").tone(Tone::Good).show(ui);
+            } else if offset.abs() > prefs::MAX_OFFSET_MS {
+                Text::new(format!("Over the {:.0} ms offset limit", prefs::MAX_OFFSET_MS)).tone(Tone::Warn).show(ui);
+            } else if offset == stored {
+                Text::new("Offset already set").tone(Tone::Good).show(ui);
+            } else {
+                let hint = "Use the difference between the measured and estimated times to align future takes";
+                if Button::new(format!("Set offset to {offset:+.1} ms")).tooltip(hint).automation_key("settings.audio.useMeasured").show(ui).clicks > 0 {
+                    return Some((trip, offset));
+                }
+            }
+        } else {
+            let estimate = crate::recording::reported(app) * 1000.0;
+            Text::new(format!("Estimated round trip {estimate:.1} ms. Measure it to check the recording offset.")).shade(Shade::Muted).show(ui);
+        }
+        if let Some((trip, previous)) = app.rec.applied {
+            let hint = format!("Restore the previous recording offset of {previous:+.1} ms");
+            if Button::new("Restore").tooltip(hint).automation_key("settings.audio.restoreOffset").show(ui).clicks > 0 {
+                return Some((trip, previous));
+            }
+        }
+        None
+    });
+    if let Some((trip, offset)) = taken.inner.flatten()
+        && app.exec("options.set", json!({"record_offset_ms": offset})).is_some()
+    {
+        if app.rec.applied.take().is_some() {
+            app.rec.measured = Some(Ok(trip));
+            announce(ui.ctx(), format!("Offset restored {offset:+.1} ms"), Politeness::Polite);
+        } else {
+            app.rec.measured = None;
+            app.rec.applied = Some((trip, stored));
+            announce(ui.ctx(), format!("Offset applied {offset:+.1} ms"), Politeness::Polite);
+        }
+    }
 }
 
 /// The recording rows of the Audio tab: the input channels, saved take format, recording
@@ -872,10 +965,21 @@ fn recording_rows(app: &mut LoopcraftApp, ui: &mut Ui, current: &Value) {
         (0..count).map(|n| (if stereo { format!("Channels {} + {}", n + 1, n + 2) } else { format!("Channel {}", n + 1) }, json!(n))).collect();
     let hint = "The input channel that is recorded and monitored";
     choice_row(app, ui, "settings.audio.channel", "Input channels", "input_channel", current, &channels, hint);
+    let switch = |ui: &mut Ui, label: &'static str, id: &'static str, on, hint: &'static str| {
+        Switch::new(Bind::given(on)).label(label).tooltip(hint).automation_key(id).show(ui).value().is_some()
+    };
+    let audio_switch = |ui: &mut Ui, caption: &'static str, label, id, on, hint| {
+        Field::new(caption).show(ui, |ui, _| Row::new().show(ui, |ui, _| switch(ui, label, id, on, hint)).inner).inner.flatten() == Some(true)
+    };
     let hint = "Record that channel and the next one as a stereo pair";
-    lamp_row(app, ui, "settings.audio.stereo", "Stereo pair", "input_stereo", current, hint);
+    if audio_switch(ui, "Input mode", "Stereo pair", "settings.audio.stereo", stereo, hint) {
+        app.exec("options.set", json!({"input_stereo": !stereo}));
+    }
     let hint = "Keep a take of one channel as a mono file; off, as a stereo file with it on both sides";
-    lamp_row(app, ui, "settings.audio.monoFiles", "Mono files", "mono_files", current, hint);
+    let mono = current["mono_files"] == true;
+    if audio_switch(ui, "Single-channel takes", "Mono files", "settings.audio.monoFiles", mono, hint) {
+        app.exec("options.set", json!({"mono_files": !mono}));
+    }
 
     let formats: Vec<(String, Value)> =
         prefs::RECORD_BITS.iter().map(|&bits| (if bits == 32 { "32-bit float".into() } else { format!("{bits}-bit integer") }, json!(bits))).collect();
@@ -883,8 +987,7 @@ fn recording_rows(app: &mut LoopcraftApp, ui: &mut Ui, current: &Value) {
     choice_row(app, ui, "settings.audio.recordBits", "Take format", "record_bits", current, &formats, hint);
 
     // Listening for the sweep, then looking for it in what was heard (off the thread that draws).
-    let (listening, finding) = (app.rec.measuring.is_some(), app.rec.analysis.is_some());
-    let busy = listening || finding;
+    let busy = app.rec.measuring.is_some() || app.rec.analysis.is_some();
     let stored = current["record_offset_ms"].as_f64().unwrap_or_default();
     let preview = &mut app.settings.number_preview;
     let asked = Field::new("Recording offset")
@@ -913,44 +1016,7 @@ fn recording_rows(app: &mut LoopcraftApp, ui: &mut Ui, current: &Value) {
         }
     }
 
-    // What the measurement found, and the offer to make the offset of it.
-    let reported = crate::recording::reported(app) * 1000.0;
-    let offered = match (listening, app.rec.measured.clone()) {
-        (true, _) => {
-            Text::new("Listening for the sweep…").tone(Tone::Accent).show(ui);
-            None
-        }
-        _ if finding => {
-            Text::new("Finding the sweep in what was heard…").tone(Tone::Accent).show(ui);
-            None
-        }
-        (_, Some(Ok(found))) => {
-            let found = found * 1000.0;
-            let wanted = ((found - reported) * 10.0).round() / 10.0;
-            let taken = Row::new()
-                .fill_width()
-                .show(ui, |ui, _| {
-                    Text::new(format!("Round trip {found:.1} ms; {reported:.1} ms of it is reported")).tone(Tone::Good).show(ui);
-                    let hint = "Sets the recording offset so that takes are moved earlier by the round trip that was measured";
-                    Button::new(format!("Set offset to {wanted:+.1} ms")).tooltip(hint).automation_key("settings.audio.useMeasured").show(ui).clicks > 0
-                })
-                .inner
-                .unwrap_or(false);
-            taken.then_some(wanted)
-        }
-        (_, Some(Err(why))) => {
-            Text::new(why).tone(Tone::Bad).show(ui);
-            None
-        }
-        (_, None) => {
-            Text::new(format!("Reported round trip: {reported:.1} ms. Measure it to find what is not reported.")).shade(Shade::Muted).show(ui);
-            None
-        }
-    };
-    if let Some(wanted) = offered {
-        app.exec("options.set", json!({"record_offset_ms": wanted}));
-        app.rec.measured = None;
-    }
+    round_trip_row(app, ui, stored);
 
     let tracks = tracks(app, current, "monitor_track", "Master");
     let monitored = app.session.monitor_input;
@@ -960,13 +1026,13 @@ fn recording_rows(app: &mut LoopcraftApp, ui: &mut Ui, current: &Value) {
     // The clip light is a button. Give it a full control height and leave enough bar
     // beside it to read the level, even when the track name is long.
     const MONITOR: [ColumnWidth; 3] = [ColumnWidth::Content, ColumnWidth::fill(1.0), ColumnWidth::Controls(5.0)];
-    let asked = Field::new("Monitor input")
+    let asked = Field::new("Input routing")
         .show(ui, |ui, _| {
-            let row = Grid::new(&MONITOR).fill_width().gap(Gap::Tight);
+            let row = Grid::new(&MONITOR).fill_width().gap(Gap::Inline);
             row.show(ui, |ui, _| {
                 let hint =
                     "Monitor input: the live input is heard through the mixer track beside this. Use headphones: a microphone near the speakers feeds back";
-                let monitor = switched(ui, "settings.audio.monitor", "Monitor input", monitored, hint);
+                let monitor = switch(ui, "Monitor input", "settings.audio.monitor", monitored, hint);
                 let hint = "The mixer track the monitored input plays through, effects and all";
                 let track = select(ui, "settings.audio.monitorTrack", "Monitor track", &current["monitor_track"], &tracks, hint);
                 input_meter(ui, db, clipped);
@@ -1727,6 +1793,55 @@ mod tests {
         fn stop(&mut self) -> Result<crate::TakeFile, String> {
             Err("no input".into())
         }
+    }
+
+    #[test]
+    fn the_audio_tab_updates_driver_delay_and_underruns_without_reopening_the_output() {
+        use crate::{Latency, OutputDiagnostics};
+        use std::cell::Cell;
+
+        struct Meter(Rc<Cell<OutputDiagnostics>>);
+        impl AudioSettingsHost for Meter {
+            fn outputs(&self) -> Vec<String> {
+                vec!["Speakers".into()]
+            }
+            fn inputs(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn apply(&mut self, _: &prefs::Prefs) -> Result<String, String> {
+                Ok("Speakers\n48000 Hz, 2 ch".into())
+            }
+            fn output_diagnostics(&self) -> Option<OutputDiagnostics> {
+                Some(self.0.get())
+            }
+            fn latency(&self) -> Option<Latency> {
+                Some(Latency { frames: 960, rate: 48000 })
+            }
+        }
+
+        let current = Rc::new(Cell::new(OutputDiagnostics::default()));
+        let host = Meter(current.clone());
+        let mut rig = Rig::hosted(loopcraft_engine::Session::default(), 0.1, move |mut app| {
+            app.attach_audio_settings(Box::new(host));
+            app.attach_audio_recorder(Box::new(NoInput));
+            app
+        });
+        rig.run("options.audio", json!({}));
+        rig.h.get_by_label_contains("Driver output delay unavailable");
+        rig.h.get_by_label_contains("Underruns unavailable");
+        let openings = rig.app().settings.outputs;
+        current.set(OutputDiagnostics { delay: None, underruns: Some(0) });
+        rig.frames(12);
+        rig.h.get_by_label_contains("Underruns 0");
+        current.set(OutputDiagnostics { delay: Some(Latency { frames: 720, rate: 48000 }), underruns: Some(3) });
+        rig.frames(12);
+        rig.h.get_by_label_contains("Driver output delay 15.0 ms");
+        rig.h.get_by_label_contains("Underruns 3");
+        current.set(OutputDiagnostics { delay: Some(Latency { frames: 1, rate: 48000 }), underruns: Some(3) });
+        rig.frames(12);
+        rig.h.get_by_label_contains("Driver output delay <0.1 ms");
+        assert_eq!(rig.app().settings.outputs, openings);
+        assert!(destination_visible(&rig, METRONOME_PICKER));
     }
 
     #[test]

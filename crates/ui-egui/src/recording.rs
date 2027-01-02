@@ -55,6 +55,20 @@ const CLIP: f32 = 0.999;
 const LISTEN_SECS: f64 = 1.0;
 const MAX_ROUND_TRIP_SECS: f64 = 0.75;
 
+/// Freeze the estimate with the sweep. Driver timing can vary while the
+/// user is reading the result or pressing the button to accept it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RoundTrip {
+    pub measured_ms: f64,
+    pub estimated_ms: f64,
+}
+
+impl RoundTrip {
+    pub fn offset_ms(self) -> f64 {
+        ((self.measured_ms - self.estimated_ms) * 10.0).round() / 10.0
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     /// The loudest the input was since the frame before, while it is open (a take, monitoring).
@@ -79,13 +93,28 @@ pub(crate) struct State {
     pub whole: bool,
     /// The measurement in progress listens until then, then looks for its sweep in what was heard
     /// on a thread of its own (a cross-correlation of a second of sound is a hitch where it is
-    /// drawn); and what the last one found, in seconds.
+    /// drawn). Keep the result until the route changes.
     pub measuring: Option<f64>,
-    pub analysis: Option<std::thread::JoinHandle<Result<f64, String>>>,
+    pub analysis: Option<std::thread::JoinHandle<Result<RoundTrip, String>>>,
     /// The frame that started the analysis, and the frame now (passes a frame reruns share one).
     analysing_since: u64,
     pub frame: u64,
-    pub measured: Option<Result<f64, String>>,
+    pub measured: Option<Result<RoundTrip, String>>,
+    /// Accepted measurement and the previous recording offset, in ms.
+    pub applied: Option<(RoundTrip, f64)>,
+    pub measured_channel: Option<u32>,
+}
+
+impl State {
+    pub fn round_trip(&self) -> Option<RoundTrip> {
+        self.measured.as_ref().and_then(|result| result.as_ref().ok()).copied().or(self.applied.map(|(trip, _)| trip))
+    }
+
+    pub fn invalidate_measurement(&mut self) {
+        self.measured_channel = None;
+        self.measured = None;
+        self.applied = None;
+    }
 }
 
 /// The channels of a take the input settings ask for: channel `first` (the device's first when
@@ -222,6 +251,7 @@ impl LoopcraftApp {
                 let sweep = Arc::new(AudioBuffer { sample_rate: rate, channels: vec![loopcraft_dsp::sweep(rate)] });
                 let before = self.session.with_renderer(|r| r.preview(Some(sweep)));
                 drop(before);
+                self.rec.measured_channel = Some(prefs::stored().input_channel);
                 (self.rec.measuring, self.rec.measured) = (Some(self.now + LISTEN_SECS), None);
             }
             Err(e) => self.rec.measured = Some(Err(format!("The audio input did not open: {e}"))),
@@ -235,16 +265,28 @@ impl LoopcraftApp {
         // Taken up in a frame after the one that started it: a pass the frame reruns is the same frame.
         if self.rec.analysis.as_ref().is_some_and(std::thread::JoinHandle::is_finished) && self.rec.frame > self.rec.analysing_since {
             let done = self.rec.analysis.take().map(|job| job.join().unwrap_or_else(|_| Err("The measurement failed".into())));
-            self.rec.measured = done;
+            self.rec.measured = done.map(|result| {
+                if self.rec.measured_channel.is_none() {
+                    return Err("The audio settings changed. Measure the round trip again.".into());
+                }
+                let trip = result?;
+                // A rejected or failed retry must leave the previous correction reversible.
+                self.rec.applied = None;
+                Ok(trip)
+            });
         }
         if !self.rec.measuring.is_some_and(|until| self.now >= until) || self.recorder.as_ref().is_some_and(|input| !input.measurement_ready()) {
             return;
         }
         self.rec.measuring = None;
         let Some(recorder) = self.recorder.as_mut() else { return };
-        // (The file the take went to goes as soon as it is read.)
-        let (heard, channel) = (recorder.stop().and_then(|mut file| file.read().map_err(|e| e.to_string())), prefs::stored().input_channel as usize);
+        let take = recorder.stop();
         self.rec.input = recorder.input();
+        // A later callback can report a different delay while the file
+        // is read or the analysis runs. Use the timing of this capture.
+        let estimated_ms = reported(self) * 1000.;
+        let channel = prefs::stored().input_channel as usize;
+        let heard = take.and_then(|mut file| file.read().map_err(|e| e.to_string()));
         let find = move || {
             heard.and_then(|audio| {
                 let (rate, audio) = (audio.sample_rate, chosen(audio, channel, false, true));
@@ -253,7 +295,8 @@ impl LoopcraftApp {
                     .first()
                     .and_then(|heard| loopcraft_dsp::delay_of(&loopcraft_dsp::sweep(rate), heard, (f64::from(rate) * MAX_ROUND_TRIP_SECS) as usize));
                 let nothing = "Nothing heard. Join output and input with a cable, or hold the microphone to the speaker.";
-                found.map(|frames| frames as f64 / f64::from(rate.max(1))).ok_or_else(|| nothing.to_string())
+                let frames = found.ok_or_else(|| nothing.to_string())?;
+                Ok(RoundTrip { measured_ms: frames as f64 * 1000. / f64::from(rate.max(1)), estimated_ms })
             })
         };
         match std::thread::Builder::new().name("lc-round-trip".into()).spawn(find) {
@@ -295,6 +338,7 @@ mod tests {
         ring: Option<Arc<MonitorRing>>,
         /// The output came back by itself, and has not said so yet.
         back: bool,
+        extra_delay: u32,
     }
 
     #[derive(Clone, Default)]
@@ -362,7 +406,7 @@ mod tests {
         }
 
         fn latency(&self) -> Option<Latency> {
-            Some(Latency { frames: OUT, rate: RATE })
+            Some(Latency { frames: OUT + self.0.0.borrow().extra_delay, rate: RATE })
         }
     }
 
@@ -631,6 +675,8 @@ mod tests {
 
     #[test]
     fn monitoring_follows_the_switch_and_the_input_settings_and_the_meter_shows_clipping() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
         let (mut rig, input, dir) = rig("monitor");
         assert!(input.0.borrow().monitored.is_empty() && !rig.app().session.monitor_input, "off until asked for");
         rig.run("options.monitorInput", json!({}));
@@ -654,6 +700,17 @@ mod tests {
         // light, which stays lit until it is clicked.
         rig.run("options.audio", json!({}));
         assert!(rig.has("settings.audio.monitor") && rig.has("settings.audio.level") && rig.app().rec.input.is_some_and(|i| i.channels == 4));
+        for (name, state) in [("Stereo pair", false), ("Mono files", true), ("Monitor input", true)] {
+            let node = rig.h.query_by_role_and_label(egui::accesskit::Role::Switch, name).unwrap_or_else(|| panic!("no switch named {name}"));
+            assert_eq!(node.accesskit_node().toggled(), Some(state.into()));
+        }
+        let field = rig.rect("settings.audio.channel");
+        for key in ["settings.audio.stereo", "settings.audio.monoFiles"] {
+            let switch = rig.rect(key);
+            assert!(switch.right() < field.center().x, "the blank space beside the switch must not toggle it: {switch:?} in {field:?}");
+            rig.click_at(egui::pos2(field.center().x, switch.center().y), json!({}));
+        }
+        assert!(!rig.app().session.prefs().input_stereo && rig.app().session.prefs().mono_files);
         input.0.borrow_mut().level = 1.0;
         rig.frames(2);
         input.0.borrow_mut().level = 0.1;
@@ -714,28 +771,55 @@ mod tests {
             rig.frames(1);
         }
         assert!(rig.app().rec.analysis.is_none());
-        rig.app().rec.measured.clone().unwrap()
+        rig.app().rec.measured.clone().unwrap().map(|trip| trip.measured_ms / 1000.0)
+    }
+
+    fn return_sweep(input: &Input, frames: usize, channels: usize) {
+        let mut heard = vec![0.0; RATE as usize];
+        heard.iter_mut().skip(frames).zip(loopcraft_dsp::sweep(RATE)).for_each(|(h, s)| *h = s * 0.3);
+        input.0.borrow_mut().heard = AudioBuffer { sample_rate: RATE, channels: vec![heard; channels] };
     }
 
     #[test]
     fn the_round_trip_is_measured_and_offered_as_the_recording_offset() {
+        use egui_kittest::kittest::Queryable as _;
+
         let (mut rig, input, dir) = rig("measure");
         rig.run("options.audio", json!({}));
+        rig.run("options.set", json!({"record_offset_ms": -2.5}));
+        let monitor = rig.rect("settings.audio.monitor");
         // The sweep comes back 1000 frames after the take began: 20.83 ms, of which the devices
         // report 736 frames (15.33 ms).
-        let mut heard = vec![0.0; RATE as usize];
-        heard.iter_mut().skip(1000).zip(loopcraft_dsp::sweep(RATE)).for_each(|(h, s)| *h = s * 0.3);
-        input.0.borrow_mut().heard = AudioBuffer { sample_rate: RATE, channels: vec![heard] };
+        return_sweep(&input, 1000, 1);
         rig.click("settings.audio.measure");
         assert!(rig.app().rec.measuring.is_some() && rig.app().session.with_renderer(|r| r.preview_pos()).is_some(), "listening, the sweep playing");
         let found = measured(&mut rig).unwrap();
         assert!((found - 1000.0 / f64::from(RATE)).abs() < 1e-9, "{found}");
+        rig.frames(2);
+        assert_eq!(rig.rect("settings.audio.monitor"), monitor, "the result must not push the next switch away");
+        let reading = rig.rect("settings.audio.roundTrip");
         // Taking the offer sets the offset to what is not reported, and a take then lands on the beat.
         rig.click("settings.audio.useMeasured");
         let offset = rig.app().session.prefs().record_offset_ms;
         assert!((offset - 5.5).abs() < 1e-9 && rig.app().rec.measured.is_none(), "{offset}");
+        rig.frames(2);
+        assert!(rig.h.query_by_label_contains("Measured 20.8 ms").is_some());
+        assert!(rig.h.query_by_label_contains("Estimated 15.3 ms").is_some());
+        assert!(rig.h.query_by_role_and_label(egui::accesskit::Role::Label, "Offset applied").is_some());
+        assert!(rig.h.query_by_role_and_label(egui::accesskit::Role::Status, "Offset applied +5.5 ms").is_some());
+        assert_eq!(rig.rect("settings.audio.monitor"), monitor);
+        assert_eq!(rig.rect("settings.audio.roundTrip").center(), reading.center(), "keep the result still while applying it");
+        rig.click("settings.audio.restoreOffset");
+        assert_eq!(rig.app().session.prefs().record_offset_ms, -2.5, "restore the old setting without replaying the sweep");
+        assert!(rig.has("settings.audio.useMeasured"));
+        rig.click("settings.audio.useMeasured");
         record(&mut rig, &input, 96, 1.0, click(RATE, 48000, 24000 + 1000, 0, 1));
         assert_eq!(landed(&rig).0, [Some(24000)]);
+
+        rig.run("options.set", json!({"record_offset_ms": 0}));
+        rig.frames(2);
+        assert!(rig.h.query_by_role_and_label(egui::accesskit::Role::Label, "Offset applied").is_none(), "the offset was changed elsewhere");
+        assert!(!rig.has("settings.audio.restoreOffset"));
 
         // Silence is "nothing heard", and no offer; an input that does not open says so.
         input.0.borrow_mut().heard = AudioBuffer { sample_rate: RATE, channels: vec![vec![0.0; RATE as usize]] };
@@ -746,6 +830,117 @@ mod tests {
         input.0.borrow_mut().closed = true;
         rig.click("settings.audio.measure");
         assert!(rig.app().rec.measured.clone().unwrap().unwrap_err().contains("did not open"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_repeat_measurement_keeps_the_previous_offset_restorable() {
+        use egui_kittest::kittest::Queryable as _;
+
+        let (mut rig, input, dir) = rig("retry-measure");
+        rig.run("options.audio", json!({}));
+        rig.run("options.set", json!({"record_offset_ms": -2.5}));
+        return_sweep(&input, 1000, 1);
+        rig.click("settings.audio.measure");
+        measured(&mut rig).unwrap();
+        rig.frames(2);
+        rig.click("settings.audio.useMeasured");
+        let applied = rig.app().session.prefs().record_offset_ms;
+        rig.run("transport.play", json!({}));
+        rig.frames(2);
+        rig.click("settings.audio.measure");
+        assert!(rig.h.query_by_label_contains("Stop the song first").is_some());
+        assert!(rig.has("settings.audio.restoreOffset"));
+        rig.run("transport.stop", json!({}));
+        rig.frames(2);
+        input.0.borrow_mut().closed = true;
+        rig.click("settings.audio.measure");
+        assert!(rig.h.query_by_label_contains("did not open").is_some());
+        assert!(rig.has("settings.audio.restoreOffset"));
+        input.0.borrow_mut().closed = false;
+        input.0.borrow_mut().heard.channels[0].fill(0.);
+        rig.click("settings.audio.measure");
+        assert!(measured(&mut rig).unwrap_err().contains("Nothing heard"));
+        rig.frames(2);
+        assert_eq!(rig.app().session.prefs().record_offset_ms, applied);
+        rig.click("settings.audio.restoreOffset");
+        assert_eq!(rig.app().session.prefs().record_offset_ms, -2.5);
+        assert!(rig.has("settings.audio.useMeasured"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sweep_uses_the_driver_estimate_at_capture_end_even_if_analysis_takes_longer() {
+        let (mut rig, input, dir) = rig("estimate-at-stop");
+        rig.run("options.audio", json!({}));
+        return_sweep(&input, 1000, 1);
+        rig.click("settings.audio.measure");
+        for _ in 0..1000 {
+            if rig.app().rec.analysis.is_some() {
+                break;
+            }
+            rig.frames(1);
+        }
+        assert!(rig.app().rec.analysis.is_some());
+        let expected = reported(rig.app()) * 1000.;
+        input.0.borrow_mut().extra_delay = RATE / 10;
+        let found = measured(&mut rig).unwrap() * 1000.;
+        rig.frames(2);
+        assert_eq!(rig.app().rec.round_trip().unwrap().estimated_ms, expected);
+        rig.click("settings.audio.useMeasured");
+        assert!((rig.app().session.prefs().record_offset_ms - (found - expected)).abs() < 0.1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_output_route_clears_the_offer_and_the_restore_action() {
+        let (mut rig, input, dir) = rig("route-changed");
+        rig.run("options.audio", json!({}));
+        for apply in [false, true] {
+            return_sweep(&input, 1000, 1);
+            rig.click("settings.audio.measure");
+            measured(&mut rig).unwrap();
+            rig.frames(2);
+            assert!(rig.has("settings.audio.useMeasured"));
+            if apply {
+                rig.click("settings.audio.useMeasured");
+                rig.frames(2);
+                assert!(rig.has("settings.audio.restoreOffset"));
+            }
+            input.0.borrow_mut().back = true;
+            rig.frames(2);
+            assert!(rig.app().rec.round_trip().is_none());
+            assert!(!rig.has("settings.audio.useMeasured") && !rig.has("settings.audio.restoreOffset"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changing_input_during_a_sweep_does_not_offer_an_offset_from_the_old_channel() {
+        let (mut rig, input, dir) = rig("change-channel");
+        rig.run("options.audio", json!({}));
+        return_sweep(&input, 1000, 2);
+        rig.click("settings.audio.measure");
+        assert!(rig.app().rec.measuring.is_some());
+        rig.run("options.set", json!({"input_stereo": false, "input_channel": 1}));
+        assert!(measured(&mut rig).unwrap_err().contains("changed"));
+        rig.frames(2);
+        assert!(!rig.has("settings.audio.useMeasured"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_round_trip_beyond_the_recording_offset_range_cannot_be_applied() {
+        use egui_kittest::kittest::Queryable as _;
+
+        let (mut rig, input, dir) = rig("long-trip");
+        rig.run("options.audio", json!({}));
+        return_sweep(&input, RATE as usize * 3 / 5, 1);
+        rig.click("settings.audio.measure");
+        assert!(measured(&mut rig).unwrap() * 1000.0 > prefs::MAX_OFFSET_MS);
+        rig.frames(2);
+        assert!(!rig.has("settings.audio.useMeasured"));
+        assert!(rig.h.query_by_label_contains("offset limit").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

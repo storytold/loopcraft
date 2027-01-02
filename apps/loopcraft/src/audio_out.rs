@@ -25,7 +25,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use loopcraft_audio::{Callback, Renderer};
 use loopcraft_engine::prefs::Prefs;
-use loopcraft_ui_egui::{AudioSettingsHost, Latency};
+use loopcraft_ui_egui::{AudioSettingsHost, Latency, OutputDiagnostics};
 
 use crate::song_clock::SongClock;
 
@@ -47,10 +47,49 @@ struct Signals {
     /// first of them is played (0: not said).
     block: AtomicU32,
     delay: AtomicU32,
+    underruns: AtomicU32,
+    counts_underruns: AtomicBool,
+    rerouted: AtomicBool,
     /// The device reported an error (unplugged, taken over): the stream is as good as closed.
     failed: AtomicBool,
     /// The renderer was retuned for the stream: until then its callbacks play silence.
     live: AtomicBool,
+}
+
+impl Signals {
+    fn set_backend(&self, name: &str) {
+        // These CPAL backends report output xruns. A capture-only
+        // discontinuity (WASAPI) says nothing about playback.
+        let counts = matches!(name, "ALSA" | "CoreAudio" | "PipeWire" | "JACK" | "ASIO" | "AAudio");
+        self.counts_underruns.store(counts, Ordering::Relaxed);
+    }
+
+    fn set_delay(&self, late: Duration, rate: f64) {
+        // Zero marks missing timing. Even one frame can be a fraction
+        // shorter than expected after rounding the timestamp to nanoseconds.
+        let frames = late.as_secs_f64() * rate;
+        self.delay.store(if frames > 0. { (frames as u32).max(1) } else { 0 }, Ordering::Relaxed);
+    }
+
+    fn report(&self, kind: cpal::ErrorKind) {
+        if kind == cpal::ErrorKind::Xrun {
+            let _ = self.underruns.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+        } else if kind == cpal::ErrorKind::DeviceChanged {
+            self.block.store(0, Ordering::Relaxed);
+            self.delay.store(0, Ordering::Relaxed);
+            self.rerouted.store(true, Ordering::Release);
+        } else if ends_stream(kind) {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn diagnostics(&self, rate: u32) -> OutputDiagnostics {
+        let frames = self.delay.load(Ordering::Relaxed);
+        let delay = (frames != 0 && rate != 0).then_some(Latency { frames, rate });
+        let count = self.underruns.load(Ordering::Relaxed);
+        let underruns = (count > 0 || self.counts_underruns.load(Ordering::Relaxed)).then_some(count);
+        OutputDiagnostics { delay, underruns }
+    }
 }
 
 /// The device called `name` among `devices`, if it is connected. Shared with `audio_in`.
@@ -91,16 +130,15 @@ fn stream<T: SizedSample + FromSample<f32>>(
             move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
                 signals.block.store(u32::try_from(out.len() / channels).unwrap_or(u32::MAX), Ordering::Relaxed);
                 let stamp = info.timestamp();
-                if let Some(late) = stamp.playback.checked_duration_since(stamp.callback) {
-                    signals.delay.store((late.as_secs_f64() * rate) as u32, Ordering::Relaxed);
-                }
+                let late = stamp.playback.checked_duration_since(stamp.callback).unwrap_or(Duration::ZERO);
+                signals.set_delay(late, rate);
                 stereo.resize(out.len() / channels * 2, 0.0);
                 if signals.live.load(Ordering::Acquire) {
                     clock.render(clock.now(), (out.len() / channels) as f64 / rate.max(1.0), std::mem::take(&mut first));
                     // Never waits: while the interface holds the renderer, the block is a fade to silence.
                     let started = std::time::Instant::now();
                     // What the MIDI output is sent goes out as the frame it falls on is heard.
-                    let heard = started + stamp.playback.checked_duration_since(stamp.callback).unwrap_or(Duration::ZERO);
+                    let heard = started + late;
                     callback.fill_with_midi(&renderer, &mut stereo, || started.elapsed().as_secs_f64(), to_midi(heard, rate));
                 } else {
                     stereo.fill(0.0);
@@ -118,9 +156,9 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 }
             },
             move |e| {
+                failed.report(e.kind());
                 if ends_stream(e.kind()) {
                     log::error!("audio output: {e}");
-                    failed.failed.store(true, Ordering::Relaxed);
                 } else {
                     log::warn!("audio output: {e}");
                 }
@@ -315,8 +353,7 @@ fn install_unless_cancelled(renderer: &Mutex<Renderer>, staged: loopcraft_audio:
 
 /// What there is to try, in order: the device asked for, as asked and then with its own settings,
 /// and the system default device likewise. `Err`: why a choice is not there to be tried.
-fn choices(req: &Request) -> Vec<Result<(cpal::Device, u32, u32), String>> {
-    let host = cpal::default_host();
+fn choices(req: &Request, host: &cpal::Host) -> Vec<Result<(cpal::Device, u32, u32), String>> {
     let mut choices = Vec::new();
     let mut add = |device: cpal::Device| {
         choices.push(Ok((device.clone(), req.rate, req.buffer)));
@@ -362,7 +399,9 @@ fn attempt(req: &Request, renderer: &Arc<Mutex<Renderer>>, interface: &Interface
     if cancelled.load(Ordering::Relaxed) {
         return tell(Told::Failed(SUPERSEDED.into()));
     }
-    let (device, rate, buffer) = match choices(req).into_iter().nth(trial.choice) {
+    let host = cpal::default_host();
+    signals.set_backend(host.id().name());
+    let (device, rate, buffer) = match choices(req, &host).into_iter().nth(trial.choice) {
         Some(Ok(choice)) => choice,
         Some(Err(e)) => return tell(Told::Failed(e)),
         None => return tell(Told::NoMore),
@@ -389,13 +428,13 @@ fn attempt(req: &Request, renderer: &Arc<Mutex<Renderer>>, interface: &Interface
     }
 }
 
-/// What was opened, for the settings window: the device, then its configuration and the latency
-/// of one buffer, then anything that was asked for and not honoured.
+/// The device, its opening configuration and any settings it could not honour.
+/// One buffer's duration is distinct from the driver's playback delay.
 fn describe(name: &str, config: &cpal::StreamConfig, block: u32, notes: &[String]) -> String {
     let rate = config.sample_rate;
     let mut text = format!("{name}\n{rate} Hz, {} ch", config.channels);
     if block != 0 {
-        text += &format!(", {block} frames = {:.1} ms latency", f64::from(block) * 1000.0 / f64::from(rate.max(1)));
+        text += &format!(", {block} frames ({:.1} ms buffer)", f64::from(block) * 1000.0 / f64::from(rate.max(1)));
     }
     if !notes.is_empty() {
         text += &format!("\nInstead of what was asked: {}", notes.join("; "));
@@ -565,7 +604,7 @@ fn run(attempt: &Arc<Attempt>, cancelled: &Arc<AtomicBool>, ready: &Sender<Outco
         let opened = Instant::now();
         let text = describe(&name, &config, open.signals.block.load(Ordering::Relaxed), &notes);
         (choice, notes) = (0, Vec::new());
-        let wanted = report.say(Ok(Opened { text, rate: config.sample_rate, signals: open.signals.clone() }));
+        let wanted = report.say(Ok(Opened { text, config, signals: open.signals.clone() }));
         while !open.signals.failed.load(Ordering::Relaxed) {
             if !wanted || stopped(stop, cancelled, WATCH) {
                 open.close();
@@ -587,7 +626,7 @@ fn run(attempt: &Arc<Attempt>, cancelled: &Arc<AtomicBool>, ready: &Sender<Outco
 #[derive(Clone)]
 struct Opened {
     text: String,
-    rate: u32,
+    config: cpal::StreamConfig,
     signals: Arc<Signals>,
 }
 
@@ -717,7 +756,16 @@ impl AudioSettingsHost for AudioHost {
         let worker = self.worker.as_mut()?;
         let outcome = match worker.ready.try_recv() {
             Ok(outcome) => outcome,
-            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Empty) => {
+                // A default output can move to a different device without
+                // stopping. Deliver the new route to invalidate calibration.
+                let opened = worker.playing()?;
+                if !opened.signals.rerouted.swap(false, Ordering::Acquire) {
+                    return None;
+                }
+                let text = describe("System default (output changed)", &opened.config, opened.signals.block.load(Ordering::Relaxed), &[]);
+                Ok(Opened { text, ..opened.clone() })
+            }
             Err(TryRecvError::Disconnected) => {
                 let worker = self.worker.take()?;
                 let _ = worker.thread.join();
@@ -753,11 +801,16 @@ impl AudioSettingsHost for AudioHost {
         outcome.map(|opened| opened.text)
     }
 
+    fn output_diagnostics(&self) -> Option<OutputDiagnostics> {
+        let opened = self.worker.as_ref()?.playing()?;
+        Some(opened.signals.diagnostics(opened.config.sample_rate))
+    }
+
     fn latency(&self) -> Option<Latency> {
         let opened = self.worker.as_ref()?.playing()?;
         let block = opened.signals.block.load(Ordering::Relaxed);
         let delay = Some(opened.signals.delay.load(Ordering::Relaxed)).filter(|d| *d != 0).unwrap_or(block);
-        Some(Latency { frames: delay.saturating_add(block / 2), rate: opened.rate })
+        Some(Latency { frames: delay.saturating_add(block / 2), rate: opened.config.sample_rate })
     }
 }
 
@@ -774,10 +827,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn driver_timing_never_falls_back_to_a_buffer_and_underruns_belong_to_one_stream() {
+        let signals = Signals::default();
+        signals.set_backend("ALSA");
+        assert_eq!(signals.diagnostics(48000).underruns, Some(0));
+        signals.block.store(480, Ordering::Relaxed);
+        assert!(signals.diagnostics(48000).delay.is_none());
+        signals.set_delay(Duration::from_micros(1), 48000.);
+        assert!(signals.diagnostics(48000).delay.is_some(), "a positive sub-frame delay is still a measurement");
+        signals.set_delay(Duration::ZERO, 48000.);
+        assert!(signals.diagnostics(48000).delay.is_none(), "missing timing clears the previous measurement");
+        signals.set_delay(Duration::from_millis(30), 48000.);
+        signals.report(cpal::ErrorKind::Xrun);
+        signals.report(cpal::ErrorKind::RealtimeDenied);
+        let measured = signals.diagnostics(48000);
+        assert_eq!(measured.delay, Some(Latency { frames: 1440, rate: 48000 }));
+        assert_eq!(measured.underruns, Some(1));
+        assert!(!signals.failed.load(Ordering::Relaxed));
+        signals.report(cpal::ErrorKind::DeviceNotAvailable);
+        assert!(signals.failed.load(Ordering::Relaxed));
+        let next = Signals::default();
+        next.set_backend("CoreAudio");
+        assert_eq!(next.diagnostics(48000).underruns, Some(0));
+        for backend in ["WASAPI", "PulseAudio", "unknown"] {
+            let stream = Signals::default();
+            stream.set_backend(backend);
+            assert_eq!(stream.diagnostics(48000).underruns, None, "{backend}");
+        }
+    }
+
+    #[test]
     fn the_opened_configuration_reads_as_device_rate_and_latency() {
         let config = cpal::StreamConfig { channels: 2, sample_rate: 48000, buffer_size: cpal::BufferSize::Default };
         let heard = describe("Speakers", &config, 480, &[]);
         assert!(heard.contains("Speakers") && heard.contains("48000") && heard.contains("2 ch"), "{heard}");
+        assert!(heard.contains("10.0 ms buffer") && !heard.contains("ms latency"), "{heard}");
         // No callback yet: no latency is claimed. A fallback is said.
         let silent = describe("Speakers", &config, 0, &[]);
         assert!(silent.contains("Speakers") && silent.len() < heard.len(), "{silent} / {heard}");
@@ -981,7 +1065,8 @@ mod tests {
     }
 
     fn opened(text: &str) -> Opened {
-        Opened { text: text.into(), rate: 48000, signals: Arc::new(Signals::default()) }
+        let config = cpal::StreamConfig { channels: 2, sample_rate: 48000, buffer_size: cpal::BufferSize::Default };
+        Opened { text: text.into(), config, signals: Arc::new(Signals::default()) }
     }
 
     /// A worker for `request` on `thread`, reporting through `ready`.
@@ -1123,6 +1208,28 @@ mod tests {
         assert_eq!(outcomes.try_iter().map(|outcome| outcome.is_ok()).collect::<Vec<_>>(), [false, true, false]);
         cancelled.store(true, Ordering::Relaxed);
         assert!(!report.say(down), "superseded");
+    }
+
+    #[test]
+    fn a_default_device_change_reaches_settings_once_without_restarting_the_stream() {
+        let mut host = AudioHost::new(Arc::new(renderer_at(48000.)), Arc::new(Mutex::new(String::new())));
+        let (tx, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        host.worker = Some(worker(Request::default(), &cancelled, rx, std::thread::spawn(|| {})));
+        let output = opened("First device");
+        let signals = output.signals.clone();
+        signals.set_delay(Duration::from_millis(20), 48000.);
+        tx.send(Ok(output)).unwrap();
+        assert_eq!(host.poll(), Some(Ok("First device".into())));
+        assert!(host.output_diagnostics().unwrap().delay.is_some());
+        signals.report(cpal::ErrorKind::DeviceChanged);
+        let changed = host.poll().expect("settings must discard its old calibration").unwrap();
+        assert!(!changed.contains("First device"));
+        assert!(host.output_diagnostics().unwrap().delay.is_none());
+        assert!(host.poll().is_none());
+        assert!(!cancelled.load(Ordering::Relaxed));
+        signals.set_delay(Duration::from_millis(10), 48000.);
+        assert!(host.output_diagnostics().unwrap().delay.is_some());
     }
 
     #[test]
