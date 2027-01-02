@@ -762,6 +762,22 @@ fn editing_several_notes_at_once() {
     }
 }
 
+/// #729: shortening a selection must not lengthen the notes already shorter than the
+/// floor (the grid cell) — a six-tick hi-hat stays six — while a longer note still
+/// shortens, never ending below the floor.
+#[test]
+fn a_shortening_leaves_a_note_shorter_than_the_floor_alone() {
+    let mut s = Session::default();
+    run(&mut s, "note.add", json!({"start": 0, "key": 60, "len": 6}));
+    run(&mut s, "note.add", json!({"start": 96, "key": 64, "len": 96}));
+    run(&mut s, "note.add", json!({"start": 24, "key": 60, "len": 6}));
+    let notes = |s: &Session| s.project.patterns[0].notes[&1].iter().map(|n| (n.start, n.len)).collect::<Vec<_>>();
+    run(&mut s, "note.edit", json!({"indexes": [0, 1, 2], "dlen": -48, "shortest": 24}));
+    assert_eq!(notes(&s), [(0, 6), (96, 48), (24, 6)], "the short notes stay six, the long one shortens above the floor");
+    run(&mut s, "note.edit", json!({"indexes": [1], "dlen": -40, "shortest": 24}));
+    assert_eq!(notes(&s)[1].1, 24, "a longer note still floors at the cell");
+}
+
 /// A note drag sends `note.edit` with the total since the press on every pass: the engine applies
 /// it to the notes as the drag found them, so a total that went past a clamp edge and came back
 /// lands where the total says, not where the clamped steps would add up to.
