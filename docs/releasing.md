@@ -126,7 +126,7 @@ sound; the packages depend on it.
 |---|---|
 | Names, ids, file association | `packaging/linux/ai.storyteller.loopcraft.*`, `packaging/macos/Info.plist.in`, `packaging/windows/loopcraft.wxs` |
 | Windows upgrade code | `UpgradeCode` in `loopcraft.wxs`. Never change it: Windows uses it to upgrade an installed LoopCraft |
-| Signing | `packaging/macos/import-cert.sh`, `packaging/macos/package.sh`, `packaging/windows/sign.ps1` |
+| Signing | `packaging/macos/import-cert.sh`, `packaging/macos/package.sh`; Windows signing is the shared craft-common-actions `setup-windows-signing` action |
 | App icon | `assets/app-icon/` (regenerate with `packaging/icons.sh`); embedded in `loopcraft.exe` by `apps/loopcraft/build.rs` |
 | Installer look | Windows: the setup wizard in `loopcraft.wxs` and `loopcraft.en-us.wxl`, its banner and backdrop drawn from the app icon by `package.ps1`, icon ids checked by `check-icons.ps1`. macOS: the DMG window in `packaging/macos/dmg/` (see its README) |
 | Version | `cargo xtask version` (`xtask/src/main.rs`); `packaging/env.sh` reads the same line |

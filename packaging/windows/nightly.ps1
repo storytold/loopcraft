@@ -75,7 +75,10 @@ if ($SkipBuild) { throw 'nightly-v1 forbids -SkipBuild; the executable flavor mu
 if ($Target -ne 'x86_64-pc-windows-msvc') { throw 'nightly-v1 target must be x86_64-pc-windows-msvc' }
 if (-not $BuildOnly) { throw 'Nightly compilation requires -BuildOnly; final archives are produced in the separate trusted signing job' }
 # No key values may enter compilation. This produces an internal intermediate, not a feed artifact.
-& (Join-Path $PSScriptRoot 'sign.ps1') -CheckBuildEnvironment
+$signingNames = 'WINDOWS_CERTIFICATE', 'WINDOWS_CERTIFICATE_PASSWORD', 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_CERT_PROFILE'
+if ($signingNames | Where-Object { [Environment]::GetEnvironmentVariable($_) }) {
+  throw 'Compilation must not receive signing credentials; use a separate trusted signing step'
+}
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $Source = Get-NightlySourceState $Root
 Assert-NightlySource $Version $env:LOOPCRAFT_BUILD_SHA $env:LOOPCRAFT_BUILD_DATE $Source.Head $Source.Status
