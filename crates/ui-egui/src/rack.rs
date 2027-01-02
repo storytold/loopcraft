@@ -159,21 +159,14 @@ impl Graph {
     }
 }
 
-/// The channels the rack shows, by index: all of them, or the ones in the group its filter names
-/// (a group that is gone shows them all).
-fn shown_indices(session: &Session) -> impl Iterator<Item = usize> + '_ {
-    let channels = &session.project.channels;
-    let filter = session.view.rack.filter.as_deref().filter(|group| group.is_empty() || channels.iter().any(|c| c.group == *group));
-    channels.iter().enumerate().filter(move |(_, c)| filter.is_none_or(|group| c.group == group)).map(|(i, _)| i)
-}
-
+/// The channels the rack shows, by index ([`steps::shown`]).
 pub(crate) fn shown(session: &Session) -> Vec<usize> {
-    shown_indices(session).collect()
+    steps::shown(session).collect()
 }
 
 /// The dock and header need only the count. The unfiltered rack needs no scan.
 pub(crate) fn shown_count(session: &Session) -> usize {
-    if session.view.rack.filter.is_none() { session.project.channels.len() } else { shown_indices(session).count() }
+    if session.view.rack.filter.is_none() { session.project.channels.len() } else { steps::shown(session).count() }
 }
 
 /// The channel the rack preview's key `key` plays: one a key from C4 up, in the order the rack
@@ -978,8 +971,11 @@ fn row(inputs: &mut RowInputs<'_>, ui: &mut Ui) -> Option<f32> {
                 select.show(ui)
             };
             if let Some(picked) = selection(view, i, &select) {
-                // The row clicked takes the focus, unless the click took it out of the selection.
-                acts.push(Act::Run("channel.selectMany", json!({"channels": picked, "channel": picked.contains(&i).then_some(i)})));
+                // The row clicked takes the focus, unless the click took it out of the selection: then
+                // it stays where it is if it can, else goes to the last selected row on show.
+                let focus = [i, view.channel].into_iter().find(|row| picked.contains(row));
+                let focus = focus.or_else(|| picked.iter().rev().copied().find(|row| view.rows.contains(row)));
+                acts.push(Act::Run("channel.selectMany", json!({"channels": picked, "channel": focus})));
             }
 
             acts
@@ -1085,8 +1081,13 @@ fn selection(view: &RackView<'_>, i: usize, select: &ButtonOutput) -> Option<Vec
         return Some(view.rows.iter().copied().filter(|row| (from..=to).contains(row)).collect());
     }
     if select.mods.cmd {
-        let kept: Vec<usize> = selected.iter().copied().filter(|row| *row != i).collect();
-        return Some(if selected.contains(&i) { kept } else { selected.iter().copied().chain([i]).collect() }).filter(|rows| !rows.is_empty());
+        // The edit starts from every stored mark while the focused channel is one of them, so the
+        // ones the filter hides stay selected, and what shows as selected says whether `i` goes.
+        let channels = &view.session.project.channels;
+        let marked = |row: &usize| channels.get(*row).is_some_and(|c| view.session.view.rack.selected.contains(&c.id));
+        let base: Vec<usize> = if marked(&view.channel) { (0..channels.len()).filter(marked).collect() } else { selected.clone() };
+        let rows: Vec<usize> = base.into_iter().filter(|row| *row != i).chain((!selected.contains(&i)).then_some(i)).collect();
+        return Some(rows).filter(|rows| rows.iter().any(|row| view.rows.contains(row)));
     }
     Some(vec![i])
 }
@@ -2177,6 +2178,46 @@ mod tests {
         let starts: Vec<u32> = project.patterns[0].notes[&project.channels[0].id].iter().map(|n| n.start).collect();
         assert_eq!(starts, [0], "the last step of the 3/4 bar wraps to the first");
         assert!(!rig.has("rack.0.menu.rotateRight"), "choosing an item closes the menu");
+    }
+
+    #[test]
+    fn deleting_a_selected_row_keeps_the_selected_channels_of_other_groups() {
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        rig.run("channel.group", json!({"channels": [0, 1], "group": "Drums"}));
+        rig.click("rack.3.select");
+        rig.send("ui.click", json!({"id": "rack.0.select", "ctrl": true}));
+        rig.click("rack.filter");
+        rig.click("rack.filter.2");
+        assert!(rig.has("rack.0.name") && !rig.has("rack.3.name"));
+        rig.pick(rig.rect("rack.0.name").center(), "rack.0.menu", "delete");
+        let names: Vec<_> = rig.app().session.project.channels.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Clap", "Hat", "Snare"]);
+        // No selected row left on show: the rack shows all, with Snare selected and no other.
+        assert_eq!(rig.app().session.view.rack.filter, None);
+        assert_eq!(steps::selection(&rig.app().session), [2]);
+    }
+
+    #[test]
+    fn ctrl_click_under_a_filter_keeps_the_selected_channels_it_hides() {
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        rig.run("channel.group", json!({"channels": [0, 1], "group": "Drums"}));
+        rig.run("channel.selectMany", json!({"channels": [0, 3], "channel": 0}));
+        rig.run("channel.filter", json!({"group": "Drums"}));
+        rig.send("ui.click", json!({"id": "rack.1.select", "ctrl": true}));
+        rig.run("channel.filter", json!({}));
+        assert_eq!(steps::selection(&rig.app().session), [0, 1, 3]);
+    }
+
+    #[test]
+    fn ctrl_click_while_the_filter_hides_the_focus_keeps_every_selected_channel() {
+        // Kick, Clap and Hat selected with Kick focused; the filter shows Clap, Hat and Snare.
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        rig.run("channel.group", json!({"channels": [1, 2, 3], "group": "Drums"}));
+        rig.run("channel.selectMany", json!({"channels": [0, 1, 2], "channel": 0}));
+        rig.run("channel.filter", json!({"group": "Drums"}));
+        rig.send("ui.click", json!({"id": "rack.3.select", "ctrl": true}));
+        rig.run("channel.filter", json!({}));
+        assert_eq!(steps::selection(&rig.app().session), [0, 1, 2, 3]);
     }
 
     #[test]

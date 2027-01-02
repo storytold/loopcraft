@@ -746,6 +746,7 @@ fn channel_remove(s: &mut Session, p: &Value) -> Result<Value> {
     // so each arrangement needs cleaning only once.
     let channels = &s.project.channels;
     let focus = channels.get(s.channel).map(|c| c.id);
+    let focus_marked = focus.is_some_and(|id| s.view.rack.selected.contains(&id));
     let requested = rows.iter().rev().map(|&i| channels.get(i).map(|c| c.id).ok_or_else(|| missing("channel", i))).collect::<Result<Vec<_>>>()?;
     let mut ids = HashSet::new();
     let requested: Vec<_> = requested.into_iter().filter(|&id| ids.insert(id)).collect();
@@ -777,6 +778,17 @@ fn channel_remove(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(at) = s.project.channels.iter().position(|c| Some(c.id) == focus) {
         s.channel = at;
+    } else if focus_marked {
+        // The focused channel went: the selected channels that are left stay the selection, with
+        // the focus on the first on show. When the filter hides them all, the rack shows all.
+        let marked: Vec<usize> = s.project.channels.iter().enumerate().filter(|(_, c)| s.view.rack.selected.contains(&c.id)).map(|(i, _)| i).collect();
+        if !marked.is_empty() && !crate::steps::shown(s).any(|i| marked.contains(&i)) {
+            s.view.rack.filter = None;
+        }
+        let first = crate::steps::shown(s).find(|i| marked.contains(i));
+        if let Some(first) = first {
+            s.channel = first;
+        }
     }
     Ok(if rows.len() == 1 { Value::Null } else { json!({"channels": rows.len()}) })
 }
