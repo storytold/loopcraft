@@ -129,8 +129,8 @@ pub(crate) struct View {
     menu: Option<(usize, u32)>,
     /// The gain a clip had as its gain handle was taken hold of: the drag counts from there.
     gain_grab: f32,
-    /// The relative gain awaiting Apply in the clip menu.
-    gain_offset: f32,
+    /// The level and the relative gain awaiting Set or Apply in the clip menu's Gain submenu.
+    gain_entry: [f32; 2],
     /// The keyboard's cursor on the grid (a tick and a track), and where a selection made with
     /// Shift and the arrows began ([`keyboard`]).
     pub cursor: (u32, usize),
@@ -161,7 +161,7 @@ impl Default for View {
             ruler_from: None,
             menu: None,
             gain_grab: 0.0,
-            gain_offset: 0.0,
+            gain_entry: [0.0; 2],
             cursor: (0, 0),
             anchor: None,
             tempo: tempolane::State::default(),
@@ -1943,7 +1943,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     }
     let open = if opened.is_some() || point_menu.is_some() {
-        app.playlist.gain_offset = 0.0;
+        app.playlist.gain_entry = [opened.and_then(|(i, _)| project.clips.get(i)).map_or(0.0, |c| c.audio.gain), 0.0];
         (app.playlist.menu, app.curves.menu) = (opened, point_menu);
         Some(egui::SetOpenCommand::Bool(true))
     } else if clicked || right_clicked || swept_off {
@@ -1960,7 +1960,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // A tool that asks for numbers first: its dialog, and what it opens on.
     let mut dialog: Option<(&str, Value)> = None;
     let mut alike = None;
-    let mut gain_offset = app.playlist.gain_offset;
+    let mut gain_entry = app.playlist.gain_entry;
     // A click on a pattern chooser's scroll bar must not close it: its entries close it when chosen.
     egui::Popup::context_menu(&resp).open_memory(open).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         if let Some((automation, index)) = point_menu {
@@ -1969,7 +1969,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let Some((i, tick, clip)) = menu else { return ui.close() };
         // The submenus' own entries, registered once the items have let go of the app.
         let mut subs: Vec<(&str, &str, egui::Response)> = Vec::new();
-        let mut offset_field = None;
+        let mut gain_fields = Vec::new();
         let mut item = |ui: &mut Ui, id: &str, label: &str, enabled: bool| widgets::menu_item(app, ui, "playlist.menu", id, label, enabled);
         if item(ui, "mute", if clip.muted { "Unmute" } else { "Mute" }, true) {
             action = Some(("playlist.muteClips", json!({"clips": group, "muted": !clip.muted, "inSight": true})));
@@ -2063,13 +2063,20 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                 }
                 ui.separator();
                 let span = CLIP_GAIN_DB.1 - CLIP_GAIN_DB.0;
-                ui.horizontal(|ui| {
-                    let label = ui.label("Offset");
-                    let field = ui.add(egui::DragValue::new(&mut gain_offset).range(-span..=span).speed(0.1).suffix(" dB"));
-                    offset_field = Some(field.labelled_by(label.id).rect);
-                });
-                if item(ui, "applyGainOffset", "Apply offset", gain_offset != 0.0) {
-                    action = Some(("playlist.clipProps", json!({"clips": group, "gain_by": gain_offset, "inSight": true})));
+                let [level, offset] = &mut gain_entry;
+                for (value, range, field, label, apply, verb, param) in [
+                    (level, CLIP_GAIN_DB.0..=CLIP_GAIN_DB.1, "gainLevel", "Level", "setGainLevel", "Set level", "gain"),
+                    (offset, -span..=span, "gainOffset", "Offset", "applyGainOffset", "Apply offset", "gain_by"),
+                ] {
+                    ui.horizontal(|ui| {
+                        let label = ui.label(label);
+                        let dragged = ui.add(egui::DragValue::new(value).range(range).speed(0.1).suffix(" dB"));
+                        gain_fields.push((field, dragged.labelled_by(label.id).rect));
+                    });
+                    let changes = if param == "gain" { gains().any(|g| g != *value) } else { *value != 0.0 };
+                    if item(ui, apply, verb, changes) {
+                        action = Some(("playlist.clipProps", json!({"clips": group, param: *value, "inSight": true})));
+                    }
                 }
             });
             if item(ui, "removeFades", "Remove fades", audio.fade_in > 0 || audio.fade_out > 0) {
@@ -2133,11 +2140,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         for (id, label, entry) in subs {
             widgets::submenu(app, ui, id, label, &entry);
         }
-        if let Some(rect) = offset_field {
-            app.register("playlist.menu.gainOffset", rect);
+        for (field, rect) in gain_fields {
+            app.register(&format!("playlist.menu.{field}"), rect);
         }
     });
-    app.playlist.gain_offset = gain_offset;
+    app.playlist.gain_entry = gain_entry;
     if let Some((command, params)) = action {
         app.clip_command(command, params);
     }
@@ -2320,6 +2327,16 @@ mod tests {
         assert_eq!(rig.app().playlist.selected, selected);
         rig.run("edit.undo", json!({}));
         assert_eq!(gains(&rig), [-7.0, -1.0, -4.0]);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(gains(&rig), [-9.0, -3.0, -4.0]);
+        rig.h.state_mut().playlist.selected = selected.clone();
+        open_gain(&mut rig, 1);
+        rig.click("playlist.menu.gainLevel");
+        rig.text("-5");
+        rig.key("Enter");
+        rig.click("playlist.menu.setGainLevel");
+        assert_eq!(gains(&rig), [-5.0, -5.0, -4.0]);
+        assert_eq!(rig.app().playlist.selected, selected);
         rig.run("edit.undo", json!({}));
         assert_eq!(gains(&rig), [-9.0, -3.0, -4.0]);
 

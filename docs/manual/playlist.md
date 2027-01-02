@@ -145,7 +145,7 @@ Its menu adds:
 |---|---|
 | Edit sample… | Opens the [audio editor](audio-editor.md) |
 | Reverse / Play forwards | |
-| Gain | The clip's own level. With several clips selected it sets each audio clip of the selection to the level chosen, or adds the same offset to each as one undo step. Choose Up or Down for 1 dB, or enter a signed amount in Offset and choose Apply offset |
+| Gain | The clip's own level. With several clips selected it sets each audio clip of the selection to the level chosen, or adds the same offset to each as one undo step. Choose Up or Down for 1 dB, enter any level in Level and choose Set level, or enter a signed amount in Offset and choose Apply offset |
 | Remove fades | |
 | Fade curve | Straight, equal power or S-curve, for both fades |
 | Crossfade | Fades the clip into its neighbours: see [Crossfades](#crossfades) |
