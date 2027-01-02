@@ -53,7 +53,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         return;
     };
     drop_asked(app, Some(&params_of(&dialog)));
-    let can_pick = app.host.files().can_pick();
+    let can_pick = app.host.files().can_pick() || app.host.files().browser_saves();
     let mut choose = false;
     let split = dialog.options.split;
     let mut open = true;

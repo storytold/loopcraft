@@ -77,7 +77,7 @@ pub const COMMANDS: &[Command] = &[
 ];
 
 /// The largest file read: far more than any piece of music, far less than memory.
-const MAX_FILE: u64 = 64 << 20;
+pub(crate) const MAX_FILE: u64 = 64 << 20;
 /// The most notes one import brings in; the rest is counted as dropped.
 const MAX_NOTES: usize = 500_000;
 /// The most channels one import makes.
@@ -495,6 +495,11 @@ fn is_wheel(what: What) -> bool {
 }
 
 fn read_midi_bytes(s: &Session, path: &str) -> Result<Vec<u8>> {
+    if s.grants().is_none()
+        && let Some(bytes) = s.midi_bytes(path)
+    {
+        return Ok(bytes.to_vec());
+    }
     s.may_read(path)?;
     let failed = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
     if std::fs::metadata(path).map_err(|e| failed(&e))?.len() > MAX_FILE {
@@ -2694,6 +2699,13 @@ pub(crate) type Publish = fn(&Destination, &[u8]) -> Result<()>;
 pub(crate) fn export_midi_with(s: &mut Session, p: &Value, publish: Publish) -> Result<Value> {
     let path = path_of(p)?;
     let to = s.destination(path)?;
+    let (bytes, mut out) = encode_midi(s, p, path)?;
+    publish(&to, &bytes)?;
+    out["path"] = json!(path);
+    Ok(out)
+}
+
+fn encode_midi(s: &Session, p: &Value, label: &str) -> Result<(Vec<u8>, Value)> {
     let project = &s.project;
     let (song, only) = match text(p, "what").or(text(p, "mode")) {
         Some("song") => (true, None),
@@ -2732,9 +2744,16 @@ pub(crate) fn export_midi_with(s: &mut Session, p: &Value, publish: Publish) -> 
         separate_score_notes(&mut smf)?;
     }
     let notes: usize = smf.tracks.iter().map(|t| t.notes.len()).sum();
-    let bytes = midi::try_write(&smf).map_err(|e| Error::Io(format!("{path}: MIDI encoding failed: {e}")))?;
-    publish(&to, &bytes)?;
-    Ok(r.onto(json!({"path": path, "tracks": smf.tracks.len(), "notes": notes, "tempo_changes": smf.tempos.len().saturating_sub(1)})))
+    let bytes = midi::try_write(&smf).map_err(|e| Error::Io(format!("{label}: MIDI encoding failed: {e}")))?;
+    Ok((bytes, r.onto(json!({"tracks": smf.tracks.len(), "notes": notes, "tempo_changes": smf.tempos.len().saturating_sub(1)}))))
+}
+
+impl Session {
+    /// Encodes the song, selected pattern, or one channel's score as Standard MIDI File bytes.
+    pub fn export_midi_bytes(&self, p: &Value) -> Result<(Vec<u8>, Value)> {
+        let label = text(p, "path").filter(|s| !s.is_empty()).unwrap_or("song.mid");
+        encode_midi(self, p, label)
+    }
 }
 
 #[cfg(test)]
