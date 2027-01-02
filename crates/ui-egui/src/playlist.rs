@@ -2148,6 +2148,26 @@ mod tests {
         assert!(rig.app().playlist.bricks_ringed, "keyboard navigation shows the cursor ring, as in the clip grid");
     }
 
+    /// The drag that lets a newly placed brick follow the pointer must target that new brick, not
+    /// the first brick in the project. Placing a second brick leaves the earlier one where it was.
+    #[test]
+    fn placing_a_brick_does_not_move_the_first_brick() {
+        let mut session = Session::default();
+        session.view.arrange.tool = Tool::Draw;
+        session.view.arrange.snap = Some(Snap::Step);
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        rig.run("view.playlist", json!({"open": true}));
+        rig.run("playlist.addBrick", json!({"pattern": 0, "start": 0}));
+        rig.frames(2);
+        let (area, brick) = (rig.rect("playlist.patternBricks"), rig.rect("playlist.patternBricks.brick0"));
+        rig.click_at(Pos2::new(area.right() - 20.0, brick.center().y), json!({}));
+        rig.frames(2);
+        let bricks = &rig.app().session.project.bricks;
+        assert_eq!(bricks.len(), 2, "the second pointer placement adds a brick");
+        assert_eq!(bricks[0].start, 0, "the brick already on the left stays in place");
+        assert_ne!(bricks[1].start, bricks[0].start, "the placed brick is a separate brick to the right");
+    }
+
     #[test]
     fn scrolling_the_track_rail_with_draw_active_leaves_clips_untouched() {
         let mut rig = Rig::with(Session::default(), 1.0 / 60.0);

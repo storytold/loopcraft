@@ -690,8 +690,11 @@ pub(super) fn show(
                         app.playlist.brick_gesture = app.playlist.brick_gesture.wrapping_add(1);
                         let gesture = app.playlist.brick_gesture;
                         let mode = if tool == Tool::Paint { Mode::Paint { step: project.pattern_len(row).max(1), last: 0 } } else { Mode::Move { from } };
-                        let _ = app.brick_command("playlist.addBrick", drag_params(json!({"pattern": row, "start": start, "zoom": ppt}), &token(gesture)));
-                        app.playlist.brick_drag = Some(Drag { mode, pattern: row, start, brick: 0, gesture });
+                        let added = app.brick_command("playlist.addBrick", drag_params(json!({"pattern": row, "start": start, "zoom": ppt}), &token(gesture)));
+                        let brick = added.and_then(|out| out.get("brick").and_then(Value::as_u64)).and_then(|i| usize::try_from(i).ok());
+                        if let Some(brick) = brick {
+                            app.playlist.brick_drag = Some(Drag { mode, pattern: row, start, brick, gesture });
+                        }
                     }
                 }
                 Tool::Delete => {}
