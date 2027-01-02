@@ -20,3 +20,8 @@
 real_name = "Mihir"
 display_name = "Jithalo"
 sync_github_name = false
+
+[people.MOzcelik14]
+real_name = "Murat Özçelik"
+display_name = "Murat Özçelik"
+sync_github_name = false
