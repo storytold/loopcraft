@@ -133,11 +133,13 @@ const TIME_MENU: [(&str, &str); 13] = [
     ("Deselect", "playlist.selectTime"),
 ];
 
-/// The playlist's own chords, taken in [`SCOPE`]. Ctrl is the platform's command key. The grid
+/// The playlist's own chords, taken in [`SCOPE`]. Ctrl is the platform's command key. The clip grid
 /// cursor's commands are the engine's of the same id ([`loopcraft_engine::PLAYLIST_GRID`], in
 /// `clipcursor`), run at the cursor: on the selection when there is one, else on the clips under
-/// the cursor. Their keys work only in the playlist, and they are rebound like every command (the
-/// preferences keep a binding under the engine's id). The moves with Ctrl go a bar.
+/// the cursor. The same commands act on the pattern bricks under the bricks area's cursor when that
+/// area has focus; bricks have no selection. Their keys work only in the playlist, and they are
+/// rebound like every command (the preferences keep a binding under the engine's id). The moves
+/// with Ctrl go a bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, CommandSet)]
 #[command(prefix = "playlist", scope = "playlist")]
 enum PlaylistCommand {
@@ -153,17 +155,17 @@ enum PlaylistCommand {
     SplitSelected,
     #[command(label = "Paste time at the playhead", default = "Cmd+Shift+V")]
     PasteTimeHere,
-    #[command(id = "playlist.cursorPlace", label = "Place or select clip at cursor", default = "Enter", default = "Insert")]
+    #[command(id = "playlist.cursorPlace", label = "Place or select clip or pattern brick at cursor", default = "Enter", default = "Insert")]
     Place,
-    #[command(id = "playlist.cursorDelete", label = "Delete clips at cursor", default = "Delete", default = "Backspace")]
+    #[command(id = "playlist.cursorDelete", label = "Delete clips or pattern bricks at cursor", default = "Delete", default = "Backspace")]
     Delete,
-    #[command(id = "playlist.cursorEarlier", label = "Move clips a step earlier", default = "Alt+Left")]
+    #[command(id = "playlist.cursorEarlier", label = "Move clips or pattern bricks a step earlier", default = "Alt+Left")]
     Earlier,
-    #[command(id = "playlist.cursorLater", label = "Move clips a step later", default = "Alt+Right")]
+    #[command(id = "playlist.cursorLater", label = "Move clips or pattern bricks a step later", default = "Alt+Right")]
     Later,
-    #[command(label = "Move clips a bar earlier", default = "Cmd+Alt+Left")]
+    #[command(label = "Move clips or pattern bricks a bar earlier", default = "Cmd+Alt+Left")]
     BarEarlier,
-    #[command(label = "Move clips a bar later", default = "Cmd+Alt+Right")]
+    #[command(label = "Move clips or pattern bricks a bar later", default = "Cmd+Alt+Right")]
     BarLater,
     #[command(id = "playlist.cursorUp", label = "Move clips a track up", default = "Alt+Up")]
     Up,
@@ -397,6 +399,10 @@ pub(crate) struct View {
     pub track_scroll: ScrollPos,
     /// How far the pattern-bricks area is scrolled down, and the gesture it is running.
     pub(super) bricks_scroll: f32,
+    /// The keyboard's cell cursor in the bricks area: a time and a pattern row (`usize` is the row).
+    pub(super) bricks_cursor: (Tick, usize),
+    /// Whether the bricks area held key focus in the last pass.
+    pub(super) bricks_focused: bool,
     /// The height the resize handle gave the bricks area; `None` is the default five rows.
     pub(super) bricks_height: Option<f32>,
     pub(super) brick_drag: Option<bricks::Drag>,
@@ -457,6 +463,8 @@ impl Default for View {
             cursor: (Tick::ZERO, TrackId(0)),
             track_scroll: ScrollPos::default(),
             bricks_scroll: 0.0,
+            bricks_cursor: (Tick::ZERO, 0),
+            bricks_focused: false,
             bricks_height: None,
             brick_drag: None,
             brick_sweep: widgets::Sweep::default(),
@@ -935,6 +943,9 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                             // Pattern bricks sit under the clip tracks, on the same time axis. They show
                             // whenever the setting asks for them, and while a project still holds any.
                             let show_bricks = prefs::pattern_bricks() || !project.bricks.is_empty();
+                            if !show_bricks {
+                                app.playlist.bricks_focused = false;
+                            }
                             let header_extent = header.extent();
                             let app_cell = RefCell::new(&mut *app);
                             let bricks_project = Arc::clone(&project);
@@ -1293,6 +1304,33 @@ fn ruler_events(app: &mut LoopcraftApp, ui: &Ui, ruler: TimelineRulerResponse, t
 /// Runs a command the panel's scope took. `hovered` is the row under the pointer; a grid step is
 /// the cell of `divisions` at the cursor.
 fn run(app: &mut LoopcraftApp, project: &Project, command: Fired, hovered: Option<usize>, divisions: &dyn TimeDivisions) {
+    if app.playlist.bricks_focused {
+        match command {
+            Fired::Own(own) => {
+                let Some((id, by_bar)) = own.on_grid() else { return };
+                let step = if matches!(id, "playlist.cursorEarlier" | "playlist.cursorLater") {
+                    let at = app.playlist.bricks_cursor.0;
+                    let bars = project.bars();
+                    let section = bars.at(ticks(at));
+                    if by_bar {
+                        section.len
+                    } else {
+                        match ticks(divisions.cell_at(at).duration) {
+                            0 | 1 => section.beat,
+                            cell => cell,
+                        }
+                    }
+                } else {
+                    0
+                };
+                bricks::key_action(app, project, id, step);
+            }
+            Fired::Edit(EditCommands::Delete) => bricks::key_action(app, project, "playlist.cursorDelete", 0),
+            Fired::App(taken) => app.run_fired(&taken),
+            Fired::Edit(_) => {}
+        }
+        return;
+    }
     let group = app.playlist.selected.clone();
     let has_time = app.session.view.arrange.time.is_some();
     let cursor_track = app.playlist.cursor.1.0 as usize;
@@ -1962,6 +2000,72 @@ mod tests {
         assert_eq!(placed.last().map(|clip| (clip.0, clip.1)), Some((track.0 as usize, ticks(at))));
         rig.run("edit.undo", json!({}));
         assert_eq!(clips(&rig), before);
+    }
+
+    /// The bricks area uses the clips' grid cursor for its own keyboard path: arrows move the
+    /// cursor, Alt+Left/Right step the brick without snapping it again, Enter places and Delete
+    /// removes. Bricks stay in their pattern row, so Alt+Up/Down are not remapped to reordering.
+    #[test]
+    fn pattern_bricks_take_the_grid_cursor_keys_and_expose_the_brick_under_it() {
+        use craft::ui::contract::Role;
+        let mut session = Session::default();
+        session.view.arrange.snap = Some(Snap::Step);
+        session.execute("playlist.addBrick", &json!({"pattern": 0, "start": 7, "snap": false})).unwrap();
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        rig.run("view.playlist", json!({"open": true}));
+        rig.h.state_mut().playlist.bricks_cursor = (grid::at(7), 0);
+        rig.frames(2);
+        rig.send("ui.focus", json!({"id": "playlist.patternBricks"}));
+        rig.frames(2);
+        assert_eq!(rig.focused().as_deref(), Some("playlist.patternBricks"));
+        assert!(rig.app().playlist.bricks_focused, "the bricks area reports key focus");
+        assert!(rig.has("playlist.patternBricks"));
+        let tree = rig.tree();
+        let node = tree.find_key("playlist.patternBricks.brick0").into_iter().next().expect("the brick is exposed");
+        assert_eq!(tree.role_of(node), Some(Role::LIST_ITEM));
+        assert!(tree.name_of(node).is_some());
+        assert!(tree.value_of(node).is_some_and(|value| value.ends_with("whole pattern")));
+        let spoken = rig.value("playlist.patternBricks").unwrap_or_default();
+        assert!(spoken.contains("bar 1"), "the cursor is spoken: {spoken}");
+
+        // A brick cannot leave its pattern row, so Alt+Down is a no-op rather than a pattern reorder.
+        let patterns = rig.app().session.project.patterns.len();
+        press(&mut rig, "ArrowDown", &["alt"]);
+        rig.frames(2);
+        assert_eq!(rig.focused().as_deref(), Some("playlist.patternBricks"), "Alt+Down leaves the focus where it was");
+        assert!(rig.app().playlist.bricks_focused);
+        assert_eq!(rig.app().session.project.patterns.len(), patterns);
+        assert_eq!(rig.app().playlist.bricks_cursor.1, 0);
+        assert_eq!(rig.app().session.project.bricks[0].start, 7);
+
+        let step = loopcraft_project::STEP;
+        press(&mut rig, "ArrowRight", &["alt"]);
+        rig.frames(2);
+        let moved = rig.app().session.project.bricks[0].start;
+        assert_eq!(moved, 7 + step, "the off-grid offset is kept, not re-snapped");
+        assert_eq!(ticks(rig.app().playlist.bricks_cursor.0), moved);
+        // The brick under the cursor is selected for assistive technology.
+        let tree = rig.tree();
+        let node = tree.find_key("playlist.patternBricks.brick0").into_iter().next().expect("the moved brick is still exposed");
+        assert_eq!(tree.selected_of(node), Some(true), "the brick under the cursor is selected for assistive technology");
+        let name = rig.app().session.project.patterns[0].name.clone();
+        let spoken = rig.value("playlist.patternBricks").unwrap_or_default();
+        let place = spoken.strip_prefix(&format!("{name}, ")).expect("the cursor names the pattern and place");
+        let expected = format!("{place}, whole pattern");
+        assert_eq!(tree.value_of(node), Some(expected.as_str()), "the brick is announced at its moved place");
+
+        rig.key("ArrowLeft");
+        rig.frames(2);
+        let before = rig.app().session.project.bricks.len();
+        rig.key("Enter");
+        rig.frames(2);
+        assert_eq!(rig.app().session.project.bricks.len(), before + 1);
+        let placed = rig.app().session.project.bricks.last().expect("Enter placed a brick");
+        assert_eq!(placed.start, ticks(rig.app().playlist.bricks_cursor.0));
+        rig.key("Delete");
+        rig.frames(2);
+        assert_eq!(rig.app().session.project.bricks.len(), before);
+        assert_eq!(rig.app().session.project.bricks[0].start, moved);
     }
 
     #[test]

@@ -4,15 +4,22 @@
 //! on it as they do on clips, except that a brick stays in its own row and keeps its whole length.
 
 use craft::behavior::divider::{Give, Segment, resize};
+use craft::behavior::{Granularity, NavMove, PartKey};
 use craft::time::{Tick, TimeRange};
+use craft::timeline::ui::TimeAxis;
+use craft::timeline::ui::cell_cursor::{self, CellMove};
 use craft::timeline::ui::stack::TrackSizes;
 use craft::timeline::{SnapTargets, TimeDivisions, TimeView, snap_floor, snap_time};
+use craft::ui::choice::GroupStyle;
+use craft::ui::contract::{Access, Common, Component, Cx, Focus as _, MeasureCx, Name, Props as _, Role, Show as _};
 use craft::ui::primitives::{GridInk, GridLines, StrokeWidth, grid_lines};
-use craft::ui::runtime::{env::Env, measure};
-use craft::ui::style::{Flags, State, StateMix, StateSet, resize_line_look};
-use egui::{Align2, Color32, CornerRadius, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use craft::ui::runtime::env::Env;
+use craft::ui::runtime::focus::{ActivateKeys, KeyUse};
+use craft::ui::runtime::measure;
+use craft::ui::style::{Flags, FocusLook, State, StateMix, StateSet, StyleCx, resize_line_look};
+use egui::{Align2, Color32, CornerRadius, FontId, Key, PointerButton, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use loopcraft_engine::views::Tool;
-use loopcraft_project::{MAX_TICK, Project};
+use loopcraft_project::{Bars, MAX_TICK, PatternBrick, Project};
 use serde_json::{Value, json};
 
 use super::open_pattern;
@@ -61,6 +68,231 @@ fn moved_start(targets: &SnapTargets, view: &TimeView, origin: u32, from: Tick, 
     super::ticks(snap_time(targets, grid::at(origin) + (now - from), view, tolerance).0)
 }
 
+fn brick_span(project: &Project, view: &TimeView, left: f32, i: usize, brick: &PatternBrick) -> (f32, f32) {
+    (view.x_of(grid::at(brick.start), left), view.x_of(grid::at(project.brick_end(i)), left))
+}
+
+/// The shown rectangle of a brick on a row whose top is `y`, clipped to the lane.
+fn brick_rect(project: &Project, view: &TimeView, left: f32, i: usize, brick: &PatternBrick, y: f32, row_h: f32, lane: Rect) -> Rect {
+    let (x0, x1) = brick_span(project, view, left, i, brick);
+    Rect::from_x_y_ranges(x0.max(lane.left())..=x1.min(lane.right()), y..=(y + row_h)).intersect(lane)
+}
+
+/// The topmost brick of `pattern` at `at`, as a pointer or the keyboard cursor sees it.
+fn under(project: &Project, pattern: usize, at: Tick) -> Option<usize> {
+    let tick = super::ticks(at);
+    project.bricks.iter().enumerate().rev().find(|(i, brick)| brick.pattern == pattern && brick.start <= tick && tick < project.brick_end(*i)).map(|(i, _)| i)
+}
+
+/// The grid commands' action when the bricks area has focus: they act on the brick under the
+/// keyboard cursor instead of the clip selection. Moves keep the brick's distance from its cell's
+/// start, because they step its actual start rather than snapping it again.
+pub(super) fn key_action(app: &mut LoopcraftApp, project: &Project, id: &str, step: u32) {
+    let (at, row) = app.playlist.bricks_cursor;
+    let tick = super::ticks(at);
+    match id {
+        "playlist.cursorPlace" => {
+            if under(project, row, at).is_none() {
+                let _ = app.exec("playlist.addBrick", json!({"pattern": row, "start": tick}));
+            }
+        }
+        "playlist.cursorDelete" => {
+            if let Some(i) = under(project, row, at) {
+                let _ = app.exec("playlist.removeBricks", json!({"bricks": [i]}));
+            }
+        }
+        "playlist.cursorEarlier" | "playlist.cursorLater" => {
+            let delta = i64::from(step) * if id.ends_with("Earlier") { -1 } else { 1 };
+            if let Some(i) = under(project, row, at)
+                && let Some(brick) = project.bricks.get(i)
+            {
+                let target = (i64::from(brick.start) + delta).clamp(0, i64::from(MAX_TICK)) as u32;
+                if target != brick.start
+                    && let Some(out) = app.exec("playlist.moveBrick", json!({"brick": i, "start": target, "snap": false}))
+                {
+                    let start = out.get("start").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(target);
+                    let moved = i64::from(start) - i64::from(brick.start);
+                    let to = (i64::from(tick) + moved).clamp(0, i64::from(MAX_TICK)) as u32;
+                    app.playlist.bricks_cursor = (grid::at(to), row);
+                }
+            } else {
+                let to = (i64::from(tick) + delta).clamp(0, i64::from(MAX_TICK)) as u32;
+                app.playlist.bricks_cursor = (grid::at(to), row);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn place_words(bars: &Bars, at: Tick) -> String {
+    let tick = super::ticks(at);
+    let section = bars.at(tick);
+    let place = section.bar_of(tick).saturating_mul(section.len).saturating_add(section.offset(tick));
+    crate::readout::beat_place(place, section.beat, section.len)
+}
+
+/// The bricks area's focus stop and accessible list. It owns no painting or pointer handling of
+/// its own: the lane beside it draws with the shared time-grid and paint helpers, and the pointer
+/// gestures stay in [`show`]. Being a component gives the cursor its keyboard focus, the panel's
+/// command chain and one accessible node per visible brick.
+#[derive(craft::ui::contract::Component)]
+#[component(unregistered)]
+struct BricksSurface<'a> {
+    #[common]
+    common: Common,
+    project: &'a Project,
+    bars: Bars,
+    cursor: &'a mut (Tick, usize),
+    focused: &'a mut bool,
+    divisions: &'a dyn TimeDivisions,
+    rows: usize,
+    view: TimeView,
+    scroll: f32,
+    row_h: f32,
+    header: f32,
+}
+
+impl BricksSurface<'_> {
+    fn spoken(&self) -> String {
+        let (at, row) = *self.cursor;
+        if self.rows == 0 {
+            return "no patterns".to_owned();
+        }
+        let row = row.min(self.rows - 1);
+        let name = self.project.patterns.get(row).map_or("Pattern", |pattern| pattern.name.as_str());
+        format!("{name}, {}", place_words(&self.bars, at))
+    }
+}
+
+impl Component for BricksSurface<'_> {
+    const ROLE: Role = Role::LIST;
+    const SHOWS_LABEL: bool = false;
+    const STOPS: bool = true;
+    const PARTS: bool = false;
+    const OVERLAYS: bool = false;
+    type Style = GroupStyle;
+    type Output = Response;
+
+    fn style(_: &StyleCx<'_>, _: BricksSurfaceStyleKey) -> GroupStyle {
+        GroupStyle::default()
+    }
+
+    fn measure(&mut self, _: &MeasureCx<'_, Self>) -> Vec2 {
+        Vec2::ZERO
+    }
+
+    fn sense(&self) -> craft::behavior::Sense {
+        craft::behavior::Sense::PRESS | craft::behavior::Sense::FOCUS | craft::behavior::Sense::TAKE_FOCUS
+    }
+
+    fn keys(&self) -> KeyUse {
+        Self::KEYS.with_activate(ActivateKeys::Neither).with_submits().with_moves()
+    }
+
+    fn update(&mut self, cx: &mut Cx<'_, Self>) {
+        if self.rows == 0 {
+            return;
+        }
+        let rows: Vec<usize> = (0..self.rows).collect();
+        let (mut at, mut row) = *self.cursor;
+        // The clip grid's cursor moves: Alt with an arrow stays for the host's command that moves
+        // the brick, and a page keeps one row of overlap as the track stack does.
+        let moves = |mv: NavMove, mods: craft::behavior::MoveMods| match mv {
+            // Alt with Up/Down has no brick action (a brick cannot leave its pattern row), so take
+            // those moves here and do nothing: they must not fall through to focus navigation.
+            NavMove::Up | NavMove::Down if mods.fine => true,
+            NavMove::Back | NavMove::Forward | NavMove::Up | NavMove::Down => !mods.fine,
+            NavMove::PageUp | NavMove::PageDown | NavMove::Start | NavMove::End => true,
+            _ => false,
+        };
+        while let Some((mv, mods)) = cx.intents().take_move_where(moves) {
+            if mods.fine && matches!(mv, NavMove::Up | NavMove::Down) {
+                continue;
+            }
+            let major = mods.by != Granularity::Unit || mods.lead;
+            let step = match (mv, major) {
+                (NavMove::Back, false) => CellMove::Prev,
+                (NavMove::Back, true) => CellMove::PrevMajor,
+                (NavMove::Forward, false) => CellMove::Next,
+                (NavMove::Forward, true) => CellMove::NextMajor,
+                (NavMove::Up, _) => CellMove::Up,
+                (NavMove::Down, _) => CellMove::Down,
+                (NavMove::Start | NavMove::End, _) => {
+                    row = if mv == NavMove::Start { rows.first().copied() } else { rows.last().copied() }.unwrap_or(row);
+                    continue;
+                }
+                (NavMove::PageUp | NavMove::PageDown, _) => {
+                    let page = ((cx.content_rect.height() / self.row_h) as usize).saturating_sub(1).max(1);
+                    let current = rows.iter().position(|candidate| *candidate == row).unwrap_or(0);
+                    let target =
+                        if mv == NavMove::PageUp { current.saturating_sub(page) } else { current.saturating_add(page).min(rows.len().saturating_sub(1)) };
+                    row = rows.get(target).copied().unwrap_or(row);
+                    continue;
+                }
+                _ => continue,
+            };
+            (at, row) = cell_cursor::step(at, row, step, self.divisions, &rows);
+        }
+        *self.cursor = (at, row);
+    }
+
+    fn access(&self, access: &mut Access, cx: &Cx<'_, Self>) {
+        let rect = cx.rect;
+        let left = rect.left() + self.header;
+        let lane = Rect::from_min_max(pos2(left, rect.top()), rect.max);
+        let first = (self.scroll / self.row_h).floor().max(0.0) as usize;
+        let last = ((self.scroll + rect.height()) / self.row_h).ceil().max(0.0) as usize + 1;
+        let shown = self.rows.min(last);
+        let target = under(self.project, self.cursor.1, self.cursor.0);
+        for (i, brick) in self.project.bricks.iter().enumerate() {
+            if brick.pattern < first || brick.pattern >= shown {
+                continue;
+            }
+            let y = rect.top() + brick.pattern as f32 * self.row_h - self.scroll;
+            let bounds = brick_rect(self.project, &self.view, left, i, brick, y, self.row_h, lane);
+            if bounds.width() <= 0.5 {
+                continue;
+            }
+            let node = access.node(PartKey::new("brick").at(i as u64), Role::LIST_ITEM);
+            node.full_key(format!("playlist.patternBricks.brick{i}"));
+            node.name = Name::Text(self.project.patterns.get(brick.pattern).map_or_else(|| "Pattern".to_owned(), |pattern| pattern.name.clone()));
+            node.value(format!("{}, whole pattern", place_words(&self.bars, grid::at(brick.start))));
+            node.description = brick.muted.then(|| "Muted".to_owned());
+            let selected = Some(i) == target;
+            node.selected = Some(selected);
+            node.flags = if selected { Flags::SELECTED } else { Flags::empty() };
+            node.bounds(bounds);
+        }
+    }
+
+    fn value_text(&self, _: &Cx<'_, Self>) -> Option<String> {
+        Some(self.spoken())
+    }
+
+    fn finish(self, cx: Cx<'_, Self>) -> Response {
+        *self.focused = cx.is_focused();
+        cx.response.clone()
+    }
+}
+
+fn reveal_bricks_cursor(app: &mut LoopcraftApp, rect: Rect, left: f32, row_h: f32, rows: usize, divisions: &dyn TimeDivisions) {
+    if rows == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let (tick, row) = app.playlist.bricks_cursor;
+    let row = row.min(rows - 1);
+    let view = app.playlist.view;
+    let span = view.time_at(rect.right() - left, 0.0) - view.start;
+    let end = tick + divisions.cell_at(tick).duration;
+    let view = &mut app.playlist.view;
+    view.start = view.start.max(end - span).min(tick).max(Tick::ZERO);
+    let top = row as f32 * row_h;
+    let height = rect.height();
+    let max_scroll = (rows as f32 * row_h - height).max(0.0);
+    app.playlist.bricks_scroll = app.playlist.bricks_scroll.max(top + row_h - height).min(top).clamp(0.0, max_scroll);
+    app.playlist.bricks_cursor.1 = row;
+}
+
 fn brick_at(project: &Project, pattern: usize, view: &TimeView, left: f32, x: f32) -> Option<usize> {
     project
         .bricks
@@ -69,8 +301,7 @@ fn brick_at(project: &Project, pattern: usize, view: &TimeView, left: f32, x: f3
         .rev()
         .find(|(i, brick)| {
             brick.pattern == pattern && {
-                let start = view.x_of(grid::at(brick.start), left);
-                let end = view.x_of(grid::at(project.brick_end(*i)), left);
+                let (start, end) = brick_span(project, view, left, *i, brick);
                 x >= start && x < end
             }
         })
@@ -85,9 +316,7 @@ fn brick_rects(project: &Project, view: &TimeView, left: f32, rect: Rect, scroll
         .enumerate()
         .map(|(i, brick)| {
             let y = rect.top() + brick.pattern as f32 * row_h - scroll;
-            let x0 = view.x_of(grid::at(brick.start), left);
-            let x1 = view.x_of(grid::at(project.brick_end(i)), left);
-            let shown = Rect::from_x_y_ranges(x0.max(lane.left())..=x1.min(lane.right()), y..=(y + row_h)).intersect(lane);
+            let shown = brick_rect(project, view, left, i, brick, y, row_h, lane);
             if shown.width() > 0.5 { shown } else { Rect::NOTHING }
         })
         .collect()
@@ -147,13 +376,12 @@ pub(super) fn show(
     // Craft measures a container's footer before its real pass. Reserve the room in both, but only
     // claim the widget in the real pass: an interactive ID seen twice in one pass draws egui's ID-clash
     // warning over the area whenever the layout changes (enabling the bricks or restoring the window).
-    let (id, area) = ui.allocate_space(vec2(ui.available_width(), chosen_height));
+    let (_, area) = ui.allocate_space(vec2(ui.available_width(), chosen_height));
     if !measure::effect(ui.ctx(), "playlist::bricks") {
         return;
     }
     let handle_rect = Rect::from_min_max(area.left_top(), pos2(area.right(), area.top() + handle_h));
     let rect = Rect::from_min_max(pos2(area.left(), area.top() + handle_h), area.max);
-    let response = ui.interact(rect, id, Sense::click_and_drag());
     let handle = ui.interact(handle_rect, ui.scope_id().with("playlist.patternBricks.resize"), Sense::click_and_drag());
     handle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Splitter, true, "Resize pattern bricks"));
     let adjust = |delta: f32| {
@@ -207,15 +435,44 @@ pub(super) fn show(
     painter.rect_filled(area, 0.0, panel_bg);
     painter.line_segment([pos2(area.left(), area.top()), pos2(area.right(), area.top())], Stroke::new(handle_width, handle_color));
     if rect.width() <= header || rect.height() <= row_h * 0.5 {
+        app.playlist.bricks_focused = false;
         return;
     }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, "Pattern bricks"));
     let left = rect.left() + header;
     let lane = Rect::from_min_max(pos2(left, rect.top()), rect.max);
     let rows = project.patterns.len();
     let content = rows as f32 * row_h;
     let max_scroll = (content - rect.height()).max(0.0);
     let mut scroll = app.playlist.bricks_scroll.clamp(0.0, max_scroll);
+    app.playlist.bricks_cursor.1 = app.playlist.bricks_cursor.1.min(rows.saturating_sub(1));
+    let cursor_before = app.playlist.bricks_cursor;
+    let was_focused = app.playlist.bricks_focused;
+    let mut focused = false;
+    let response = {
+        let cursor = &mut app.playlist.bricks_cursor;
+        BricksSurface {
+            common: Common::new(),
+            project,
+            bars: project.bars(),
+            cursor,
+            focused: &mut focused,
+            divisions,
+            rows,
+            view: *view,
+            scroll,
+            row_h,
+            header,
+        }
+        .label("Pattern bricks")
+        .automation_key("playlist.patternBricks")
+        .tooltip("Arrow keys move the cursor, Enter places a brick, Delete removes the brick under the cursor, Alt+Left/Right moves it, and the line above resizes this area")
+        .show_at(ui, rect)
+    };
+    app.playlist.bricks_focused = focused;
+    if focused && (app.playlist.bricks_cursor != cursor_before || !was_focused) {
+        reveal_bricks_cursor(app, rect, left, row_h, rows, divisions);
+        scroll = app.playlist.bricks_scroll;
+    }
     if response.hovered() {
         let wheel = ui.input(|i| i.smooth_scroll_delta.y);
         if wheel != 0.0 {
@@ -289,31 +546,44 @@ pub(super) fn show(
         }
     }
     painter.extend(grid_lines(&tokens, &grid, &GridInk::new(), ppp, lane));
-    // Bricks themselves: solid in their pattern's colour, muted dimmed and marked.
-    for row in first..shown {
-        let y = rect.top() + row as f32 * row_h - scroll;
-        let Some(pattern) = project.patterns.get(row) else { continue };
+    // Bricks themselves: solid in their pattern's colour, muted dimmed and marked. One pass over
+    // the bricks keeps their project order (the stacking order) and avoids scanning every brick
+    // once per visible row.
+    for (i, brick) in project.bricks.iter().enumerate() {
+        if brick.pattern < first || brick.pattern >= shown {
+            continue;
+        }
+        let Some(pattern) = project.patterns.get(brick.pattern) else { continue };
+        let y = rect.top() + brick.pattern as f32 * row_h - scroll;
         let [r, g, b] = pattern.color;
         let fill = Color32::from_rgb(r, g, b);
-        // The project's order is the stacking order: a later brick paints over an earlier one.
-        for (i, brick) in project.bricks.iter().enumerate().filter(|(_, brick)| brick.pattern == row) {
-            let (x0, x1) = (view.x_of(grid::at(brick.start), left), view.x_of(grid::at(project.brick_end(i)), left));
-            let shown = Rect::from_x_y_ranges(x0.max(lane.left())..=x1.min(lane.right()), y..=(y + row_h));
-            if shown.width() <= 0.5 {
-                continue;
-            }
-            painter.rect_filled(shown, CornerRadius::ZERO, if brick.muted { fill.gamma_multiply(0.35) } else { fill });
-            painter.rect_stroke(shown, CornerRadius::ZERO, Stroke::new(brick_edge, border), StrokeKind::Inside);
-            if brick.muted {
-                let at = pos2(shown.center().x, shown.center().y);
-                painter.text(at, Align2::CENTER_CENTER, "M", FontId::proportional(row_h * 0.55), muted_ink);
-            }
+        let body = brick_rect(project, view, left, i, brick, y, row_h, lane);
+        if body.width() <= 0.5 {
+            continue;
+        }
+        painter.rect_filled(body, CornerRadius::ZERO, if brick.muted { fill.gamma_multiply(0.35) } else { fill });
+        painter.rect_stroke(body, CornerRadius::ZERO, Stroke::new(brick_edge, border), StrokeKind::Inside);
+        if brick.muted {
+            let at = pos2(body.center().x, body.center().y);
+            painter.text(at, Align2::CENTER_CENTER, "M", FontId::proportional(row_h * 0.55), muted_ink);
         }
     }
     if let Some(at) = playhead {
         let x = view.x_of(at, left);
         if x >= lane.left() && x <= lane.right() {
             painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.5, accent));
+        }
+    }
+    if focused {
+        let (at, row) = app.playlist.bricks_cursor;
+        let y = rect.top() + row as f32 * row_h - scroll;
+        let band = Rect::from_min_max(pos2(left, y.max(rect.top())), pos2(lane.right(), (y + row_h).min(rect.bottom())));
+        if band.height() > 0.0 {
+            let axis = TimeAxis::new(*view, grid::format(), grid::at(MAX_TICK));
+            if let Some(cell) = cell_cursor::outline(divisions, &axis, at, band) {
+                let look = FocusLook::new(Stroke::new(tokens.stroke.focus, to_egui(tokens.color.line.focus)), 0.0);
+                painter.extend(cell_cursor::outline_shapes(&look, cell, ppp));
+            }
         }
     }
 
@@ -361,6 +631,15 @@ pub(super) fn show(
     if let Some(pos) = pointer.filter(|pos| rect.contains(*pos)) {
         let in_lane = pos.x >= left;
         let row = row_at(pos.y, rect.top(), scroll, row_h, rows);
+        if primary {
+            response.request_focus();
+        }
+        if in_lane
+            && (primary || right.is_some())
+            && let Some(row) = row
+        {
+            app.playlist.bricks_cursor = (divisions.cell_at(view_tick(view, left, pos.x)).start, row);
+        }
         if primary && in_lane {
             let Some(row) = row else { return };
             match tool {

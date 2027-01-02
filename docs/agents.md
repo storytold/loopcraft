@@ -438,9 +438,10 @@ again. A request that was taken on may take up to 30 s to answer. The headless M
   `F10` puts it on the menu bar, where the arrows, `Enter` and letters walk the menus; `Ctrl+F6`
   goes from panel to panel (to the tab in front, of the playlist and piano roll) and `Tab` through
   a panel's controls; in the rack, the pads, the playlist's pattern list and track headers and the
-  mixer the arrows go from cell to cell; on the grid of the piano roll or the playlist they move
-  a cursor (it is the UI's own, not part of `engine.inspect`), `Enter` writes a note or places a
-  clip there and `Delete` removes it. Record is `Shift+R`, Step edit `Ctrl+E`.
+  mixer the arrows go from cell to cell; on the grid of the piano roll, the playlist or the
+  pattern-bricks area they move a cursor (it is the UI's own, not part of `engine.inspect`),
+  `Enter` writes a note or places a clip or brick there and `Delete` removes it. Record is
+  `Shift+R`, Step edit `Ctrl+E`.
 - What the playlist grid's keys do to clips are commands of their own (`playlist.cursorPlace`,
   `playlist.cursorDelete`, `playlist.cursorEarlier`/`Later`/`Up`/`Down`,
   `playlist.cursorEndLater`/`EndEarlier`, `playlist.cursorStartEarlier`/`StartLater`): each takes
@@ -448,8 +449,14 @@ again. A request that was taken on may take up to 30 s to answer. The headless M
   under the cursor, or supply a nonempty list of clip indexes. A null selection is rejected.
   Moves and trims take a grid `step` in ticks and return the new cursor position. `engine.commands` gives their `scope`,
   `playlist.grid`: their shortcuts work only while the playlist's tracks (`playlist.tracks`)
-  have the keyboard, and `options.shortcut` takes a combination
+  or its pattern bricks (`playlist.patternBricks`) have the keyboard, and `options.shortcut` takes a combination
   only from a command of the same scope.
+- While the pattern-bricks area has the keyboard, those grid commands act on the topmost brick
+  under its own cursor (`playlist.patternBricks`): place adds a brick when its cell is empty,
+  Delete removes a brick, and the earlier/later moves (and their Ctrl+Alt bar moves) move one
+  brick through `playlist.addBrick`, `playlist.moveBrick` and `playlist.removeBricks`. The brick
+  cursor is UI state; the engine's `playlist.cursor*` commands still edit clip selections. The
+  trim commands and `playlist.cursorUp`/`Down` do nothing to bricks.
 - The performance monitor's read-outs are controls of their own: `performance.load`,
   `performance.peak`, `performance.voices`, `performance.output`, `performance.contended` and
   `performance.allocations`. `ui.widgets` gives their places and their values, the hint bar says
@@ -556,7 +563,8 @@ project's clip in the same place is not starred), and starring it is an edit tha
 
 `ui_widgets` lists what is on screen. The patterns: `transport.play`, `transport.tempo`, `transport.position` (the song position: a screen reader is told `Position in bars: bar:step:tick`, or `Position in time: minutes:seconds:centiseconds` once a click or its right-click menu `transport.position.menu` switches it; the choice is the `position_in_time` preference),
 `view.mixer`, `snap`, `pattern.picker` (its rows are `pattern.picker.<n>`), `rack.<channel>.step<n>`, `rack.<channel>.volume`,
-`rack.<channel>.name`, `playlist.grid`, `playlist.clip.<n>`, `playlist.track<n>.mute`, `playlist.track<n>.arm`, `playlist.track<n>.more` (the
+`rack.<channel>.name`, `playlist.grid`, `playlist.clip.<n>`, `playlist.patternBricks` (its
+value is the cursor's pattern and bar/beat place; its bricks are `playlist.patternBricks.brick<n>`), `playlist.track<n>.mute`, `playlist.track<n>.arm`, `playlist.track<n>.more` (the
 track's menu key; it and the arm light only on a track 40 points tall or more), `playlist.group<id>.fold`, `.mute` and `.name` (a
 group's header row; its menu `playlist.group<id>.menu.<item>`), `playlist.scroll.x` (the overview over the ruler:
 drag its window to scroll, its edges to zoom), `playlist.marker.<id>` (a tab of the marker lane, by the marker's id: click, drag, double-click), `piano.grid`,

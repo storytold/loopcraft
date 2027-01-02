@@ -18,7 +18,7 @@ pub const COMMANDS: &[Command] = &[
         "Add pattern brick",
         "",
         "",
-        "pattern? (its row; the selected pattern when omitted), start (ticks, snapped to the playlist's grid line at or before it, as a clip is placed), zoom? (points a tick for the Line snap), muted? (default false)",
+        "pattern? (its row; the selected pattern when omitted), start (ticks, snapped to the playlist's grid line at or before it, as a clip is placed), snap? (true; false keeps the exact start), zoom? (points a tick for the Line snap), muted? (default false)",
         add,
     ),
     cmd(
@@ -26,7 +26,7 @@ pub const COMMANDS: &[Command] = &[
         "Move pattern brick",
         "",
         "",
-        "brick (index), start (ticks, snapped to the playlist's grid), zoom? (points a tick for the Line snap)",
+        "brick (index), start (ticks, snapped to the playlist's grid), snap? (true; false keeps the exact start), zoom? (points a tick for the Line snap)",
         move_brick,
     ),
     cmd("playlist.removeBricks", "Delete pattern bricks", "", "", "bricks (indexes)", remove),
@@ -92,7 +92,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(missing("pattern", pattern));
     }
     let requested = tick(p, "start").ok_or_else(|| Error::BadParam("'start' (ticks) is required".into()))?;
-    let start = placed(s, p, requested)?;
+    let start = if flag(p, "snap")?.unwrap_or(true) { placed(s, p, requested)? } else { requested.min(MAX_TICK) };
     let muted = flag(p, "muted")?.unwrap_or(false);
     let project = s.edit();
     if let Some(i) = project.bricks.iter().position(|brick| brick.pattern == pattern && brick.start == start) {
@@ -110,7 +110,7 @@ fn move_brick(s: &mut Session, p: &Value) -> Result<Value> {
     let i = need_index(p, "brick")?;
     let mut brick = s.project.bricks.get(i).cloned().ok_or_else(|| missing("brick", i))?;
     let requested = tick(p, "start").ok_or_else(|| Error::BadParam("'start' (ticks) is required".into()))?;
-    let start = snapped(s, p, requested)?;
+    let start = if flag(p, "snap")?.unwrap_or(true) { snapped(s, p, requested)? } else { requested.min(MAX_TICK) };
     let project = s.edit();
     brick.start = start;
     if let Some(slot) = project.bricks.get_mut(i) {
@@ -232,6 +232,12 @@ mod tests {
         run(&mut s, "playlist.snap", json!({"snap": null}));
         let added = run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 1000, "zoom": 1.0}));
         assert_eq!(added["start"], 996);
+        // A keyboard nudge keeps a brick's place inside its cell, so its commands ask for the exact start.
+        run(&mut s, "playlist.snap", json!({"snap": "bar"}));
+        let off_grid = run(&mut s, "playlist.addBrick", json!({"pattern": 0, "start": 40, "snap": false}));
+        assert_eq!(off_grid["start"], 40);
+        let moved = run(&mut s, "playlist.moveBrick", json!({"brick": off_grid["brick"], "start": 136, "snap": false}));
+        assert_eq!((moved["start"].as_u64(), s.project.bricks.len()), (Some(136), 3));
     }
 
     #[test]
