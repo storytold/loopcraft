@@ -640,6 +640,11 @@ fn ripple(s: &mut Session, from: Tick, to: Tick, gap: Tick, whole: bool) -> Resu
     let reversed = split_reversed(s, across, &[from, to])?;
     let mut made = Vec::new();
     let sounds: Vec<Sound> = s.project.clips.iter().map(|clip| s.sound(clip)).collect();
+    // The signature the bars after the range are in, when a change inside the range goes with it
+    // and the song goes on after it.
+    let changes = s.project.markers.iter().any(|m| m.kind == MarkerKind::Signature && (from..to).contains(&m.tick));
+    let goes_on = s.project.clips.iter().any(|c| c.end() > to) || s.project.markers.iter().any(|m| m.tick >= to);
+    let after = (changes && goes_on).then(|| *s.project.bars().at(to));
     let project = s.edit();
     // (What is pushed past the end of time stops there.)
     let land = |at: Tick| at.saturating_sub(to).saturating_add(from).saturating_add(gap).min(MAX_TICK);
@@ -679,6 +684,70 @@ fn ripple(s: &mut Session, from: Tick, to: Tick, gap: Tick, whole: bool) -> Resu
     project.markers.iter_mut().filter(|m| m.tick >= to).for_each(|m| m.tick = land(m.tick));
     // A jump goes where what it went to went, and from what is gone to where it was.
     project.markers.iter_mut().filter(|m| m.kind == MarkerKind::Jump && m.to >= from).for_each(|m| m.to = if m.to >= to { land(m.to) } else { from });
+    // They stay in it where they now start: the kept signature is a change at the range's start
+    // (the one on its end, when that moved there), and it and each change after it are set on the
+    // bars before it as they now lie. One off those bar lines goes back to the one before it, not on
+    // to the next, which would leave what comes after it in the signature before; on to the next
+    // only when that keeps a clip before it in the signature before and puts none after it there.
+    if let Some(after) = after {
+        let is = |m: &Marker| m.kind == MarkerKind::Signature;
+        let mut before: Vec<Marker> = project.markers.iter().filter(|m| is(m) && m.tick < from).cloned().collect();
+        before.sort_by_key(|m| m.tick);
+        let now = *project.bars_for(&before).at(from);
+        let busy = |a: Tick, b: Tick| project.clips.iter().any(|c| c.start < b && c.end() > a);
+        let len = |m: &Marker| project.bars_for(&[Marker::signature(0, m.numerator, m.denominator)]).at(0).len;
+        // (tick, bar length, marker): the kept change is `None`.
+        let mut later: Vec<(Tick, Tick, Option<usize>)> =
+            project.markers.iter().enumerate().filter(|(_, m)| is(m) && m.tick >= from).map(|(i, m)| (m.tick, len(m), Some(i))).collect();
+        later.sort_by_key(|l| l.0);
+        if later.first().is_none_or(|l| l.0 > from) {
+            later.insert(0, (from, after.len, None));
+        }
+        let place = |later: &[(Tick, Tick, Option<usize>)]| {
+            let mut prev = (now.floor(from), now.len);
+            let mut at = Vec::new();
+            for (k, &(tick, len, _)) in later.iter().enumerate() {
+                let off = tick.saturating_sub(prev.0) % prev.1;
+                let (back, on) = (tick - off, (tick - off).saturating_add(prev.1));
+                let limit = later.get(k + 1).map_or(MAX_TICK, |l| l.0);
+                let here = if off != 0 && busy(back, tick) && !busy(tick, on) && on <= limit { on } else { back };
+                at.push(here);
+                prev = (here, len);
+            }
+            at
+        };
+        let mut at = place(&later);
+        // The kept change goes when the next one is on a bar line of the bars before the range, the
+        // kept bars would miss it and no clip after the range lies before it: the bars stay as they were.
+        if let ([(_, kept, None), (next, ..), ..], [start, ..]) = (later.as_slice(), at.as_slice())
+            && (next - start) % kept != 0
+            && now.offset(*next) == 0
+            && !busy(from, *next)
+        {
+            later.remove(0);
+            at = place(&later);
+        }
+        // Of the changes on one tick the last is in force, and one that was there before gives way;
+        // the kept one is added only where it changes the signature.
+        let winners: Vec<(Tick, Option<usize>)> =
+            later.iter().zip(&at).enumerate().filter(|&(k, (_, here))| at.get(k + 1) != Some(here)).map(|(_, (l, &here))| (here, l.2)).collect();
+        let same = (now.beats, now.unit) == (after.beats, after.unit);
+        let landed: Vec<Tick> = winners.iter().filter(|w| w.1.is_some() || !same).map(|w| w.0).collect();
+        for (l, &here) in later.iter().zip(&at) {
+            if let Some(m) = l.2.and_then(|i| project.markers.get_mut(i)) {
+                m.tick = here;
+            }
+        }
+        let mut i = 0;
+        project.markers.retain(|m| {
+            let stays = !is(m) || !landed.contains(&m.tick) || winners.iter().any(|w| w.1 == Some(i));
+            i += 1;
+            stays
+        });
+        if let Some(&(tick, _)) = winners.iter().find(|w| w.1.is_none()).filter(|_| !same) {
+            project.markers.push(Marker::signature(tick, after.beats, after.unit));
+        }
+    }
     // A change of time signature that the move took off its bar line goes on to the next.
     project.settle_signatures();
     Ok((split, made))
@@ -2250,6 +2319,170 @@ mod tests {
         assert_eq!((fades(&s, 1), marks(&s)), ((0, 48), vec![576]));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.project, before, "one undo step each");
+    }
+
+    #[test]
+    fn taking_out_time_with_a_signature_change_keeps_the_signature_of_the_bars_after_it() {
+        // 4/4 bars, 3/4 from tick 768 and 4/4 again four 3/4 bars on.
+        let fresh = || {
+            let mut s = Session::default();
+            run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+            run(&mut s, "marker.signature", json!({"tick": 768 + 4 * 288, "numerator": 4, "denominator": 4}));
+            s
+        };
+        let meters = |s: &Session| s.project.markers.iter().map(|m| (m.tick, m.numerator, m.denominator)).collect::<Vec<_>>();
+        // A 4/4 bar and the first 3/4 bar go: the three 3/4 bars after them close up onto tick 384.
+        for (id, p) in [
+            ("playlist.deleteTime", json!({"start": 384, "end": 1056})),
+            ("playlist.cutTime", json!({"start": 384, "end": 1056})),
+            ("playlist.deleteSpace", json!({"tick": 384, "len": 672})),
+        ] {
+            let mut s = fresh();
+            let before = s.project.clone();
+            run(&mut s, id, p);
+            let bars = s.project.bars();
+            let at = |tick| (bars.at(tick).beats, bars.at(tick).unit);
+            assert_eq!((at(384), at(384 + 3 * 288)), ((3, 4), (4, 4)), "{id}: {:?}", meters(&s));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.project, before, "{id}: one undo step");
+        }
+        // A range that starts inside a bar: the change starts that bar, so the whole 3/4 bar that
+        // closes up onto tick 48 is in 3/4, not left in 4/4 up to the next bar line.
+        let mut s = Session::default();
+        run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1056, "len": 288}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 48, "end": 1056}));
+        let clip = &s.project.clips[0];
+        assert_eq!((clip.start, clip.len), (48, 288));
+        let bars = s.project.bars();
+        assert!((48..336).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (3, 4)), "{:?}", meters(&s));
+        assert_eq!(meters(&s), [(0, 3, 4)]);
+        // A later change the kept 3/4 bars would miss goes back to the 3/4 bar line before it,
+        // not on to the next: the clip on it stays in 4/4 (only 48 ticks of the 3/4 go to 4/4).
+        let mut s = Session::default();
+        run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+        run(&mut s, "marker.signature", json!({"tick": 1344, "numerator": 4, "denominator": 4}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1344, "len": 384}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 48, "end": 1056}));
+        let clip = &s.project.clips[0];
+        assert_eq!((clip.start, clip.len), (336, 384));
+        assert_eq!(meters(&s), [(0, 3, 4), (288, 4, 4)]);
+        // When the later changes are on bar lines of the bars before the range, they keep their
+        // ticks and add none: the 2/4 clip between them stays in 2/4 and the 4/4 after it.
+        let mut s = Session::default();
+        for (tick, numerator) in [(768, 3), (1344, 2), (1536, 4)] {
+            run(&mut s, "marker.signature", json!({"tick": tick, "numerator": numerator, "denominator": 4}));
+        }
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1344, "len": 192}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 96, "end": 1056}));
+        let clip = &s.project.clips[0];
+        assert_eq!((clip.start, clip.len), (384, 192));
+        assert_eq!(meters(&s), [(384, 2, 4), (576, 4, 4)]);
+        let bars = s.project.bars();
+        assert!((384..576).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (2, 4)));
+        // A later change that goes back onto the kept bar line is the one in force there.
+        let mut s = Session::default();
+        run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+        run(&mut s, "marker.signature", json!({"tick": 1056, "numerator": 4, "denominator": 4}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 48, "end": 900}));
+        assert_eq!(meters(&s), [(0, 4, 4)]);
+        // A change already on the kept bar line gives way to the kept one: the clip that closes up
+        // onto tick 432 is in 3/4, not in the 2/4 the bar it starts in was in.
+        let mut s = Session::default();
+        run(&mut s, "marker.signature", json!({"tick": 384, "numerator": 2, "denominator": 4}));
+        run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1056, "len": 288}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 432, "end": 1056}));
+        assert_eq!(s.project.clips[0].start, 432);
+        assert_eq!(meters(&s), [(384, 3, 4)]);
+        // With a clip before the range in that bar, and none after it up to the next 2/4 bar line,
+        // the kept signature starts there instead: both clips keep their signatures.
+        let mut s = Session::default();
+        run(&mut s, "marker.signature", json!({"tick": 384, "numerator": 2, "denominator": 4}));
+        run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 384, "len": 48}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1344, "len": 288}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 432, "end": 1056}));
+        assert_eq!((s.project.clips[0].start, s.project.clips[1].start), (384, 720));
+        assert_eq!(meters(&s), [(384, 2, 4), (576, 3, 4)]);
+        let bars = s.project.bars();
+        assert!((384..432).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (2, 4)));
+        assert!((720..1008).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (3, 4)));
+        // Each later change is set by the one before it as it now lies: the 2/4 change goes back
+        // to the 3/4 bar line before it, and the change back to 4/4 goes on to the 2/4 bar line
+        // after the 2/4 clip rather than back into it.
+        let mut s = Session::default();
+        for (tick, numerator) in [(768, 3), (1344, 2), (1536, 4)] {
+            run(&mut s, "marker.signature", json!({"tick": tick, "numerator": numerator, "denominator": 4}));
+        }
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1056, "len": 192}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1344, "len": 192}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 96, "end": 1056}));
+        assert_eq!((s.project.clips[0].start, s.project.clips[1].start), (96, 384));
+        assert_eq!(meters(&s), [(0, 3, 4), (288, 2, 4), (672, 4, 4)]);
+        let bars = s.project.bars();
+        assert!((96..288).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (3, 4)));
+        assert!((384..576).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (2, 4)));
+        // A later change on a bar line of the bars before still goes back to the kept bar line
+        // before it when a clip after the range lies before it: that clip stays in 3/4, and the
+        // change back to 4/4 lands in the silence before the next clip.
+        let mut s = Session::default();
+        run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+        run(&mut s, "marker.signature", json!({"tick": 1632, "numerator": 4, "denominator": 4}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1056, "len": 288}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1632, "len": 384}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 0, "end": 864}));
+        assert_eq!((s.project.clips[0].start, s.project.clips[1].start), (192, 768));
+        assert_eq!(meters(&s), [(0, 3, 4), (576, 4, 4)]);
+        let bars = s.project.bars();
+        assert!((192..480).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (3, 4)));
+        assert!((768..1152).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (4, 4)));
+        // A change on the range's end that lands inside the bar the range started in is set like
+        // the kept one: with a clip before the range in that bar and none after it up to the next
+        // 2/4 bar line, it starts there, and both clips keep their signatures.
+        let mut s = Session::default();
+        for (tick, numerator) in [(384, 2), (768, 3), (1056, 4)] {
+            run(&mut s, "marker.signature", json!({"tick": tick, "numerator": numerator, "denominator": 4}));
+        }
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 384, "len": 48}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1440, "len": 384}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 432, "end": 1056}));
+        assert_eq!((s.project.clips[0].start, s.project.clips[1].start), (384, 816));
+        assert_eq!(meters(&s), [(384, 2, 4), (576, 4, 4)]);
+        let bars = s.project.bars();
+        assert!((384..432).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (2, 4)));
+        assert!((816..1200).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (4, 4)));
+        // A range that starts and ends in the same signature adds none, but a later change is still
+        // set on the bars before it: the 5/4 clip's change goes back to the 4/4 bar line at 768,
+        // not on to 1152, so the whole clip stays in 5/4.
+        let mut s = Session::default();
+        for (tick, numerator) in [(768, 3), (1056, 4), (1824, 5)] {
+            run(&mut s, "marker.signature", json!({"tick": tick, "numerator": numerator, "denominator": 4}));
+        }
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1824, "len": 480}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 384, "end": 1152}));
+        assert_eq!(s.project.clips[0].start, 1056);
+        assert_eq!(meters(&s), [(768, 5, 4)]);
+        let bars = s.project.bars();
+        assert!((1056..1536).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (5, 4)));
+        // A range that only takes out bars of one signature adds no change.
+        let mut s = fresh();
+        run(&mut s, "playlist.deleteTime", json!({"start": 1056, "end": 1344}));
+        assert_eq!(meters(&s), [(768, 3, 4), (1632, 4, 4)]);
+        // A change on the range's end is the one the bars after it start with: it moves with them.
+        let mut s = fresh();
+        run(&mut s, "playlist.deleteTime", json!({"start": 384, "end": 768 + 4 * 288}));
+        assert_eq!(meters(&s), [(384, 4, 4)]);
+        // With nothing after the range there are no bars to keep in it; a clip there is enough.
+        for (clip, left) in [(false, vec![]), (true, vec![(768, 3, 4)])] {
+            let mut s = Session::default();
+            run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+            if clip {
+                run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1344, "pattern": 0}));
+            }
+            run(&mut s, "playlist.deleteTime", json!({"start": 768, "end": 1344}));
+            assert_eq!(meters(&s), left, "a clip after it: {clip}");
+        }
     }
 
     #[test]

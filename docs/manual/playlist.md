@@ -412,6 +412,15 @@ in a bar of the signature at the playhead).
 - With the lane hidden, a signature change shows in the marker lane as a marker named after it.
 - Cutting, deleting or inserting time moves the signature changes after it like the markers they
   are; one that lands inside a bar moves on to the next bar line.
+- When the time you cut or delete takes a signature change with it, the bars after it keep their
+  signature (a change on the cut's end is that signature, and none is added when it is the one
+  the cut started in): it starts again on the bar line the cut started in (replacing a change already
+  there), or on the next one when a clip before the cut lies in that bar and none after it does
+  before that bar line. Each later change that no longer lands on a bar line of the signature
+  before it goes back to the bar line before it, not on to the next, unless that would move part
+  of a clip into its signature and the next bar line would not; one that still lands on a bar line
+  of the bars before the cut keeps its tick, and the kept signature is dropped, when no clip after
+  the cut lies before it.
 
 ## Time selection
 
