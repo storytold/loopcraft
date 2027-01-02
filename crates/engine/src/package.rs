@@ -3,15 +3,17 @@
 //! sampler sample under `samples/`, with the sample paths in the packaged project pointing at
 //! those entries, so it opens on a machine that has none of the original files.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use loopcraft_audio::{PlayMode, song_secs, ticks_to_secs};
 use loopcraft_audiofile::{
     MP3_BITRATES, MP3_RATES, OGG_BITRATES, WavFormat, dither, encode_flac, encode_mp3, encode_ogg, encode_wav, mark_wav, try_encode_wav, zip,
 };
 use loopcraft_dsp::{AudioBuffer, db_to_gain};
-use loopcraft_project::{ClipSource, Plugin, Project};
+use loopcraft_project::{ClipSource, Plugin, PluginKind, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -490,67 +492,91 @@ fn point<'a>(samples: impl Iterator<Item = &'a mut String>, packaged: &[String],
     samples.zip(packaged).filter(|(_, was)| *was == name).for_each(|(sample, _)| *sample = target.to_owned());
 }
 
-fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
-    let mut path = path_of(p)?.to_string();
-    if Path::new(&path).extension().is_none() {
-        path += ".zip";
-    }
+fn build_zip(s: &mut Session, label: &str, limit: u64) -> Result<(Vec<u8>, usize, Vec<String>)> {
     // What the plugins' own editors changed since they loaded, as Save keeps it, in a copy: the
     // open project is not edited (no undo step, no unsaved work).
     let mut project = (*s.project).clone();
     let (_, too_large) = s.with_renderer(|r| r.hosts()).store_or_name(&mut project);
     let mut entries: Vec<(String, Vec<u8>)> = vec![(PROJECT_ENTRY.to_string(), Vec::new())];
-    // original path → packaged name: a sample several channels share is packed once.
-    let mut packed = std::collections::HashMap::<String, String>::new();
+    // (original path, is_font) → packaged name: sharing a path between a SoundFont and a sampler
+    // must keep each plugin's own asset bytes.
+    let mut packed = std::collections::HashMap::<(String, bool), String>::new();
     // A plugin whose state is more than a project keeps goes with the one it kept last.
     let mut warnings = crate::hosting::too_large_warnings(&project, &too_large, "package");
-    for sample in samplers(&mut project) {
-        if let Some(name) = packed.get(sample.as_str()) {
-            sample.clone_from(name);
-            continue;
-        }
-        // File names come from the user's disk: keep only what every file system and unzipper accepts.
-        let mut file: String = Path::new(sample.as_str())
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("sample")
-            .chars()
-            .map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' })
-            .collect();
-        if let Err(refused) = s.may_export(sample) {
-            warnings.push(format!("{refused} (left out of the package)"));
-            continue;
-        }
-        // The file as it is on disk. A sample that only lives in memory (the web app), or whose
-        // file has gone since it was loaded, or may not be read, is written as it was loaded.
-        let from_disk = s.may_read(sample.as_str()).map_err(|e| e.to_string()).and_then(|()| crate::read_file(sample.as_str()).map_err(|e| e.to_string()));
-        let bytes = from_disk.or_else(|unread| {
-            file += ".wav";
-            loaded_wav(s, sample).unwrap_or(Err(unread))
-        });
-        let bytes = match bytes {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                warnings.push(format!("{sample}: {e} (left out of the package)"));
+    for plugin in project.plugins_mut() {
+        let is_font = plugin.kind == loopcraft_project::PluginKind::SoundFont;
+        for sample in plugin.files_mut() {
+            if let Some(name) = packed.get(&(sample.clone(), is_font)) {
+                sample.clone_from(name);
                 continue;
             }
-        };
-        let mut name = format!("{SAMPLES}{file}");
-        let mut copy = 1;
-        while entries.iter().any(|(used, _)| *used == name) {
-            copy += 1;
-            name = format!("{SAMPLES}{copy}_{file}");
+            // File names come from the user's disk: keep only what every file system and unzipper accepts.
+            let mut file: String = Path::new(sample.as_str())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("sample")
+                .chars()
+                .map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' })
+                .collect();
+            if let Err(refused) = s.may_export(sample) {
+                warnings.push(format!("{refused} (left out of the package)"));
+                continue;
+            }
+            // An asset loaded from memory uses its in-memory bytes instead of resolving against disk.
+            // A disk sample whose file has gone since it was loaded, or may not be read, falls back too.
+            let mut from_memory = |unread: String| {
+                if is_font {
+                    s.soundfont_bytes(sample).map(|bytes| bytes.to_vec()).ok_or(unread)
+                } else if let Some(bytes) = s.sample_bytes(sample) {
+                    Ok(bytes.to_vec())
+                } else {
+                    if !file.to_ascii_lowercase().ends_with(".wav") {
+                        file += ".wav";
+                    }
+                    loaded_wav(s, sample).unwrap_or(Err(unread))
+                }
+            };
+            let bytes = if s.is_memory_asset(sample) {
+                from_memory(crate::UNLOADED_MEMORY_ASSET.into())
+            } else {
+                s.may_read(sample.as_str())
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| crate::read_file(sample.as_str()).map_err(|e| e.to_string()))
+                    .or_else(from_memory)
+            };
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    warnings.push(format!("{sample}: {e} (left out of the package)"));
+                    continue;
+                }
+            };
+            let mut name = format!("{SAMPLES}{file}");
+            let mut copy = 1;
+            while entries.iter().any(|(used, _)| *used == name) {
+                copy += 1;
+                name = format!("{SAMPLES}{copy}_{file}");
+            }
+            entries.push((name.clone(), bytes));
+            packed.insert((std::mem::replace(sample, name.clone()), is_font), name);
         }
-        entries.push((name.clone(), bytes));
-        packed.insert(std::mem::replace(sample, name.clone()), name);
     }
     if let Some((_, json)) = entries.first_mut() {
         *json = serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?;
     }
-    let bytes = zip::write(&entries).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    check_package_size(bytes.len() as u64, limit).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let bytes = zip::write(&entries).map_err(|e| Error::Io(format!("{label}: {e}")))?;
+    check_package_size(bytes.len() as u64, limit).map_err(|e| Error::Io(format!("{label}: {e}")))?;
+    Ok((bytes, entries.len() - 1, warnings))
+}
+
+fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
+    let mut path = path_of(p)?.to_string();
+    if Path::new(&path).extension().is_none() {
+        path += ".zip";
+    }
+    let (bytes, samples, warnings) = build_zip(s, &path, limit)?;
     s.destination(&path)?.write(&bytes)?;
-    Ok(json!({"path": path, "samples": entries.len() - 1, "bytes": bytes.len(), "warnings": warnings}))
+    Ok(json!({"path": path, "samples": samples, "bytes": bytes.len(), "warnings": warnings}))
 }
 
 fn check_package_size(size: u64, limit: u64) -> std::io::Result<()> {
@@ -624,6 +650,123 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
     // Save asks for a place: the package itself is not a project file to overwrite.
     let warnings = s.replace_project(project, None)?;
     Ok(json!({"folder": folder, "samples": unpacked.len(), "warnings": warnings}))
+}
+
+impl Session {
+    /// Builds a self-contained zipped loop package in memory, returning `(zip_bytes, info)`.
+    pub fn export_zip_bytes(&mut self) -> Result<(Vec<u8>, Value)> {
+        let (bytes, samples, warnings) = build_zip(self, "package.zip", MAX_PACKAGE_BYTES)?;
+        let len = bytes.len();
+        Ok((bytes, json!({"samples": samples, "bytes": len, "warnings": warnings})))
+    }
+
+    /// Opens a zipped loop package from `bytes` directly into the session's in-memory sample
+    /// bank without extracting files to disk.
+    pub fn open_zip_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<Value> {
+        open_zip_bytes_with_limit(self, name, bytes, MAX_PACKAGE_BYTES)
+    }
+}
+
+fn open_zip_bytes_with_limit(s: &mut Session, name: &str, bytes: &[u8], limit: u64) -> Result<Value> {
+    let io = |e: &dyn std::fmt::Display| Error::Io(format!("{name}: {e}"));
+    check_package_size(bytes.len() as u64, limit).map_err(|e| io(&e))?;
+    let mut archive = zip::open_validated(bytes).map_err(|e| io(&e))?;
+    let json = archive.read(PROJECT_ENTRY).map_err(|e| io(&e))?.ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?;
+    let mut project = Project::from_json(&json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
+    drop(json);
+    // Sanitise before collecting references so truncated entries (such as excess Drum Pads) are
+    // neither decoded nor onset-scanned, and keep these repair warnings for the caller.
+    let mut sanitise_warnings = project.sanitise();
+
+    let (mut audio_refs, mut font_refs) = (BTreeSet::new(), BTreeSet::new());
+    for plugin in project.plugins() {
+        let target = if plugin.kind == PluginKind::SoundFont { &mut font_refs } else { &mut audio_refs };
+        target.extend(plugin.files().cloned());
+    }
+
+    let names: Vec<String> =
+        archive.names().iter().filter(|entry| entry.starts_with(SAMPLES) && (audio_refs.contains(*entry) || font_refs.contains(*entry))).cloned().collect();
+    // Read all referenced entries before mutating the session so a corrupt member fails atomically.
+    let mut entries = Vec::with_capacity(names.len());
+    for entry in &names {
+        let data = archive.read(entry).map_err(|e| io(&e))?.unwrap_or_default();
+        entries.push((entry.clone(), data));
+    }
+    drop(archive);
+
+    // Give each asset a content-addressed key (`package/{sha256}/{entry}`) so serialized keys
+    // never collide across sessions, clipboard items keep distinct assets, and missing or damaged
+    // entries never fall back to reading disk.
+    let referenced_samples: BTreeSet<String> = audio_refs.iter().chain(&font_refs).filter(|entry| entry.starts_with(SAMPLES)).cloned().collect();
+    let mut key_map = std::collections::HashMap::<String, String>::new();
+    for (entry, data) in &entries {
+        key_map.insert(entry.clone(), crate::memory_asset_key("package", entry, data));
+    }
+    let mut archive_digest: Option<String> = None;
+    for entry in &referenced_samples {
+        key_map.entry(entry.clone()).or_insert_with(|| {
+            let digest = archive_digest.get_or_insert_with(|| crate::sha256_hex16(bytes));
+            crate::format_memory_asset_key("package", digest, entry)
+        });
+    }
+    for sample in samplers(&mut project) {
+        if let Some(key) = key_map.get(sample.as_str()) {
+            sample.clone_from(key);
+        }
+    }
+    let keys: Vec<String> = key_map.values().cloned().collect();
+    s.forget_files(&keys);
+    for key in &keys {
+        s.mark_memory_asset(key);
+    }
+
+    let mut load_warnings = Vec::new();
+    let mut failed_entries = BTreeSet::new();
+    let mut loaded = 0usize;
+    for (entry, data) in entries {
+        let Some(key) = key_map.get(entry.as_str()).cloned() else { continue };
+        let mut entry_loaded = false;
+        if font_refs.contains(&entry) {
+            match loopcraft_audiofile::parse_sf2(&data) {
+                Ok(parsed) => {
+                    s.add_soundfont_bytes(&key, parsed, Arc::from(data.as_slice()));
+                    entry_loaded = true;
+                }
+                Err(e) => {
+                    load_warnings.push(format!("{key}: {e}"));
+                    failed_entries.insert(key.clone());
+                }
+            }
+        }
+        if audio_refs.contains(&entry) {
+            let ext = Path::new(&entry).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+            let markers = loopcraft_audiofile::wav_markers(&data);
+            let raw: Arc<[u8]> = Arc::from(data.as_slice());
+            match loopcraft_audiofile::decode(data, ext.as_deref()) {
+                Ok(buf) => {
+                    s.add_marked_sample_bytes(&key, buf, markers, raw);
+                    entry_loaded = true;
+                }
+                Err(e) => {
+                    load_warnings.push(format!("{key}: {e}"));
+                    failed_entries.insert(key.clone());
+                }
+            }
+        }
+        if entry_loaded {
+            loaded += 1;
+        }
+    }
+
+    let replace_warnings = s.replace_project(project, None)?;
+    sanitise_warnings.extend(replace_warnings);
+    let mut warnings = sanitise_warnings;
+    // Keep the specific in-memory decode/parse warning rather than a redundant missing-path error.
+    let unloaded_suffix = format!(": {}", crate::UNLOADED_MEMORY_ASSET);
+    warnings.retain(|w| w.strip_suffix(&unloaded_suffix).is_none_or(|key| !failed_entries.contains(key)));
+    warnings.extend(load_warnings);
+    s.finish_project_open();
+    Ok(json!({"folder": Value::Null, "samples": loaded, "warnings": warnings}))
 }
 
 #[cfg(test)]
@@ -2195,5 +2338,303 @@ mod tests {
             assert!(peak > 0.01 && off < peak * 1e-3, "{name}: the stems differ from the mix by {off} (peak {peak}): {stems}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn memory_zip_round_trips_samples_markers_and_reverb_ir_without_disk() {
+        let mut s = Session::default();
+        let kick = tone(120.0);
+        s.add_marked_sample("mem/kick.wav", kick, vec![0, 1200]);
+        sampler(&mut s, "mem/kick.wav", 0);
+        let ir = AudioBuffer { sample_rate: 44100, channels: vec![vec![1.0, 0.25, 0.05, 0.0]] };
+        s.add_sample("mem/hall.wav", ir);
+        let fx = run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "convolution"}));
+        run(&mut s, "mixer.effect", json!({"insert": 1, "slot": fx["slot"], "sample": "mem/hall.wav"}));
+
+        let (zip_bytes, info) = s.export_zip_bytes().unwrap();
+        assert_eq!(info["samples"], 2);
+        assert!(info["warnings"].as_array().unwrap().is_empty(), "{info}");
+
+        let mut opened = Session::default();
+        let before_revs = (opened.revision, opened.rack_revision, opened.mixer_revision);
+        let out = opened.open_zip_bytes("song.zip", &zip_bytes).unwrap();
+        assert!(out["folder"].is_null());
+        assert_eq!(out["samples"], 2);
+        assert!(out["warnings"].as_array().unwrap().is_empty(), "{out}");
+        assert!(opened.path.is_none() && !opened.dirty);
+        assert!(opened.revision > before_revs.0 && opened.rack_revision > before_revs.1 && opened.mixer_revision > before_revs.2);
+        let kick_path = opened.project.channels.last().unwrap().plugin.sample.clone();
+        assert!(opened.is_memory_asset(&kick_path));
+        assert_eq!(opened.bank.markers.get(&kick_path).map(|m| &m[..]), Some(&[0usize, 1200][..]));
+        let ir_path = opened.project.mixer[1].effects[0].plugin.sample.clone();
+        assert!(opened.sample(&ir_path).is_some());
+
+        // Copy the convolution reverb effect before opening another package: its IR must survive
+        // while the unreferenced kick sample from the first package is reclaimed.
+        run(&mut opened, "mixer.copyEffect", json!({"insert": 1, "slot": 0}));
+        let mut second = Session::default();
+        second.add_sample("mem/kick.wav", AudioBuffer { sample_rate: 22050, channels: vec![vec![0.1; 1000]] });
+        sampler(&mut second, "mem/kick.wav", 0);
+        let (second_zip, _) = second.export_zip_bytes().unwrap();
+        opened.open_zip_bytes("second.zip", &second_zip).unwrap();
+        let second_path = opened.project.channels.last().unwrap().plugin.sample.clone();
+        assert_ne!(second_path, kick_path);
+        assert!(kick_path.starts_with("package/") && kick_path.ends_with("/samples/kick.wav"));
+        assert!(second_path.starts_with("package/") && second_path.ends_with("/samples/kick.wav"));
+        assert_eq!(opened.sample(&second_path).unwrap().frames(), 1000);
+        assert!(opened.sample(&kick_path).is_none(), "unreferenced package asset must be reclaimed");
+        assert!(!opened.is_memory_asset(&kick_path));
+        assert!(opened.sample(&ir_path).is_some(), "clipboard-referenced IR must remain loaded");
+        assert!(opened.is_memory_asset(&ir_path));
+        let pasted = run(&mut opened, "mixer.pasteEffect", json!({"insert": 1}));
+        assert!(pasted.get("warnings").and_then(Value::as_array).is_none_or(Vec::is_empty), "{pasted}");
+        let pasted_slot = pasted["slot"].as_u64().unwrap() as usize;
+        assert_eq!(opened.project.mixer[1].effects[pasted_slot].plugin.sample, ir_path);
+    }
+
+    #[test]
+    fn memory_asset_keys_are_sha256_content_addressed_across_sessions() {
+        assert!(crate::memory_asset_key("test", "empty", b"").starts_with("test/e3b0c44298fc1c149afbf4c8996fb924/empty"));
+        assert!(crate::memory_asset_key("test", "abc", b"abc").starts_with("test/ba7816bf8f01cfea414140de5dae2223/abc"));
+
+        let mut pkg_a = Session::default();
+        pkg_a.add_sample("mem/kick.wav", tone(120.0));
+        sampler(&mut pkg_a, "mem/kick.wav", 0);
+        let (zip_a, _) = pkg_a.export_zip_bytes().unwrap();
+
+        let mut pkg_b = Session::default();
+        pkg_b.add_sample("mem/kick.wav", tone(440.0));
+        sampler(&mut pkg_b, "mem/kick.wav", 0);
+        let (zip_b, _) = pkg_b.export_zip_bytes().unwrap();
+
+        let mut session_a = Session::default();
+        session_a.open_zip_bytes("a.zip", &zip_a).unwrap();
+        let key_a = session_a.project.channels.last().unwrap().plugin.sample.clone();
+        let (saved_a, _) = session_a.project_json_bytes().unwrap();
+
+        let mut session_b = Session::default();
+        session_b.open_zip_bytes("b.zip", &zip_b).unwrap();
+        let key_b = session_b.project.channels.last().unwrap().plugin.sample.clone();
+        assert_ne!(key_a, key_b);
+
+        let warnings = session_b.open_project_bytes("saved_a.loopproj", &saved_a).unwrap();
+        assert!(session_b.sample(&key_a).is_none(), "saved project must not bind to another package's audio");
+        assert!(warnings.iter().any(|w| w.contains(&key_a)), "{warnings:?}");
+    }
+
+    #[test]
+    fn memory_zip_rejects_bad_archives_and_warns_on_damaged_samples() {
+        let mut s = Session::default();
+        run(&mut s, "transport.tempo", json!({"bpm": 111}));
+        let kept = s.project.clone();
+        assert!(s.open_zip_bytes("corrupt.zip", b"not a zip").is_err());
+        assert!(s.open_zip_bytes("empty.zip", &zip::write(&[("readme.txt", b"hi")]).unwrap()).is_err());
+        let placeholder = "QQQQQQQQQ";
+        let mut evil = zip::write(&[(placeholder, b"no")]).unwrap();
+        let (from, to) = (placeholder.as_bytes(), b"../escape");
+        let mut at = 0;
+        while let Some(found) = evil[at..].windows(from.len()).position(|w| w == from) {
+            evil[at + found..at + found + from.len()].copy_from_slice(to);
+            at += found + from.len();
+        }
+        assert!(s.open_zip_bytes("evil.zip", &evil).is_err());
+        assert!(open_zip_bytes_with_limit(&mut s, "big.zip", b"PK\x05\x06", 2).is_err());
+        assert_eq!(s.project, kept);
+
+        let mut project = Project::default();
+        let mut plugin = Plugin::new(PluginKind::Sampler);
+        plugin.sample = "samples/broken.wav".into();
+        project.channels.push(Channel { plugin, ..Channel::default() });
+        let json = serde_json::to_vec(&project).unwrap();
+        let archive = zip::write(&[(PROJECT_ENTRY, json.as_slice()), ("samples/broken.wav", b"not audio")]).unwrap();
+        let out = s.open_zip_bytes("broken.zip", &archive).unwrap();
+        let broken_path = s.project.channels.last().unwrap().plugin.sample.clone();
+        assert!(broken_path.starts_with("package/") && broken_path.ends_with("/samples/broken.wav"));
+        let warnings: Vec<&str> = out["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let broken_warnings: Vec<_> = warnings.iter().filter(|w| w.starts_with(&format!("{broken_path}:"))).collect();
+        assert_eq!(broken_warnings.len(), 1, "expected a single decode warning: {warnings:?}");
+    }
+
+    #[test]
+    fn memory_zip_reexports_soundfonts_and_invalidates_missing_entries() {
+        let mut s = Session::default();
+        let font_key = s.load_soundfont_bytes("mem/tiny.sf2", &crate::tests::sf2_fixture::tiny()).unwrap();
+        run(&mut s, "channel.add", json!({"kind": "sound-font", "sample": font_key}));
+        let (first_zip, first_info) = s.export_zip_bytes().unwrap();
+        assert_eq!(first_info["samples"], 1);
+        assert!(first_info["warnings"].as_array().unwrap().is_empty(), "{first_info}");
+
+        // Open, re-export, and reopen in a fresh session: the SoundFont bytes must survive.
+        let mut mid = Session::default();
+        let mid_out = mid.open_zip_bytes("first.zip", &first_zip).unwrap();
+        assert!(mid_out["warnings"].as_array().unwrap().is_empty(), "{mid_out}");
+        let (second_zip, second_info) = mid.export_zip_bytes().unwrap();
+        assert_eq!(second_info["samples"], 1);
+        assert!(second_info["warnings"].as_array().unwrap().is_empty(), "{second_info}");
+        let mut last = Session::default();
+        let last_out = last.open_zip_bytes("second.zip", &second_zip).unwrap();
+        assert!(last_out["warnings"].as_array().unwrap().is_empty(), "{last_out}");
+        let sf_path = last.project.channels.last().unwrap().plugin.sample.clone();
+        assert!(last.soundfont(&sf_path).is_some() && last.is_memory_asset(&sf_path));
+
+        // Opening a package that references `samples/kick.wav` but omits it never falls back to
+        // disk or reuses an earlier package's namespace.
+        let mut a_proj = Project::default();
+        let mut a_plug = Plugin::new(PluginKind::Sampler);
+        a_plug.sample = "samples/kick.wav".into();
+        a_proj.channels.push(Channel { plugin: a_plug, ..Channel::default() });
+        let a_json = serde_json::to_vec(&a_proj).unwrap();
+        let wav = encode_wav(&tone(150.0), WavFormat::Pcm16);
+        let zip_a = zip::write(&[(PROJECT_ENTRY, a_json.as_slice()), ("samples/kick.wav", wav.as_slice())]).unwrap();
+        let zip_b = zip::write(&[(PROJECT_ENTRY, a_json.as_slice())]).unwrap();
+
+        let mut holder = Session::default();
+        holder.open_zip_bytes("a.zip", &zip_a).unwrap();
+        let key_a = holder.project.channels.last().unwrap().plugin.sample.clone();
+        assert!(holder.sample(&key_a).is_some());
+        let out_b = holder.open_zip_bytes("b.zip", &zip_b).unwrap();
+        let key_b = holder.project.channels.last().unwrap().plugin.sample.clone();
+        assert_ne!(key_a, key_b);
+        assert!(holder.sample(&key_b).is_none());
+        assert!(holder.is_memory_asset(&key_b));
+        let warnings: Vec<&str> = out_b["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(warnings.iter().any(|w| w.starts_with(&format!("{key_b}:"))), "{warnings:?}");
+
+        // Reopening the same incomplete package must forget any bank entry registered under its omitted key.
+        holder.add_sample(&key_b, tone(220.0));
+        assert!(holder.sample(&key_b).is_some());
+        let out_b2 = holder.open_zip_bytes("b.zip", &zip_b).unwrap();
+        assert!(holder.sample(&key_b).is_none());
+        assert!(holder.is_memory_asset(&key_b));
+        let warnings_b2: Vec<&str> = out_b2["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(warnings_b2.iter().any(|w| w.starts_with(&format!("{key_b}:"))), "{warnings_b2:?}");
+    }
+
+    #[test]
+    fn script_rollback_and_midi_new_project_retain_history_memory_assets() {
+        let wav = encode_wav(&tone(220.0), WavFormat::Pcm16);
+        let mut s = Session::default();
+        let key = s.load_sample_bytes("mem/kept.wav", wav).unwrap();
+        run(&mut s, "file.importSample", json!({"path": key}));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.sample(&key).is_some());
+        assert!(s.execute("script.run", &json!({"text": "file.new\nchannel.select 9999"})).is_err());
+        assert!(s.sample(&key).is_some(), "script rollback must preserve redo-only memory assets");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.project.channels.last().unwrap().plugin.sample, key);
+        assert!(s.sample(&key).is_some());
+
+        // file.importMidi with mode=newProject calls replace_project before pushing Undo.
+        let mut src = Session::default();
+        run(&mut src, "channel.add", json!({"kind": "pluck", "name": "Lead"}));
+        run(&mut src, "note.add", json!({"start": 0, "len": 96, "key": 60}));
+        let (midi_bytes, _) = src.export_midi_bytes(&json!({"what": "pattern"})).unwrap();
+        s.add_midi_bytes("mem/new.mid", midi_bytes).unwrap();
+        run(&mut s, "file.importMidi", json!({"path": "mem/new.mid", "mode": "newProject"}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project.channels.last().unwrap().plugin.sample, key);
+        assert!(s.sample(&key).is_some(), "undo after importMidi newProject must retain memory asset");
+    }
+
+    #[test]
+    fn memory_zip_preserves_long_drum_pad_path_and_dual_asset_types() {
+        // A valid 4,060-byte Drum Pads entry stays within MAX_PATH after content hashing.
+        let long_entry = format!("samples/{}.wav", "p".repeat(4048));
+        assert_eq!(long_entry.len(), 4060);
+        let mut project = Project::default();
+        let mut pads = Plugin::new(PluginKind::DrumPads);
+        pads.samples = vec![long_entry.clone()];
+        project.channels.push(Channel { plugin: pads, ..Channel::default() });
+        let json = serde_json::to_vec(&project).unwrap();
+        let wav = encode_wav(&tone(180.0), WavFormat::Pcm16);
+        let archive = zip::write(&[(PROJECT_ENTRY, json.as_slice()), (long_entry.as_str(), wav.as_slice())]).unwrap();
+
+        let mut s = Session::default();
+        let out = s.open_zip_bytes("pads.zip", &archive).unwrap();
+        assert!(out["warnings"].as_array().unwrap().is_empty(), "{out}");
+        let pad_path = s.project.channels.last().unwrap().plugin.samples[0].clone();
+        assert!(!pad_path.is_empty() && pad_path.len() <= loopcraft_project::MAX_PATH);
+        assert!(s.sample(&pad_path).is_some());
+
+        // SoundFont and Sampler sharing the same asset key must each export their own bytes.
+        let sf2 = crate::tests::sf2_fixture::tiny();
+        let mut mixed = Session::default();
+        mixed.add_soundfont_bytes("shared.asset", loopcraft_audiofile::parse_sf2(&sf2).unwrap(), Arc::from(sf2.as_slice()));
+        mixed.add_sample("shared.asset", tone(330.0));
+        mixed.mark_memory_asset("shared.asset");
+        run(&mut mixed, "channel.add", json!({"kind": "sound-font", "sample": "shared.asset"}));
+        sampler(&mut mixed, "shared.asset", 0);
+        let (exported, info) = mixed.export_zip_bytes().unwrap();
+        assert_eq!(info["samples"], 2, "{info}");
+        assert!(info["warnings"].as_array().unwrap().is_empty(), "{info}");
+
+        let mut reopened = Session::default();
+        let open_out = reopened.open_zip_bytes("mixed.zip", &exported).unwrap();
+        assert!(open_out["warnings"].as_array().unwrap().is_empty(), "{open_out}");
+        let n = reopened.project.channels.len();
+        let sf_path = reopened.project.channels[n - 2].plugin.sample.clone();
+        let wav_path = reopened.project.channels[n - 1].plugin.sample.clone();
+        assert!(reopened.soundfont(&sf_path).is_some());
+        assert!(reopened.sample(&wav_path).is_some());
+    }
+
+    #[test]
+    fn memory_zip_sanitises_before_decoding_excess_drum_pads() {
+        let mut project = Project::default();
+        let mut pads = Plugin::new(PluginKind::DrumPads);
+        let pad_names: Vec<String> = (0..20).map(|i| format!("samples/pad{i}.wav")).collect();
+        pads.samples = pad_names.clone();
+        project.channels.push(Channel { plugin: pads, ..Channel::default() });
+        let json = serde_json::to_vec(&project).unwrap();
+        let wav = encode_wav(&tone(200.0), WavFormat::Pcm16);
+        let mut entries: Vec<(&str, &[u8])> = vec![(PROJECT_ENTRY, json.as_slice())];
+        for name in &pad_names {
+            entries.push((name.as_str(), wav.as_slice()));
+        }
+        let archive = zip::write(&entries).unwrap();
+
+        let mut s = Session::default();
+        let out = s.open_zip_bytes("pads20.zip", &archive).unwrap();
+        assert_eq!(out["samples"], 16, "{out}");
+        let warnings: Vec<&str> = out["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(warnings.iter().any(|w| w.contains("a pad file that belongs to no pad was dropped")), "{warnings:?}");
+        let kept = &s.project.channels.last().unwrap().plugin.samples;
+        assert_eq!(kept.len(), 16);
+        assert!(kept.iter().all(|path| s.sample(path).is_some()));
+    }
+
+    #[test]
+    fn memory_zip_preserves_original_encoded_audio_bytes_on_reexport() {
+        let pcm16 = encode_wav(&tone(220.0), WavFormat::Pcm16);
+        let float32 = encode_wav(&tone(220.0), WavFormat::Float32);
+        assert!(pcm16.len() < float32.len(), "expected PCM16 WAV to be smaller than Float32 WAV");
+
+        let mut project = Project::default();
+        let mut plug = Plugin::new(PluginKind::Sampler);
+        plug.sample = "samples/loop.wav".into();
+        project.channels.push(Channel { plugin: plug, ..Channel::default() });
+        let json = serde_json::to_vec(&project).unwrap();
+        let archive = zip::write(&[(PROJECT_ENTRY, json.as_slice()), ("samples/loop.wav", pcm16.as_slice())]).unwrap();
+
+        let mut s = Session::default();
+        let out = s.open_zip_bytes("pcm.zip", &archive).unwrap();
+        assert!(out["warnings"].as_array().unwrap().is_empty(), "{out}");
+        let key = s.project.channels.last().unwrap().plugin.sample.clone();
+
+        let (exported, info) = s.export_zip_bytes().unwrap();
+        assert_eq!(info["samples"], 1, "{info}");
+        let exported_entries = zip::read(&exported).unwrap();
+        let (_, entry_bytes) = exported_entries.iter().find(|(n, _)| n.starts_with(SAMPLES)).unwrap();
+        assert_eq!(entry_bytes, &pcm16);
+
+        // Replacing the audio clears the original bytes and re-export falls back to Float32 WAV.
+        let replacement = tone(330.0);
+        s.add_sample(&key, replacement.clone());
+        assert!(s.sample_bytes(&key).is_none());
+        let (exported_replaced, info_replaced) = s.export_zip_bytes().unwrap();
+        assert_eq!(info_replaced["samples"], 1, "{info_replaced}");
+        let replaced_entries = zip::read(&exported_replaced).unwrap();
+        let (_, replaced_bytes) = replaced_entries.iter().find(|(n, _)| n.starts_with(SAMPLES)).unwrap();
+        assert_eq!(replaced_bytes, &encode_wav(&replacement, WavFormat::Float32));
     }
 }

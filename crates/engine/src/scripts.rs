@@ -508,7 +508,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         Err(fault) => return Err(failed(s, fault)),
     };
     let (before, selected, undo, redo) = (s.project.clone(), (s.pattern, s.channel, s.insert), s.undo.clone(), s.redo.clone());
-    let (pattern_ids, bank) = (s.pattern_ids.clone(), s.bank.clone());
+    let (pattern_ids, files) = (s.pattern_ids.clone(), s.snapshot_files());
     let (program, pending) = (s.controllers.program, s.controllers.outbox.len());
     let (armed, track_edits, mixer_edits) = (s.view.arrange.armed, s.track_edits, s.mixer_edits);
     let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
@@ -537,7 +537,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             crate::hosting::carry_removed(s, &base, &mut restored);
             (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (restored, selected, undo, redo, None, path);
             s.pattern_ids = pattern_ids;
-            s.restore_files(bank);
+            s.restore_files(files);
+            s.maybe_reclaim_memory_assets();
             s.view.arrange.armed = armed;
             s.controllers.program = program;
             s.controllers.outbox.truncate(pending);
@@ -582,6 +583,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if typed {
         s.scripts.draft.push(text.trim().to_string());
     }
+    s.maybe_reclaim_memory_assets();
     Ok(json!({"log": runner.entries, "commands": runner.commands, "stopped": stopped, "result": result}))
 }
 

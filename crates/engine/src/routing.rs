@@ -322,6 +322,11 @@ impl CopiedEffect {
             self.effect.plugin.kept_out.clear();
         }
     }
+
+    /// Files referenced by the copied effect (such as a convolution reverb's impulse response).
+    pub(super) fn files(&self) -> impl Iterator<Item = &String> {
+        self.effect.plugin.files()
+    }
 }
 
 fn copy_effect(s: &mut Session, p: &Value) -> Result<Value> {
@@ -686,25 +691,31 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(crate::with_warnings(json!({"to": to}), unkept))
 }
 
-fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
-    let mut path = path_of(p)?.to_string();
-    if std::path::Path::new(&path).extension().is_none() {
-        path = format!("{path}.{MIXER_STATE_EXTENSION}");
-    }
+fn build_state_bytes(s: &mut Session, p: &Value) -> Result<(Vec<u8>, Vec<String>)> {
     let i = index(p, "insert", s.insert)?;
     let mut state = Insert::default();
     let (src, unkept) = copied(s, i, "file")?;
     adopt(&mut state, src);
     let json = serde_json::to_vec_pretty(&state).map_err(|e| Error::Io(e.to_string()))?;
+    Ok((json, unkept))
+}
+
+fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
+    let mut path = path_of(p)?.to_string();
+    if std::path::Path::new(&path).extension().is_none() {
+        path = format!("{path}.{MIXER_STATE_EXTENSION}");
+    }
+    let (json, unkept) = build_state_bytes(s, p)?;
     s.destination(&path)?.write(&json)?;
     Ok(crate::with_warnings(json!({"path": path}), unkept))
 }
 
-fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = path_of(p)?;
-    let not_a_state = |why: String| Error::Io(format!("{path} is not a mixer track state: {why}"));
-    let bytes = s.read_file(path)?;
-    let json: Value = serde_json::from_slice(&bytes).map_err(|e| not_a_state(e.to_string()))?;
+fn apply_state_bytes(s: &mut Session, p: &Value, label: &str, bytes: &[u8]) -> Result<Value> {
+    let not_a_state = |why: String| Error::Io(format!("{label} is not a mixer track state: {why}"));
+    if bytes.len() as u64 > crate::MAX_FILE_BYTES {
+        return Err(Error::Io(format!("{label}: the file is too large to load")));
+    }
+    let json: Value = serde_json::from_slice(bytes).map_err(|e| not_a_state(e.to_string()))?;
     // Every field has a default, so any JSON object would load: a state is known by its effects.
     if !json.get("effects").is_some_and(Value::is_array) {
         return Err(not_a_state("it lists no effects".into()));
@@ -722,6 +733,32 @@ fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
     let given: Vec<_> = s.project.mixer.get(at).map_or(Vec::new(), |insert| insert.effects.iter().map(|slot| slot.plugin.clone()).collect());
     warnings.extend(s.load_impulses(&given));
     Ok(json!({"effects": effects, "warnings": warnings}))
+}
+
+fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
+    let path = path_of(p)?;
+    let bytes = s.read_file(path)?;
+    apply_state_bytes(s, p, path, &bytes)
+}
+
+impl Session {
+    /// Serializes a mixer track's `.loopmix` state to JSON bytes, returning `(bytes, warnings)`.
+    pub fn mixer_state_bytes(&mut self, insert: Option<usize>) -> Result<(Vec<u8>, Vec<String>)> {
+        let params = match insert {
+            Some(i) => json!({"insert": i}),
+            None => json!({}),
+        };
+        build_state_bytes(self, &params)
+    }
+
+    /// Loads a mixer track's `.loopmix` state from `bytes` as an undoable edit.
+    pub fn load_mixer_state_bytes(&mut self, insert: Option<usize>, name: &str, bytes: &[u8]) -> Result<Value> {
+        let params = match insert {
+            Some(i) => json!({"insert": i}),
+            None => json!({}),
+        };
+        self.run_undoable("mixer.loadState", "Load mixer track state…", |s| apply_state_bytes(s, &params, name, bytes))
+    }
 }
 
 /// Removes the link of each controller on insert `at` whose target this project cannot drive (a

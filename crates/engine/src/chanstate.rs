@@ -35,26 +35,32 @@ fn adopt(dst: &mut Channel, src: Channel) {
     }
 }
 
-fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
-    let mut path = path_of(p)?.to_string();
-    if std::path::Path::new(&path).extension().is_none() {
-        path = format!("{path}.{CHANNEL_STATE_EXTENSION}");
-    }
+fn build_state_bytes(s: &mut Session, p: &Value) -> Result<(Vec<u8>, Vec<String>)> {
     let i = index(p, "channel", s.channel)?;
     let mut state = Channel::default();
     let mut src = s.project.channels.get(i).ok_or_else(|| missing("channel", i))?.clone();
     let unkept = crate::hosting::copied(s, &mut src.plugin, "file");
     adopt(&mut state, src);
     let json = serde_json::to_vec_pretty(&state).map_err(|e| Error::Io(e.to_string()))?;
-    s.destination(&path)?.write(&json)?;
-    Ok(crate::with_warnings(json!({"path": path}), unkept.into_iter().collect()))
+    Ok((json, unkept.into_iter().collect()))
 }
 
-fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = path_of(p)?;
-    let not_a_state = |why: String| Error::Io(format!("{path} is not a channel state: {why}"));
-    let bytes = s.read_file(path)?;
-    let json: Value = serde_json::from_slice(&bytes).map_err(|e| not_a_state(e.to_string()))?;
+fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
+    let mut path = path_of(p)?.to_string();
+    if std::path::Path::new(&path).extension().is_none() {
+        path = format!("{path}.{CHANNEL_STATE_EXTENSION}");
+    }
+    let (json, warnings) = build_state_bytes(s, p)?;
+    s.destination(&path)?.write(&json)?;
+    Ok(crate::with_warnings(json!({"path": path}), warnings))
+}
+
+fn apply_state_bytes(s: &mut Session, p: &Value, label: &str, bytes: &[u8]) -> Result<Value> {
+    let not_a_state = |why: String| Error::Io(format!("{label} is not a channel state: {why}"));
+    if bytes.len() as u64 > crate::MAX_FILE_BYTES {
+        return Err(Error::Io(format!("{label}: the file is too large to load")));
+    }
+    let json: Value = serde_json::from_slice(bytes).map_err(|e| not_a_state(e.to_string()))?;
     // Every field has a default, so any JSON object would load: a state is known by its instrument.
     if !json.get("plugin").is_some_and(Value::is_object) {
         return Err(not_a_state("it names no instrument".into()));
@@ -84,6 +90,32 @@ fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
         });
     }
     Ok(json!({"kind": kind.id(), "warnings": s.load_samples()}))
+}
+
+fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
+    let path = path_of(p)?;
+    let bytes = s.read_file(path)?;
+    apply_state_bytes(s, p, path, &bytes)
+}
+
+impl Session {
+    /// Serializes a channel's `.loopchan` state to JSON bytes, returning `(bytes, warnings)`.
+    pub fn channel_state_bytes(&mut self, channel: Option<usize>) -> Result<(Vec<u8>, Vec<String>)> {
+        let params = match channel {
+            Some(c) => json!({"channel": c}),
+            None => json!({}),
+        };
+        build_state_bytes(self, &params)
+    }
+
+    /// Loads a channel's `.loopchan` state from `bytes` as an undoable edit.
+    pub fn load_channel_state_bytes(&mut self, channel: Option<usize>, name: &str, bytes: &[u8]) -> Result<Value> {
+        let params = match channel {
+            Some(c) => json!({"channel": c}),
+            None => json!({}),
+        };
+        self.run_undoable("channel.loadState", "Load channel state…", |s| apply_state_bytes(s, &params, name, bytes))
+    }
 }
 
 #[cfg(test)]
