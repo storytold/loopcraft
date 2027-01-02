@@ -155,16 +155,82 @@ pub(crate) fn regular_file(path: impl AsRef<std::path::Path>) -> std::io::Result
     }
 }
 
+/// The length of `bytes` and a hash of them: whether a file still holds what it did.
+fn print_of(mut bytes: impl std::io::Read) -> std::io::Result<(u64, u64)> {
+    use std::hash::Hasher as _;
+    use std::io::Read as _;
+    let (mut hash, mut len, mut block) = (std::hash::DefaultHasher::new(), 0, Vec::new());
+    loop {
+        block.clear();
+        // (In whole blocks, as the hash can depend on how the bytes are split.)
+        (&mut bytes).take(1 << 20).read_to_end(&mut block)?;
+        if block.is_empty() {
+            return Ok((len, hash.finish()));
+        }
+        len += block.len() as u64;
+        hash.write(&block);
+    }
+}
+
+/// [`print_of`] the regular file at `path`, if it can be read.
+fn file_print(path: &str) -> Option<(u64, u64)> {
+    #[cfg(test)]
+    if tests::PRINTS_FAIL.with(|fails| fails.replace(fails.get().saturating_sub(1)) > 0) {
+        return None;
+    }
+    regular_file(path).and_then(|_| print_of(std::fs::File::open(path)?)).ok()
+}
+
+/// Whether the file at `path` holds the bytes `print` is of. One of another length is not read.
+fn still_holds(path: &str, print: (u64, u64)) -> bool {
+    regular_file(path).is_ok_and(|len| len == print.0) && file_print(path) == Some(print)
+}
+
+/// [`print_of`] bytes about to be written to a file, or just written: taken from them, not by
+/// reading the file back (which the command may have no leave to read, and which another program
+/// may have replaced meanwhile).
+pub(crate) fn bytes_print(bytes: &[u8]) -> Option<(u64, u64)> {
+    print_of(bytes).ok()
+}
+
+/// What a file a plugin plays holds: audio and its markers, or a SoundFont, and [`print_of`] its bytes.
+enum FileAudio {
+    Audio(AudioBuffer, Vec<usize>, Option<(u64, u64)>),
+    Font(SoundFont, Option<(u64, u64)>),
+}
+
+impl FileAudio {
+    fn read(path: &str, font: bool) -> std::result::Result<Self, String> {
+        if font {
+            let bytes = read_file(path).map_err(|e| e.to_string())?;
+            return loopcraft_audiofile::parse_sf2(&bytes).map(|font| Self::Font(font, print_of(&bytes[..]).ok())).map_err(|e| e.to_string());
+        }
+        let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        // The markers a WAV file holds are where a Slicer in Markers mode cuts it.
+        read_audio(path, ext.as_deref()).map(|(buf, markers, print)| Self::Audio(buf, markers, print))
+    }
+
+    fn print(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Audio(_, _, print) | Self::Font(_, print) => *print,
+        }
+    }
+}
+
+/// An audio file decoded: its audio, its markers and [`print_of`] its bytes.
+type ReadAudio = (AudioBuffer, Vec<usize>, Option<(u64, u64)>);
+
 /// Decodes an audio file a project plays, with the cue markers a WAV holds. A capture the recorder
 /// wrote (a take played from it), more than [`read_file`] reads whole or a file decodes to, is read
 /// as it was written instead ([`recording::read_large_capture`]); any other file keeps those limits.
-pub(crate) fn read_audio(path: &str, ext: Option<&str>) -> std::result::Result<(AudioBuffer, Vec<usize>), String> {
+pub(crate) fn read_audio(path: &str, ext: Option<&str>) -> std::result::Result<ReadAudio, String> {
     if let Some(capture) = recording::read_large_capture(std::path::Path::new(path)) {
-        return capture.map(|buf| (buf, Vec::new()));
+        return capture.map(|(buf, print)| (buf, Vec::new(), print));
     }
     let bytes = read_file(path).map_err(|e| e.to_string())?;
     let markers = loopcraft_audiofile::wav_markers(&bytes);
-    loopcraft_audiofile::decode(bytes, ext).map(|buf| (buf, markers)).map_err(|e| e.to_string())
+    let print = print_of(&bytes[..]).ok();
+    loopcraft_audiofile::decode(bytes, ext).map(|buf| (buf, markers, print)).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -801,18 +867,12 @@ impl Session {
             if if font { self.bank.fonts.contains_key(path) } else { self.bank.contains_key(path) } || !tried.insert((path, font)) {
                 continue;
             }
-            let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
             let loaded = if let Err(refused) = self.may_read(path) {
                 Err(refused.to_string())
             } else if plugin.kept_out.contains(path) {
                 Err(loopcraft_project::LEFT_OUT.to_string())
-            } else if font {
-                crate::read_file(path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|bytes| loopcraft_audiofile::parse_sf2(&bytes).map(|parsed| self.add_soundfont(path, parsed)).map_err(|e| e.to_string()))
             } else {
-                // The markers a WAV file holds are where a Slicer in Markers mode cuts it.
-                crate::read_audio(path, ext.as_deref()).map(|(buf, markers)| self.add_marked_sample(path, buf, markers))
+                FileAudio::read(path, font).map(|read| self.hold(path, read))
             };
             if let Err(e) = loaded {
                 problems.push(format!("{path}: {e}"));
@@ -874,6 +934,7 @@ impl Session {
             bank.markers.insert(name.to_string(), markers.into());
         }
         bank.insert(name.to_string(), Arc::new(buf));
+        bank.prints.remove(name);
         *self.sample_revisions.entry(name.to_string()).or_default() += 1;
     }
 
@@ -890,7 +951,9 @@ impl Session {
 
     /// Registers a parsed SoundFont under `name`, as [`Session::add_sample`] does audio.
     pub fn add_soundfont(&mut self, name: &str, font: SoundFont) {
-        Arc::make_mut(&mut self.bank).fonts.insert(name.to_string(), Arc::new(font));
+        let bank = Arc::make_mut(&mut self.bank);
+        bank.fonts.insert(name.to_string(), Arc::new(font));
+        bank.prints.remove(name);
     }
 
     /// Drops what the bank holds of each file in `paths`, so the next load reads it again, and the
@@ -907,10 +970,66 @@ impl Session {
             let (audio, font) = (bank.remove(path), bank.fonts.remove(path));
             bank.onsets.remove(path);
             bank.markers.remove(path);
+            bank.prints.remove(path);
             if audio.is_some() || font.is_some() {
                 // A picture of the old audio is redrawn even if the new file does not load.
                 *self.sample_revisions.entry(path.clone()).or_default() += 1;
             }
+        }
+    }
+
+    /// Reads those of `files` the bank holds again if they were replaced since (a sample written over,
+    /// or edited in another program): they must not play the audio read then. A file is replaced when
+    /// its bytes are not those the bank's audio was read from or written to, and the new ones decode:
+    /// only then is what was read of it dropped ([`Session::forget_files`]), with the audio editor's
+    /// work on it. Any other keeps playing what was read; a problem is answered for each that is
+    /// there but cannot be read.
+    pub(crate) fn reread_files<'a>(&mut self, files: impl Iterator<Item = &'a String>) -> Vec<String> {
+        let mut problems = Vec::new();
+        for path in files.collect::<std::collections::BTreeSet<_>>() {
+            if !self.has_loaded(path) || self.may_read(path).is_err() || self.bank.prints.get(path).is_some_and(|print| still_holds(path, *print)) {
+                continue;
+            }
+            match FileAudio::read(path, self.bank.fonts.contains_key(path)) {
+                // The first look failed (the file was locked for a moment) but the bytes read are those held.
+                Ok(read) if read.print().is_some() && read.print() == self.bank.prints.get(path).copied() => {}
+                Ok(read) => {
+                    self.forget_files(std::slice::from_ref(path));
+                    self.hold(path, read);
+                }
+                Err(e) if std::path::Path::new(path).is_file() => problems.push(format!("{path}: {e}")),
+                Err(_) => {}
+            }
+        }
+        problems
+    }
+
+    /// Puts what was read of the file `path` in the bank.
+    fn hold(&mut self, path: &str, read: FileAudio) {
+        let print = match read {
+            FileAudio::Audio(buf, markers, print) => {
+                self.add_marked_sample(path, buf, markers);
+                print
+            }
+            FileAudio::Font(font, print) => {
+                self.add_soundfont(path, font);
+                print
+            }
+        };
+        self.set_print(path, print);
+    }
+
+    /// [`Session::add_marked_sample`] for audio written, or about to be written, to the file `path`
+    /// as the bytes `print` is of ([`bytes_print`]). The file can hold it rounded (24 bits), so what
+    /// it decodes to does not tell that it is the same.
+    pub(crate) fn add_written_sample(&mut self, path: &str, buf: AudioBuffer, markers: Vec<usize>, print: Option<(u64, u64)>) {
+        self.add_marked_sample(path, buf, markers);
+        self.set_print(path, print);
+    }
+
+    fn set_print(&mut self, path: &str, print: Option<(u64, u64)>) {
+        if let Some(print) = print {
+            Arc::make_mut(&mut self.bank).prints.insert(path.to_string(), print);
         }
     }
 

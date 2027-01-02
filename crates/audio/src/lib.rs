@@ -62,13 +62,15 @@ pub use voice::{clip_scatter, crossfade, loop_of};
 
 /// What the files named by [`loopcraft_project::Plugin::sample`] hold, by that path: decoded
 /// audio (the bank is used as that map), parsed SoundFonts, and the transients and the markers
-/// (frames, in order, each once) of the audio the Slicer cuts at.
+/// (frames, in order, each once) of the audio the Slicer cuts at. `prints` tells the bytes of the
+/// file each was read from or written to (their length and a hash), where they are known.
 #[derive(Clone, Default)]
 pub struct SampleBank {
     audio: HashMap<String, Arc<AudioBuffer>>,
     pub fonts: HashMap<String, Arc<SoundFont>>,
     pub onsets: HashMap<String, Arc<[Onset]>>,
     pub markers: HashMap<String, Arc<[usize]>>,
+    pub prints: HashMap<String, (u64, u64)>,
 }
 
 impl SampleBank {
@@ -2310,7 +2312,8 @@ impl Renderer {
                     let (left, props) = ((end - from) / tps, clip.audio);
                     // Under a tempo curve the clip has a copy of its own, made along the curve (which
                     // a performance, past the song's end, does not play).
-                    let own = if self.performing() { None } else { self.stretched.clip(channel, clip, from - start).map(|(copy, secs)| (copy.clone(), secs)) };
+                    let source = project.channels.get(ch).and_then(|c| self.bank.get(&c.plugin.sample)).filter(|_| !self.performing());
+                    let own = source.and_then(|source| self.stretched.clip(channel, source, clip, from - start)).map(|(copy, secs)| (copy.clone(), secs));
                     // A clip with a stretch of its own plays its own copy, from as far in as the clip is.
                     let resampled = props.resampled();
                     let stretched = project.channels.get(ch).filter(|_| props.stretched() && !resampled);

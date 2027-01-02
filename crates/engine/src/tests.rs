@@ -1,6 +1,11 @@
 use super::*;
 use loopcraft_project::{ClipSource, Note, STEP};
 
+thread_local! {
+    /// How many of this thread's next looks at a file's bytes ([`file_print`]) fail, as for a file another program holds locked.
+    pub(crate) static PRINTS_FAIL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
 }
@@ -615,6 +620,156 @@ fn versions_revert_metronome_and_view() {
     assert_eq!(run(&mut s, "transport.swing", json!({"amount": 7}))["amount"], 1.0);
     assert_eq!(run(&mut s, "options.typingKeyboard", json!({}))["on"], false);
     run(&mut s, "transport.panic", json!({}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_sample_file_replaced_on_disk_plays_as_it_is_now_after_open_revert_or_load() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-replaced-sample-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tone = |amp: f32| {
+        let audio = loopcraft_dsp::AudioBuffer { sample_rate: 22050, channels: vec![(0..4000).map(|i| (i as f32 * 0.06).sin() * amp).collect()] };
+        loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm16)
+    };
+    let (wav, song) = (dir.join("kick.wav"), dir.join("song.loopproj"));
+    let (wav, song) = (wav.to_str().unwrap(), song.to_str().unwrap());
+    let heard = |s: &Session| s.sample(wav).map_or(0.0, |audio| audio.channels[0].iter().fold(0.0f32, |m, x| m.max(x.abs())));
+    std::fs::write(wav, tone(0.8)).unwrap();
+    let mut s = Session::default();
+    let added = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": wav}));
+    let pads = run(&mut s, "channel.add", json!({"kind": "drum-pads"}));
+    run(&mut s, "channel.sample", json!({"channel": pads["channel"], "path": wav}));
+    run(&mut s, "file.saveAs", json!({"path": song}));
+    assert!(heard(&s) > 0.7);
+    // Each way of reading the song or the sample again plays the file that is there now.
+    for (amp, id, params) in [
+        (0.1, "file.open", json!({"path": song})),
+        (0.4, "file.revert", json!({})),
+        (0.3, "channel.sample", json!({"channel": added["channel"], "path": wav})),
+        (0.2, "channel.sample", json!({"channel": pads["channel"], "path": wav, "pad": 0})),
+    ] {
+        std::fs::write(wav, tone(amp)).unwrap();
+        let revision = s.sample_revision(wav);
+        run(&mut s, id, params);
+        assert!((heard(&s) - amp).abs() < 0.01, "{id} plays {} where the file now holds {amp}", heard(&s));
+        assert!(s.sample_revision(wav) > revision, "{id} redraws the new audio");
+    }
+    // A file that has gone since keeps playing from memory, as before.
+    std::fs::remove_file(wav).unwrap();
+    run(&mut s, "file.revert", json!({}));
+    assert!((heard(&s) - 0.2).abs() < 0.01);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn loading_an_unchanged_sample_elsewhere_keeps_the_editors_work_on_it_and_a_replaced_one_restarts_it() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-reread-editor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tone = |amp: f32| {
+        let audio = loopcraft_dsp::AudioBuffer { sample_rate: 22050, channels: vec![(0..4000).map(|i| (i as f32 * 0.06).sin() * amp).collect()] };
+        loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm16)
+    };
+    let wav = dir.join("kick.wav");
+    let wav = wav.to_str().unwrap();
+    std::fs::write(wav, tone(0.8)).unwrap();
+    let mut s = Session::default();
+    let first = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": wav}));
+    let other = run(&mut s, "channel.add", json!({"kind": "sampler"}));
+    let pads = run(&mut s, "channel.add", json!({"kind": "drum-pads"}));
+    run(&mut s, "audio.edit", json!({"channel": first["channel"]}));
+    run(&mut s, "audio.op", json!({"op": "gain", "db": -6}));
+    let (editing, revision) = (s.view.audio_editor.channel, s.sample_revision(wav));
+    assert!(s.editor_pending());
+    for params in [json!({"channel": other["channel"], "path": wav}), json!({"channel": pads["channel"], "path": wav, "pad": 0})] {
+        run(&mut s, "channel.sample", params.clone());
+        assert!(s.editor_pending() && s.view.audio_editor.channel == editing, "{params}: the pending gain is kept");
+        assert_eq!(s.sample_revision(wav), revision, "{params}: the same audio is not redrawn");
+    }
+    // The file replaced: loading it again starts the editor afresh on what it holds now.
+    std::fs::write(wav, tone(0.3)).unwrap();
+    run(&mut s, "channel.sample", json!({"channel": pads["channel"], "path": wav, "pad": 0}));
+    assert!(!s.editor_pending() && s.sample_revision(wav) > revision);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn work_on_a_file_the_editor_wrote_is_kept_until_another_file_is_read_in_its_place() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-reread-written-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tone = |amp: f32| {
+        let audio = loopcraft_dsp::AudioBuffer { sample_rate: 22050, channels: vec![(0..4000).map(|i| (i as f32 * 0.06).sin() * amp).collect()] };
+        loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm16)
+    };
+    let (wav, song) = (dir.join("kick.wav"), dir.join("song.loopproj"));
+    std::fs::write(&wav, tone(0.8)).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.saveAs", json!({"path": song.to_str().unwrap()}));
+    let first = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": wav.to_str().unwrap()}));
+    let other = run(&mut s, "channel.add", json!({"kind": "sampler"}));
+    let pads = run(&mut s, "channel.add", json!({"kind": "drum-pads"}));
+    run(&mut s, "audio.edit", json!({"channel": first["channel"]}));
+    run(&mut s, "audio.op", json!({"op": "gain", "db": -5}));
+    run(&mut s, "audio.commit", json!({}));
+    let edited = s.project.channels[first["channel"].as_u64().unwrap() as usize].plugin.sample.clone();
+    let written = std::fs::read(&edited).unwrap();
+    let decoded = loopcraft_audiofile::decode(written.clone(), Some("wav")).unwrap();
+    assert!(**s.sample(&edited).unwrap() != decoded, "the file holds the edit rounded to its bits");
+    run(&mut s, "audio.op", json!({"op": "gain", "db": -6}));
+    let revision = s.sample_revision(&edited);
+    let loads = [json!({"channel": other["channel"], "path": edited}), json!({"channel": pads["channel"], "path": edited, "pad": 0})];
+    for params in &loads {
+        let loaded = run(&mut s, "channel.sample", params.clone());
+        assert!(s.editor_pending() && s.sample_revision(&edited) == revision, "{params}: the file is as it was written");
+        assert_eq!(loaded["warnings"], json!([]));
+    }
+    // A file that does not read, for now, is no replacement: that is told, and the work is kept.
+    std::fs::write(&edited, &written[..20]).unwrap();
+    for params in &loads {
+        let loaded = run(&mut s, "channel.sample", params.clone());
+        assert!(s.editor_pending() && s.sample_revision(&edited) == revision, "{params}: nothing was read in its place");
+        assert_eq!(loaded["warnings"].as_array().unwrap().len(), 1, "{loaded}");
+    }
+    std::fs::write(&edited, &written).unwrap();
+    run(&mut s, "channel.sample", loads[0].clone());
+    assert!(s.editor_pending() && s.sample_revision(&edited) == revision, "it reads again as before");
+    // The first look at the file fails (locked for a moment), and the same bytes are then read.
+    PRINTS_FAIL.with(|fails| fails.set(1));
+    run(&mut s, "channel.sample", loads[1].clone());
+    assert!(PRINTS_FAIL.with(std::cell::Cell::get) == 0, "the look failed");
+    assert!(s.editor_pending() && s.sample_revision(&edited) == revision, "the bytes read are those held");
+    // Another file in its place restarts the editor.
+    std::fs::write(&edited, tone(0.3)).unwrap();
+    run(&mut s, "channel.sample", loads[1].clone());
+    assert!(!s.editor_pending() && s.sample_revision(&edited) > revision);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_file_the_editor_writes_is_known_by_the_bytes_written_not_by_reading_it_back() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-written-print-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (read, recordings) = (dir.join("read"), dir.join("recordings"));
+    std::fs::create_dir_all(&read).unwrap();
+    std::fs::create_dir_all(&recordings).unwrap();
+    let wav = read.join("kick.wav");
+    let audio = loopcraft_dsp::AudioBuffer { sample_rate: 22050, channels: vec![(0..4000).map(|i| (i as f32 * 0.06).sin() * 0.8).collect()] };
+    std::fs::write(&wav, loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm16)).unwrap();
+    let mut s = Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), ..Session::default() };
+    // The edit goes where the command may write and not read.
+    s.hold_to(Some(Roots::new(std::slice::from_ref(&read), std::slice::from_ref(&recordings)).unwrap()));
+    let channel = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": wav}))["channel"].clone();
+    run(&mut s, "audio.edit", json!({"channel": channel}));
+    run(&mut s, "audio.op", json!({"op": "gain", "db": -5}));
+    // Any look at the file would fail.
+    PRINTS_FAIL.with(|fails| fails.set(u32::MAX));
+    run(&mut s, "audio.commit", json!({}));
+    PRINTS_FAIL.with(|fails| fails.set(0));
+    let edited = s.project.channels[channel.as_u64().unwrap() as usize].plugin.sample.clone();
+    assert!(edited.starts_with(recordings.to_str().unwrap()), "{edited}");
+    assert_eq!(s.bank.prints.get(&edited).copied(), bytes_print(&std::fs::read(&edited).unwrap()), "known by the bytes written");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -101,7 +101,10 @@ pub(crate) fn load(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam("that path is too long to be a file's".into()));
     }
     plugin.let_in(&path);
-    Ok(json!({"pad": pad, "warnings": s.load_samples()}))
+    // A file read before is read again: it may have been replaced since.
+    let mut warnings = s.reread_files(std::iter::once(&path));
+    warnings.extend(s.load_samples());
+    Ok(json!({"pad": pad, "warnings": warnings}))
 }
 
 fn clear(s: &mut Session, p: &Value) -> Result<Value> {
