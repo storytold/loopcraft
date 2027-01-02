@@ -4,8 +4,11 @@
 //! runner (wgpu: WebGPU where available, WebGL2 otherwise), with sound through Web Audio
 //! (`audio`). Build with `trunk build --release` from this directory; see `docs/web.md`.
 //!
-//! Differences from the desktop app, for now: no file dialogs (so no open, save, import or
-//! export), and no control channel (browsers can't listen on sockets).
+//! Differences from the desktop app, for now: opening and importing projects, zipped loop
+//! packages, samples, SoundFonts, and MIDI work through browser file choosers and drag-and-drop;
+//! channel and mixer state files open through their file choosers only; saving/exporting
+//! downloads, local folder browsing, and the control channel (browsers can't listen on sockets)
+//! are not supported yet.
 //!
 //! URL query flag: `?demo` opens the built-in demo song, like `loopcraft --demo`.
 
@@ -48,7 +51,10 @@ mod web {
                     // The browser's contrast and motion preferences, which the settings left unset follow.
                     let ctx = cc.egui_ctx.clone();
                     let system = SystemReader::start(move || ctx.request_repaint());
-                    let app = LoopcraftApp::new(session).install(cc, system)?;
+                    let files_ctx = cc.egui_ctx.clone();
+                    let files = craft::platform::browser_files::BrowserFiles::new(move || files_ctx.request_repaint());
+                    let mut app = LoopcraftApp::new(session).install(cc, system)?;
+                    app.attach_files(std::sync::Arc::new(files));
                     // Attach only after installation registers the runtime on this context.
                     if !loopcraft_ui_egui::attach_accessibility_canvas(&cc.egui_ctx, &canvas) {
                         log::warn!("Could not expose the desk controls to browser assistive technology");
